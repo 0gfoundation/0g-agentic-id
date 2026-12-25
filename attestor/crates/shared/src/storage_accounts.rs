@@ -1,9 +1,12 @@
 //! Who pays for an agent's storage ([`crate::agent_storage`]): the rules over
 //! the account service, with two tables of their own.
 
+use crate::account_service::AccountService;
 use crate::agent_storage::{AgentFiles, AgentStorage, NoStorage};
-use crate::config::Config;
+use crate::config::{Config, StorageAccounts};
 use crate::kms::KmsClient;
+use crate::storage_accounts::rows::StorageStore;
+use alloy::primitives::Address;
 use sqlx::PgPool;
 use std::sync::Arc;
 
@@ -58,13 +61,44 @@ impl Default for Limits {
 /// are back.
 pub async fn from_config(
     cfg: &Config,
-    _kms: Arc<dyn KmsClient>,
-    _pool: &PgPool,
-    _files: Arc<dyn AgentFiles>,
+    kms: Arc<dyn KmsClient>,
+    pool: &PgPool,
+    files: Arc<dyn AgentFiles>,
 ) -> anyhow::Result<Arc<dyn AgentStorage>> {
-    anyhow::ensure!(
-        cfg.storage_accounts.is_none(),
-        "this build cannot buy storage from 0G accounts"
-    );
-    Ok(Arc::new(NoStorage))
+    let service = match crate::account_service_http::from_config(cfg, kms.as_ref()).await {
+        Ok(service) => service,
+        Err(error) if cfg.storage_accounts.is_none() => None,
+        Err(error) => return Err(error),
+    };
+    build(
+        cfg.storage_accounts.clone(),
+        cfg.chain_id,
+        cfg.agentic_id_addr,
+        service,
+        kms,
+        rows::PostgresStorageStore::new(pool.clone()),
+        files,
+    )
+    .await
+}
+
+/// No settings and an empty table: [`NoStorage`], no agent of today waits for
+/// anything. A table with accounts but no settings: a start decides from the
+/// row alone. With settings: the whole thing, over the account service's
+/// client.
+pub(crate) async fn build(
+    settings: Option<crate::config::StorageAccounts>,
+    chain_id: u64,
+    contract: Address,
+    service: Option<Arc<dyn AccountService>>,
+    kms: Arc<dyn KmsClient>,
+    store: Arc<dyn StorageStore>,
+    files: Arc<dyn AgentFiles>,
+) -> anyhow::Result<Arc<dyn AgentStorage>> {
+    if settings.is_none() && store.is_empty().await? {
+        return Ok(Arc::new(NoStorage));
+    }
+    Ok(AccountStorage::over(
+        settings, chain_id, contract, store, service, kms, files,
+    ))
 }

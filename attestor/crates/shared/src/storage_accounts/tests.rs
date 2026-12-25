@@ -13,7 +13,8 @@ use crate::account_service::{
 use crate::account_service::{AccountError as _, AddedKey};
 use crate::agent_storage::mocks::MockAgentFiles;
 use crate::agent_storage::{
-    AgentStorage as _, CardStanding, OwnAccount, StorageError, StorageView, Whose,
+    AgentFiles, AgentStorage as _, CardStanding, ListedStorage, OwnAccount, StorageError,
+    StorageView, Whose,
 };
 use crate::kms::{KmsClient, MockKmsClient};
 use crate::types::SealId;
@@ -1778,6 +1779,10 @@ impl StorageStore for Flaky {
     ) -> anyhow::Result<Vec<SealId>> {
         self.inner.due(not_active_after, seen_after, at_most).await
     }
+
+    async fn tried(&self, agent: SealId, at: i64) -> anyhow::Result<()> {
+        self.inner.tried(agent, at).await
+    }
 }
 
 struct KillWorld {
@@ -3198,4 +3203,603 @@ async fn a_short_guest_key_with_a_longer_list_is_extended_and_raised_at_once() {
         })
         .count();
     assert_eq!(said, 2, "one call does both");
+}
+
+#[tokio::test]
+async fn the_list_of_agents_comes_from_one_reading_of_many() {
+    let store = MemoryStorageStore::new();
+    let service = MockAccountService::new();
+    let files = MockAgentFiles::new();
+    an_agent_in_order(
+        store.clone(),
+        service.clone(),
+        files.clone(),
+        SealId::repeat_byte(0x11),
+        LI,
+    )
+    .await;
+    an_agent_in_order(
+        store.clone(),
+        service.clone(),
+        files.clone(),
+        SealId::repeat_byte(0x22),
+        WANG,
+    )
+    .await;
+    for agent in [SealId::repeat_byte(0x11), SealId::repeat_byte(0x22)] {
+        let row = store.get(agent).await.unwrap().unwrap();
+        store
+            .seen(&Seen {
+                agent,
+                card_id: row.card_id.clone(),
+                state: SeenState::Active,
+                ends_at: None,
+                read_at: 1_798_189_000,
+            })
+            .await
+            .unwrap();
+    }
+    let storage = world(store, service, files);
+
+    let agents: Vec<(SealId, Address)> = (1..=200)
+        .map(|n| (SealId::with_last_byte(n as u8), LI))
+        .chain([
+            (SealId::repeat_byte(0x11), LI),
+            (SealId::repeat_byte(0x22), LI),
+        ])
+        .collect();
+    let told = storage.listed(&agents).await.unwrap();
+    assert_eq!(told.len(), 2, "an agent without an account is left out");
+    assert_eq!(
+        told[&SealId::repeat_byte(0x11)],
+        ListedStorage {
+            state: CardStanding::Active,
+            cap_micros: Some(1_000_000),
+            ends_at: None,
+        },
+        "Li sees his own; the amount is there when a card pays"
+    );
+    assert_eq!(
+        told[&SealId::repeat_byte(0x22)],
+        ListedStorage {
+            state: CardStanding::Other,
+            cap_micros: Some(1_000_000),
+            ends_at: None,
+        },
+        "Wang's card is not Li's"
+    );
+}
+
+fn agent_no(n: u16) -> SealId {
+    let mut bytes = [0u8; 32];
+    bytes[30] = (n >> 8) as u8;
+    bytes[31] = (n & 0xff) as u8;
+    B256::from(bytes)
+}
+
+#[tokio::test]
+async fn a_pass_reads_every_due_agent_once() {
+    let store = MemoryStorageStore::with_now(|| 1_798_190_000);
+    let service = MockAccountService::new();
+    let files = MockAgentFiles::new();
+    for n in 1..=200u16 {
+        let agent = agent_no(n);
+        let account = service.open(agent).await.unwrap();
+        put_row(store.as_ref(), agent, Some(&account), None, None, None).await;
+    }
+    let storage = world(store.clone(), service.clone(), files);
+    let storage = storage.with_limits(Limits {
+        not_active_after: 3_000,
+        seen_after: 4_000,
+        batch: 200,
+        chunk: 4,
+        away_after: 20,
+        ..Limits::default()
+    });
+
+    let pass = storage.tend().await.unwrap();
+    assert_eq!(
+        pass.agents, 200,
+        "every due agent, whatever chunk it came in"
+    );
+    let again = storage.tend().await.unwrap();
+    assert_eq!(again.agents, 0, "what was seen is seen: no agent twice");
+}
+
+#[tokio::test]
+async fn two_thousand_five_hundred_due_agents_take_three_passes_and_none_twice() {
+    let store = MemoryStorageStore::with_now(|| 1_798_190_000);
+    let service = MockAccountService::new();
+    let files = MockAgentFiles::new();
+    for n in 1..=2_500u16 {
+        let agent = agent_no(n);
+        let account = service.open(agent).await.unwrap();
+        put_row(store.as_ref(), agent, Some(&account), None, None, None).await;
+    }
+    let storage = world(store.clone(), service.clone(), files.clone());
+    let storage = storage.with_limits(Limits {
+        not_active_after: 3_000,
+        seen_after: 82800,
+        batch: 1000,
+        chunk: 4,
+        away_after: 20,
+        ..Limits::default()
+    });
+
+    let first = storage.tend().await.unwrap();
+    let second = storage.tend().await.unwrap();
+    let third = storage.tend().await.unwrap();
+    let fourth = storage.tend().await.unwrap();
+    assert_eq!(
+        (first.agents, second.agents, third.agents, fourth.agents),
+        (1000, 1000, 500, 0)
+    );
+    let cards: usize = service
+        .calls()
+        .iter()
+        .filter(|call| matches!(call, AccountCall::Cards(_)))
+        .count();
+    assert_eq!(cards, 2_500, "no agent is read twice");
+    let money: usize = service
+        .calls()
+        .iter()
+        .filter(|call| matches!(call, AccountCall::Money(_)))
+        .count();
+    assert_eq!(
+        money, 2_500,
+        "no card being live, the money asks for each of them once"
+    );
+}
+
+#[tokio::test]
+async fn an_agent_that_always_fails_holds_up_nobody() {
+    let store = MemoryStorageStore::new();
+    let service = MockAccountService::new();
+    let files = MockAgentFiles::new();
+    let mut agents = Vec::new();
+    for (n, who) in [(0x31, "poison"), (0x32, "fine"), (0x33, "fine")] {
+        let agent = agent_no(n);
+        let account = service.open(agent).await.unwrap();
+        put_row(store.as_ref(), agent, Some(&account), None, None, None).await;
+        agents.push((agent, who));
+    }
+    let poisoned: Vec<String> = vec![service.open(agents[0].0).await.unwrap()];
+    service
+        .meanwhile
+        .lock()
+        .unwrap()
+        .replace(Box::new(move |call| {
+            if let AccountCall::Cards(one) = call {
+                if poisoned.contains(one) {
+                    return Err(AccountError::Unavailable {
+                        op: "cards",
+                        why: "no answer for this one".into(),
+                    });
+                }
+            }
+            Ok(())
+        }));
+    let storage = world(store.clone(), service.clone(), files);
+    let storage = storage.with_limits(Limits {
+        not_active_after: 3_000,
+        seen_after: 4_000,
+        away_after: 20,
+        ..Limits::default()
+    });
+
+    let pass = storage.tend().await.unwrap();
+    assert_eq!(pass.agents, 3, "each agent was looked at");
+    assert_eq!(pass.failed, 1, "only its own trouble");
+    let mut rows = Vec::new();
+    for (agent, _) in &agents {
+        rows.push(store.get(*agent).await.unwrap().unwrap().state);
+    }
+    assert_eq!(
+        rows,
+        vec![SeenState::None, SeenState::None, SeenState::None]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_service_that_is_away_ends_the_pass_after_twenty_in_a_row() {
+    let store = MemoryStorageStore::new();
+    let service = MockAccountService::new();
+    let files = MockAgentFiles::new();
+    for n in 1..=60u16 {
+        let agent = agent_no(n);
+        let account = service.open(agent).await.unwrap();
+        put_row(store.as_ref(), agent, Some(&account), None, None, None).await;
+    }
+    service.down.store(true, Ordering::SeqCst);
+    let storage = world(store, service, files);
+    let storage = storage.with_limits(Limits {
+        not_active_after: 3_000,
+        seen_after: 4_000,
+        batch: 30,
+        chunk: 1,
+        away_after: 20,
+        ..Limits::default()
+    });
+
+    let pass = storage.tend().await.unwrap();
+    assert_eq!((pass.agents, pass.failed), (20, 20), "the pass ends early");
+}
+
+#[tokio::test]
+async fn a_pass_ends_by_saying_whether_notices_can_save_anything() {
+    let without = MockAccountService::without_notices();
+    let files = MockAgentFiles::new();
+    let storage = world(MemoryStorageStore::new(), without, files.clone());
+    storage.tend().await.unwrap();
+
+    let service = MockAccountService::new();
+    *service.mailed_code.lock().unwrap() = Some("424242".into());
+    let storage = world(MemoryStorageStore::new(), service.clone(), files.clone());
+    storage.send_notices_code("team@example.com").await.unwrap();
+    storage
+        .bind_notices("team@example.com", "424242")
+        .await
+        .unwrap();
+    assert!(service.notices_ready().await.unwrap());
+
+    service.refuse(
+        "bind_notices",
+        AccountError::Refused {
+            op: "bind_notices",
+            code: "bad_code".into(),
+        },
+    );
+    assert_eq!(
+        storage
+            .bind_notices("team@example.com", "000000")
+            .await
+            .unwrap_err(),
+        StorageError::NoticesRefused("bad_code".into())
+    );
+
+    service.refuse(
+        "send_notices_code",
+        AccountError::Refused {
+            op: "send_notices_code",
+            code: "too_many".into(),
+        },
+    );
+    assert_eq!(
+        storage
+            .send_notices_code("team@example.com")
+            .await
+            .unwrap_err(),
+        StorageError::NoticesRefused("too_many".into())
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+async fn without_settings_an_empty_table_gives_no_storage_and_a_row_a_start() {
+    let pool = crate::repo::connect(&test_database_url()).await.unwrap();
+    let agent = SealId::repeat_byte(0x11);
+    let files = MockAgentFiles::new();
+    files.stores_in(agent, &["00000000-0000-7000-8000-000000000099"]);
+    {
+        let old = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM storage_accounts")
+            .fetch_one(&pool)
+            .await;
+        assert!(matches!(old, Ok(0)), "this test needs an empty table");
+    }
+    let built = super::build(
+        None,
+        16602,
+        Address::repeat_byte(0x5b),
+        None,
+        Arc::new(MockKmsClient::dev()),
+        PostgresStorageStore::new(pool.clone()),
+        files.clone() as Arc<dyn AgentFiles>,
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!((*built).for_boot(agent, LI).await, Ok(None)),
+        "without settings and an empty table every agent stores as before"
+    );
+    assert!(matches!(
+        (*built).look(agent, LI).await,
+        Err(StorageError::Off)
+    ));
+    sqlx::query("INSERT INTO storage_accounts(seal_id,account_id) VALUES($1,$2)")
+        .bind(agent.as_slice())
+        .bind("00000000-0000-7000-8000-000000000099")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let built = super::build(
+        None,
+        16602,
+        Address::repeat_byte(0x5b),
+        None,
+        Arc::new(MockKmsClient::dev()),
+        PostgresStorageStore::new(pool.clone()),
+        files as Arc<dyn AgentFiles>,
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            (*built).for_boot(agent, LI).await,
+            Err(StorageError::Unavailable(_))
+        ),
+        "a row with an account but no settings stops an agent on the new storage"
+    );
+    sqlx::query("DELETE FROM storage_accounts WHERE seal_id=$1")
+        .bind(agent.as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn the_standings_are_asked_at_the_same_time() {
+    let store = MemoryStorageStore::new();
+    let service = MockAccountService::new();
+    let files = MockAgentFiles::new();
+    let agent = SealId::repeat_byte(0x11);
+    let account = an_agent_in_order(store.clone(), service.clone(), files.clone(), agent, LI).await;
+    let mut all = vec![account];
+    for byte in [0x22u8, 0x23, 0x24] {
+        let other = SealId::repeat_byte(byte);
+        let theirs = service.open(other).await.unwrap();
+        let card = service.offer(&theirs, "host", 1_000_000);
+        service.take_card(&theirs, &card).await.unwrap();
+        put_row(store.as_ref(), other, Some(&theirs), None, None, None).await;
+        all.push(theirs);
+    }
+    files.stores_in(agent, &all.iter().map(String::as_str).collect::<Vec<_>>());
+    let storage = world(store.clone(), service.clone(), files.clone());
+    storage.ready(agent, LI).await.unwrap();
+    service.slow_down("standing", std::time::Duration::from_millis(300));
+    let began = std::time::Instant::now();
+    storage.ready(agent, LI).await.unwrap();
+    let took = began.elapsed();
+    assert!(
+        took < std::time::Duration::from_millis(700),
+        "four keys, 300 ms each: {took:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_start_that_can_only_fail_at_the_boot_is_refused() {
+    let store = MemoryStorageStore::new();
+    let service = MockAccountService::new();
+    let files = MockAgentFiles::new();
+    let agent = SealId::repeat_byte(0x11);
+    let account = an_agent_in_order(store.clone(), service.clone(), files.clone(), agent, LI).await;
+    let li = service.cards(&account).await.unwrap()[0].id.clone();
+    let key = service.keys()[0].clone();
+    service.leave_card(&account, &li).await.unwrap();
+    let wang = service.offer(&account, "wang", 1_000_000);
+    service.take_card(&account, &wang).await.unwrap();
+    let row = store.get(agent).await.unwrap().unwrap();
+    let store = MemoryStorageStore::new();
+    put_row(
+        store.as_ref(),
+        agent,
+        Some(&account),
+        Some((&wang, WANG, 1_000_000)),
+        Some((
+            1,
+            row.key_id.as_deref().unwrap(),
+            row.key_address.unwrap(),
+            row.key_principal.as_deref().unwrap(),
+            LI,
+        )),
+        None,
+    )
+    .await;
+    let _ = key;
+    service.refuse(
+        "add_key",
+        AccountError::Unavailable {
+            op: "add_key",
+            why: "away".into(),
+        },
+    );
+    let storage = world(store.clone(), service.clone(), files.clone());
+    let start = storage.ready(agent, WANG).await;
+    let boot = storage.for_boot(agent, WANG).await;
+    assert!(boot.is_err(), "the key was made for Li: {boot:?}");
+    assert!(
+        start.is_err(),
+        "the start went through and the boot cannot: {start:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_card_that_was_left_is_not_noted_as_active() {
+    let store = MemoryStorageStore::new();
+    let service = MockAccountService::new();
+    let files = MockAgentFiles::new();
+    let agent = SealId::repeat_byte(0x11);
+    let account = an_agent_in_order(store.clone(), service.clone(), files.clone(), agent, LI).await;
+    files.stores_in(agent, &[]);
+    let row = store.get(agent).await.unwrap().unwrap();
+    let second = service.offer(&account, "li", 2_000_000);
+    let store = MemoryStorageStore::new();
+    put_row(
+        store.as_ref(),
+        agent,
+        Some(&account),
+        Some((row.card_id.as_deref().unwrap(), LI, 1_000_000)),
+        Some((
+            1,
+            row.key_id.as_deref().unwrap(),
+            row.key_address.unwrap(),
+            row.key_principal.as_deref().unwrap(),
+            LI,
+        )),
+        Some((&second, LI)),
+    )
+    .await;
+    service.refuse(
+        "take_card",
+        AccountError::Refused {
+            op: "take_card",
+            code: "sponsor_unfunded".into(),
+        },
+    );
+    let storage = world(store.clone(), service.clone(), files.clone());
+    storage.ready(agent, LI).await.unwrap();
+    let cards = service.cards(&account).await.unwrap();
+    assert!(
+        !cards.iter().any(|card| card.state == CardState::Active),
+        "{cards:?}"
+    );
+    let row = store.get(agent).await.unwrap().unwrap();
+    let boot = storage.for_boot(agent, LI).await.unwrap();
+    assert_ne!(
+        row.state,
+        SeenState::Active,
+        "no card pays any more; at the boot it gets {boot:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_lost_answer_never_tells_the_owner_that_the_card_is_missing() {
+    for n in 1..=8 {
+        let store = MemoryStorageStore::new();
+        let service = MockAccountService::new();
+        let files = MockAgentFiles::new();
+        let agent = SealId::repeat_byte(0x11);
+        let account = service.open(agent).await.unwrap();
+        let card = service.offer(&account, "li", 1_000_000);
+        put_row(
+            store.as_ref(),
+            agent,
+            Some(&account),
+            None,
+            None,
+            Some((&card, LI)),
+        )
+        .await;
+        files.stores_in(agent, &[&account]);
+        let storage = AccountStorage::over(
+            Some(settings()),
+            16602,
+            KEYS.contract,
+            store.clone(),
+            Some(Losing::wrap(service.clone(), n)),
+            Arc::new(MockKmsClient::dev()),
+            files.clone(),
+        )
+        .with_clock(|| 1_798_190_000);
+        let said = storage.ready(agent, LI).await;
+        assert!(
+            !matches!(said, Err(StorageError::CardMissing(_))),
+            "Li brought a card and the {n}th answer was lost: {said:?}, {:?}",
+            service.calls()
+        );
+    }
+}
+
+#[tokio::test]
+async fn while_the_service_is_away_a_start_asks_for_the_cards_once() {
+    let store = MemoryStorageStore::new();
+    let service = MockAccountService::new();
+    let files = MockAgentFiles::new();
+    let agent = SealId::repeat_byte(0x11);
+    an_agent_in_order(store.clone(), service.clone(), files.clone(), agent, LI).await;
+    let storage = world(store.clone(), service.clone(), files);
+    service.down.store(true, Ordering::SeqCst);
+    service.forget_calls();
+    storage.ready(agent, LI).await.unwrap();
+    let cards = service
+        .calls()
+        .iter()
+        .filter(|call| matches!(call, AccountCall::Cards(_)))
+        .count();
+    assert_eq!(
+        cards,
+        1,
+        "each one waits five seconds: {:?}",
+        service.calls()
+    );
+}
+
+#[tokio::test]
+async fn accounts_that_are_gone_hold_up_nobody() {
+    let store = MemoryStorageStore::with_now(|| 1_798_190_000);
+    let service = MockAccountService::new();
+    let files = MockAgentFiles::new();
+    for byte in 1..=25u8 {
+        put_row(
+            store.as_ref(),
+            SealId::repeat_byte(byte),
+            Some(&format!("gone-{byte}")),
+            None,
+            None,
+            None,
+        )
+        .await;
+    }
+    let mut good = Vec::new();
+    for byte in 101..=130u8 {
+        let agent = SealId::repeat_byte(byte);
+        let account = service.open(agent).await.unwrap();
+        put_row(store.as_ref(), agent, Some(&account), None, None, None).await;
+        good.push(agent);
+    }
+    let storage = world(store.clone(), service.clone(), files);
+    for _ in 0..3 {
+        storage.tend().await.unwrap();
+    }
+    let mut unread = 0;
+    for agent in &good {
+        if store.get(*agent).await.unwrap().unwrap().read_at == 0 {
+            unread += 1;
+        }
+    }
+    assert_eq!(
+        unread, 0,
+        "after three passes {unread} of 30 agents in order were never looked at"
+    );
+}
+
+#[tokio::test]
+async fn a_guest_key_the_service_no_longer_knows_starts_the_next_number() {
+    let reader = SealId::repeat_byte(0x22);
+    let agent = SealId::repeat_byte(0x11);
+    let world = a_world_where_li_buys(agent).await;
+    let account = world.account.clone();
+    let service = world.service.clone();
+    let store = world.store.clone();
+    let now = 1_798_190_000;
+
+    let first = settle::guest_key(
+        store.as_ref(),
+        service.as_ref(),
+        kms_for_tests().as_ref(),
+        &KEYS,
+        reader,
+        &account,
+        5_000_000,
+        now,
+    )
+    .await
+    .unwrap();
+    store.put_guest(&first.row).await.unwrap();
+    service.revoke_key(&first.row.key_id).await.unwrap();
+
+    let again = settle::guest_key(
+        store.as_ref(),
+        service.as_ref(),
+        kms_for_tests().as_ref(),
+        &KEYS,
+        reader,
+        &account,
+        50_000,
+        now + 24 * 86_400,
+    )
+    .await
+    .unwrap();
+    assert_eq!(again.row.key_number, 2, "the first number is used up");
+    assert_ne!(again.secret, first.secret);
+    assert_eq!(again.row.month_micros, 10_015);
 }

@@ -67,6 +67,9 @@ pub struct StorageRow {
     pub state: SeenState,
     pub ends_at: Option<i64>,
     pub read_at: i64,
+    /// When it was last attempted, successful or not. The pass reads the rows
+    /// that were attempted last first.
+    pub tried_at: i64,
 }
 
 impl StorageRow {
@@ -87,6 +90,7 @@ impl StorageRow {
             state: SeenState::None,
             ends_at: None,
             read_at: 0,
+            tried_at: 0,
         }
     }
 }
@@ -189,6 +193,9 @@ pub trait StorageStore: Send + Sync {
     /// Notes what was seen. It lands while `card_id` is still the same and
     /// `read_at` is older.
     async fn seen(&self, seen: &Seen) -> anyhow::Result<()>;
+
+    /// Notes that the agent was attempted, successful or not.
+    async fn tried(&self, agent: SealId, at: i64) -> anyhow::Result<()>;
 
     async fn guest(&self, account_id: &str, guest: SealId) -> anyhow::Result<Option<GuestRow>>;
 
@@ -381,6 +388,13 @@ impl StorageStore for MemoryStorageStore {
         Ok(())
     }
 
+    async fn tried(&self, agent: SealId, at: i64) -> anyhow::Result<()> {
+        if let Some(kept) = self.rows.lock().unwrap().get_mut(&agent) {
+            kept.row.tried_at = at;
+        }
+        Ok(())
+    }
+
     async fn guest(&self, account_id: &str, guest: SealId) -> anyhow::Result<Option<GuestRow>> {
         Ok(self
             .guests
@@ -414,7 +428,7 @@ impl StorageStore for MemoryStorageStore {
     ) -> anyhow::Result<Vec<SealId>> {
         let now = (self.now)();
         let rows = self.rows.lock().unwrap();
-        let mut due: Vec<(i64, SealId)> = rows
+        let mut due: Vec<(i64, i64, SealId)> = rows
             .iter()
             .filter(|(_, kept)| {
                 let row = &kept.row;
@@ -424,13 +438,13 @@ impl StorageStore for MemoryStorageStore {
                             && row.read_at + not_active_after <= now)
                         || row.read_at + seen_after <= now)
             })
-            .map(|(agent, kept)| (kept.row.read_at, *agent))
+            .map(|(agent, kept)| (kept.row.tried_at, kept.row.read_at, *agent))
             .collect();
         due.sort();
         Ok(due
             .into_iter()
             .take(at_most)
-            .map(|(_, agent)| agent)
+            .map(|(_, _, agent)| agent)
             .collect())
     }
 }
@@ -452,9 +466,10 @@ struct RawAccount {
     state: String,
     ends_at: Option<i64>,
     read_at: i64,
+    tried_at: i64,
 }
 
-const ACCOUNT_COLUMNS: &str = "seal_id,account_id,key_number,key_id,key_address,key_principal,key_owner,card_id,card_owner,cap_micros,wanted_card,wanted_owner,state,ends_at,read_at";
+const ACCOUNT_COLUMNS: &str = "seal_id,account_id,key_number,key_id,key_address,key_principal,key_owner,card_id,card_owner,cap_micros,wanted_card,wanted_owner,state,ends_at,read_at,tried_at";
 
 impl TryFrom<RawAccount> for StorageRow {
     type Error = anyhow::Error;
@@ -477,6 +492,7 @@ impl TryFrom<RawAccount> for StorageRow {
                 .ok_or_else(|| anyhow::anyhow!("an unknown storage state {}", raw.state))?,
             ends_at: raw.ends_at,
             read_at: raw.read_at,
+            tried_at: raw.tried_at,
         })
     }
 }
@@ -697,6 +713,15 @@ impl StorageStore for PostgresStorageStore {
         .bind(seen.card_id.as_deref())
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    async fn tried(&self, agent: SealId, at: i64) -> anyhow::Result<()> {
+        sqlx::query("UPDATE storage_accounts SET tried_at=$2 WHERE seal_id=$1")
+            .bind(agent.as_slice())
+            .bind(at)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 

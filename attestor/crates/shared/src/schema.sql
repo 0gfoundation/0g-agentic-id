@@ -558,10 +558,12 @@ CREATE TABLE IF NOT EXISTS storage_accounts (
     card_id text, card_owner text, cap_micros bigint,
     wanted_card text, wanted_owner text,
     state text not null default 'none', ends_at bigint, read_at bigint not null default 0,
+    tried_at bigint not null default 0,
     turn text, turn_until timestamptz,
     created_at timestamptz not null default now()
 );
 CREATE INDEX IF NOT EXISTS storage_accounts_read_at ON storage_accounts (read_at);
+ALTER TABLE storage_accounts ADD COLUMN IF NOT EXISTS tried_at bigint not null default 0;
 CREATE TABLE IF NOT EXISTS storage_guests (
     account_id text not null, seal_id bytea not null,
     key_number integer not null, key_id text not null, key_address text not null, key_principal text not null,

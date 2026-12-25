@@ -185,6 +185,22 @@ pub(crate) struct KeySource {
 /// taken already.
 const KEY_TRIES: u32 = 20;
 
+/// What the account service said, once, as a [`SettleError`]: a refusal keeps
+/// its word, no answer stays no answer, and neither yes nor no is no answer
+/// either.
+pub(crate) fn said(error: AccountError, op: &'static str) -> SettleError {
+    match error {
+        AccountError::Unavailable { op, why } => SettleError::Unavailable(op, why),
+        AccountError::Refused { op, code } => SettleError::Refused(op, code),
+        AccountError::KeyTaken => {
+            SettleError::Unavailable(op, "the account service said neither yes nor no".into())
+        }
+        AccountError::OtherCard => {
+            SettleError::Unavailable(op, "the account service said neither yes nor no".into())
+        }
+    }
+}
+
 async fn put_or_busy(
     store: &dyn StorageStore,
     agent: SealId,
@@ -252,19 +268,7 @@ pub(crate) async fn settle(
                     {
                         match service.leave_card(&account, &card.id).await {
                             Ok(()) => {}
-                            Err(AccountError::Unavailable { op, why }) => {
-                                return Err(SettleError::Unavailable(op, why))
-                            }
-                            Err(AccountError::Refused { op, code }) => {
-                                tracing::warn!(op, code = %code, "storage: a card could not be left");
-                                return Err(SettleError::Refused(op, code));
-                            }
-                            Err(_) => {
-                                return Err(SettleError::Unavailable(
-                                    "leave_card",
-                                    "the account service said neither yes nor no".into(),
-                                ))
-                            }
+                            Err(one) => return Err(said(one, "leave_card")),
                         }
                     }
                 }
@@ -290,19 +294,13 @@ pub(crate) async fn settle(
                         current.wanted_owner = None;
                         changed = true;
                     }
-                    Err(AccountError::Refused { op, code }) => {
-                        put_or_busy(store, agent, turn, RowWrite::NothingWanted).await?;
-                        return Err(SettleError::Refused(op, code));
-                    }
-                    Err(AccountError::Unavailable { op, why }) => {
-                        return Err(SettleError::Unavailable(op, why))
-                    }
-                    Err(_) => {
-                        return Err(SettleError::Unavailable(
-                            "take_card",
-                            "the account service said neither yes nor no".into(),
-                        ))
-                    }
+                    Err(one) => match said(one, "take_card") {
+                        refused @ SettleError::Refused(_, _) => {
+                            put_or_busy(store, agent, turn, RowWrite::NothingWanted).await?;
+                            return Err(refused);
+                        }
+                        one => return Err(one),
+                    },
                 }
             }
             _ => {
@@ -331,18 +329,12 @@ pub(crate) async fn settle(
             if let Some(old) = row.key_id.clone() {
                 match service.revoke_key(&old).await {
                     Ok(()) => {}
-                    Err(AccountError::Unavailable { op, why }) => {
-                        return Err(SettleError::Unavailable(op, why))
-                    }
-                    Err(AccountError::Refused { op, code }) => {
-                        tracing::error!(op, code = %code, "storage: a key could not be revoked");
-                        return Err(SettleError::Refused(op, code));
-                    }
-                    Err(_) => {
-                        return Err(SettleError::Unavailable(
-                            "revoke_key",
-                            "the account service said neither yes nor no".into(),
-                        ))
+                    Err(one) => {
+                        let said = said(one, "revoke_key");
+                        if let SettleError::Refused(op, code) = &said {
+                            tracing::error!(op, code = %code, "storage: a key could not be revoked");
+                        }
+                        return Err(said);
                     }
                 }
             }
@@ -477,6 +469,7 @@ pub(crate) async fn guest_key(
         .map_err(|error| SettleError::Unavailable("store", format!("{error}")))?;
     let left = old.as_ref().map_or(0, |row| row.expires_at - now);
     let kept = left >= GUEST_LEFT && old.as_ref().is_some_and(|row| row.month_micros >= budget);
+    let mut used_number = false;
     if let Some(old) = old.as_ref() {
         if left > 0 && kept {
             let secret = derive_guest(kms, keys, account_id, reader, old.key_number).await?;
@@ -488,21 +481,21 @@ pub(crate) async fn guest_key(
         if left > 0 && left < GUEST_LEFT {
             match service.extend_key(&old.key_id, now + GUEST_LIFE).await {
                 Ok(()) => {}
-                Err(AccountError::Unavailable { op, why }) => {
-                    return Err(SettleError::Unavailable(op, why))
+                Err(AccountError::Refused { op, code })
+                    if code == "key_expired" || code == "key_revoked" || code == "not_found" =>
+                {
+                    tracing::warn!(op, code = %code, "storage: a guest key has ended");
+                    used_number = true;
                 }
-                Err(AccountError::Refused { op, code }) => {
-                    tracing::error!(op, code = %code, "storage: a guest key could not be extended");
-                    return Err(SettleError::Refused(op, code));
-                }
-                Err(_) => {
-                    return Err(SettleError::Unavailable(
-                        "extend_key",
-                        "the account service said neither yes nor no".into(),
-                    ))
+                Err(one) => {
+                    let said = said(one, "extend_key");
+                    if let SettleError::Refused(op, code) = &said {
+                        tracing::error!(op, code = %code, "storage: a guest key could not be extended");
+                    }
+                    return Err(said);
                 }
             }
-            if left > 0 && old.month_micros >= budget {
+            if old.month_micros >= budget && !used_number {
                 let row = GuestRow {
                     expires_at: now + GUEST_LIFE,
                     ..old.clone()
@@ -518,10 +511,11 @@ pub(crate) async fn guest_key(
     }
 
     let expires_at = now + GUEST_LIFE;
-    let first = match (left > 0, old.as_ref()) {
-        (false, Some(old)) => old.key_number + 1,
-        (true, Some(old)) => old.key_number,
-        (_, None) => 1,
+    let first = match (left > 0, used_number, old.as_ref()) {
+        (_, true, Some(old)) => old.key_number + 1,
+        (false, _, Some(old)) => old.key_number + 1,
+        (true, _, Some(old)) => old.key_number,
+        (_, _, None) => 1,
     };
     let mut number = first;
     for _ in 0..KEY_TRIES {
@@ -557,18 +551,12 @@ pub(crate) async fn guest_key(
                 number += 1;
                 continue;
             }
-            Err(AccountError::Unavailable { op, why }) => {
-                return Err(SettleError::Unavailable(op, why))
-            }
-            Err(AccountError::Refused { op, code }) => {
-                tracing::error!(op, code = %code, "storage: a guest key could not be made");
-                return Err(SettleError::Refused(op, code));
-            }
-            Err(_) => {
-                return Err(SettleError::Unavailable(
-                    "add_key",
-                    "the account service said neither yes nor no".into(),
-                ))
+            Err(one) => {
+                let said = said(one, "add_key");
+                if let SettleError::Refused(op, code) = &said {
+                    tracing::error!(op, code = %code, "storage: a guest key could not be made");
+                }
+                return Err(said);
             }
         }
     }
