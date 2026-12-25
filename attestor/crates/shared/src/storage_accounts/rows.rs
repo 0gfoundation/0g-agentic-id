@@ -314,7 +314,12 @@ impl StorageStore for MemoryStorageStore {
     }
 
     async fn is_empty(&self) -> anyhow::Result<bool> {
-        Ok(self.rows.lock().unwrap().is_empty())
+        Ok(self
+            .rows
+            .lock()
+            .unwrap()
+            .values()
+            .all(|kept| kept.row.account_id.is_none()))
     }
 
     async fn make(&self, agent: SealId) -> anyhow::Result<()> {

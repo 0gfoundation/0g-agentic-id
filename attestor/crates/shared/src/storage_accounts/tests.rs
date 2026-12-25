@@ -35,7 +35,10 @@ async fn the_store_protects_its_writers(
     let (one, two) = tokio::join!(store.make(a), store.make(a));
     one.unwrap();
     two.unwrap();
-    assert!(!store.is_empty().await.unwrap());
+    assert!(
+        store.is_empty().await.unwrap(),
+        "a row that was only made has no account yet"
+    );
     let row = store.get(a).await.unwrap().expect("the row was made");
     assert_eq!(row, StorageRow::fresh(a));
     assert_eq!(store.get(b).await.unwrap(), None);
@@ -111,6 +114,10 @@ async fn the_store_protects_its_writers(
             .unwrap(),
         "the account is set only while it is null"
     );
+    assert!(
+        !store.is_empty().await.unwrap(),
+        "an agent with an account is not nobody"
+    );
     store.end_turn(a, &third.id).await.unwrap();
 
     store.make(b).await.unwrap();
@@ -137,16 +144,28 @@ async fn the_store_protects_its_writers(
         read_at: 500,
     };
     store.seen(&seen).await.unwrap();
-    let older = Seen {
+    let another_card = Seen {
         agent: a,
         card_id: Some("another-card".into()),
         state: SeenState::Active,
         ends_at: None,
+        read_at: 600,
+    };
+    store.seen(&another_card).await.unwrap();
+    let same_card_older = Seen {
+        agent: a,
+        card_id: None,
+        state: SeenState::Unpaid,
+        ends_at: Some(1),
         read_at: 400,
     };
-    store.seen(&older).await.unwrap();
+    store.seen(&same_card_older).await.unwrap();
     let row = store.get(a).await.unwrap().unwrap();
-    assert_eq!((row.state, row.read_at), (SeenState::Waiting, 500));
+    assert_eq!(
+        (row.state, row.read_at),
+        (SeenState::Waiting, 500),
+        "a reading of another card, and an older one of the same card, land not"
+    );
 
     let accounts = vec![
         "00000000-0000-7000-8000-000000000001".to_string(),
@@ -282,8 +301,8 @@ async fn one_writer_at_a_time_two_rows_two_guests_in_memory() {
 async fn one_writer_at_a_time_two_rows_two_guests_in_postgres() {
     let pool = crate::repo::connect(&test_database_url()).await.unwrap();
     let store = PostgresStorageStore::new(pool);
-    the_store_protects_its_writers(store, 0, || {
-        std::thread::sleep(std::time::Duration::from_millis(200))
+    the_store_protects_its_writers(store, 2, || {
+        std::thread::sleep(std::time::Duration::from_millis(2_100))
     })
     .await;
 }

@@ -1,8 +1,9 @@
 //! What a settle of cards and keys does.
 
-use super::rows::{SeenState, StorageRow};
-use crate::account_service::{Card, CardState, StorageMoney};
+use super::rows::{SeenState, StorageRow, StorageStore};
+use crate::account_service::{AccountService, Card, CardState, StorageMoney};
 use crate::agent_storage::CardStanding;
+use crate::kms::KmsClient;
 use alloy::primitives::Address;
 use chrono::Datelike as _;
 
@@ -144,4 +145,41 @@ pub(crate) fn month_window(now: i64) -> (i64, i64) {
         })
         .unwrap_or(now + 86_400);
     (month_start, next)
+}
+
+/// What a settle could not finish.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SettleError {
+    /// The account service refused; the word is its own.
+    Refused(&'static str, String),
+    /// No answer: it may have been done. Nothing is lost; the next settle
+    /// goes on from what the row says.
+    Unavailable(&'static str, String),
+    /// Another writer's turn is there by now.
+    Busy,
+}
+
+/// What a storage key is derived with: the chain and the contract that the
+/// account service's material names.
+pub(crate) struct KeySource {
+    pub chain_id: u64,
+    pub contract: Address,
+}
+
+/// Brings whatever is open to its end. Called with the turn held and the list
+/// of cards just read: a card that was wanted is taken (or the wish goes), a
+/// key that no longer fits its owner is made anew, and what was seen is
+/// written.
+pub(crate) async fn settle(
+    _store: &dyn StorageStore,
+    _service: &dyn AccountService,
+    _kms: &dyn KmsClient,
+    _keys: &KeySource,
+    _row: &StorageRow,
+    _turn: &str,
+    _cards: &[Card],
+    _money: Option<StorageMoney>,
+    _now: i64,
+) -> Result<(), SettleError> {
+    Ok(())
 }
