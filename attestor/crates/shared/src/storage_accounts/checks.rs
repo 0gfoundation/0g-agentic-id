@@ -1,7 +1,7 @@
 //! What the routes, a boot and a merge ask for, against the store.
 
 use super::rows::{RowWrite, SeenState, StorageRow, StorageStore};
-use super::settle::{self, max_bytes, month_window, sight, standing_for, standing_of};
+use super::settle::{self, brought_by, max_bytes, month_window, sight, standing_for, standing_of};
 use super::Limits;
 use crate::account_service::{AccountError, AccountService, CardState};
 use crate::agent_storage::{
@@ -16,6 +16,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 const AWAY: &str = "the 0G account service cannot be reached at the moment; try again";
+const NOT_READ: &str = "the attestor cannot read its records at the moment; try again";
+
+/// The attestor's own records could not be read: the database's word stays in
+/// the log, the owner reads a sentence without a host in it.
+pub(crate) fn records(error: impl std::fmt::Display) -> StorageError {
+    tracing::warn!(error = %error, "storage: the attestor's records cannot be read");
+    StorageError::Unavailable(NOT_READ.into())
+}
 
 async fn asked<T, E>(
     what: impl std::future::Future<Output = std::result::Result<T, E>>,
@@ -110,11 +118,7 @@ impl AgentStorage for AccountStorage {
         let Some(service) = self.service.as_deref() else {
             return Err(StorageError::Off);
         };
-        let row = self
-            .store
-            .get(agent)
-            .await
-            .map_err(|_| StorageError::Unavailable(AWAY.into()))?;
+        let row = self.store.get(agent).await.map_err(records)?;
         let Some(account) = row.as_ref().and_then(|row| row.account_id.clone()) else {
             let files = asked(self.files.current_files(agent), self.limits.page).await;
             return Ok(StorageView {
@@ -194,8 +198,8 @@ impl AgentStorage for AccountStorage {
         let Some(service) = self.service.as_deref() else {
             return Err(StorageError::Off);
         };
-        if self.store.make(agent).await.is_err() {
-            return Err(StorageError::Unavailable(AWAY.into()));
+        if let Err(error) = self.store.make(agent).await {
+            return Err(records(error));
         }
         let turn = match self
             .store
@@ -204,7 +208,7 @@ impl AgentStorage for AccountStorage {
         {
             Ok(Some(turn)) => turn,
             Ok(None) => return Err(StorageError::Busy),
-            Err(_) => return Err(StorageError::Unavailable(AWAY.into())),
+            Err(error) => return Err(records(error)),
         };
         let said = match self.store.get(agent).await {
             Ok(Some(row)) if row.account_id.is_some() => Ok(()),
@@ -216,17 +220,16 @@ impl AgentStorage for AccountStorage {
                 {
                     Ok(true) => Ok(()),
                     Ok(false) => Err(StorageError::Busy),
-                    Err(_) => Err(StorageError::Unavailable(AWAY.into())),
+                    Err(error) => Err(records(error)),
                 },
                 Ok(Err(error)) => Err(said(&error)),
                 Err(_) => Err(StorageError::Unavailable(AWAY.into())),
             },
-            Err(_) => Err(StorageError::Unavailable(AWAY.into())),
+            Err(error) => Err(records(error)),
         };
-        self.store
-            .end_turn(agent, &turn.id)
-            .await
-            .map_err(|_| StorageError::Unavailable(AWAY.into()))?;
+        if let Err(error) = self.store.end_turn(agent, &turn.id).await {
+            tracing::warn!(error = %error, "storage: the turn stays until it runs out");
+        }
         match said {
             Ok(()) => self.look(agent, owner).await,
             Err(error) => Err(error),
@@ -250,15 +253,23 @@ impl AgentStorage for AccountStorage {
         {
             Ok(Some(turn)) => turn,
             Ok(None) => return Err(StorageError::Busy),
-            Err(_) => return Err(StorageError::Unavailable(AWAY.into())),
+            Err(error) => return Err(records(error)),
         };
-        let said = self
-            .accept_under(agent, owner, offer, wallet_signed, service, &turn.id)
-            .await;
-        self.store
-            .end_turn(agent, &turn.id)
-            .await
-            .map_err(|_| StorageError::Unavailable(AWAY.into()))?;
+        let said = match tokio::time::timeout(
+            self.limits.request,
+            self.accept_under(agent, owner, offer, wallet_signed, service, &turn.id),
+        )
+        .await
+        {
+            Ok(said) => said,
+            Err(_) => {
+                tracing::warn!("storage: one accept is cut at its limit");
+                Err(StorageError::Unavailable(AWAY.into()))
+            }
+        };
+        if let Err(error) = self.store.end_turn(agent, &turn.id).await {
+            tracing::warn!(error = %error, "storage: the turn stays until it runs out");
+        }
         said
     }
 
@@ -314,11 +325,7 @@ impl AccountStorage {
         service: &dyn AccountService,
         turn: &str,
     ) -> Result<StorageView, StorageError> {
-        let row = self
-            .store
-            .get(agent)
-            .await
-            .map_err(|_| StorageError::Unavailable(AWAY.into()))?;
+        let row = self.store.get(agent).await.map_err(records)?;
         let Some(row) = row else {
             return Err(StorageError::NoSuchOffer);
         };
@@ -341,11 +348,11 @@ impl AccountStorage {
         if !acceptable {
             return Err(StorageError::NoSuchOffer);
         }
-        if !wallet_signed && row.card_id.as_deref() != Some(offer) {
+        if !wallet_signed {
             let seen = sight(&row, &cards, None);
             if seen.state == SeenState::Active
-                && seen.live.as_deref() == row.card_id.as_deref()
-                && row.card_owner == Some(owner)
+                && seen.live.as_deref() != Some(offer)
+                && brought_by(&row, seen.live.as_deref()) == Some(owner)
             {
                 return Err(StorageError::WalletNeeded);
             }
@@ -361,7 +368,7 @@ impl AccountStorage {
                 },
             )
             .await
-            .map_err(|_| StorageError::Unavailable(AWAY.into()))?
+            .map_err(records)?
         {
             return Err(StorageError::Busy);
         }

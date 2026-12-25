@@ -225,7 +225,6 @@ pub(crate) async fn settle(
         match found.as_ref().map(|card| card.state) {
             Some(CardState::Active | CardState::HandingBack) => {
                 let cap_micros = found.as_ref().expect("seen").cap_micros;
-                taken_now = Some(by);
                 put_or_busy(
                     store,
                     agent,
@@ -462,5 +461,8 @@ pub(crate) async fn guest_key(
     _bytes: u64,
     _now: i64,
 ) -> Result<Guest, SettleError> {
-    Err(SettleError::Unavailable("guest_key", "not written yet".into()))
+    Err(SettleError::Unavailable(
+        "guest_key",
+        "not written yet".into(),
+    ))
 }

@@ -2185,7 +2185,10 @@ async fn two_guest_keys_at_once_are_one_and_the_same() {
         )
     );
     let (one, two) = (one.unwrap(), two.unwrap());
-    assert_eq!(one.secret, two.secret, "the same number derives the same key");
+    assert_eq!(
+        one.secret, two.secret,
+        "the same number derives the same key"
+    );
     store.put_guest(&one.row).await.unwrap();
     store.put_guest(&two.row).await.unwrap();
     let kept = store.guest(&account, reader).await.unwrap().unwrap();
@@ -2218,7 +2221,11 @@ async fn a_guest_key_whose_answer_was_lost_is_made_the_same_again() {
     .unwrap_err();
     assert!(matches!(error, settle::SettleError::Unavailable(_, _)));
     assert_eq!(
-        service.keys().iter().filter(|key| key.holder == reader).count(),
+        service
+            .keys()
+            .iter()
+            .filter(|key| key.holder == reader)
+            .count(),
         1,
         "the key was made even though the answer was lost"
     );
@@ -2241,7 +2248,11 @@ async fn a_guest_key_whose_answer_was_lost_is_made_the_same_again() {
     );
     let keys = service.keys();
     let made = keys.iter().find(|key| key.holder == reader).unwrap();
-    assert_eq!(made.address, address_of(&again.secret), "the same key answers");
+    assert_eq!(
+        made.address,
+        address_of(&again.secret),
+        "the same key answers"
+    );
 }
 
 #[tokio::test]
@@ -2264,4 +2275,67 @@ async fn a_guest_key_of_an_account_that_cannot_be_asked_is_unavailable() {
     .await
     .unwrap_err();
     assert!(matches!(error, settle::SettleError::Unavailable(_, _)));
+}
+
+#[tokio::test]
+async fn a_login_may_not_replace_a_card_whose_taking_was_cut() {
+    let store = MemoryStorageStore::new();
+    let service = MockAccountService::new();
+    let files = MockAgentFiles::new();
+    let agent = SealId::repeat_byte(0x11);
+    let account = service.open(agent).await.unwrap();
+    let first = service.offer(&account, "wang", 1_000_000);
+    service.take_card(&account, &first).await.unwrap();
+    let second = service.offer(&account, "thief", 2_000_000);
+    put_row(
+        store.as_ref(),
+        agent,
+        Some(&account),
+        None,
+        None,
+        Some((&first, WANG)),
+    )
+    .await;
+    let storage = world(store, service.clone(), files);
+    let said = storage.accept(agent, WANG, &second, false).await;
+    let cards = service.cards(&account).await.unwrap();
+    assert!(cards
+        .iter()
+        .any(|card| card.id == first && card.state == CardState::Active));
+    assert_eq!(said.unwrap_err(), StorageError::WalletNeeded);
+}
+
+#[tokio::test]
+async fn a_wanted_card_that_is_ending_is_told_as_ending() {
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::new();
+    let kms = Arc::new(MockKmsClient::dev());
+    let agent = SealId::repeat_byte(0x11);
+    let account = service.open(agent).await.unwrap();
+    let first = service.offer(&account, "wang", 1_000_000);
+    service.take_card(&account, &first).await.unwrap();
+    service.hand_back(&first);
+    put_row(
+        store.as_ref(),
+        agent,
+        Some(&account),
+        None,
+        None,
+        Some((&first, WANG)),
+    )
+    .await;
+    settle_it(
+        store.as_ref(),
+        &service,
+        kms.as_ref(),
+        agent,
+        &account,
+        None,
+        1_000,
+    )
+    .await
+    .unwrap();
+    let row = store.get(agent).await.unwrap().unwrap();
+    assert_eq!(row.state, SeenState::Ending);
+    assert_eq!(row.key_id, None);
 }
