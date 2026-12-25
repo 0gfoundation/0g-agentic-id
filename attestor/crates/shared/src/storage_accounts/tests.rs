@@ -204,6 +204,12 @@ async fn the_store_protects_its_writers(
         "the oldest read comes first, whatever the store"
     );
     assert_eq!(store.due(0, 0, 1).await.unwrap(), vec![b]);
+    store.tried(b, 700).await.unwrap();
+    assert_eq!(
+        store.due(0, 0, 10).await.unwrap(),
+        vec![a, b],
+        "whoever was tried last comes last, however long ago it was read"
+    );
 
     let guest = GuestRow {
         account_id: "00000000-0000-7000-8000-000000000002".into(),

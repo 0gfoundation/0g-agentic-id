@@ -773,7 +773,7 @@ impl StorageStore for PostgresStorageStore {
                AND (wanted_card IS NOT NULL \
                     OR (state <> 'active' AND read_at + $1 <= extract(epoch from now())::bigint) \
                     OR read_at + $2 <= extract(epoch from now())::bigint) \
-             ORDER BY read_at ASC, seal_id ASC LIMIT $3",
+             ORDER BY tried_at ASC, read_at ASC, seal_id ASC LIMIT $3",
         )
         .bind(not_active_after)
         .bind(seen_after)
