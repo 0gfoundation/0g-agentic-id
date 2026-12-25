@@ -97,8 +97,6 @@ async function withServer(opts, fn) {
   }
 }
 
-// — ackStatus / ack: attestor (with field, empty field, without) × way × explicit ids —
-
 test('with the field, the deposit way acknowledges only the attestor\'s deposit list', async () => {
   await withServer({ field: ['app-sandbox'] }, async (s) => {
     const { ag, chainReads } = agAt(s.port, { acked: (id) => id !== 'app-sandbox' });
@@ -209,8 +207,6 @@ test('ack(): null when nothing is missing, the missing app written when one is',
     assert.deepEqual(wrote[0].args, [['app-sandbox']]);
   });
 });
-
-// — the preflight of deploy and clone, with the field —
 
 const NEW_TEXT = (who, apps) =>
   `the sandbox provider's version is not acknowledged by ${who}: ${apps} — call ack() once, then retry`;

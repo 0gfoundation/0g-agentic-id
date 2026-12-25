@@ -1,7 +1,3 @@
-// The deposit_ack_app_ids attestor changes what the CLI says about acks:
-// the shell's ack/whoami/doctor/banner/card lines, and the line printed
-// before a deposit-way create or start. With an attestor without the field
-// every one of these answers stays as it always was.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -123,7 +119,6 @@ function attestor({ field, broker = false, depositAcked = true, grant = null, ro
 
 const FIELD = ['app-sandbox'];
 
-// — ack —
 test('ack with the field: nothing missing says so, without the old words', async () => {
   const att = await attestor({ field: FIELD });
   try {
@@ -155,7 +150,6 @@ test('ack without the field: not one changed word', async () => {
   } finally { ok.close(); missing.close(); }
 });
 
-// — whoami —
 test('whoami with the field: nothing missing prints no trust-root line at all', async () => {
   const att = await attestor({ field: FIELD, broker: true, grant: { actions: ['create', 'start', 'stop', 'delete'], valid_until: UNTIL } });
   try {
@@ -182,7 +176,6 @@ test('whoami without the field: the trust-root line stays as it is', async () =>
   } finally { att.close(); }
 });
 
-// — banner and card —
 test('the banner with the field: ready when nothing is missing, the warning when something is', async () => {
   const ok = await attestor({ field: FIELD });
   const missing = await attestor({ field: FIELD, depositAcked: false });
@@ -220,7 +213,6 @@ test('the card with the field: ready, or the warning by what runs on the deposit
   assert.equal(c.tone, 'warn');
 });
 
-// — doctor —
 test('doctor with the field: the 0G account line says nothing of acknowledged, and reads no ack for it', async () => {
   const att = await attestor({ field: FIELD, broker: true, grant: { actions: ['create', 'start', 'stop', 'delete'], valid_until: UNTIL } });
   try {
@@ -245,7 +237,6 @@ test('doctor with the field: the ack line passes by the new name, or says there 
   } finally { ok.close(); none.close(); }
 });
 
-// — before a deposit-way create or start —
 test('a deposit-way start with the field says what it is acknowledging', async () => {
   const att = await attestor({ field: FIELD, depositAcked: false, rows: [row('stopped')] });
   try {
@@ -280,14 +271,12 @@ test('an account-way start without the field still reads the account roots', asy
   } finally { att.close(); }
 });
 
-// — the attestor's trust_roots_not_acked, as plain.ts renders it —
 test('trust_roots_not_acked reads as the sandbox provider, whatever attestor sent it', () => {
   const e = explainError(new Error('deploy: HTTP 402 {"error":{"code":"trust_roots_not_acked","message":"no"}}'));
   assert.equal(e.message, 'the sandbox provider has a new version that this wallet has not acknowledged');
   assert.match(e.remedy ?? '', /`ack`/);
 });
 
-// — help —
 test("help says what ack is for now", () => {
   const e = managerHelpFor('ack', 200);
   assert.ok(e, 'ack has an entry');
