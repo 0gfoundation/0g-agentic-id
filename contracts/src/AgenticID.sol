@@ -158,7 +158,9 @@ contract AgenticID is
     bytes32 private constant IMAGE = keccak256("image");
 
     /// @notice Current implementation version. Bump on every upgrade.
-    /// @dev 1.4.0 — trust moves to the TrustRegistry (beacon upgrade; storage
+    /// @dev 1.5.0 — update / updateAt also from a trusted attestor (beacon
+    ///      upgrade; storage and ABI unchanged).
+    ///      1.4.0 — trust moves to the TrustRegistry (beacon upgrade; storage
     ///      unchanged, the trust fields retired in place). The implementation
     ///      takes the registry in its constructor, so the upgrade itself
     ///      switches every trust read, with no setter call and no window in
