@@ -59,12 +59,12 @@ func blob(t *testing.T, n int) []byte {
 
 func TestParseStorage(t *testing.T) {
 	key := "0x" + strings.Repeat("11", 32)
-	good := `{"version":1,"relayer":"https://relayer.example","chain_id":16602,"payouts":"` + testPayouts.Hex() + `","write":{"account":"a","key":"` + key + `"},"read":[{"account":"b","key":"` + key + `"}]}`
+	good := `{"version":1,"relayer":"https://relayer.example","chain_id":16602,"payouts":"` + testPayouts.Hex() + `","max_bytes":4096,"write":{"account":"a","key":"` + key + `"},"read":[{"account":"b","key":"` + key + `"}]}`
 	v, err := ParseStorage([]byte(good))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if v.Relayer != "https://relayer.example" || v.ChainID != 16602 || v.Payouts != testPayouts || v.Write.Account != "a" || len(v.Read) != 1 || v.Read[0].Account != "b" {
+	if v.Relayer != "https://relayer.example" || v.ChainID != 16602 || v.Payouts != testPayouts || v.Write.Account != "a" || v.MaxBytes != 4096 || len(v.Read) != 1 || v.Read[0].Account != "b" {
 		t.Fatalf("ParseStorage = %+v", v)
 	}
 	for _, c := range []struct{ name, from, to, err string }{
@@ -155,15 +155,31 @@ func TestDownload_V2AsksOneAccountAfterTheOther(t *testing.T) {
 	}
 }
 
-func TestDownload_V2WithKeysOfItsOwnAsksThoseOnly(t *testing.T) {
-	r, _ := v2World(t)
+func TestDownload_FromAnotherAgentsStorageAsksThereOnly(t *testing.T) {
+	r, v := v2World(t)
 	source := StorageKey{Account: "source", Key: newKey(t)}
 	r.accounts[addrOf(source)] = "source"
 	data := blob(t, 64)
 	h := r.put("source", data)
-	got, err := Download(context.Background(), h.Hex(), Location{V2: true, Keys: []StorageKey{source}})
-	if err != nil || !bytes.Equal(got, data) || len(r.tickets) != 1 || r.tickets[0] != addrOf(source) {
-		t.Fatalf("Download = %d bytes, %v, asked %v", len(got), err, r.tickets)
+	from := &V2{Relayer: v.Relayer, ChainID: v.ChainID, Payouts: v.Payouts, Read: []StorageKey{source}}
+	for _, own := range []*V2{&v, nil} {
+		UseV2(own)
+		r.tickets = nil
+		got, err := Download(context.Background(), h.Hex(), Location{V2: true, From: from})
+		if err != nil || !bytes.Equal(got, data) || len(r.tickets) != 1 || r.tickets[0] != addrOf(source) {
+			t.Fatalf("own storage %v: Download = %d bytes, %v, asked %v", own != nil, len(got), err, r.tickets)
+		}
+	}
+}
+
+func TestParseSource_NeedsNoKeyToWrite(t *testing.T) {
+	raw := `{"version":1,"relayer":"https://relayer.example","chain_id":16602,"payouts":"` + testPayouts.Hex() + `","read":[{"account":"b","key":"0x` + strings.Repeat("11", 32) + `"}]}`
+	v, err := ParseSource([]byte(raw))
+	if err != nil || v.Write.Key != nil || len(v.Read) != 1 || v.Read[0].Account != "b" {
+		t.Fatalf("ParseSource = %+v, %v", v, err)
+	}
+	if _, err := ParseStorage([]byte(raw)); err == nil {
+		t.Fatal("a boot without a key to write is taken")
 	}
 }
 

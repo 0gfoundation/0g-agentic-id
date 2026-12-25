@@ -25,6 +25,8 @@ type V2 struct {
 	Payouts common.Address
 	Write   StorageKey
 	Read    []StorageKey
+
+	MaxBytes int64
 }
 
 func (v V2) domain() relayauth.Domain {
@@ -47,14 +49,6 @@ func (k storageKeyJSON) parse() (StorageKey, error) {
 	return StorageKey{Account: k.Account, Key: priv}, nil
 }
 
-func ParseReadKeys(raw []byte) ([]StorageKey, error) {
-	var in []storageKeyJSON
-	if err := json.Unmarshal(raw, &in); err != nil {
-		return nil, errors.New("the read keys are not a JSON list")
-	}
-	return parseKeys(in)
-}
-
 func parseKeys(in []storageKeyJSON) ([]StorageKey, error) {
 	out := make([]StorageKey, 0, len(in))
 	for _, k := range in {
@@ -67,14 +61,19 @@ func parseKeys(in []storageKeyJSON) ([]StorageKey, error) {
 	return out, nil
 }
 
-func ParseStorage(raw []byte) (*V2, error) {
+func ParseStorage(raw []byte) (*V2, error) { return parseV2(raw, true) }
+
+func ParseSource(raw []byte) (*V2, error) { return parseV2(raw, false) }
+
+func parseV2(raw []byte, writes bool) (*V2, error) {
 	var in struct {
-		Version int              `json:"version"`
-		Relayer string           `json:"relayer"`
-		ChainID uint64           `json:"chain_id"`
-		Payouts string           `json:"payouts"`
-		Write   storageKeyJSON   `json:"write"`
-		Read    []storageKeyJSON `json:"read"`
+		Version  int              `json:"version"`
+		Relayer  string           `json:"relayer"`
+		ChainID  uint64           `json:"chain_id"`
+		Payouts  string           `json:"payouts"`
+		Write    storageKeyJSON   `json:"write"`
+		Read     []storageKeyJSON `json:"read"`
+		MaxBytes int64            `json:"max_bytes"`
 	}
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return nil, errors.New("storage: not the JSON object expected")
@@ -87,15 +86,19 @@ func ParseStorage(raw []byte) (*V2, error) {
 	case !common.IsHexAddress(in.Payouts) || common.HexToAddress(in.Payouts) == (common.Address{}):
 		return nil, fmt.Errorf("storage: payouts %q is not an address", in.Payouts)
 	}
-	write, err := in.Write.parse()
-	if err != nil {
-		return nil, fmt.Errorf("storage: write: %w", err)
+	var write StorageKey
+	if writes {
+		w, err := in.Write.parse()
+		if err != nil {
+			return nil, fmt.Errorf("storage: write: %w", err)
+		}
+		write = w
 	}
 	read, err := parseKeys(in.Read)
 	if err != nil {
 		return nil, fmt.Errorf("storage: read: %w", err)
 	}
-	v := &V2{Relayer: in.Relayer, ChainID: in.ChainID, Payouts: common.HexToAddress(in.Payouts), Write: write, Read: read}
+	v := &V2{Relayer: in.Relayer, ChainID: in.ChainID, Payouts: common.HexToAddress(in.Payouts), Write: write, Read: read, MaxBytes: in.MaxBytes}
 	if _, err := relayclient.New(v.Relayer, nil, v.domain(), relayclient.Options{}); err != nil {
 		return nil, fmt.Errorf("storage: %w", err)
 	}

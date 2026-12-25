@@ -33,7 +33,7 @@ type Attestor interface {
 type KeysAnswer struct {
 	Source  *big.Int
 	Entries []KeyEntry
-	Read    []dataplane.StorageKey
+	Storage *dataplane.V2
 }
 
 // KeyEntry is one of the source's current iData entries.
@@ -180,7 +180,7 @@ func parseKeysAnswer(raw, priv []byte) (*KeysAnswer, error) {
 		if err != nil {
 			return nil, fmt.Errorf("merge keys answer: encrypted_read: %w", err)
 		}
-		if out.Read, err = dataplane.ParseReadKeys(opened); err != nil {
+		if out.Storage, err = dataplane.ParseSource(opened); err != nil {
 			return nil, fmt.Errorf("merge keys answer: encrypted_read: %w", err)
 		}
 	}

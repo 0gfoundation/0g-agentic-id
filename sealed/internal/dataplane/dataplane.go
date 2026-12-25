@@ -116,19 +116,18 @@ func Download(ctx context.Context, root string, at Location) ([]byte, error) {
 	if !at.V2 {
 		return downloadV1(ctx, root, at.Indexer, downloadAttempts)
 	}
-	v2 := ActiveV2()
-	if v2 == nil {
-		return nil, fmt.Errorf("%s is on 0G Storage v2, and the attestor gave this boot no storage key", root)
-	}
 	hash, err := parseRoot(root)
 	if err != nil {
 		return nil, err
 	}
-	keys := at.Keys
-	if len(keys) == 0 {
-		keys = v2.keys()
+	if at.From != nil {
+		return downloadV2(ctx, *at.From, at.From.Read, hash, backoff)
 	}
-	return downloadV2(ctx, *v2, keys, hash, backoff)
+	v2 := ActiveV2()
+	if v2 == nil {
+		return nil, fmt.Errorf("%s is on 0G Storage v2, and the attestor gave this boot no storage key", root)
+	}
+	return downloadV2(ctx, *v2, v2.keys(), hash, backoff)
 }
 
 // downloadV1 runs the CLI download. The CLI writes to a path (and a

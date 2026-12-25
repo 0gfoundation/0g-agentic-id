@@ -60,6 +60,16 @@ func (u *Uploader) Apply(ctx context.Context, plaintexts map[string][]byte) erro
 // merged content and the record of what it merged together). The caller
 // keeps it from running beside another Apply (watcher.Exclusive).
 func (u *Uploader) ApplyWith(ctx context.Context, plaintexts map[string][]byte, up *UpstreamCommit) error {
+	return u.apply(ctx, plaintexts, up, false)
+}
+
+func (u *Uploader) HandInLast(ctx context.Context, plaintexts map[string][]byte) error {
+	return u.apply(ctx, plaintexts, nil, true)
+}
+
+func (u *Uploader) OnHandIn(f func(contentHashes map[string]string)) { u.handingIn = f }
+
+func (u *Uploader) apply(ctx context.Context, plaintexts map[string][]byte, up *UpstreamCommit, last bool) error {
 	chainEntries, err := u.chain.IntelligentDatasOf(ctx, u.tokenID)
 	if err != nil {
 		return fmt.Errorf("uploader.Apply: read chain entries: %w", err)
@@ -75,6 +85,14 @@ func (u *Uploader) ApplyWith(ctx context.Context, plaintexts map[string][]byte, 
 		lock := u.lockFor(r.Name)
 		lock.Lock()
 		defer lock.Unlock()
+	}
+
+	base := chainEntries
+	if chainEntries, err = u.bringHome(ctx, chainEntries, chainSealedKeys); err != nil {
+		return fmt.Errorf("uploader.Apply: %w", err)
+	}
+	if err := u.fits(u.expectedBytes(plaintexts, chainEntries, up)); err != nil {
+		return fmt.Errorf("uploader.Apply: %w", err)
 	}
 
 	type outcome struct {
@@ -110,10 +128,7 @@ func (u *Uploader) ApplyWith(ctx context.Context, plaintexts map[string][]byte, 
 		isDefault := contentSum == defaultSum
 
 		chainEntry := findChainEntry(chainEntries, r.Name)
-		away, err := u.away(ctx, chainEntry)
-		if err != nil && !isDefault {
-			return fmt.Errorf("uploader.Apply: %w", err)
-		}
+		away := u.onV1(chainEntry)
 
 		switch {
 		case isDefault:
@@ -203,7 +218,7 @@ func (u *Uploader) ApplyWith(ctx context.Context, plaintexts map[string][]byte, 
 	// what is committed: pushManifest then returns the chain entry itself)
 	// is still recorded, so its new plaintext hash counts as in sync and the
 	// next tick does not resolve it again.
-	if entriesEqual(newEntries, chainEntries) {
+	if entriesEqual(newEntries, base) && !(u.untold && u.committer != nil) {
 		for _, o := range outcomes {
 			u.agent.RecordChainUpload(o.role, o.contentHash, o.dataHash)
 		}
@@ -221,9 +236,19 @@ func (u *Uploader) ApplyWith(ctx context.Context, plaintexts map[string][]byte, 
 	}
 	logger.Logf("uploader.Apply: submitting wholesale update tx (%d entries, %d state changes)",
 		len(newEntries), len(outcomes))
-	if err := u.commit(ctx, chainEntries, newEntries, newSealedKeys); err != nil {
+	if u.handingIn != nil {
+		hashes := make(map[string]string, len(outcomes))
+		for _, o := range outcomes {
+			if o.dataHash != "" {
+				hashes[o.role] = o.contentHash
+			}
+		}
+		u.handingIn(hashes)
+	}
+	if err := u.commit(ctx, base, newEntries, newSealedKeys, last); err != nil {
 		return err
 	}
+	u.untold = false
 	// Everything kept for a retry is on chain now.
 	u.pending.reset()
 

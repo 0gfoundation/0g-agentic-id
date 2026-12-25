@@ -982,8 +982,10 @@ func startAgent(
 
 	// The record of what this container has in sync with the chain starts
 	// from what Phase A and B seeded, and follows every confirmed commit.
+	var handedIn func(map[string]string)
 	if keeper != nil {
 		synced := newSyncedStore(sealID, res.owner)
+		handedIn = synced.handIn
 		inSync := make(map[string]string, len(roles))
 		for _, r := range roles {
 			inSync[r.Name] = agent.ChainEntry(r.Name).ContentHash
@@ -1007,6 +1009,7 @@ func startAgent(
 	if err != nil {
 		return fmt.Errorf("init uploader: %w", err)
 	}
+	upload.OnHandIn(handedIn)
 	if commits == commitsByAttestor {
 		upload.SetCommitter(&commit.Attestor{URL: cfg.AttestorURL, SealID: cfg.Attestation.SealID, Priv: agentSealPriv,
 			Token: cfg.StatusBinding.Token, Chain: res.client})
@@ -1479,6 +1482,9 @@ func startAgent(
 	// (synced.go).
 	sealedStop.add(func(ctx context.Context) {
 		stopAgent(ctx, w, mgr)
+		if commits == commitsByAttestor && dataplane.ActiveV2() != nil && !sealedProxy.OwnerLocked() {
+			handInLast(ctx, w, upload.HandInLast)
+		}
 	})
 
 	// Heartbeat: report.Status("running") on a slow ticker so the attestor

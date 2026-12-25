@@ -12,7 +12,7 @@ type Pointer struct {
 type Location struct {
 	Indexer string
 	V2      bool
-	Keys    []StorageKey
+	From    *V2
 }
 
 func (p Pointer) V2() bool { return p.Storage == StorageV2 }

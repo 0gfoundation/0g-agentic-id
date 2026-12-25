@@ -18,7 +18,7 @@ func onV2(t *testing.T) *world {
 	t.Helper()
 	base, theirs, ours := scenario(t)
 	w := newWorld(t, base, theirs, ours)
-	w.v2, w.read = true, []dataplane.StorageKey{{Account: "the source's"}}
+	w.v2, w.from = true, &dataplane.V2{Relayer: "the source's"}
 	w.cloneAtMint = w.version(base, w.clonePub)
 	w.clone = w.cloneAtMint
 	w.source = w.version(theirs, w.sourcePub)
@@ -28,7 +28,7 @@ func onV2(t *testing.T) *world {
 func TestMerge_ASourceOnV2IsReadWithItsKeys(t *testing.T) {
 	base, theirs, ours := scenario(t)
 	w := newWorld(t, base, theirs, ours)
-	w.v2, w.read = true, []dataplane.StorageKey{{Account: "the source's"}}
+	w.v2, w.from = true, &dataplane.V2{Relayer: "the source's"}
 	w.source = w.version(theirs, w.sourcePub)
 	st := w.run()
 	if st.State != StateCommitted || st.Units.Auto != 4 || st.Units.Agent != 1 {
@@ -53,7 +53,7 @@ func TestMerge_TheBaseIsReadWhereItWas(t *testing.T) {
 	}
 	for _, step := range []struct{ persona, account string }{{"P2", "first"}, {"P3", "second"}} {
 		theirs.persona = step.persona
-		w.v2, w.read = true, []dataplane.StorageKey{{Account: step.account}}
+		w.v2, w.from = true, &dataplane.V2{Relayer: step.account}
 		w.source = w.version(theirs, w.sourcePub)
 		w.tasks.ran = false
 		st := w.run()

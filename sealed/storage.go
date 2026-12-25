@@ -7,6 +7,7 @@ import (
 
 	"seal-verify/internal/dataplane"
 	"seal-verify/internal/logger"
+	"seal-verify/internal/uploader"
 	"seal-verify/internal/watcher"
 )
 
@@ -17,6 +18,7 @@ const (
 var (
 	checkFirst  = 30 * time.Second
 	checkAtMost = 30 * time.Minute
+	lastAgain   = 2 * time.Second
 )
 
 func useStorage(raw []byte) error {
@@ -64,4 +66,29 @@ func keepChain(ctx context.Context, w *watcher.Watcher, behind func(context.Cont
 		}
 		wait = min(2*wait, checkAtMost)
 	}
+}
+
+func handInLast(ctx context.Context, w *watcher.Watcher, handIn func(context.Context, map[string][]byte) error) {
+	if ctx.Err() != nil {
+		return
+	}
+	w.Exclusive(func() {
+		plaintexts := w.Read(ctx)
+		for {
+			err := handIn(ctx, plaintexts)
+			if err == nil {
+				return
+			}
+			logger.Logf("stop: the last save: %v", err)
+			var later *uploader.Later
+			if !errors.As(err, &later) {
+				return
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(min(later.After, lastAgain)):
+			}
+		}
+	})
 }

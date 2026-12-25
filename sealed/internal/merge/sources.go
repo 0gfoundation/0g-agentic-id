@@ -39,7 +39,7 @@ type theirsVersion struct {
 	hashes [][32]byte          // the tracked roles' dataHashes, in order (Digest)
 	refs   map[string]*roleRef // tracked roles
 	block  uint64
-	read   []dataplane.StorageKey
+	from   *dataplane.V2
 }
 
 // baseVersion is the version the three-way compares against.
@@ -99,7 +99,7 @@ func storageOf(at dataplane.Location) string {
 
 func (s *Service) olderBlob(storage string, tv *theirsVersion, near ...*roleRef) dataplane.Location {
 	if storage == dataplane.StorageV2 {
-		return dataplane.Location{V2: true, Keys: tv.read}
+		return dataplane.Location{V2: true, From: tv.from}
 	}
 	for _, r := range near {
 		if r != nil && !r.At.V2 {
@@ -147,7 +147,7 @@ func (s *Service) fetchTheirs(ctx context.Context, source *big.Int) (*theirsVers
 			}
 			continue
 		}
-		tv := &theirsVersion{refs: map[string]*roleRef{}, block: block, read: ans.Read}
+		tv := &theirsVersion{refs: map[string]*roleRef{}, block: block, from: ans.Storage}
 		for i, e := range live {
 			role, at := descriptionOf(e.DataDescription, d.FallbackIndexer)
 			tv.items = append(tv.items, MergedItem{Role: role, DataHash: hashHex(e.DataHash), Storage: storageOf(at)})
@@ -156,7 +156,7 @@ func (s *Service) fetchTheirs(ctx context.Context, source *big.Int) (*theirsVers
 			}
 			tv.hashes = append(tv.hashes, e.DataHash)
 			if at.V2 {
-				at.Keys = ans.Read
+				at.From = ans.Storage
 			}
 			key, err := dataplane.UnsealDataKey(sealedKeys[i], d.SealPriv)
 			if err != nil {
@@ -362,7 +362,7 @@ func (s *Service) mintBase(m *mintIData, tv *theirsVersion) baseVersion {
 			continue
 		}
 		if at.V2 {
-			at.Keys = tv.read
+			at.From = tv.from
 		}
 		ref := &roleRef{Role: role, DataHash: e.DataHash, At: at}
 		if key, err := dataplane.UnsealDataKey(keys[i], d.SealPriv); err == nil {

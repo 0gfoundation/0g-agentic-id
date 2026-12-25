@@ -126,6 +126,8 @@ type Uploader struct {
 	committer       Committer
 	children        map[[32]byte][]manifest.StoragePtr
 	stuck           map[[32]byte]bool
+	untold          bool
+	handingIn       func(map[string]string)
 
 	// roleLocks serializes Apply's per-role work in case any future code
 	// path invokes Apply outside the single watcher goroutine (today only
@@ -191,6 +193,7 @@ func (u *Uploader) useV2(v dataplane.V2) {
 	u.indexerURL = v.Relayer
 	u.storageTag = dataplane.StorageV2
 	u.home = v2Home{v2: v}
+	u.untold = len(v.Read) > 0
 }
 
 func (u *Uploader) uploadsPayGas() bool { return u.storageTag == "" }

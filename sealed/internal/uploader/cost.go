@@ -63,10 +63,7 @@ func (u *Uploader) PlanCommit(ctx context.Context, plaintexts map[string][]byte,
 		contentHashHex := hex.EncodeToString(contentSum[:])
 		defaultSum := sha256.Sum256(u.adapter.Defaults(r.Name))
 		isDefault := contentSum == defaultSum
-		away, err := u.away(ctx, chainEntry)
-		if err != nil && !isDefault {
-			return CommitPlan{}, fmt.Errorf("uploader.PlanCommit: %w", err)
-		}
+		away := u.onV1(chainEntry)
 		switch {
 		case isDefault:
 			if chainEntry != nil {
@@ -115,11 +112,7 @@ func (u *Uploader) PlanCommit(ctx context.Context, plaintexts map[string][]byte,
 		}
 	case onChain != nil:
 		p.Entries++
-		away, err := u.away(ctx, onChain)
-		if err != nil {
-			return CommitPlan{}, fmt.Errorf("uploader.PlanCommit: %w", err)
-		}
-		if away {
+		if u.onV1(onChain) {
 			p.Send = true
 			p.Uploads++
 		}

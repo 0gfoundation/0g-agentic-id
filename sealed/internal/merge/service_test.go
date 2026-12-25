@@ -108,7 +108,7 @@ type world struct {
 	sourceOwner, cloneOwner common.Address
 	v2                      bool
 	onV2                    map[[32]byte]bool
-	read                    []dataplane.StorageKey
+	from                    *dataplane.V2
 	noneAt                  map[[32]byte]bool
 }
 
@@ -252,8 +252,8 @@ func (w *world) deps() Deps {
 			if at.V2 != w.onV2[root] || !at.V2 && at.Indexer != testIdx || at.V2 && at.Indexer != "" {
 				return nil, fmt.Errorf("%s asked for at %+v", hashHex(root), at)
 			}
-			if at.V2 && !w.isOwnRecord(root) && (len(at.Keys) != len(w.read) || len(at.Keys) > 0 && at.Keys[0].Account != w.read[0].Account) {
-				return nil, fmt.Errorf("%s asked for with the keys %+v", hashHex(root), at.Keys)
+			if at.V2 && !w.isOwnRecord(root) && at.From != w.from {
+				return nil, fmt.Errorf("%s asked for from %+v", hashHex(root), at.From)
 			}
 			if w.noneAt[root] {
 				return nil, fmt.Errorf("no such file %s", hashHex(root))
@@ -447,7 +447,7 @@ func (a fakeAttestor) MergeKeys(context.Context) (*KeysAnswer, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.keysCalls++
-	ans := &KeysAnswer{Source: big.NewInt(sourceID), Read: w.read}
+	ans := &KeysAnswer{Source: big.NewInt(sourceID), Storage: w.from}
 	for _, e := range w.source.entries {
 		role, _ := descriptionOf(e.DataDescription, "")
 		if !isTracked(role) && !w.allRoleKeys {

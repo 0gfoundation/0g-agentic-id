@@ -28,6 +28,7 @@ type Commit struct {
 	Entries    []chain.IntelligentData
 	SealedKeys [][]byte
 	Files      []File
+	Last       bool
 }
 
 type Committer interface {
@@ -47,7 +48,7 @@ func (l *Later) Error() string { return fmt.Sprintf("%s; again in %s", l.Why, l.
 
 func (u *Uploader) SetCommitter(c Committer) { u.committer = c }
 
-func (u *Uploader) commit(ctx context.Context, base, entries []chain.IntelligentData, sealedKeys [][]byte) error {
+func (u *Uploader) commit(ctx context.Context, base, entries []chain.IntelligentData, sealedKeys [][]byte, last bool) error {
 	if u.committer == nil {
 		if _, err := u.chain.Update(ctx, u.tokenID, entries, sealedKeys, u.agentSealPriv); err != nil {
 			return fmt.Errorf("uploader.Apply: chain.Update: %w", err)
@@ -58,7 +59,14 @@ func (u *Uploader) commit(ctx context.Context, base, entries []chain.Intelligent
 	if err != nil {
 		return fmt.Errorf("uploader.Apply: the files of the commit: %w", err)
 	}
-	if _, err := u.committer.Commit(ctx, Commit{AgentID: u.tokenID, Base: base, Entries: entries, SealedKeys: sealedKeys, Files: files}); err != nil {
+	var bytes int64
+	for _, f := range files {
+		bytes += int64(f.Size)
+	}
+	if err := u.fits(bytes); err != nil {
+		return fmt.Errorf("uploader.Apply: %w", err)
+	}
+	if _, err := u.committer.Commit(ctx, Commit{AgentID: u.tokenID, Base: base, Entries: entries, SealedKeys: sealedKeys, Files: files, Last: last}); err != nil {
 		return fmt.Errorf("%s%w", commitFailed, err)
 	}
 	return nil
@@ -82,9 +90,6 @@ func (u *Uploader) filesOf(ctx context.Context, entries []chain.IntelligentData,
 		account, err := u.accountOf(ctx, e.DataHash)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", role, err)
-		}
-		if account == "" {
-			continue
 		}
 		add(account, "0x"+hex.EncodeToString(e.DataHash[:]), p.Size)
 		if role == UpstreamRole || u.shapeOf(role) != framework.DirectoryManifest {
@@ -122,8 +127,6 @@ func (u *Uploader) accountOf(ctx context.Context, hash [32]byte) (string, error)
 		return "", err
 	case held:
 		return u.home.Account(), nil
-	case u.stuck[hash]:
-		return "", nil
 	default:
 		return "", errors.New("its file is in no storage account of this agent")
 	}

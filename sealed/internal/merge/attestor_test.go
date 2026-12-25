@@ -71,12 +71,16 @@ func TestParseKeysAnswer_TheReadKeysAreSealedToTheClone(t *testing.T) {
 	answer := func(field string) []byte {
 		return []byte(`{"source_agent_id":"0x5","entries":[]` + field + `}`)
 	}
-	good := `[{"account":"acc","key":"0x` + hex.EncodeToString(crypto.FromECDSA(read)) + `"}]`
-	a, err := parseKeysAnswer(answer(`,"encrypted_read":"`+seal(good)+`"`), priv)
-	if err != nil || len(a.Read) != 1 || a.Read[0].Account != "acc" || !a.Read[0].Key.Equal(read) {
+	one := `{"account":"acc","key":"0x` + hex.EncodeToString(crypto.FromECDSA(read)) + `"}`
+	whole := func(keys string) string {
+		return `{"version":1,"relayer":"https://relayer.example","chain_id":16602,"payouts":"0xcc1C3838D7E0DD987780fff7f28EAC7c70C5489b","read":[` + keys + `]}`
+	}
+	a, err := parseKeysAnswer(answer(`,"encrypted_read":"`+seal(whole(one))+`"`), priv)
+	if err != nil || a.Storage == nil || a.Storage.Relayer != "https://relayer.example" || a.Storage.ChainID != 16602 ||
+		len(a.Storage.Read) != 1 || a.Storage.Read[0].Account != "acc" || !a.Storage.Read[0].Key.Equal(read) {
 		t.Fatalf("%+v, %v", a, err)
 	}
-	if a, err = parseKeysAnswer(answer(""), priv); err != nil || len(a.Read) != 0 {
+	if a, err = parseKeysAnswer(answer(""), priv); err != nil || a.Storage != nil {
 		t.Fatalf("%+v, %v", a, err)
 	}
 	other, _ := crypto.GenerateKey()
@@ -84,12 +88,12 @@ func TestParseKeysAnswer_TheReadKeysAreSealedToTheClone(t *testing.T) {
 		field string
 		priv  []byte
 	}{
-		"another key": {seal(good), crypto.FromECDSA(other)},
+		"another key": {seal(whole(one)), crypto.FromECDSA(other)},
 		"not hex":     {"0xzz", priv},
-		"not a list":  {seal(`{"account":"acc"}`), priv},
-		"a bad key":   {seal(`[{"account":"acc","key":"0x12"}]`), priv},
+		"a list only": {seal("[" + one + "]"), priv},
+		"a bad key":   {seal(whole(`{"account":"acc","key":"0x12"}`)), priv},
 	} {
-		if _, err := parseKeysAnswer(answer(`,"encrypted_read":"`+c.field+`"`), c.priv); err == nil || !strings.Contains(err.Error(), "read") {
+		if _, err := parseKeysAnswer(answer(`,"encrypted_read":"`+c.field+`"`), c.priv); err == nil || !strings.Contains(err.Error(), "encrypted_read") {
 			t.Errorf("%s: err = %v", name, err)
 		}
 	}

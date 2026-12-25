@@ -184,7 +184,7 @@ func TestCommit_LaterAndStale(t *testing.T) {
 		{429, "commit_pace", "999999", maxLater},
 		{429, "commit_pace", "", time.Minute},
 	} {
-		d := &desk{status: c.status, body: `{"code":"` + c.code + `"}`, header: map[string]string{"Retry-After": c.retry}}
+		d := &desk{status: c.status, body: `{"error":{"code":"` + c.code + `","message":"m"}}`, header: map[string]string{"Retry-After": c.retry}}
 		a, _, commit := world(t, d)
 		_, err := a.Commit(context.Background(), commit)
 		var later *uploader.Later
@@ -192,7 +192,7 @@ func TestCommit_LaterAndStale(t *testing.T) {
 			t.Fatalf("%+v: %v", c, err)
 		}
 	}
-	a, _, c := world(t, &desk{status: 409, body: `{"code":"stale_commit"}`})
+	a, _, c := world(t, &desk{status: 409, body: `{"error":{"code":"stale_commit"}}`})
 	if _, err := a.Commit(context.Background(), c); !errors.Is(err, ErrStale) || errors.Is(err, uploader.ErrUnsettled) {
 		t.Fatalf("err = %v", err)
 	}
@@ -212,9 +212,21 @@ func TestCommit_AnUnknownOutcomeIsNotARefusal(t *testing.T) {
 	if _, err := a.Commit(context.Background(), c); !errors.Is(err, uploader.ErrUnsettled) {
 		t.Fatalf("err = %v", err)
 	}
-	a, _, c = world(t, &desk{status: 400, body: `{"code":"files_missing"}`})
+	a, _, c = world(t, &desk{status: 400, body: `{"error":{"code":"files_missing","message":"m"}}`})
 	if _, err := a.Commit(context.Background(), c); err == nil || errors.Is(err, uploader.ErrUnsettled) || !strings.Contains(err.Error(), "files_missing") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestCommit_TheLastOneIsNotWaitedFor(t *testing.T) {
+	d := &desk{status: 202, body: `{"commit":3}`}
+	a, fc, c := world(t, d)
+	c.Last = true
+	if _, err := a.Commit(context.Background(), c); err != nil || fc.reads != 0 {
+		t.Fatalf("Commit = %v after %d reads", err, fc.reads)
+	}
+	if !strings.HasSuffix(d.got[0]["payload"], `,"last":true}`) {
+		t.Fatalf("payload %s", d.got[0]["payload"])
 	}
 }
 

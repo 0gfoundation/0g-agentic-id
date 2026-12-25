@@ -64,6 +64,7 @@ type payload struct {
 	Entries    []entry         `json:"entries"`
 	SealedKeys []string        `json:"sealed_keys"`
 	Files      []uploader.File `json:"files"`
+	Last       bool            `json:"last,omitempty"`
 }
 
 func Digest(entries []chain.IntelligentData) string {
@@ -82,7 +83,7 @@ func Message(sealID, token string, body []byte) string {
 func (a *Attestor) body(c uploader.Commit) ([]byte, error) {
 	seal := "0x" + strings.ToLower(strings.TrimPrefix(a.SealID, "0x"))
 	p := payload{V: 1, SealID: seal, AgentID: c.AgentID.String(), Base: Digest(c.Base),
-		Entries: make([]entry, 0, len(c.Entries)), SealedKeys: make([]string, 0, len(c.SealedKeys)), Files: c.Files}
+		Entries: make([]entry, 0, len(c.Entries)), SealedKeys: make([]string, 0, len(c.SealedKeys)), Files: c.Files, Last: c.Last}
 	for _, e := range c.Entries {
 		p.Entries = append(p.Entries, entry{Description: e.DataDescription, Hash: "0x" + hex.EncodeToString(e.DataHash[:])})
 	}
@@ -122,20 +123,29 @@ func (a *Attestor) Commit(ctx context.Context, c uploader.Commit) (common.Hash, 
 	var ans struct {
 		Commit int64  `json:"commit"`
 		TxHash string `json:"tx_hash"`
-		Code   string `json:"code"`
+		Error  struct {
+			Code string `json:"code"`
+		} `json:"error"`
 	}
 	_ = json.Unmarshal(raw, &ans)
+	code := ans.Error.Code
 	switch {
+	case status == http.StatusOK && ans.TxHash == "":
+		logger.Logf("commit %d is taken; the chain did not have to change", ans.Commit)
+		return common.Hash{}, nil
 	case status == http.StatusOK:
 		logger.Logf("commit %d is on chain: tx=%s", ans.Commit, ans.TxHash)
 		return common.HexToHash(ans.TxHash), nil
+	case status == http.StatusAccepted && c.Last:
+		logger.Logf("commit %d is taken by the attestor, which carries it out", ans.Commit)
+		return common.Hash{}, nil
 	case status == http.StatusAccepted:
 		logger.Logf("commit %d is taken by the attestor; waiting for it on chain", ans.Commit)
 		return common.Hash{}, a.wait(ctx, c, ans.Commit)
-	case status == http.StatusConflict && ans.Code == "stale_commit":
+	case status == http.StatusConflict && code == "stale_commit":
 		return common.Hash{}, ErrStale
-	case status == http.StatusTooManyRequests, status == http.StatusConflict && ans.Code == "commit_running":
-		return common.Hash{}, &uploader.Later{After: retryAfter(header), Why: ans.Code}
+	case status == http.StatusTooManyRequests, status == http.StatusConflict && code == "commit_running":
+		return common.Hash{}, &uploader.Later{After: retryAfter(header), Why: code}
 	case status >= http.StatusInternalServerError:
 		return common.Hash{}, fmt.Errorf("%w: attestor POST %s: HTTP %d: %s", uploader.ErrUnsettled, path, status, attestorhttp.Excerpt(raw))
 	default:

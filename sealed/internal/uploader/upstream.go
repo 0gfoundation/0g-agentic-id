@@ -108,11 +108,7 @@ func (u *Uploader) upstreamEntry(
 		if !ok {
 			return nil, nil, fmt.Errorf("uploader.Apply: role %q has iData but no sealedKey", UpstreamRole)
 		}
-		away, err := u.away(ctx, onChain)
-		if err != nil {
-			return nil, nil, fmt.Errorf("uploader.Apply: %w", err)
-		}
-		if !away {
+		if !u.onV1(onChain) {
 			return onChain, sk, nil
 		}
 		dataKey, err := dataplane.UnsealDataKey(sk, u.agentSealPriv)
