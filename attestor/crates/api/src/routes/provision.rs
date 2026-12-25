@@ -482,6 +482,7 @@ async fn provision(
         encrypted_agent_seal_priv: encrypted.into(),
         encrypted_settings,
         encrypted_credentials,
+        encrypted_storage: None,
         encrypted_status_binding: encrypted_status_binding.into(),
         owner_since: attestor_shared::credentials_repo::epoch_time_backfilled(
             state.chain.as_ref(),
@@ -916,6 +917,7 @@ pub(crate) mod tests {
             delegations: attestor_shared::auth::delegation_store::in_memory(),
             ways: attestor_shared::mocks::deposit_only(),
             sandbox_grantee: None,
+            storage: Arc::new(attestor_shared::agent_storage::NoStorage),
         };
         set_identity(&mut state, identity());
         (state, repo, seal_id)

@@ -37,6 +37,7 @@ pub enum AccountCall {
     LeaveCard(String, String),
     Money(String),
     Standing(Address),
+    NoticesReady,
     SendNoticesCode(String),
     BindNotices(String),
 }
@@ -44,7 +45,6 @@ pub enum AccountCall {
 #[derive(Clone, Debug)]
 pub struct MockStorageAccount {
     pub agent: SealId,
-    pub name: String,
     pub used_micros: i64,
     pub unpaid_since: Option<i64>,
 }
@@ -269,7 +269,7 @@ impl MockAccountService {
 
 #[async_trait]
 impl AccountService for MockAccountService {
-    async fn open(&self, agent: SealId, name: &str) -> Result<String, AccountError> {
+    async fn open(&self, agent: SealId) -> Result<String, AccountError> {
         self.take("open", AccountCall::Open(agent)).await?;
         let mut state = self.state.lock().unwrap();
         if state.notices.is_none() {
@@ -284,7 +284,6 @@ impl AccountService for MockAccountService {
             id.clone(),
             MockStorageAccount {
                 agent,
-                name: name.into(),
                 used_micros: 0,
                 unpaid_since: None,
             },
@@ -308,10 +307,13 @@ impl AccountService for MockAccountService {
         if !state.accounts.contains_key(&key.account_id) {
             return Err(refused("add_key", "not_found"));
         }
-        if let Some((id, known)) = state.keys.iter().find(|(_, k)| k.address == address) {
-            if known.revoked || known.account_id != key.account_id {
+        let now = self.at();
+        if let Some((id, known)) = state.keys.iter_mut().find(|(_, k)| k.address == address) {
+            let live = !known.revoked && known.expires_at.map_or(true, |at| at > now);
+            if !live || known.account_id != key.account_id || known.holder != key.holder {
                 return Err(AccountError::KeyTaken);
             }
+            known.role = key.role;
             return Ok(AddedKey {
                 key_id: id.clone(),
                 principal_id: known.principal_id.clone(),
@@ -321,7 +323,7 @@ impl AccountService for MockAccountService {
         }
         let expires_at = match key.role {
             KeyRole::Own => None,
-            KeyRole::Guest { expires_at } => Some(expires_at),
+            KeyRole::Guest { expires_at, .. } => Some(expires_at),
         };
         state.made += 1;
         let key_id = format!("key-{}", state.made);
@@ -512,6 +514,12 @@ impl AccountService for MockAccountService {
         }
     }
 
+    async fn notices_ready(&self) -> Result<bool, AccountError> {
+        self.take("notices_ready", AccountCall::NoticesReady)
+            .await?;
+        Ok(self.state.lock().unwrap().notices.is_some())
+    }
+
     async fn send_notices_code(&self, address: &str) -> Result<(), AccountError> {
         self.take(
             "send_notices_code",
@@ -556,9 +564,9 @@ mod tests {
     #[tokio::test]
     async fn an_account_a_card_and_a_key_serve_together() {
         let s = MockAccountService::new();
-        let account = s.open(AGENT, "AgentDNA a").await.unwrap();
-        assert_eq!(s.open(AGENT, "AgentDNA a").await.unwrap(), account);
-        assert_ne!(s.open(OTHER, "AgentDNA b").await.unwrap(), account);
+        let account = s.open(AGENT).await.unwrap();
+        assert_eq!(s.open(AGENT).await.unwrap(), account);
+        assert_ne!(s.open(OTHER).await.unwrap(), account);
 
         let key = s.add_key(&own(&account, 1)).await.unwrap();
         assert_eq!(key.address, address_of(&[1; 32]));
@@ -581,9 +589,9 @@ mod tests {
     #[tokio::test]
     async fn one_card_at_a_time_and_only_from_somebody_with_money() {
         let s = MockAccountService::new();
-        let account = s.open(AGENT, "a").await.unwrap();
+        let account = s.open(AGENT).await.unwrap();
         s.add_key(&own(&account, 1)).await.unwrap();
-        let elsewhere = s.open(OTHER, "b").await.unwrap();
+        let elsewhere = s.open(OTHER).await.unwrap();
         let wang = s.offer(&account, "wang", 1_000_000);
         let stray = s.take_card(&elsewhere, &wang).await.unwrap_err();
         assert!(stray.refused_with("not_found"));
@@ -617,8 +625,8 @@ mod tests {
     #[tokio::test]
     async fn an_address_is_a_key_once() {
         let s = MockAccountService::new();
-        let account = s.open(AGENT, "a").await.unwrap();
-        let elsewhere = s.open(OTHER, "b").await.unwrap();
+        let account = s.open(AGENT).await.unwrap();
+        let elsewhere = s.open(OTHER).await.unwrap();
         let first = s.add_key(&own(&account, 1)).await.unwrap();
         assert_eq!(s.add_key(&own(&account, 1)).await.unwrap(), first);
         assert_eq!(
@@ -639,7 +647,7 @@ mod tests {
     #[tokio::test]
     async fn time_ends_offers_guests_and_what_nobody_pays_for() {
         let s = MockAccountService::new();
-        let account = s.open(AGENT, "a").await.unwrap();
+        let account = s.open(AGENT).await.unwrap();
         let card = s.offer(&account, "wang", 1_000_000);
         s.take_card(&account, &card).await.unwrap();
         let late = s.offer(&account, "li", 1_000_000);
@@ -648,10 +656,12 @@ mod tests {
             holder: OTHER,
             role: KeyRole::Guest {
                 expires_at: s.at() + 30 * 86_400,
+                month_micros: 10_000,
             },
             private_key: [3; 32],
         };
-        let guest = s.add_key(&guest).await.unwrap();
+        let asked = guest;
+        let guest = s.add_key(&asked).await.unwrap();
         s.has_used(&account, 5);
         s.pass_time(8 * 86_400);
         assert!(s.standing(&[3; 32]).await.unwrap().serves);
@@ -675,13 +685,14 @@ mod tests {
         assert_eq!(money.unpaid_since, Some(ends));
         assert_eq!(money.kept_until, Some(ends + GRACE_SECS));
         assert_eq!(reason(&s, 3).await, "key_revoked");
+        assert_eq!(s.add_key(&asked).await, Err(AccountError::KeyTaken));
     }
 
     #[tokio::test]
     async fn without_an_address_for_notices_nothing_is_opened() {
         let s = MockAccountService::without_notices();
         assert!(s
-            .open(AGENT, "a")
+            .open(AGENT)
             .await
             .unwrap_err()
             .refused_with("storage_not_ready"));
@@ -691,8 +702,10 @@ mod tests {
             .await
             .unwrap_err()
             .refused_with("bad_code"));
+        assert!(!s.notices_ready().await.unwrap());
         s.bind_notices("team@example.com", "424242").await.unwrap();
-        s.open(AGENT, "a").await.unwrap();
+        assert!(s.notices_ready().await.unwrap());
+        s.open(AGENT).await.unwrap();
     }
 
     #[tokio::test]
@@ -700,13 +713,13 @@ mod tests {
         let s = MockAccountService::new();
         s.down.store(true, Ordering::SeqCst);
         assert!(matches!(
-            s.open(AGENT, "a").await,
+            s.open(AGENT).await,
             Err(AccountError::Unavailable { op: "open", .. })
         ));
         s.down.store(false, Ordering::SeqCst);
         s.refuse("open", refused("open", "orgs_disabled"));
         assert!(s
-            .open(AGENT, "a")
+            .open(AGENT)
             .await
             .unwrap_err()
             .refused_with("orgs_disabled"));
@@ -715,7 +728,7 @@ mod tests {
             AccountCall::Cards(_) => Err(refused("cards", "not_found")),
             _ => Ok(()),
         }));
-        let account = s.open(AGENT, "a").await.unwrap();
+        let account = s.open(AGENT).await.unwrap();
         assert!(s.cards(&account).await.is_err());
         assert_eq!(s.calls().len(), 4);
         assert_eq!(s.account_of(AGENT), Some(account));

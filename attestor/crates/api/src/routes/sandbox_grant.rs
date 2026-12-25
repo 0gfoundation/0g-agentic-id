@@ -355,6 +355,7 @@ mod tests {
             delegations: attestor_shared::auth::delegation_store::in_memory(),
             ways: attestor_shared::mocks::deposit_only(),
             sandbox_grantee: grantee,
+            storage: Arc::new(attestor_shared::agent_storage::NoStorage),
         }
     }
 
@@ -873,6 +874,7 @@ mod tests {
         let state = AppState {
             cfg: belonging_config,
             sandbox_grantee: Some(case["resourceId"].as_str().expect("the grantee").to_string()),
+            storage: Arc::new(attestor_shared::agent_storage::NoStorage),
             ..make_state(double.clone(), None)
         };
         let envelope = SandboxEnvelope {

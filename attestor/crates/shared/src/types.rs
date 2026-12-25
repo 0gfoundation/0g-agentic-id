@@ -1529,6 +1529,11 @@ pub struct ProvisionResponse {
     /// there is no set for the current ownership.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encrypted_credentials: Option<Bytes>,
+    /// Where and with which keys this agent stores its data
+    /// (`agent_storage::StorageAccess`), ECIES-encrypted to the same container
+    /// key. Omitted when it stores as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encrypted_storage: Option<Bytes>,
     /// ECIES-encrypted `{"token":"<64 lowercase hex>"}`: the opaque per-boot
     /// status token. The attestor stores only its SHA-256.
     pub encrypted_status_binding: Bytes,
@@ -1725,6 +1730,11 @@ pub struct MergeKeyEntry {
 pub struct MergeKeysResponse {
     pub source_agent_id: AgentId,
     pub entries: Vec<MergeKeyEntry>,
+    /// What to read the source's files with (`agent_storage::StorageAccess`
+    /// without `write`), ECIES-encrypted to the clone's agentSeal like the
+    /// entries' keys. Omitted when none of them is on the new storage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encrypted_read: Option<Bytes>,
 }
 
 /// Clone mint parameters (policy mode, issue #133; owner mode on CloneGate

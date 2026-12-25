@@ -1,6 +1,7 @@
 //! Shared types, traits, implementations for the Attestor backend.
 
 pub mod account_service;
+pub mod account_service_http;
 pub mod agent_card;
 pub mod agent_storage;
 pub mod attestor_tls;
