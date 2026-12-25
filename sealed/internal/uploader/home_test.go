@@ -9,10 +9,12 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/0gfoundation/0g-storage-v2-sdk/0g-storage-client/transfer"
+	"github.com/ethereum/go-ethereum/common"
 
 	"seal-verify/internal/chain"
 	"seal-verify/internal/dataplane"
@@ -397,6 +399,20 @@ func TestMove_TheListIsHandedInUntilItIsTaken(t *testing.T) {
 	}
 }
 
+func TestMove_TheListAloneLeavesTheChainAsItIs(t *testing.T) {
+	h, _, c := ofAnotherAccount(t)
+	slices.Reverse(h.chain.entries)
+	apply(t, h)
+	if len(c.commits) != 1 || len(c.commits[0].Entries) != 2 {
+		t.Fatalf("%+v", c.commits)
+	}
+	for i, e := range c.commits[0].Entries {
+		if e.DataHash != c.commits[0].Base[i].DataHash {
+			t.Fatalf("entry %d is another one than on chain: the attestor would pay for a new order", i)
+		}
+	}
+}
+
 func TestMove_AChangeGoesAlong(t *testing.T) {
 	h, hs, c := ofAnotherAccount(t)
 	h.stubManifestRole(t, "skills/", map[string][]byte{"a.md": []byte("a2"), "b.md": []byte("b1")})
@@ -612,6 +628,38 @@ func TestApply_SaysWhatItHandsInBeforeItDoesAndTakesARefusalBack(t *testing.T) {
 	apply(t, h)
 	if m := said[len(said)-1]; len(m) != 1 || m["APPEND_SYSTEM.md"] != sha256Hex([]byte("persona")) || undone != 2 {
 		t.Fatalf("a role that leaves the chain: said %v, taken back %d times", m, undone)
+	}
+}
+
+type deafChain struct {
+	*mockChain
+	fail error
+}
+
+func (c deafChain) Update(context.Context, *big.Int, []chain.IntelligentData, [][]byte, []byte) (common.Hash, error) {
+	return common.Hash{}, c.fail
+}
+
+func TestApply_ATransactionThatMayStillLandStaysWrittenDown(t *testing.T) {
+	for _, c := range []struct {
+		fail   error
+		undone int
+	}{{fmt.Errorf("no receipt: %w", chain.ErrMayLand), 0}, {errors.New("insufficient funds"), 1}} {
+		h := newHarness(t, twoRoles)
+		h.stubLeafRole("APPEND_SYSTEM.md", []byte("persona"))
+		h.stubManifestRole(t, "skills/", map[string][]byte{"a.md": []byte("a1")})
+		h.up.chain = deafChain{h.chain, c.fail}
+		said, undone := 0, 0
+		h.up.OnHandIn(func(map[string]string) func() {
+			said++
+			return func() { undone++ }
+		})
+		if err := h.up.Apply(context.Background(), h.plaintexts()); !errors.Is(err, c.fail) {
+			t.Fatalf("err = %v", err)
+		}
+		if said != 1 || undone != c.undone {
+			t.Fatalf("after %q: written down %d times, taken back %d times, want %d", c.fail, said, undone, c.undone)
+		}
 	}
 }
 
