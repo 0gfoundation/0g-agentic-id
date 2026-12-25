@@ -240,3 +240,79 @@ test('an answer over 1 MiB, or not of the expected shape, is an error', async ()
   assert.ok(err2 instanceof Error, 'a shapeless answer is an error');
   port2.server.close();
 });
+
+test('409 idempotency_in_progress is a lost attempt, not a refusal: sent again within the three', async () => {
+  const { AccountServiceError } = await loadOnce();
+  const attempts = [];
+  const port = await recordingServer([
+    { method: 'POST', path: '/v1/sponsorships', handle: (req, res) => {
+      attempts.push(req.headers['idempotency-key']);
+      if (attempts.length === 1) {
+        res.writeHead(409, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { code: 'idempotency_in_progress', message: 'the first one is still at work' } }));
+        return;
+      }
+      res.writeHead(201, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(entryOf('offer: one dollar').answer));
+    } },
+  ]);
+  const err = await (await svc(port.port)).offer('session-9', { sponsorId: ACCOUNT_ID, beneficiaryId: BENEFICIARY, capMicros: 1000000 }).then(() => null, (e) => e);
+  assert.ok(!err, `the in-progress answer is not a refusal (${err && err.message})`);
+  void AccountServiceError;
+  assert.equal(attempts.length, 2);
+  assert.equal(attempts[0], attempts[1]);
+  port.server.close();
+});
+
+test('an offer answered with no sponsorship or no id is bad_answer', async () => {
+  for (const bad of [{ sponsorship: null }, { sponsorship: { sponsor_id: 'x' } }, {}]) {
+    const port = await recordingServer([
+      { method: 'POST', path: '/v1/sponsorships', handle: (req, res) => { res.writeHead(201, { 'content-type': 'application/json' }); res.end(JSON.stringify(bad)); } },
+    ]);
+    const err = await (await svc(port.port)).offer('session-9', { sponsorId: ACCOUNT_ID, beneficiaryId: BENEFICIARY, capMicros: 1000000 }).then(() => null, (e) => e);
+    assert.ok(err instanceof Error, JSON.stringify(bad));
+    assert.match(String((err).code ?? ''), /bad_answer/, JSON.stringify(bad));
+    port.server.close();
+  }
+});
+
+test('nobody there at all is AccountServiceError(0, no_answer), not a TypeError', async () => {
+  const { AccountService, AccountServiceError } = await loadOnce();
+  const s = new AccountService('http://127.0.0.1:1', {
+    wallet: { account: { address: FIRM_WALLET.address }, signMessage: async () => '0x' + 'ab'.repeat(32) },
+  });
+  const err = await s.accounts('session-9').then(() => null, (e) => e);
+  assert.ok(err instanceof AccountServiceError, `the error is an AccountServiceError, not ${(err || {}).constructor && String(err)}`);
+  assert.equal(err.status, 0);
+  assert.equal(err.code, 'no_answer');
+});
+
+test('a verify whose answer was lost begins again with a new nonce, once', async () => {
+  const { AccountService, AccountServiceError } = await loadOnce();
+  let verifies = 0;
+  let nonces = 0;
+  const port = await recordingServer([
+    { method: 'POST', path: '/v1/auth/wallet/nonce', handle: (req, res) => { nonces++; signInAnswer(res); } },
+    { method: 'POST', path: '/v1/auth/wallet/verify', handle: (req, res) => { verifies++; res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ session: 'session-3', expires_at: 9 })); } },
+  ]);
+  const port2 = await recordingServer([
+    { method: 'POST', path: '/v1/auth/wallet/nonce', handle: (req, res) => { nonces++; signInAnswer(res); } },
+    { method: 'POST', path: '/v1/auth/wallet/verify', handle: (req, res) => {
+      verifies++;
+      if (verifies === 1) { res.destroy(); return; }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ session: 'session-4', expires_at: 9 }));
+    } },
+  ]);
+  const s2 = new AccountService(`http://127.0.0.1:${port2.port}`, {
+    wallet: { account: { address: FIRM_WALLET.address }, signMessage: async () => '0x' + 'ab'.repeat(32) },
+  });
+  const session = await s2.signIn('console.example.com', 16602);
+  assert.equal(session, 'session-4');
+  assert.equal(verifies, 2, 'the verify went out twice');
+  assert.equal(nonces, 2, 'each verify had its own nonce');
+  const p2verify = port2.seen().filter((r) => r.path === '/v1/auth/wallet/verify').map((r) => JSON.parse(r.raw).message);
+  assert.notEqual(p2verify[0], p2verify[1], 'the second verify signs a new nonce, not the spent one');
+  void port; void AccountServiceError;
+  port.server.close(); port2.server.close();
+});
