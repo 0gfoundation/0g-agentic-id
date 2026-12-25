@@ -1,21 +1,23 @@
 use super::rows::{
     GuestRow, MemoryStorageStore, PostgresStorageStore, RowWrite, Seen, SeenState, StorageRow,
-    StorageStore,
+    StorageStore, Turn,
 };
 use super::settle;
 use super::settle::{max_bytes, month_window, sight, standing_for, Sight};
 use super::{AccountStorage, Limits};
 use crate::account_service::mocks::{address_of, AccountCall, MockAccountService};
 use crate::account_service::{
-    storage_key_material, AccountError, AccountService, Card, CardState, KeyRole, NewKey,
+    storage_key_material, AccountError, AccountService, Card, CardState, KeyRole, NewKey, Standing,
     StorageMoney,
 };
+use crate::account_service::{AccountError as _, AddedKey};
 use crate::agent_storage::mocks::MockAgentFiles;
 use crate::agent_storage::{AgentStorage as _, CardStanding, StorageError, StorageView};
 use crate::kms::{KmsClient, MockKmsClient};
 use crate::types::SealId;
 use alloy::primitives::Address;
 use chrono::TimeZone as _;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 
@@ -1512,4 +1514,477 @@ async fn two_owners_do_not_accept_at_the_same_time() {
 async fn storage_row_of(storage: &AccountStorage, agent: SealId) -> StorageRow {
     let store = &storage.store;
     store.get(agent).await.unwrap().unwrap()
+}
+
+struct Losing {
+    inner: Arc<MockAccountService>,
+    at: usize,
+    counted: std::sync::atomic::AtomicUsize,
+}
+
+impl Losing {
+    fn wrap(inner: Arc<MockAccountService>, at: usize) -> Arc<dyn AccountService> {
+        Arc::new(Self {
+            inner,
+            at,
+            counted: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn lost(&self, op: &'static str) -> bool {
+        let n = self.counted.fetch_add(1, Ordering::SeqCst) + 1;
+        n == self.at && {
+            tracing::warn!(op, "the answer of the n-th call is lost");
+            true
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl AccountService for Losing {
+    async fn open(&self, agent: SealId) -> Result<String, AccountError> {
+        let answer = self.inner.open(agent).await;
+        if self.lost("open") {
+            return Err(AccountError::Unavailable {
+                op: "open",
+                why: "the answer was lost".into(),
+            });
+        }
+        answer
+    }
+
+    async fn add_key(&self, key: &NewKey) -> Result<AddedKey, AccountError> {
+        let answer = self.inner.add_key(key).await;
+        if self.lost("add_key") {
+            return Err(AccountError::Unavailable {
+                op: "add_key",
+                why: "the answer was lost".into(),
+            });
+        }
+        answer
+    }
+
+    async fn extend_key(&self, key_id: &str, expires_at: i64) -> Result<(), AccountError> {
+        let answer = self.inner.extend_key(key_id, expires_at).await;
+        if self.lost("extend_key") {
+            return Err(AccountError::Unavailable {
+                op: "extend_key",
+                why: "the answer was lost".into(),
+            });
+        }
+        answer
+    }
+
+    async fn revoke_key(&self, key_id: &str) -> Result<(), AccountError> {
+        let answer = self.inner.revoke_key(key_id).await;
+        if self.lost("revoke_key") {
+            return Err(AccountError::Unavailable {
+                op: "revoke_key",
+                why: "the answer was lost".into(),
+            });
+        }
+        answer
+    }
+
+    async fn cards(&self, account_id: &str) -> Result<Vec<Card>, AccountError> {
+        let answer = self.inner.cards(account_id).await;
+        if self.lost("cards") {
+            return Err(AccountError::Unavailable {
+                op: "cards",
+                why: "the answer was lost".into(),
+            });
+        }
+        answer
+    }
+
+    async fn take_card(&self, account_id: &str, card_id: &str) -> Result<Card, AccountError> {
+        let answer = self.inner.take_card(account_id, card_id).await;
+        if self.lost("take_card") {
+            return Err(AccountError::Unavailable {
+                op: "take_card",
+                why: "the answer was lost".into(),
+            });
+        }
+        answer
+    }
+
+    async fn leave_card(&self, account_id: &str, card_id: &str) -> Result<(), AccountError> {
+        let answer = self.inner.leave_card(account_id, card_id).await;
+        if self.lost("leave_card") {
+            return Err(AccountError::Unavailable {
+                op: "leave_card",
+                why: "the answer was lost".into(),
+            });
+        }
+        answer
+    }
+
+    async fn money(
+        &self,
+        account_id: &str,
+        from: i64,
+        to: i64,
+    ) -> Result<StorageMoney, AccountError> {
+        let answer = self.inner.money(account_id, from, to).await;
+        if self.lost("money") {
+            return Err(AccountError::Unavailable {
+                op: "money",
+                why: "the answer was lost".into(),
+            });
+        }
+        answer
+    }
+
+    async fn standing(&self, private_key: &[u8; 32]) -> Result<Standing, AccountError> {
+        let answer = self.inner.standing(private_key).await;
+        if self.lost("standing") {
+            return Err(AccountError::Unavailable {
+                op: "standing",
+                why: "the answer was lost".into(),
+            });
+        }
+        answer
+    }
+
+    async fn notices_ready(&self) -> Result<bool, AccountError> {
+        let answer = self.inner.notices_ready().await;
+        if self.lost("notices_ready") {
+            return Err(AccountError::Unavailable {
+                op: "notices_ready",
+                why: "the answer was lost".into(),
+            });
+        }
+        answer
+    }
+
+    async fn send_notices_code(&self, address: &str) -> Result<(), AccountError> {
+        let answer = self.inner.send_notices_code(address).await;
+        if self.lost("send_notices_code") {
+            return Err(AccountError::Unavailable {
+                op: "send_notices_code",
+                why: "the answer was lost".into(),
+            });
+        }
+        answer
+    }
+
+    async fn bind_notices(&self, address: &str, code: &str) -> Result<(), AccountError> {
+        let answer = self.inner.bind_notices(address, code).await;
+        if self.lost("bind_notices") {
+            return Err(AccountError::Unavailable {
+                op: "bind_notices",
+                why: "the answer was lost".into(),
+            });
+        }
+        answer
+    }
+}
+
+struct Flaky {
+    inner: Arc<MemoryStorageStore>,
+    at: usize,
+    after: bool,
+    counted: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Flaky {
+    fn wrap(
+        inner: Arc<MemoryStorageStore>,
+        at: usize,
+        after: bool,
+    ) -> (Arc<dyn StorageStore>, Arc<std::sync::atomic::AtomicUsize>) {
+        let counted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wrap: Arc<dyn StorageStore> = Arc::new(Self {
+            inner,
+            at,
+            after,
+            counted: counted.clone(),
+        });
+        (wrap, counted)
+    }
+
+    fn gone(&self) -> bool {
+        let n = self.counted.fetch_add(1, Ordering::SeqCst) + 1;
+        n == self.at
+    }
+}
+
+#[async_trait::async_trait]
+impl StorageStore for Flaky {
+    async fn get(&self, agent: SealId) -> anyhow::Result<Option<StorageRow>> {
+        self.inner.get(agent).await
+    }
+
+    async fn get_many(&self, agents: &[SealId]) -> anyhow::Result<HashMap<SealId, StorageRow>> {
+        self.inner.get_many(agents).await
+    }
+
+    async fn agents_of_accounts(
+        &self,
+        accounts: &[String],
+    ) -> anyhow::Result<HashMap<String, SealId>> {
+        self.inner.agents_of_accounts(accounts).await
+    }
+
+    async fn is_empty(&self) -> anyhow::Result<bool> {
+        self.inner.is_empty().await
+    }
+
+    async fn make(&self, agent: SealId) -> anyhow::Result<()> {
+        self.inner.make(agent).await
+    }
+
+    async fn take_turn(&self, agent: SealId, secs: i64) -> anyhow::Result<Option<Turn>> {
+        self.inner.take_turn(agent, secs).await
+    }
+
+    async fn end_turn(&self, agent: SealId, turn: &str) -> anyhow::Result<()> {
+        self.inner.end_turn(agent, turn).await
+    }
+
+    async fn write(&self, agent: SealId, turn: &str, what: &RowWrite) -> anyhow::Result<bool> {
+        if self.after {
+            let done = self.inner.write(agent, turn, what).await?;
+            if self.gone() {
+                anyhow::bail!("the store did not answer");
+            }
+            Ok(done)
+        } else if self.gone() {
+            anyhow::bail!("the store did not answer");
+        } else {
+            self.inner.write(agent, turn, what).await
+        }
+    }
+
+    async fn seen(&self, seen: &Seen) -> anyhow::Result<()> {
+        self.inner.seen(seen).await
+    }
+
+    async fn guest(&self, account_id: &str, guest: SealId) -> anyhow::Result<Option<GuestRow>> {
+        self.inner.guest(account_id, guest).await
+    }
+
+    async fn put_guest(&self, row: &GuestRow) -> anyhow::Result<()> {
+        self.inner.put_guest(row).await
+    }
+
+    async fn due(
+        &self,
+        not_active_after: i64,
+        seen_after: i64,
+        at_most: usize,
+    ) -> anyhow::Result<Vec<SealId>> {
+        self.inner.due(not_active_after, seen_after, at_most).await
+    }
+}
+
+struct KillWorld {
+    service: Arc<MockAccountService>,
+    store: Arc<MemoryStorageStore>,
+    files: Arc<MockAgentFiles>,
+    kms: Arc<MockKmsClient>,
+    offer: String,
+    account: String,
+    wang_card: String,
+}
+
+impl KillWorld {
+    fn storage(&self) -> Arc<AccountStorage> {
+        AccountStorage::over(
+            Some(settings()),
+            16602,
+            KEYS.contract,
+            self.store.clone(),
+            Some(self.service.clone() as Arc<dyn AccountService>),
+            self.kms.clone(),
+            self.files.clone(),
+        )
+        .with_clock(|| 1_798_190_000)
+    }
+
+    fn storage_over(
+        &self,
+        store: Arc<dyn StorageStore>,
+        service: Arc<dyn AccountService>,
+    ) -> Arc<AccountStorage> {
+        AccountStorage::over(
+            Some(settings()),
+            16602,
+            KEYS.contract,
+            store,
+            Some(service),
+            self.kms.clone(),
+            self.files.clone(),
+        )
+        .with_clock(|| 1_798_190_000)
+    }
+
+    async fn the_end_is_whole(&self, agent: SealId) {
+        let row = self.store.get(agent).await.unwrap().unwrap();
+        assert_eq!(row.card_id.as_deref(), Some(self.offer.as_str()), "{row:?}");
+        assert_eq!(row.card_owner, Some(LI));
+        assert_eq!(row.wanted_card, None, "nothing is wanted any more");
+        assert_eq!(row.key_number, 2);
+        assert_eq!(row.key_owner, Some(LI));
+        assert_eq!(row.state, SeenState::Active);
+        let cards = self.service.cards(&self.account).await.unwrap();
+        let live: Vec<_> = cards
+            .iter()
+            .filter(|card| matches!(card.state, CardState::Active | CardState::HandingBack))
+            .collect();
+        assert_eq!(live.len(), 1, "one live card: {cards:?}");
+        assert_eq!(live[0].id, self.offer);
+        let number_two = self
+            .kms
+            .derive(&storage_key_material(
+                16602,
+                KEYS.contract,
+                &self.account,
+                agent,
+                2,
+            ))
+            .await
+            .unwrap();
+        let wangs = address_of(&[1; 32]);
+        let keys = self.service.keys();
+        assert!(
+            keys.iter().any(|key| key.address == wangs && key.revoked),
+            "Wang's key is dead: {keys:?}"
+        );
+        let li_keys: Vec<_> = keys
+            .iter()
+            .filter(|key| key.address == address_of(&number_two))
+            .collect();
+        assert_eq!(li_keys.len(), 1, "one key of Li's own: {keys:?}");
+        assert!(!li_keys[0].revoked, "Li's key is live");
+    }
+}
+
+/// Wang's card in force with his key, Li's offer, the agent's files in its own
+/// account: an accept that replaces another owner's card.
+async fn a_world_where_li_buys(agent: SealId) -> KillWorld {
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::new();
+    let files = MockAgentFiles::new();
+    let kms = Arc::new(MockKmsClient::dev());
+    let account = service.open(agent).await.unwrap();
+    let wang_card = service.offer(&account, "wang", 1_000_000);
+    service.take_card(&account, &wang_card).await.unwrap();
+    let wang_key = service
+        .add_key(&NewKey {
+            account_id: account.clone(),
+            holder: agent,
+            role: KeyRole::Own,
+            private_key: [1; 32],
+        })
+        .await
+        .unwrap();
+    let offer = service.offer(&account, "li", 2_000_000);
+    put_row(
+        store.as_ref(),
+        agent,
+        Some(&account),
+        Some((&wang_card, WANG, 1_000_000)),
+        Some((
+            1,
+            &wang_key.key_id,
+            wang_key.address,
+            &wang_key.principal_id,
+            WANG,
+        )),
+        None,
+    )
+    .await;
+    files.stores_in(agent, &[&account]);
+    KillWorld {
+        service,
+        store,
+        files,
+        kms,
+        offer,
+        account,
+        wang_card,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Recover {
+    Accept,
+    Ready,
+    Tend,
+}
+
+#[tokio::test]
+async fn wherever_it_dies_the_next_accept_start_or_pass_finishes_it_the_same_way() {
+    let agent = SealId::repeat_byte(0x11);
+    let (calls, writes) = {
+        let world = a_world_where_li_buys(agent).await;
+        let (store, writes) = Flaky::wrap(world.store.clone(), usize::MAX, false);
+        let storage = world.storage_over(store, world.service.clone());
+        storage.accept(agent, LI, &world.offer, true).await.unwrap();
+        (world.service.calls().len(), writes.load(Ordering::SeqCst))
+    };
+    assert!(
+        calls >= 6 && writes >= 4,
+        "the accept calls more than it writes"
+    );
+
+    for (mode, up_to) in [
+        ("the call refuses", calls),
+        ("the answer is lost", calls),
+        ("the write is not done", writes),
+        ("the write is done and lost", writes),
+    ] {
+        for n in 1..=up_to {
+            for recover in [Recover::Accept, Recover::Ready, Recover::Tend] {
+                let world = a_world_where_li_buys(agent).await;
+                let interrupted = match mode {
+                    "the call refuses" => {
+                        let at = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                        world.service.meanwhile.lock().unwrap().replace(Box::new({
+                            let at = at.clone();
+                            move |_| {
+                                let one = at.fetch_add(1, Ordering::SeqCst) + 1;
+                                if one >= n {
+                                    Err(AccountError::Unavailable {
+                                        op: "meanwhile",
+                                        why: "no answer".into(),
+                                    })
+                                } else {
+                                    Ok(())
+                                }
+                            }
+                        }));
+                        world.storage()
+                    }
+                    "the answer is lost" => world
+                        .storage_over(world.store.clone(), Losing::wrap(world.service.clone(), n)),
+                    "the write is not done" => {
+                        let at = n;
+                        let (store, _) = Flaky::wrap(world.store.clone(), at, false);
+                        world.storage_over(store, world.service.clone() as Arc<dyn AccountService>)
+                    }
+                    _ => {
+                        let (store, _) = Flaky::wrap(world.store.clone(), n, true);
+                        world.storage_over(store, world.service.clone() as Arc<dyn AccountService>)
+                    }
+                };
+                let _ = interrupted.accept(agent, LI, &world.offer, true).await;
+                *world.service.meanwhile.lock().unwrap() = None;
+                let storage = world.storage();
+                match recover {
+                    Recover::Accept => {
+                        let _ = storage.accept(agent, LI, &world.offer, true).await.unwrap();
+                    }
+                    Recover::Ready => {
+                        storage.ready(agent, LI).await.unwrap();
+                    }
+                    Recover::Tend => {
+                        storage.tend().await.unwrap();
+                    }
+                }
+                world.the_end_is_whole(agent).await;
+            }
+        }
+    }
 }
