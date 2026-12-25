@@ -13,6 +13,8 @@ mod settle;
 #[cfg(test)]
 mod tests;
 
+pub use checks::AccountStorage;
+
 /// Every limit in one place, so a test can shorten each. The work under a
 /// turn ends before the turn does.
 #[derive(Clone, Debug)]
