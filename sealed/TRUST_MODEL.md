@@ -89,7 +89,7 @@ How the implementation maintains this:
 | Host can't read container memory | TDX hardware memory encryption + attestation |
 | Disk persistence is encrypted at rest | `agent_seal_priv` is never written to disk in plaintext; provisioned to memory only |
 | The framework subprocess doesn't have it | 0g-harness's spawn.go builds the subprocess env from an explicit whitelist (`PATH`, `HOME` — the agent's own home, `/home/agent` —, `DSH_HOME` — the framework tree's absolute path, not secret —, the bridge port and token, the settings' model variables, `SEAL_MODEL_API_KEY` when the framework is handed the model key, `AGENT_PUBLIC_URL`, `SEAL_SIGN_SOCK`, `AGENT_SEAL`, `SEAL_OWNER`, the credential proxy's variables) instead of inheriting the bootstrap's env — the key material never crosses the subprocess boundary |
-| Storage uploads keep it in-process | `dataplane.Upload` uploads through the 0g-storage-client Go SDK inside sealed (`internal/dataplane/upload.go`) and builds the SDK's transaction signer from the key sealed already holds, so the key is never handed to a child process — not in an argument list (`/proc/<pid>/cmdline` is readable by every local user, the de-privileged agent included), an environment, a descriptor or a file. The blob goes to the SDK from memory (no temp file). Once its upload has ended (abandoned at the 90s deadline, say), the SDK can no longer sign or send a transaction with the key: that signer refuses, and so does the fullnode client, on every provider retry; only a send already on the wire at that moment can still reach the node, as one could when the CLI was killed at the deadline. The cost is footprint and fault isolation. The SDK links some 360 more non-standard packages into this process (most of them go-ethereum's node stack; details in `QUIRKS.md`), and through them the standard library's `net/http/pprof` and `expvar` (see the next row); `TestLinkedPackages_Reviewed` pins both the non-standard packages and the standard-library packages they import directly. And an upload now shares sealed's process: a panic in a goroutine the SDK starts, or memory exhausted during an upload, ends sealed, and with it the agent (as PID 1, the container too; in the 0g-harness image the loader starts sealed again, at most 5 times in 10 minutes), where it used to end one CLI run (`runBounded` recovers only the goroutine that calls the SDK; see `QUIRKS.md`). The pinned SDK also leaves a goroutine blocked for good behind each submission of a blob over 2 MiB that reverts or whose receipt query fails, which a CLI run took with it when it exited; `Upload` caps how many can pile up (`QUIRKS.md`). The 0g-storage-client CLI is still run, through `privsep.RootCommand` (resolved only in root-only `PATH` directories), for downloads, which involve no key; the image installs it at `/usr/local/bin` (`images/harness/Dockerfile`). Pinned by the `internal/dataplane` tests: `Upload` starts no child process (a source check that nothing on the upload path names a process-starting API, `internal/privsep`'s command builders included; and the root-side guard lists no binary for `Upload`), the dependencies whose source names a process-starting API are a reviewed set, the SDK wiring matches the CLI's, and signing and sending stop with the upload. Under 0G Storage v2, `dataplane.UploadV2` (`internal/dataplane/v2.go`) uploads through the v2 SDK's relayer client in the same process: the key signs the relayer's EIP-712 upload and standing statements, and the account service's registration message, whose signature (never the key) goes to the attestor (`/storage/v2/key`). The v2 SDK links some 90 more non-standard packages, grpc among them (sealed makes no gRPC call), and through grpc `golang.org/x/net/trace` (see the next row); `TestUploadV2Path_NamesNoProcessAPI` pins that nothing on the v2 upload path names a process-starting API |
+| Storage uploads keep it in-process | `dataplane.Upload` uploads through the 0g-storage-client Go SDK inside sealed (`internal/dataplane/upload.go`) and builds the SDK's transaction signer from the key sealed already holds, so the key is never handed to a child process — not in an argument list (`/proc/<pid>/cmdline` is readable by every local user, the de-privileged agent included), an environment, a descriptor or a file. The blob goes to the SDK from memory (no temp file). Once its upload has ended (abandoned at the 90s deadline, say), the SDK can no longer sign or send a transaction with the key: that signer refuses, and so does the fullnode client, on every provider retry; only a send already on the wire at that moment can still reach the node, as one could when the CLI was killed at the deadline. The cost is footprint and fault isolation. The SDK links some 360 more non-standard packages into this process (most of them go-ethereum's node stack; details in `QUIRKS.md`), and through them the standard library's `net/http/pprof` and `expvar` (see the next row); `TestLinkedPackages_Reviewed` pins both the non-standard packages and the standard-library packages they import directly. And an upload now shares sealed's process: a panic in a goroutine the SDK starts, or memory exhausted during an upload, ends sealed, and with it the agent (as PID 1, the container too; in the 0g-harness image the loader starts sealed again, at most 5 times in 10 minutes), where it used to end one CLI run (`runBounded` recovers only the goroutine that calls the SDK; see `QUIRKS.md`). The pinned SDK also leaves a goroutine blocked for good behind each submission of a blob over 2 MiB that reverts or whose receipt query fails, which a CLI run took with it when it exited; `Upload` caps how many can pile up (`QUIRKS.md`). The 0g-storage-client CLI is still run, through `privsep.RootCommand` (resolved only in root-only `PATH` directories), for downloads, which involve no key; the image installs it at `/usr/local/bin` (`images/harness/Dockerfile`). Pinned by the `internal/dataplane` tests: `Upload` starts no child process (a source check that nothing on the upload path names a process-starting API, `internal/privsep`'s command builders included; and the root-side guard lists no binary for `Upload`), the dependencies whose source names a process-starting API are a reviewed set, the SDK wiring matches the CLI's, and signing and sending stop with the upload. Under 0G Storage v2, `dataplane.UploadV2` (`internal/dataplane/v2.go`) uploads through the v2 SDK's relayer client in the same process: what signs the relayer's EIP-712 statements is the storage account's key from `/provision`, not `agent_seal_priv`, which v2 does not use at all. The v2 SDK links some 90 more non-standard packages, grpc among them (sealed makes no gRPC call), and through grpc `golang.org/x/net/trace` (see the next row); `TestUploadV2Path_NamesNoProcessAPI` pins that nothing on the v2 upload path names a process-starting API |
 | No HTTP endpoint exposes it | sealed's mux serves derived signatures and public addresses, never the priv bytes. Nor are profiles or process variables served: the `/debug/pprof/*` and `/debug/vars` routes that linked libraries (`net/http/pprof`, `expvar`) register on `http.DefaultServeMux` at init, and the `/debug/requests` and `/debug/events` routes `golang.org/x/net/trace` registers there, are dropped at start, by replacing that mux (`defaultmux.go`) |
 | Provisioning chain doesn't leak it | attestor ECIES-encrypts `agent_seal_priv` to the ephemeral `container_pubkey`; only the holder of the matching `container_privkey` can open it. That keypair is **not** generated inside this container — the 0g-Sandbox sealing layer generates it and injects the private half as `SANDBOX_SEAL_KEY`, which Phase 0 only cross-verifies against `attestation.pubkey` (`internal/config/config.go`). The sandbox layer is therefore inside the TCB for this hop; what keeps the hop honest is that attestor will only encrypt to a pubkey carried in a v3 certificate signed by the key of a sandbox provider it trusts and bound to that provider's chain, TappRegistry, appId and registration epoch, or to the pubkey it recorded from such a certificate. sealed zeroes the key bytes and unsets the env once provisioning succeeds, with a documented `/proc/<pid>/environ` caveat (`config.go:265-282`). Full flow + the gating predicates in [Trust chain](#trust-chain-how-agent_seal_priv-reaches-the-tee) below |
 
@@ -613,19 +613,18 @@ counterparty cannot independently fetch and verify. Data-bound reputation
 is worthless if the data isn't retrievable.
 
 That has a consequence for a freshly minted agent. iData reaches chain only
-via `chain.Update`, signed by `agent_seal_priv` — the agent maintaining its
-**own** state, which costs gas the agentSeal must hold. Before the agentSeal
-has gas to commit, the framework-specific iData (config, persona, skills…)
-expanded on first boot lives only on the container's disk, has no storage
-root, and is therefore **absent from `data_hashes`** — the envelope carries
-an empty list. sayHi still verifies identity, code, and response integrity
+through a commit: one the attestor sends for the agent, or, where the attestor
+does not, `chain.Update` signed by `agent_seal_priv`, which costs gas the
+agentSeal must hold. Until the first commit, what the agent has beyond its mint
+lives only on the container's disk, has no storage hash, and is therefore
+**absent from `data_hashes`** — for an agent minted without data the envelope
+carries an empty list. sayHi still verifies identity, code, and response integrity
 (guarantees 1–4, 6–8); only the State-binding row is empty.
 
-This is a deliberate semantic boundary, not a gap: an agent with no gas to
-maintain its own on-chain state has not yet *activated*. serve-proof
-honestly reports "this agent's iData state is not yet established on chain"
-rather than signing an unverifiable local hash. **Funding the agentSeal is
-the activation step** — once it can commit, `data_hashes` fills in and State
+This is a deliberate semantic boundary, not a gap: serve-proof honestly reports
+"this agent's iData state is not yet established on chain" rather than signing
+an unverifiable local hash. Where agentSeal pays for its commits, **funding it
+is the activation step** — once it can commit, `data_hashes` fills in and State
 binding holds from then on.
 
 ---
@@ -734,9 +733,9 @@ That marks out the **load-bearing wall**:
 | sealed proxy controls response headers | Little, now. The proxy drops any `X-Agent-Proof` an upstream backend sets, on every relay path, so the header a client sees is the runtime's own. Even one that got through could carry only socket-domain signatures, which don't verify as serve-proofs, or a genuine proof lifted from another response, whose `task_hash` won't match this one |
 | **Agent doctrine** | Group B fails on what the socket *can* sign: `chain.Update` (an `update` tx via `/sign/transaction`; not under 0g-harness, where the socket refuses it) and any personal_sign / EIP-712 claim the agent issues. The serve-proof's Group B still holds mechanically, and Group A holds on every channel |
 
-`report.Status` and the settings seed are not on that list. sealed signs
-them in-process as a raw keccak256 over `StatusReport.v2:…` /
-`SettingsSeed:…`, and the socket never signs raw hashes, so the agent
+`report.Status`, a commit handed to the attestor and the settings seed are not
+on that list. sealed signs them in-process as a raw keccak256 over
+`StatusReport.v2:…` / `AgentCommit.v1:…` / `SettingsSeed:…`, and the socket never signs raw hashes, so the agent
 cannot fabricate them through it. An earlier version of this table
 listed `report.Status` as socket-fabricable; it is not.
 
@@ -814,9 +813,9 @@ What the socket **never** signs, by invariant (`sealed/internal/proxy/sign.go`):
 
 Every socket signature is over a `0x19 0x45` personal message, a
 `0x19 0x01` EIP-712 digest, or a transaction the socket assembles from
-fields. Of sealed's own in-process signatures, only three sit outside
-those shapes: `report.Status` and the settings seed are raw keccak256
-digests, and the serve-proof is `0x00`. `chain.Update` does not: it is an
+fields. Of sealed's own in-process signatures, only four sit outside
+those shapes: `report.Status`, a commit handed to the attestor and the settings
+seed are raw keccak256 digests, and the serve-proof is `0x00`. `chain.Update` does not: it is an
 ordinary transaction, the same shape `/sign/transaction` produces, so the
 signing domain does not separate the two — which is why that channel
 relies on doctrine (the load-bearing-wall table above), or, under 0g-harness,
@@ -1034,17 +1033,24 @@ described in `AGENTS.md`.
 takes the key only as its `--key` argument, which `/proc` shows to every uid
 in the container. So `dataplane.Upload` does not run it: it uploads through
 the client's Go SDK inside sealed (`internal/dataplane/upload.go`; the table
-above), and the key-isolation claim holds during uploads too. Under 0G
-Storage v2 the relayer client runs in-process as well (`dataplane.UploadV2`).
-v1 downloads still run the CLI, through `privsep.RootCommand`, and carry no
-key; v2 reads carry none either.
+above), and the key-isolation claim holds during uploads too. v1 downloads
+still run the CLI, through `privsep.RootCommand`, and carry no key. Under 0G
+Storage v2 uploads and reads run in-process as well, signed with the keys of
+the agent's storage account that `/provision` seals to the container. These are
+not agentSeal: they write into and read from that one account, and can neither
+publish nor delete. sealed holds them in memory, writes them nowhere and hands
+them to no child process; agentSeal signs nothing for a storage account
+(`internal/proxy/signrules.go`), so the agent cannot open one in its name.
 
 **Reads are checked against what the chain names.** A v2 read is checked
-against its data hash as it arrives (the v2 SDK). A v1 root read through the
-attestor's map (`GET /storage/v2/map/{v1root}`, for v1 data moved to v2) is
-accepted only when the v1 Merkle root sealed recomputes from the bytes, with
-the v1 SDK, is the root the chain names, so the map cannot substitute
-content.
+against its data hash as it arrives (the v2 SDK), which is the hash the chain
+names.
+
+**Who may write iData.** The agentSeal, and from AgenticID 1.5.0 a trusted
+attestor. That adds no power: the attestor derives `agent_seal_priv` and could
+sign the same update with it. It changes who pays the gas. What the attestor
+sends is what sealed signed (`AgentCommit.v1`), checked against the current
+boot, against the version on chain it was made from, and in order.
 
 Signing over the socket is analogous to how
 `eth_signTransaction` and

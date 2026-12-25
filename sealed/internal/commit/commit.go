@@ -132,6 +132,8 @@ func (a *Attestor) Commit(ctx context.Context, c uploader.Commit) (uploader.Room
 	_ = json.Unmarshal(raw, &ans)
 	code, room := ans.Error.Code, uploader.Room{Held: ans.Held, Max: ans.Max}
 	switch {
+	case (status == http.StatusOK || status == http.StatusAccepted) && ans.Commit == 0:
+		return room, fmt.Errorf("%w: attestor POST %s: HTTP %d names no commit: %s", uploader.ErrUnsettled, path, status, attestorhttp.Excerpt(raw))
 	case status == http.StatusOK && ans.TxHash == "":
 		logger.Logf("commit %d is taken; the chain did not have to change", ans.Commit)
 		return room, nil

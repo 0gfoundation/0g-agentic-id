@@ -144,7 +144,7 @@ func TestCommit_SendsWhatTheContractSays(t *testing.T) {
 }
 
 func TestCommit_NoFilesIsAnEmptyList(t *testing.T) {
-	d := &desk{status: 200, body: `{}`}
+	d := &desk{status: 200, body: `{"commit":1}`}
 	a, _, c := world(t, d)
 	c.Files = nil
 	if _, err := a.Commit(context.Background(), c); err != nil {
@@ -215,6 +215,20 @@ func TestCommit_AnUnknownOutcomeIsNotARefusal(t *testing.T) {
 	a, _, c = world(t, &desk{status: 400, body: `{"error":{"code":"files_missing","message":"m"}}`})
 	if _, err := a.Commit(context.Background(), c); err == nil || errors.Is(err, uploader.ErrUnsettled) || !strings.Contains(err.Error(), "files_missing") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestCommit_AnAnswerThatNamesNoCommitSettlesNothing(t *testing.T) {
+	for _, status := range []int{200, 202} {
+		for _, body := range []string{`{}`, `<html>back soon</html>`, ``} {
+			for _, last := range []bool{false, true} {
+				a, _, c := world(t, &desk{status: status, body: body})
+				c.Last = last
+				if _, err := a.Commit(context.Background(), c); !errors.Is(err, uploader.ErrUnsettled) || !strings.Contains(err.Error(), "names no commit") {
+					t.Fatalf("HTTP %d %q: %v", status, body, err)
+				}
+			}
+		}
 	}
 }
 

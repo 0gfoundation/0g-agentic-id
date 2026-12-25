@@ -3,12 +3,13 @@ package main
 // Graceful stop, for sealed running under the loader (cmd/loader).
 //
 // On SIGTERM or SIGINT sealed stops the agent, lets a watcher tick under way
-// finish (a commit included), and exits 0. It starts no commit of its own: a
-// platform stop kills the container about 10 s after the signal, and one
-// upload to 0G storage alone can take most of that, so a commit begun here
-// would be cut off and paid for in vain. What the agent changed since its
-// last commit stays on disk instead: the next boot of the same container
-// keeps it and the watcher commits it (synced.go, framework.UncommittedKeeper).
+// finish (a commit included), hands in a last commit when the attestor sends
+// them (storage.go handInLast), and exits 0. It starts none that agentSeal
+// pays: a platform stop kills the container about 10 s after the signal, and
+// one upload to 0G storage v1 alone can take most of that, so a commit begun
+// here would be cut off and paid for in vain. What the agent changed since its
+// last commit stays on disk: the next boot of the same container keeps it and
+// the watcher commits it (synced.go, framework.UncommittedKeeper).
 //
 // Only a sealed that is not PID 1 handles these signals.
 

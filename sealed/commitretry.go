@@ -82,13 +82,13 @@ func (b *commitBackoff) Failed(now time.Time, content string) time.Duration {
 	return d
 }
 
-// Succeeded starts over.
 func (b *commitBackoff) Hold(until time.Time) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.held = until
 }
 
+// Succeeded starts over.
 func (b *commitBackoff) Succeeded() {
 	b.mu.Lock()
 	defer b.mu.Unlock()

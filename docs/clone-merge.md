@@ -76,6 +76,11 @@ tracked roles to the clone's seal, and only for the clone's current runtime
 (a container left over from a previous owner or a revoked operator gets
 nothing). The upstream does not need to be online.
 
+Data of the upstream on 0G Storage v2 can be read only with a key of the
+account that holds it. The same answer brings such keys when there is any, as
+`encrypted_read`: one for every account the upstream's current files lie in,
+sealed to the clone's seal like the data keys. They read and do nothing else.
+
 ## Merge flow
 
 ```
@@ -130,10 +135,11 @@ safety and merges the files both sides changed.
   `/restart harness`. A sealed restart during the commit starts the harness
   on the merged files; when the next start puts them back (the commit did
   not land), the harness is restarted the same way to take the persona back.
-- **Cost.** Before the commit, its cost (the storage uploads, which take no
-  gas under 0G Storage v2, and the update) is checked against the agent's
-  wallet; a wallet that cannot pay it puts the files back before anything is
-  spent, and says how much is needed.
+- **Cost.** Before the commit, what it costs the agent's wallet (the storage
+  uploads, which take no gas under 0G Storage v2, and the update, unless the
+  attestor sends it) is checked; a wallet that cannot pay it puts the files
+  back before anything is spent, and says how much is needed. Under v2 the
+  commit must also fit under the storage card's limit.
 - **A commit whose outcome is unknown.** When the update's transaction may
   still land (still pending after the wait, or the chain unreadable), the
   merged files stay on disk, and every commit after it carries the new

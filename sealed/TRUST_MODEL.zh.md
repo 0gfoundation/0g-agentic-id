@@ -77,7 +77,7 @@ bug —— 这是 agent 的质量问题，由声誉系统来表达。
 | host 读不到容器内存 | TDX 硬件内存加密 + attestation |
 | 磁盘持久化是加密的 | `agent_seal_priv` 从不以明文写盘；只 provision 到内存 |
 | 框架子进程拿不到 | 0g-harness 的 spawn.go 用显式 whitelist（`PATH`、`HOME`（agent 自己的家目录 `/home/agent`）、`DSH_HOME`（框架目录树的绝对路径，非机密）、bridge 端口和 token、设置给出的模型变量、框架拿到模型 key 时的 `SEAL_MODEL_API_KEY`、`AGENT_PUBLIC_URL`、`SEAL_SIGN_SOCK`、`AGENT_SEAL`、`SEAL_OWNER`、凭据代理的变量）构造子进程 env，不继承 bootstrap 的 env——密钥材料永不穿越子进程边界 |
-| 存储上传不让它离开进程 | `dataplane.Upload` 在 sealed 进程内通过 0g-storage-client Go SDK 上传（`internal/dataplane/upload.go`），SDK 的交易签名器直接由 sealed 已持有的密钥构造，所以密钥从不交给任何子进程 —— 不进参数列表（`/proc/<pid>/cmdline` 对所有本地用户可读，降权后的 agent 也不例外），不进环境变量，不经文件描述符，也不落文件。blob 从内存直接交给 SDK（不写临时文件）。本次上传一旦结束（比如在 90s 截止时被放弃），SDK 就不能再用这把密钥签名或发送交易：签名器拒绝签名，fullnode 客户端也拒绝发送，provider 的每次重试都一样；只有截止那一刻已经在线路上的发送仍可能到达节点，这和 CLI 在截止时被杀掉的情形相同。代价是体积和故障隔离。SDK 往这个进程里多链接了约 360 个非标准库包（大部分是 go-ethereum 的 node 栈；细节见 `QUIRKS.md`），并经由它们带进了标准库的 `net/http/pprof` 和 `expvar`（见下一行）；`TestLinkedPackages_Reviewed` 同时钉住这些非标准库包和它们直接导入的标准库包。上传现在也和 sealed 共用一个进程：SDK 自己起的 goroutine 里一旦 panic，或上传期间内存耗尽，结束的是 sealed，连同 agent 一起（作为 PID 1 时容器也一起结束；0g-harness 镜像里加载器会重新启动 sealed，10 分钟内最多 5 次），而以前只会结束一次 CLI 运行（`runBounded` 只 recover 调用 SDK 的那个 goroutine；见 `QUIRKS.md`）。钉住的 SDK 版本还会在 2 MiB 以上 blob 的提交每次被回滚、或回执查询失败后，留下一个永久阻塞的 goroutine，以前 CLI 运行结束退出时会把它一并带走；`Upload` 给它们能累积的数量设了上限（见 `QUIRKS.md`）。下载仍经 `privsep.RootCommand`（只在仅 root 可写的 `PATH` 目录中解析）运行 0g-storage-client CLI，下载不涉及密钥；镜像（`images/harness/Dockerfile`）把它装到 `/usr/local/bin`。由 `internal/dataplane` 的测试钉住：`Upload` 不起任何子进程（一道源码检查：上传路径上不出现任何启动进程的 API，`internal/privsep` 的命令构造函数也算在内；再加 root 侧的结构测试不给 `Upload` 列任何可运行的二进制）、源码里出现启动进程 API 的依赖是一份审查过的固定清单、SDK 接线与 CLI 一致、签名和发送随上传结束而停止。在 0G Storage v2 下，`dataplane.UploadV2`（`internal/dataplane/v2.go`）在同一进程内通过 v2 SDK 的 relayer client 上传：密钥签 relayer 的 EIP-712 上传和 standing 声明，以及账户服务的登记消息，交给 attestor 的只是这个签名（`/storage/v2/key`），从不是密钥。v2 SDK 又多链接了约 90 个非标准库包，其中有 grpc（sealed 不发任何 gRPC 调用），并经由 grpc 带进 `golang.org/x/net/trace`（见下一行）；`TestUploadV2Path_NamesNoProcessAPI` 钉住 v2 上传路径上不出现任何启动进程的 API |
+| 存储上传不让它离开进程 | `dataplane.Upload` 在 sealed 进程内通过 0g-storage-client Go SDK 上传（`internal/dataplane/upload.go`），SDK 的交易签名器直接由 sealed 已持有的密钥构造，所以密钥从不交给任何子进程 —— 不进参数列表（`/proc/<pid>/cmdline` 对所有本地用户可读，降权后的 agent 也不例外），不进环境变量，不经文件描述符，也不落文件。blob 从内存直接交给 SDK（不写临时文件）。本次上传一旦结束（比如在 90s 截止时被放弃），SDK 就不能再用这把密钥签名或发送交易：签名器拒绝签名，fullnode 客户端也拒绝发送，provider 的每次重试都一样；只有截止那一刻已经在线路上的发送仍可能到达节点，这和 CLI 在截止时被杀掉的情形相同。代价是体积和故障隔离。SDK 往这个进程里多链接了约 360 个非标准库包（大部分是 go-ethereum 的 node 栈；细节见 `QUIRKS.md`），并经由它们带进了标准库的 `net/http/pprof` 和 `expvar`（见下一行）；`TestLinkedPackages_Reviewed` 同时钉住这些非标准库包和它们直接导入的标准库包。上传现在也和 sealed 共用一个进程：SDK 自己起的 goroutine 里一旦 panic，或上传期间内存耗尽，结束的是 sealed，连同 agent 一起（作为 PID 1 时容器也一起结束；0g-harness 镜像里加载器会重新启动 sealed，10 分钟内最多 5 次），而以前只会结束一次 CLI 运行（`runBounded` 只 recover 调用 SDK 的那个 goroutine；见 `QUIRKS.md`）。钉住的 SDK 版本还会在 2 MiB 以上 blob 的提交每次被回滚、或回执查询失败后，留下一个永久阻塞的 goroutine，以前 CLI 运行结束退出时会把它一并带走；`Upload` 给它们能累积的数量设了上限（见 `QUIRKS.md`）。下载仍经 `privsep.RootCommand`（只在仅 root 可写的 `PATH` 目录中解析）运行 0g-storage-client CLI，下载不涉及密钥；镜像（`images/harness/Dockerfile`）把它装到 `/usr/local/bin`。由 `internal/dataplane` 的测试钉住：`Upload` 不起任何子进程（一道源码检查：上传路径上不出现任何启动进程的 API，`internal/privsep` 的命令构造函数也算在内；再加 root 侧的结构测试不给 `Upload` 列任何可运行的二进制）、源码里出现启动进程 API 的依赖是一份审查过的固定清单、SDK 接线与 CLI 一致、签名和发送随上传结束而停止。在 0G Storage v2 下，`dataplane.UploadV2`（`internal/dataplane/v2.go`）在同一进程内通过 v2 SDK 的 relayer client 上传：签 relayer 的 EIP-712 声明的是 `/provision` 给的存储账户钥匙，不是 `agent_seal_priv`，v2 完全不用后者。v2 SDK 又多链接了约 90 个非标准库包，其中有 grpc（sealed 不发任何 gRPC 调用），并经由 grpc 带进 `golang.org/x/net/trace`（见下一行）；`TestUploadV2Path_NamesNoProcessAPI` 钉住 v2 上传路径上不出现任何启动进程的 API |
 | 没有 HTTP endpoint 暴露它 | sealed 的 mux 只提供派生的签名和公开地址，从不返回 priv 字节。profile 和进程变量也不对外提供：被链接进来的库（`net/http/pprof`、`expvar`）在 init 时注册到 `http.DefaultServeMux` 上的 `/debug/pprof/*` 和 `/debug/vars` 路由，以及 `golang.org/x/net/trace` 注册在那里的 `/debug/requests` 和 `/debug/events`，sealed 启动时通过替换这个 mux 一并丢掉（`defaultmux.go`） |
 | provisioning 链路不会泄漏它 | attestor 用 ECIES 把 `agent_seal_priv` 加密到临时 `container_pubkey`；只有持有配对 `container_privkey` 的一方能解开。这对 keypair **不是**在本容器内生成的 —— 是 0g-Sandbox 封装层生成、把私钥那一半作为 `SANDBOX_SEAL_KEY` 注入进来，Phase 0 只做一件事：把它跟 `attestation.pubkey` 互证（`internal/config/config.go`）。因此 sandbox 封装层在这一跳里属于 TCB；这一跳之所以还站得住，靠的是 attestor 只会加密到 v3 证书携带的那个 pubkey —— 证书须由它信任的 sandbox provider 的 key 签发、并绑定该 provider 的 chain、TappRegistry、appId 和注册 epoch —— 或加密到它从这样一张证书记录下来的 pubkey。provision 成功后 sealed 会把密钥字节清零、并 unset 掉环境变量，但代码里记着一条 `/proc/<pid>/environ` 注意事项（`config.go:265-282`）。完整流程 + 各道闸门见下文 [信任链](#信任链agent_seal_priv-如何到达-tee) |
 
@@ -524,17 +524,15 @@ task_hash = keccak256(method ‖ uri ‖ keccak256(reqBody) ‖ keccak256(respBo
 被链上某个 storage root 佐证"的那些 role —— 它**不会**签一个纯本地的 content
 hash（对方拿到也没法独立拉取内容验证）。data-bound 声誉的前提是数据可被独立取回。
 
-这对新 mint 的 agent 有个直接后果:iData 上链只能靠 `chain.Update`,由
-`agent_seal_priv` 签名 —— 是 agent **自己**维护自己的状态,这需要 agentSeal
-持有 gas。在 agentSeal 有 gas 提交之前,首次 boot 展开出来的框架特定 iData
-(config、persona、skills……)只存在于容器磁盘上,没有 storage root,因此
-**不在 `data_hashes` 里** —— envelope 带的是空列表。sayHi 依然验证身份、代码、
+这对新 mint 的 agent 有个直接后果:iData 上链只能靠提交:由 attestor 代发,或者在
+attestor 不代发的地方,由 `agent_seal_priv` 签 `chain.Update`,这需要 agentSeal 持有
+gas。第一次提交之前,agent 在 mint 之外新有的内容只存在于容器磁盘上,没有存储哈希,
+因此**不在 `data_hashes` 里** —— mint 时没带数据的 agent,envelope 带的是空列表。sayHi 依然验证身份、代码、
 响应完整性(保证 1-4、6-8),只有状态绑定这一行是空的。
 
-这是**刻意的语义边界,不是缺陷**:一个没有 gas 维护自己链上状态的 agent,
-还没有**激活**。serve-proof 诚实地报告"这个 agent 的 iData 状态尚未确立到
-链上",而不是去签一个无法验证的本地 hash。**给 agentSeal 充 gas 就是激活
-动作** —— 一旦它能提交,`data_hashes` 就补齐,状态绑定从此成立。
+这是**刻意的语义边界,不是缺陷**:serve-proof 诚实地报告"这个 agent 的 iData 状态
+尚未确立到链上",而不是去签一个无法验证的本地 hash。提交由 agentSeal 自己付钱的地方,
+**给它充 gas 就是激活动作** —— 一旦它能提交,`data_hashes` 就补齐,状态绑定从此成立。
 
 ---
 
@@ -619,9 +617,9 @@ payload。socket **没有裸 hash 签名，也没有 EIP-191 version `0x00`
 | sealed proxy 控制响应 header | 现在影响很小。proxy 在每条转发路径上都会丢掉上游 backend 设的 `X-Agent-Proof`，客户端看到的这个头总是 runtime 自己的。即便漏过一个，它也只能带 socket 域的签名（验不成 serve-proof），或从别的响应里搬来的真 proof（`task_hash` 对不上这条响应）|
 | **agent 钢印** | socket *能*签的东西上 Group B 失效：`chain.Update`（经 `/sign/transaction` 发 `update` tx；0g-harness 下 socket 拒签，不在其中）以及 agent 发出的任何 personal_sign / EIP-712 声明。serve-proof 的 Group B 仍机械成立，Group A 在所有渠道上仍成立 |
 
-`report.Status` 和 settings seed 不在这张表里。sealed 在进程内对
-`StatusReport.v2:…` / `SettingsSeed:…` 做裸 keccak256 后签名，而 socket
-永不签裸 hash，所以 agent 没法通过它伪造这两者。本表旧版把
+`report.Status`、交给 attestor 的提交和 settings seed 不在这张表里。sealed 在进程内对
+`StatusReport.v2:…` / `AgentCommit.v1:…` / `SettingsSeed:…` 做裸 keccak256 后签名，而
+socket 永不签裸 hash，所以 agent 没法通过它伪造这三者。本表旧版把
 `report.Status` 列为可经 socket 伪造，这是错的。
 
 也就是说，**agent 守不住 ⇒ Group B 在 socket 能签的东西上
@@ -849,13 +847,19 @@ agent 进程的 spawn 之外设工作目录（root 命令的工作目录经 `Roo
 `--key` 参数形式的密钥，而 `/proc` 会把进程参数暴露给容器内的每个 uid。所以
 `dataplane.Upload` 不运行它，而是在 sealed 进程内通过该客户端的 Go SDK 上传
 （`internal/dataplane/upload.go`；见上表），上传期间密钥隔离结论同样成立。
-在 0G Storage v2 下，relayer client 同样在进程内运行（`dataplane.UploadV2`）。
-v1 下载仍运行这个 CLI，经由 `privsep.RootCommand`，且不涉及密钥；v2 的读也不涉及密钥。
+v1 下载仍运行这个 CLI，经由 `privsep.RootCommand`，且不涉及密钥。在 0G Storage v2 下，
+上传和读都在进程内进行，用 `/provision` 加密给容器的存储账户钥匙签名。这些钥匙不是
+agentSeal：只能写进、读出这一个账户，不能公开文件，也不能删除。sealed 只放在内存里，
+不写盘，不交给任何子进程；agentSeal 不为存储账户签名（`internal/proxy/signrules.go`），
+所以 agent 没法用它的名义开存储账户。
 
-**读到的内容要对得上链上的名字。** v2 读一边收一边对照 data hash 校验（v2 SDK）。
-经 attestor 映射（`GET /storage/v2/map/{v1root}`，用于搬到 v2 的 v1 数据）读一个
-v1 root 时，sealed 用 v1 SDK 从收到的字节重算 v1 Merkle root，等于链上写的 root
-才收下，所以映射没法换掉内容。
+**读到的内容要对得上链上的名字。** v2 读一边收一边对照 data hash 校验（v2 SDK），
+它就是链上写的那个哈希。
+
+**谁能写 iData。** agentSeal；从 AgenticID 1.5.0 起还有受信任的 attestor。这没有多出权力：
+`agent_seal_priv` 是 attestor 派生的，它本来就能用这把钥匙签出同样的 update。变的是谁付
+gas。attestor 发的是 sealed 签过名的内容（`AgentCommit.v1`），发之前核对是不是当前启动、
+链上是不是它基于的版本，并且按顺序发。
 
 经 socket 签名这件事，跟任何钱包里
 `eth_signTransaction` / `personal_sign` 的工作方式同构：钱包担保
