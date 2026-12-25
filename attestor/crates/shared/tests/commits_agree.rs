@@ -544,7 +544,10 @@ fn what_a_commit_must_be() {
         &|v| v["v"] = json!(2),
         &|v| v["agent_id"] = json!("0x2a"),
         &|v| v["agent_id"] = json!("042"),
-        &|v| v["entries"] = json!([]),
+        &|v| {
+            v["entries"] = json!([]);
+            v["sealed_keys"] = json!([]);
+        },
         &|v| v["sealed_keys"] = json!([]),
         &|v| v["sealed_keys"] = json!(["0x"]),
         &|v| v["files"][0]["account"] = json!(""),
