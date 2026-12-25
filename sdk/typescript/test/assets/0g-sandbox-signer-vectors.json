@@ -1,0 +1,93 @@
+[
+  {
+    "name": "create-with-payload",
+    "address": "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
+    "action": "create",
+    "resourceId": "",
+    "payload": {
+      "snapshot": "0g-ubuntu22",
+      "cpu": 2,
+      "sealed": true,
+      "publicPorts": [
+        8080
+      ]
+    },
+    "nonce": "000102030405060708090a0b0c0d0e0f",
+    "expiresAt": 1893456000,
+    "message": "{\"action\":\"create\",\"expires_at\":1893456000,\"nonce\":\"000102030405060708090a0b0c0d0e0f\",\"payload\":{\"snapshot\":\"0g-ubuntu22\",\"cpu\":2,\"sealed\":true,\"publicPorts\":[8080]},\"resource_id\":\"\"}",
+    "messageB64": "eyJhY3Rpb24iOiJjcmVhdGUiLCJleHBpcmVzX2F0IjoxODkzNDU2MDAwLCJub25jZSI6IjAwMDEwMjAzMDQwNTA2MDcwODA5MGEwYjBjMGQwZTBmIiwicGF5bG9hZCI6eyJzbmFwc2hvdCI6IjBnLXVidW50dTIyIiwiY3B1IjoyLCJzZWFsZWQiOnRydWUsInB1YmxpY1BvcnRzIjpbODA4MF19LCJyZXNvdXJjZV9pZCI6IiJ9",
+    "signature": "0x1c5c2e311bb17ed3d359c16cbe558fd1b4c814c8d94e42cda094894dabfdc5e66cc9ca13cc411f2f3cd84915eac61d92782caa93f5a4567b60f6a128e51fc66b1c"
+  },
+  {
+    "name": "list-empty-payload",
+    "address": "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
+    "action": "list",
+    "resourceId": "",
+    "payload": {},
+    "nonce": "000102030405060708090a0b0c0d0e0f",
+    "expiresAt": 1893456000,
+    "message": "{\"action\":\"list\",\"expires_at\":1893456000,\"nonce\":\"000102030405060708090a0b0c0d0e0f\",\"payload\":{},\"resource_id\":\"\"}",
+    "messageB64": "eyJhY3Rpb24iOiJsaXN0IiwiZXhwaXJlc19hdCI6MTg5MzQ1NjAwMCwibm9uY2UiOiIwMDAxMDIwMzA0MDUwNjA3MDgwOTBhMGIwYzBkMGUwZiIsInBheWxvYWQiOnt9LCJyZXNvdXJjZV9pZCI6IiJ9",
+    "signature": "0x0abc6575a41c648ccd05b2bd0f12ee8e550ddf888662792d6716b4260b1d307312c497c2e326af7b773f531a511262169e6ec5ca4ee65fbdd7d0b71d84747c0f1c"
+  },
+  {
+    "name": "toolbox-with-resource",
+    "address": "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
+    "action": "toolbox",
+    "resourceId": "a1b2c3d4-0000-1111-2222-333344445555",
+    "payload": {},
+    "nonce": "000102030405060708090a0b0c0d0e0f",
+    "expiresAt": 1893456000,
+    "message": "{\"action\":\"toolbox\",\"expires_at\":1893456000,\"nonce\":\"000102030405060708090a0b0c0d0e0f\",\"payload\":{},\"resource_id\":\"a1b2c3d4-0000-1111-2222-333344445555\"}",
+    "messageB64": "eyJhY3Rpb24iOiJ0b29sYm94IiwiZXhwaXJlc19hdCI6MTg5MzQ1NjAwMCwibm9uY2UiOiIwMDAxMDIwMzA0MDUwNjA3MDgwOTBhMGIwYzBkMGUwZiIsInBheWxvYWQiOnt9LCJyZXNvdXJjZV9pZCI6ImExYjJjM2Q0LTAwMDAtMTExMS0yMjIyLTMzMzM0NDQ0NTU1NSJ9",
+    "signature": "0xc5bfcb3634892015bb17d490c482084fba313a6b4afa07a72f6f200de192304409baa966b29456b898973914e0a2ff5fbe6cde16b71c949c7fc4d813e17a81ba1c"
+  },
+  {
+    "name": "unicode-payload",
+    "address": "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
+    "action": "create",
+    "resourceId": "",
+    "payload": {
+      "name": "沙盒-α",
+      "env": {
+        "GREETING": "héllo & <world>"
+      }
+    },
+    "nonce": "000102030405060708090a0b0c0d0e0f",
+    "expiresAt": 1893456000,
+    "message": "{\"action\":\"create\",\"expires_at\":1893456000,\"nonce\":\"000102030405060708090a0b0c0d0e0f\",\"payload\":{\"name\":\"沙盒-α\",\"env\":{\"GREETING\":\"héllo & <world>\"}},\"resource_id\":\"\"}",
+    "messageB64": "eyJhY3Rpb24iOiJjcmVhdGUiLCJleHBpcmVzX2F0IjoxODkzNDU2MDAwLCJub25jZSI6IjAwMDEwMjAzMDQwNTA2MDcwODA5MGEwYjBjMGQwZTBmIiwicGF5bG9hZCI6eyJuYW1lIjoi5rKZ55uSLc6xIiwiZW52Ijp7IkdSRUVUSU5HIjoiaMOpbGxvICYgPHdvcmxkPiJ9fSwicmVzb3VyY2VfaWQiOiIifQ==",
+    "signature": "0x83b7e232e0ff4753fb6f512897fddb3f1d9501a9645a4ba97321f0ac91cc72e902fc5eed74962b6593f002f023c6d10ed8b8461529e7dbf205d896ac70cd80671c"
+  },
+  {
+    "name": "bound-create",
+    "address": "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
+    "action": "POST:/api/sandbox",
+    "body": "{\"name\":\"沙盒-α\",\"snapshot\":\"0g-ubuntu22\"}",
+    "bodySha256": "0x764f1eccee900e1f9dc675b80c639adedb68834bb80d36126f74ff70a17b411e",
+    "resourceId": "",
+    "payload": {
+      "name": "沙盒-α",
+      "snapshot": "0g-ubuntu22"
+    },
+    "nonce": "000102030405060708090a0b0c0d0e0f",
+    "expiresAt": 1893456000,
+    "message": "{\"action\":\"POST:/api/sandbox\",\"body_sha256\":\"0x764f1eccee900e1f9dc675b80c639adedb68834bb80d36126f74ff70a17b411e\",\"expires_at\":1893456000,\"nonce\":\"000102030405060708090a0b0c0d0e0f\",\"payload\":{\"name\":\"沙盒-α\",\"snapshot\":\"0g-ubuntu22\"},\"resource_id\":\"\"}",
+    "messageB64": "eyJhY3Rpb24iOiJQT1NUOi9hcGkvc2FuZGJveCIsImJvZHlfc2hhMjU2IjoiMHg3NjRmMWVjY2VlOTAwZTFmOWRjNjc1YjgwYzYzOWFkZWRiNjg4MzRiYjgwZDM2MTI2Zjc0ZmY3MGExN2I0MTFlIiwiZXhwaXJlc19hdCI6MTg5MzQ1NjAwMCwibm9uY2UiOiIwMDAxMDIwMzA0MDUwNjA3MDgwOTBhMGIwYzBkMGUwZiIsInBheWxvYWQiOnsibmFtZSI6Iuaymeebki3OsSIsInNuYXBzaG90IjoiMGctdWJ1bnR1MjIifSwicmVzb3VyY2VfaWQiOiIifQ==",
+    "signature": "0x7237da83f15e187ed30534e9f62ba97142d9bde01d113e1273c07e947643c3907c3ae88745fe7793fd7f71f78994960fe0d65b7c36ef117fb376d30cd2bf7e6e1c"
+  },
+  {
+    "name": "bound-get-with-query",
+    "address": "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
+    "action": "GET:/api/toolbox/a1b2c3d4-0000-1111-2222-333344445555/toolbox/files?path=%2Fhome",
+    "body": "",
+    "bodySha256": "0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "resourceId": "a1b2c3d4-0000-1111-2222-333344445555",
+    "payload": {},
+    "nonce": "000102030405060708090a0b0c0d0e0f",
+    "expiresAt": 1893456000,
+    "message": "{\"action\":\"GET:/api/toolbox/a1b2c3d4-0000-1111-2222-333344445555/toolbox/files?path=%2Fhome\",\"body_sha256\":\"0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\",\"expires_at\":1893456000,\"nonce\":\"000102030405060708090a0b0c0d0e0f\",\"payload\":{},\"resource_id\":\"a1b2c3d4-0000-1111-2222-333344445555\"}",
+    "messageB64": "eyJhY3Rpb24iOiJHRVQ6L2FwaS90b29sYm94L2ExYjJjM2Q0LTAwMDAtMTExMS0yMjIyLTMzMzM0NDQ0NTU1NS90b29sYm94L2ZpbGVzP3BhdGg9JTJGaG9tZSIsImJvZHlfc2hhMjU2IjoiMHhlM2IwYzQ0Mjk4ZmMxYzE0OWFmYmY0Yzg5OTZmYjkyNDI3YWU0MWU0NjQ5YjkzNGNhNDk1OTkxYjc4NTJiODU1IiwiZXhwaXJlc19hdCI6MTg5MzQ1NjAwMCwibm9uY2UiOiIwMDAxMDIwMzA0MDUwNjA3MDgwOTBhMGIwYzBkMGUwZiIsInBheWxvYWQiOnt9LCJyZXNvdXJjZV9pZCI6ImExYjJjM2Q0LTAwMDAtMTExMS0yMjIyLTMzMzM0NDQ0NTU1NSJ9",
+    "signature": "0x0934ee8814cc0c4bae87867357e1d7485b5108ff577a0393dfc3c39c2ec4578835bf9e19df8c42b15cf95286f5dfa80730e14db814f3f6bbb68f10ff0d601b851c"
+  }
+]

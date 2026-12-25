@@ -27,7 +27,7 @@ One entry point: agent, reputation, and admin namespaces + top-level ops.
 |---|---|
 | `ag.agent` | agent lifecycle (deploy / clone / transfer), reads (owner, agentSeal, iData…), agent-seal gas top-up |
 | `ag.reputation` | capture a TEE-signed serve-proof, verify it, submit/read on-chain feedback |
-| `ag.credentials` | this wallet's own credentials (the owner's, or an operator's holding `credentials`) for an agent's sealed credential proxy: set, remove, approve requests, MCP login, audit |
+| `ag.credentials` | the owner's credentials for an agent's sealed credential proxy: set, remove, approve requests, MCP login, audit |
 | `ag.ack()` / `ag.ackStatus()` | acknowledge the TEE trust-root component set (attestor + kms + sandbox-provider) |
 | `ag.deposit()` / `ag.getBalance()` | fund / read the prepaid sandbox balance (pay-as-you-go runtime) |
 | `ag.getBalanceDetail()` / `ag.requestRefund()` / `ag.withdrawRefund()` | full 3-value account view; withdraw prepaid funds (time-locked two-step) |
@@ -63,11 +63,12 @@ const owner = '0xAaAa...';    // the address that owns the agent
 const buyer = '0xBbBb...';    // the address leaving feedback (attribution is msg.sender)
 ```
 
-## Logging in from a browser
+## Delegation records: a browser login, a platform record
 
 The browser entry (`@0gfoundation/0g-agentdna/browser`) logs the console in
 once with the wallet and then acts through a `session` delegation record
-([docs/delegations.md](../docs/delegations.md)):
+([docs/delegations.md](../docs/delegations.md)). The attestor takes the
+record right after the wallet signs it:
 
 ```ts
 import { AgentDNA, createSessionLogin, localStorageLoginStore, signOutThisDevice } from '@0gfoundation/0g-agentdna/browser';
@@ -75,7 +76,7 @@ import { AgentDNA, createSessionLogin, localStorageLoginStore, signOutThisDevice
 const store = localStorageLoginStore();
 let login = await store.load();
 if (!login) {
-  login = await createSessionLogin({ provider: window.ethereum, domain, });  // one wallet prompt
+  login = await createSessionLogin({ provider: window.ethereum, domain, attestorUrl });  // one wallet prompt, one registration
   await store.save(login);
 }
 const ag = await AgentDNA.fromAttestor(attestorUrl, {
@@ -84,15 +85,19 @@ const ag = await AgentDNA.fromAttestor(attestorUrl, {
 
 await ag.agent.getSettings(sealId);      // signed by the holder, record riding the request
 await ag.agent.start(sealId, sandboxId); // lifecycle envelope, holder-signed too
-await ag.delegations.list();             // the attestor's logins and operators
+await ag.delegations.list();             // the attestor's logins and operator records
 
 await signOutThisDevice(store, (l) => ag.delegations.revoke(l));  // holder-signed, no wallet
 ```
 
-The holder key is generated and kept in the browser; money and ownership
-(transfer, deploy/clone, operator grants) still ask the wallet. Sign out
-everywhere is `ag.delegations.revokeSessions()`, which the wallet signs. The
-bundle is proven free of Node built-ins by an esbuild test in `npm test`.
+The holder key is generated and kept in the browser. Money and ownership
+(transfer, deploy/clone, operator grants) and every credential set still ask
+the wallet: under the login alone `ag.credentials` lists entries, answers
+pending requests and runs the web-login routes, while `put`, `remove`,
+`setAllowReveal`, `setModelKey`, `sealModelKey`, `removeModelKey` and
+`setNotifyAddress` throw `OwnerWalletRequiredError`. Sign out everywhere is
+`ag.delegations.revokeSessions()`, which the wallet signs. The bundle is
+proven free of Node built-ins by an esbuild test in `npm test`.
 
 The login key sits in the console origin's storage (localStorage), so any
 script running on that origin can use it until it expires or is revoked —
@@ -100,12 +105,36 @@ the 7-day cap and sign-out bound that damage, and your console must serve a
 strict `Content-Security-Policy`, since nothing else walls the key off from
 scripts on the same origin.
 
-### Start and stop from a session
+### Issuing a platform record
 
-A session record alone cannot start or stop sandboxes: those envelopes are
-owner-signed. The one-time fix is a sandbox grant — the owner's wallet signs
-once, at the attestor, that the attestor may start and stop their sandboxes.
-The console calls `createSessionLogin` and then `ensureSandboxGrant`:
+An owner issues an `operator` record for a platform from the wallet; it is
+signed once and registered at once:
+
+```ts
+import { createOperatorRecord } from '@0gfoundation/0g-agentdna';
+
+const { record, signature } = await createOperatorRecord({
+  attestorUrl, provider: window.ethereum, domain,
+  holder: platformAddress,
+  agents: [sealId],
+  permissions: ['start', 'stop', 'logs'],   // from operator_allowed; never credentials
+});
+```
+
+The owner hands `{ record, signature }` to the platform, which keeps a key
+for `holder` and works with `new AgentDNA({ ..., delegation: { record,
+signature, holderKey } })`: its "my agents" are the record's `agents`, and a
+call the record does not cover is refused before any request
+(`MissingPermissionError`, `AgentOutOfScopeError`). The CLI issues the same
+record with `0g-agentdna operator issue`.
+
+### Start and stop from a record
+
+A record's start and stop go through the attestor and are billed to the
+owner. Start needs the owner's one-time sandbox grant: the owner's wallet
+signs once, at the attestor, that the attestor may start and stop their
+sandboxes. The console calls `createSessionLogin` and then
+`ensureSandboxGrant`:
 
 ```ts
 import { ensureSandboxGrant } from '@0gfoundation/0g-agentdna/browser';
@@ -118,12 +147,12 @@ const { grantee, prompted } = await ensureSandboxGrant({
 The wallet prompt appears only the first time ever for that owner — on a new
 device or a new login `ensureSandboxGrant` sees the stored grant and prompts
 nothing (`prompted: false`, the wallet untouched). After that,
-`ag.agent.start(sealId, sandboxId)` / `ag.agent.stop(sealId, sandboxId)` on
-the session never ask the wallet: the attestor starts and stops with its own
-identity under the grant.
+`ag.agent.start(sealId, sandboxId)` on the session never asks the wallet: the
+attestor starts with its own identity under the grant, and `ag.agent.stop`
+needs no grant.
 
-`agent.start` / `agent.stop` throw `SandboxGrantMissingError` (`code:
-'sandbox_grant_missing'`) when the owner revoked the grant — call
+`agent.start` throws `SandboxGrantMissingError` (`code:
+'sandbox_grant_missing'`) when the owner has no grant or revoked it — call
 `ensureSandboxGrant` again to re-prompt once. `ag.sandboxGrant.revoke()`
 (taken from the owner's wallet, not a session) takes the grant back;
 `ag.sandboxGrant.status(owner?)` reads it, and `ag.sandboxGrant.allow()`
@@ -196,7 +225,6 @@ await ag.agent.reset(sealId, { framework, apiKey });   // recreate an EXISTING c
 await ag.agent.retry(sealId, { apiKey });     // resume a 'failed' deploy (do NOT redeploy — that orphans the mint)
 await ag.agent.listDeployments();             // public listing; sandboxId/lastProvisionError/containerStatus null (owner+agentSeal present on minted rows)
 await ag.agent.listMyDeployments();           // owner-signed; full detail
-await ag.agent.listOperatedDeployments();     // operator-signed; the agents whose grant names this wallet with `status`
 // row → { agentId, sealId, phase, sandboxId, url, owner, agentSeal, name, createdAt, lastProvisionError, containerStatus, migrate }
 // migrate (owner listing only): { version, framework, until, urgent, state } | null — a published
 // release replaces this agent's image: reset it by `until` (state 'recommended' | 'soon' | 'overdue').
@@ -224,13 +252,10 @@ Every write is a **compare-and-swap** on `baseVersion` — the version you read 
 
 The [lifecycle guide](./GUIDE.md#agagent--lifecycle--reads) covers async phases, transfer teardown, mint-only vs first-provision, `apiKey` handling, and failure reasons.
 
-For operator-funded hosting, the owner mints without a sandbox, then calls
-`agent.setOperator(sealId, operatorAddress, { permissions })` with the explicit
-list of what the operator may do (start/stop by default; the names are
-`OPERATOR_PERMISSIONS`). The operator funds its own sandbox balance and, from an
-`AgentDNA` on its own wallet, calls whatever its grant permits: `agent.start(sealId)`
-/ `agent.stop(sealId)`, and with the matching permissions settings, credentials,
-retry, chat and the agent's other owner routes. Every grant update retires the
+For operator-funded hosting, the owner mints without a sandbox, configures its
+settings and credentials, then calls `agent.setOperator(sealId, operatorAddress)`.
+The operator funds its own sandbox balance and calls `agent.start(sealId)` /
+`agent.stop(sealId)` without model-key options. Every grant update retires the
 current runtime; provision again after a change. See [runtime operators](./OPERATORS.md)
 ([中文](./OPERATORS.zh.md)).
 
@@ -326,7 +351,7 @@ await ag.reputation.revokeFeedback(agentId, idx);          // → "0x…"
 The agent writes `[[credential:<name>]]` where a key goes; sealed fills the value in on the way out, only for the hosts and request positions the owner allowed, and removes it from responses. Each value is sealed to the agent's agentSeal key here, in the client; the whole set is signed once (EIP-712 `CredentialSet`), stored at the attestor (compare-and-swap) and pushed to the running agent. The full model is in [`sealed/CREDENTIALS.md`](../../sealed/CREDENTIALS.md).
 
 ```ts
-const { version, others } = await ag.credentials.get(sealId);   // this wallet's own set: definitions, never values; CredentialsUnverifiedError unless this wallet signed it and it is no older than, nor another set at the version of, one seen before (`credentialMarks` keeps that across processes). The owner also gets `others`: the operator's set, read only, each marked `verified`
+const { version } = await ag.credentials.get(sealId);   // definitions, never values; CredentialsUnverifiedError unless this wallet signed the stored set and it is no older than, nor another set at the version of, one seen before (`credentialMarks` keeps that across processes)
 await ag.credentials.put(sealId, [
   { name: 'github', value: process.env.GITHUB_TOKEN, hosts: ['api.github.com'],
     positions: [{ kind: 'header', name: 'Authorization', template: 'Bearer {v}' }] },

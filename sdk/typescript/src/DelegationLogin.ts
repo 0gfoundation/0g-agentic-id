@@ -1,34 +1,30 @@
 
-import { getAddress, getTypesForEIP712Domain, isAddress } from 'viem';
+import { getAddress } from 'viem';
 import type { Address, Hex } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import {
-  SESSION_MAX_SECONDS, SESSION_PRESET, delegationTypedData, parseDelegationRecord, verifyDelegationSignature,
+  DELEGATION_PERMISSIONS, SESSION_MAX_SECONDS, SESSION_PRESET, delegationTypedData, isDelegationPermission, parseDelegationRecord, verifyDelegationSignature,
 } from './Delegations';
 import type { DelegationDomain, DelegationRecord } from './Delegations';
-import { webcrypto } from './webcrypto';
+import { randHex, recordOwner, registerDelegation, walletSignRecord, type EIP1193Provider, type TypedDataSigner } from './DelegationRecords';
 
-export interface EIP1193Provider {
-  request(args: { method: string; params?: unknown[] | object }): Promise<unknown>;
-}
+export type { EIP1193Provider, TypedDataSigner } from './DelegationRecords';
 
 export interface SessionLogin {
   record: DelegationRecord;
   signature: Hex;
   holder: Address;
   holderKey: Hex;
+  registered: boolean;
 }
 
 export type SessionLoginRefusalCode =
+  | 'unknown_permission'
   | 'session_expires_beyond_seven_days'
   | 'outside_session_preset'
   | 'issued_in_future'
   | 'no_account'
   | 'not_owner_signed';
-
-export interface TypedDataSigner {
-  signTypedData(args: { account?: Address; domain: unknown; types: unknown; primaryType: string; message: unknown }): Promise<Hex>;
-}
 
 export class SessionLoginRefusedError extends Error {
   constructor(readonly code: SessionLoginRefusalCode, message: string) {
@@ -45,37 +41,18 @@ export interface CreateSessionLoginOptions {
   durationSec?: number;
   permissions?: readonly string[];
   now?: number;
-}
-
-function randHex(bytes: number): Hex {
-  const buf = webcrypto('AgentDNA SDK').getRandomValues(new Uint8Array(bytes));
-  return `0x${Array.from(buf, (b) => b.toString(16).padStart(2, '0')).join('')}` as Hex;
-}
-
-async function walletSignRecord(
-  opts: CreateSessionLoginOptions,
-  owner: Address,
-  typedData: ReturnType<typeof delegationTypedData>,
-): Promise<Hex> {
-  if (opts.walletClient) {
-    return opts.walletClient.signTypedData({ account: owner, ...typedData });
-  }
-  if (opts.provider) {
-    const wire = JSON.stringify(
-      { ...typedData, types: { EIP712Domain: getTypesForEIP712Domain({ domain: typedData.domain }), ...typedData.types } },
-      (_k, v) => (typeof v === 'bigint' ? v.toString() : v),
-    );
-    return (await opts.provider.request({
-      method: 'eth_signTypedData_v4',
-      params: [owner, wire],
-    })) as Hex;
-  }
-  throw new SessionLoginRefusedError('no_account', 'a provider or walletClient is required to sign the session record');
+  attestorUrl?: string;
 }
 
 export async function createSessionLogin(opts: CreateSessionLoginOptions): Promise<SessionLogin> {
   const presets = opts.permissions ?? SESSION_PRESET;
   if (presets.length === 0) throw new SessionLoginRefusedError('outside_session_preset', 'a session record lists no permissions');
+  if (!presets.every(isDelegationPermission)) {
+    throw new SessionLoginRefusedError(
+      'unknown_permission',
+      `a session record lists only permission names (${DELEGATION_PERMISSIONS.join(', ')}), not ${JSON.stringify(presets)}`,
+    );
+  }
   if (!presets.every((p) => (SESSION_PRESET as readonly string[]).includes(p))) {
     throw new SessionLoginRefusedError(
       'outside_session_preset',
@@ -94,16 +71,9 @@ export async function createSessionLogin(opts: CreateSessionLoginOptions): Promi
   const holderKey = randHex(32);
   const holderAccount = privateKeyToAccount(holderKey);
   const holder = holderAccount.address;
-  let owner: Address;
-  if (opts.owner) {
-    owner = getAddress(opts.owner);
-  } else if (opts.provider) {
-    const accounts = (await opts.provider.request({ method: 'eth_requestAccounts' })) as string[];
-    if (!Array.isArray(accounts) || !isAddress(accounts[0])) throw new SessionLoginRefusedError('no_account', 'the provider named no account');
-    owner = getAddress(accounts[0]);
-  } else {
-    throw new SessionLoginRefusedError('no_account', 'a provider or walletClient is required to sign the session record');
-  }
+  const owner = await recordOwner(opts, opts.owner, (why) => {
+    throw new SessionLoginRefusedError('no_account', why);
+  });
   const record: DelegationRecord = {
     owner,
     holder,
@@ -114,13 +84,22 @@ export async function createSessionLogin(opts: CreateSessionLoginOptions): Promi
     issued_at: issuedAt,
     id: randHex(32),
   };
-  const signature = await walletSignRecord(opts, owner, delegationTypedData(record, opts.domain));
+  const signature = await walletSignRecord(opts, owner, delegationTypedData(record, opts.domain), 'createSessionLogin');
   if (typeof signature !== 'string' || !/^0x[0-9a-f]{130}$/i.test(signature)) {
     throw new SessionLoginRefusedError('not_owner_signed', 'the wallet answered a malformed signature');
   }
   const verified = await verifyDelegationSignature(record, signature as Hex, opts.domain);
   if (!verified.allow) throw new SessionLoginRefusedError('not_owner_signed', `the wallet's signature does not recover to the owner (${verified.refusal})`);
-  return { record: parseDelegationRecord(record), signature: signature as Hex, holder, holderKey };
+  let registered = false;
+  if (opts.attestorUrl) {
+    try {
+      await registerDelegation(opts.attestorUrl, record, signature as Hex);
+      registered = true;
+    } catch (e) {
+      if ((e as { httpErrorCode?: unknown }).httpErrorCode !== 'owner_has_no_deployment') throw e;
+    }
+  }
+  return { record: parseDelegationRecord(record), signature: signature as Hex, holder, holderKey, registered };
 }
 
 export interface StoredLogin {
@@ -141,7 +120,7 @@ function reviveStoredLogin(value: unknown): StoredLogin {
   if (typeof parsed.signature !== 'string' || !/^0x[0-9a-f]{130}$/i.test(parsed.signature)) throw new Error('stored login has no signature');
   if (typeof parsed.holderKey !== 'string' || !/^0x[0-9a-f]{64}$/i.test(parsed.holderKey)) throw new Error('stored login has no holder key');
   const holder = privateKeyToAccount(parsed.holderKey as Hex).address;
-  if (getAddress(holder) !== getAddress(record.holder)) throw new Error('stored login does not match its holder key');
+  if (holder.toLowerCase() !== record.holder.toLowerCase()) throw new Error('stored login does not match its holder key');
   return { record, signature: parsed.signature as Hex, holderKey: parsed.holderKey as Hex };
 }
 

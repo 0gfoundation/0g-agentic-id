@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { getAddress, hashTypedData, recoverTypedDataAddress } from 'viem';
+import { createServer } from 'node:http';
+import { createWalletClient, getAddress, hashTypedData, http, recoverTypedDataAddress } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 
 process.env.XDG_CONFIG_HOME ??= '/tmp/session-login-xdg';
@@ -34,6 +35,94 @@ function mockProvider() {
   };
 }
 
+function mockAttestor(register) {
+  const seen = [];
+  const server = createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks).toString('utf8');
+      seen.push({ method: req.method, url: req.url, body, headers: req.headers });
+      const row = register == null ? null : JSON.parse(body).record;
+      if (register === 'refused') {
+        res.writeHead(403, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({ error: 'the owner of this record has no deployment' }));
+      }
+      if (register === 'owner_has_no_deployment' || register === 'other_code') {
+        res.writeHead(403, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({ error: { code: register === 'owner_has_no_deployment' ? 'owner_has_no_deployment' : 'owner_not_live_owner', message: 'the owner of this record has no deployment' } }));
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ...row, revoked: false, revoked_at: null, first_seen: 't', last_seen: 't', state: 'active' }));
+    });
+  });
+  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port, seen })));
+}
+
+test('createSessionLogin registers the login right after the wallet signs it', async () => {
+  const { createSessionLogin } = await L();
+  const s = await mockAttestor('ok');
+  try {
+    const { provider, calls } = mockProvider();
+    const login = await createSessionLogin({ provider, domain: DOMAIN, now, attestorUrl: `http://127.0.0.1:${s.port}` });
+    assert.deepEqual(s.seen.map((r) => `${r.method} ${r.url}`), ['POST /delegations']);
+    assert.equal(s.seen[0].body, JSON.stringify({ record: login.record, signature: login.signature }));
+    for (const h of ['x-auth-message', 'x-auth-signature', 'x-delegation-record', 'x-delegation-signature']) {
+      assert.equal(s.seen[0].headers[h], undefined, h);
+    }
+    assert.deepEqual(calls, ['eth_requestAccounts', 'eth_signTypedData_v4']);
+    assert.equal(login.registered, true);
+  } finally {
+    s.server.close();
+  }
+});
+
+test('a login made without an attestor is not registered anywhere', async () => {
+  const { createSessionLogin } = await L();
+  const login = await createSessionLogin({ provider: mockProvider().provider, domain: DOMAIN, now });
+  assert.equal(login.registered, false);
+});
+
+test('a first-time owner the attestor answers owner_has_no_deployment gets the login back, unregistered', async () => {
+  const { createSessionLogin } = await L();
+  const s = await mockAttestor('owner_has_no_deployment');
+  try {
+    const { provider, calls } = mockProvider();
+    const login = await createSessionLogin({ provider, domain: DOMAIN, now, attestorUrl: `http://127.0.0.1:${s.port}` });
+    assert.equal(login.registered, false);
+    assert.equal(s.seen.map((r) => `${r.method} ${r.url}`).join(','), 'POST /delegations');
+    assert.equal(s.seen[0].body, JSON.stringify({ record: login.record, signature: login.signature }));
+    assert.deepEqual(calls, ['eth_requestAccounts', 'eth_signTypedData_v4']);
+    assert.equal((await verifyDelegationSignature(parseDelegationRecord(login.record), login.signature, DOMAIN)).allow, true);
+  } finally {
+    s.server.close();
+  }
+});
+
+test('createSessionLogin refuses when the attestor does not take the registration', async () => {
+  const { createSessionLogin } = await L();
+  const s = await mockAttestor('refused');
+  try {
+    const { provider } = mockProvider();
+    await assert.rejects(
+      createSessionLogin({ provider, domain: DOMAIN, now, attestorUrl: `http://127.0.0.1:${s.port}` }),
+      /HTTP 403.*no deployment/,
+    );
+  } finally {
+    s.server.close();
+  }
+  const coded = await mockAttestor('other_code');
+  try {
+    const { provider } = mockProvider();
+    await assert.rejects(
+      createSessionLogin({ provider, domain: DOMAIN, now, attestorUrl: `http://127.0.0.1:${coded.port}` }),
+      /HTTP 403.*owner_not_live_owner/,
+    );
+  } finally {
+    coded.server.close();
+  }
+});
+
 test('a login record passes the PR 1 check and carries a wallet signature', async () => {
   const { createSessionLogin } = await L();
   const { provider } = mockProvider();
@@ -48,7 +137,7 @@ test('a login record passes the PR 1 check and carries a wallet signature', asyn
   assert.ok(record.expires_at > record.issued_at && record.expires_at <= record.issued_at + SESSION_MAX_SECONDS);
   assert.equal(await recoverTypedDataAddress({ ...delegationTypedData(record, DOMAIN), signature: login.signature }), OWNER.address);
   const verdict = await checkDelegation(
-    record, login.signature, DOMAIN, login.holder, AGENT_SEAL_ID, AGENT_SEAL, OWNER.address, 'settings',
+    record, login.signature, DOMAIN, login.holder, AGENT_SEAL_ID, AGENT_SEAL, OWNER.address, 0, 'settings',
     now, () => false,
   );
   assert.deepEqual(verdict, { allow: true });
@@ -91,7 +180,7 @@ test('a permission outside the session preset refuses before the wallet is asked
   const { provider, calls } = mockProvider();
   await assert.rejects(
     createSessionLogin({ provider, domain: DOMAIN, now, permissions: ['status', 'recreate'] }),
-    (e) => e instanceof SessionLoginRefusedError && e.code === 'outside_session_preset',
+    (e) => e instanceof SessionLoginRefusedError && e.code === 'unknown_permission',
   );
   assert.deepEqual(calls, []);
 });
@@ -114,6 +203,56 @@ test('a viem-shaped wallet client can sign the record instead of an EIP-1193 pro
   });
   const record = parseDelegationRecord(login.record);
   assert.equal(await recoverTypedDataAddress({ ...delegationTypedData(record, DOMAIN), signature: login.signature }), OWNER.address);
+});
+
+function refuseRpcToWalletClient(rpc) {
+  const original = globalThis.fetch;
+  globalThis.fetch = (input, init) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url.startsWith('http://127.0.0.1:1')) {
+      rpc.push(url);
+      return Promise.reject(new Error('the walletClient was asked for a JSON-RPC call'));
+    }
+    return original(input, init);
+  };
+  return () => {
+    globalThis.fetch = original;
+  };
+}
+
+test('a viem walletClient with a local account signs a login with no owner given, and no RPC call is made', async () => {
+  const { createSessionLogin } = await L();
+  const rpc = [];
+  const restore = refuseRpcToWalletClient(rpc);
+  try {
+    const walletClient = createWalletClient({ account: privateKeyToAccount('0x' + 'ef'.repeat(32)), transport: http('http://127.0.0.1:1') });
+    const login = await createSessionLogin({ walletClient, domain: DOMAIN, now });
+    const record = parseDelegationRecord(login.record);
+    assert.equal(getAddress(record.owner), getAddress(walletClient.account.address));
+    assert.equal(
+      getAddress(await recoverTypedDataAddress({ ...delegationTypedData(record, DOMAIN), signature: login.signature })),
+      getAddress(walletClient.account.address),
+    );
+    assert.deepEqual(rpc, []);
+  } finally {
+    restore();
+  }
+});
+
+test('a viem walletClient with a local account signs for an owner equal to that account, and asks its RPC for any other owner', async () => {
+  const { createSessionLogin } = await L();
+  const rpc = [];
+  const restore = refuseRpcToWalletClient(rpc);
+  try {
+    const walletClient = createWalletClient({ account: privateKeyToAccount('0x' + 'ef'.repeat(32)), transport: http('http://127.0.0.1:1') });
+    const login = await createSessionLogin({ walletClient, owner: walletClient.account.address, domain: DOMAIN, now });
+    assert.equal(getAddress(parseDelegationRecord(login.record).owner), getAddress(walletClient.account.address));
+    assert.deepEqual(rpc, []);
+    await assert.rejects(createSessionLogin({ walletClient, owner: OWNER.address, domain: DOMAIN, now }), /JSON-RPC call/);
+    assert.equal(rpc.length, 1);
+  } finally {
+    restore();
+  }
 });
 
 test('the in-memory store round-trips a login and clears it', async () => {

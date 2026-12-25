@@ -34,13 +34,15 @@ export type { ReleaseNotice, ReleaseMigration, AgentMigration, MigrationState } 
 export { makeAgentClient } from './AgentClient';
 export {
   sandboxCanonical,
+  sandboxGrantBody,
+  sandboxGrantRequest,
   ensureSandboxGrant,
   SandboxGrantUnavailableError,
   SandboxGrantMissingError,
 } from './SandboxGrant';
 export type {
-  SandboxGrantInfo, SandboxGrantStatus, SandboxCanonicalInput,
-  EnsureSandboxGrantOptions, EnsureSandboxGrantResult,
+  SandboxGrantInfo, SandboxGrantStatus, SandboxCanonicalInput, SandboxEnvelope,
+  EnsureSandboxGrantOptions, EnsureSandboxGrantResult, GrantSigner,
 } from './SandboxGrant';
 export type {
   AgentClient, AgentServiceEntry, AgentRoute, ChatMessage, ChatCompletion, AgentTask,
@@ -52,6 +54,9 @@ export { AGENT_FRAMEWORK, defaultIData, DEFAULT_PERSONA_INFERENCE, deploymentFac
 export type { DeploymentFacts } from './AttestorClient';
 export type { DefaultIDataParams } from './AttestorClient';
 export type { AgenticIDConfig as AgentDNAConfig, AgenticIDConfig, CredentialMarkRecord } from './context';
+export {
+  AgentOutOfScopeError, MissingPermissionError, OwnerWalletRequiredError, recordHeaders, requireDelegatedAgent, requireDelegatedPermission,
+} from './context';
 
 // ── Namespace implementation classes (advanced / typing) ──
 export { SandboxClient } from './SandboxClient';
@@ -60,14 +65,8 @@ export type { IntelligentDataResult } from './AgenticIDClient';
 export { ReputationClient, MAX_ABS_FEEDBACK_VALUE } from './ReputationClient';
 export { AttestorClient, CLONE_DOMAIN, CLONE_CONTRACT_DOMAIN, DEPLOY_DOMAIN, b64encode } from './AttestorClient';
 export type { CloneParams, DeployParams, IDataInput, DeployCloneResponse } from './AttestorClient';
-export {
-  OPERATOR_DOMAIN, OPERATOR_DOMAIN_V1, OPERATOR_PERMISSIONS, OperatorConflictError, OperatorCheckpointSupersededError,
-  isOperatorPermission, operatorPermissions, v1AllowRecreate, v1OperatorPermissions, verifyOperatorGrant,
-} from './Operators';
-export type {
-  OperatorState, OperatorOptions, OperatorCheckpoint, OperatorGrantProof, OperatorPermission, RuntimeAuthority, RuntimeBinding,
-  VerifiedOperatorGrant,
-} from './Operators';
+export { OPERATOR_DOMAIN, OperatorConflictError, OperatorCheckpointSupersededError } from './Operators';
+export type { OperatorState, OperatorOptions, OperatorCheckpoint, RuntimeBinding } from './Operators';
 export {
   DELEGATION_DOMAIN_NAME,
   DELEGATION_DOMAIN_VERSION,
@@ -76,28 +75,33 @@ export {
   DELEGATION_RECORD_HEADER,
   DELEGATION_SIGNATURE_HEADER,
   DELEGATION_REVOKE_TAG,
-  DELEGATION_REVOKE_SESSIONS_TAG,
   DELEGATION_LIST_TAG,
   SESSION_MAX_SECONDS,
   SESSION_PRESET,
+  OPERATOR_ALLOWED,
+  DELEGATION_PERMISSIONS,
+  isDelegationPermission,
+  SEALED_TAG_PERMISSIONS,
   ISSUED_AT_MAX_FUTURE_SECONDS,
   RECORD_TIMESTAMP_MAX,
   delegationTypedData,
   delegationTypes,
   delegationDigest,
-  delegationFromOperatorGrant,
   parseDelegationRecord,
   parseDelegationRecordB64,
   delegationRecordWireB64,
   delegationHeaders,
+  listedDelegationOf,
   checkDelegation,
-  checkDelegationRules,
+  checkDelegationRules, DELEGATION_REVOKE_ALL_TAG,
   verifyDelegationSignature,
 } from './Delegations';
 export type {
-  DelegationRecord, DelegationDomain, DelegationKind, DelegationRefusal, DelegationVerdict, ListedDelegation,
+  DelegationCutoffs, DelegationRecord, DelegationDomain, DelegationKind, DelegationRefusal, DelegationVerdict, ListedDelegation,
 } from './Delegations';
 export * from './DelegationLogin';
+export { createOperatorRecord, registerDelegation } from './DelegationRecords';
+export type { CreateOperatorRecordOptions, IssuedDelegation, RecordSigner } from './DelegationRecords';
 // Sealed secret env (issue #166): the inference key sealed to the agent's
 // agentSeal key instead of riding the signed envelope in clear.
 export { SECRET_ENV_SCHEME, SECRET_ENV_VAR, SecretEnvRefusedError, sealSecretEnv } from './secretEnv';
@@ -134,10 +138,10 @@ export {
   MAX_WEB_LOGIN_SITES,
   CREDENTIALS_DOMAIN_NAME,
   CREDENTIALS_DOMAIN_VERSION,
+  CREDENTIAL_SETS_WALLET_MESSAGE,
 } from './Credentials';
 export type {
   CredentialSigner,
-  HeldCredentialSet,
   CredentialMCP,
   CredentialBrowser,
   CredentialInput,

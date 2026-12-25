@@ -30,7 +30,6 @@ import {
   type CredentialPosition,
   type PendingCredentialRequest,
   type TokenRequestTemplate,
-  type HeldCredentialSet,
 } from '../Credentials';
 import { agentCmd, cancelled, CliError, isCancelled, lifecycleTo } from './errors';
 import { pickModelKey, type KeyPrompt } from './modelkey';
@@ -543,7 +542,7 @@ export type ModelKeyState = ModelKeyInUse | null | 'old';
  * how it may be used), then the model keys, which sealed uses itself. With
  * `model` (what the running agent says), which model key is in use.
  */
-export function renderCredentials(defs: CredentialDefinition[], version: number, logins?: LoginStates, model?: ModelKeyState, others: HeldCredentialSet[] = []): string[] {
+export function renderCredentials(defs: CredentialDefinition[], version: number, logins?: LoginStates, model?: ModelKeyState): string[] {
   const keys = defs.filter((d) => d.inference);
   const forAgent = defs.filter((d) => !d.inference);
   // The set's version is the compare-and-swap counter: --json carries it;
@@ -592,74 +591,6 @@ export function renderCredentials(defs: CredentialDefinition[], version: number,
     }
   }
   if (keys.length || model !== undefined) lines.push(...renderModelKeys(keys, model).slice(lines.length ? 0 : 1));
-  if (others.length && lines[0] === 'no credentials') lines.shift();
-  const mine = new Set(defs.map((d) => d.name));
-  for (const o of others) {
-    try {
-      lines.push(...renderHeldSet(o, mine, model));
-    } catch {
-      lines.push('', 'a set another holder keeps on the agent could not be shown');
-    }
-  }
-  return lines;
-}
-
-function keyInUse(d: CredentialDefinition, model: ModelKeyState | undefined): boolean {
-  return providerKeyInUse(d.inference?.provider, d.value_hash, model);
-}
-
-function providerKeyInUse(provider: unknown, valueHash: unknown, model: ModelKeyState | undefined): boolean {
-  const inUse = model && model !== 'old' ? model : undefined;
-  if (!inUse || inUse.source !== 'credentials' || typeof provider !== 'string' || inUse.provider !== provider) return false;
-  const used = typeof inUse.value_hash === 'string' ? inUse.value_hash : '';
-  const held = typeof valueHash === 'string' ? valueHash : '';
-  return !used || !held || used.toLowerCase() === held.toLowerCase();
-}
-
-const objectOf = (v: unknown): Record<string, unknown> | undefined =>
-  v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : undefined;
-const stringsOf = (v: unknown): string[] | undefined =>
-  Array.isArray(v) && v.every((x) => typeof x === 'string') ? v as string[] : undefined;
-
-function heldEntryLine(raw: unknown, width: number, mine: Set<string>, model: ModelKeyState | undefined): string {
-  const d = objectOf(raw);
-  const name = typeof d?.name === 'string' ? d.name : undefined;
-  const shown = printable(name ?? '?').padEnd(width);
-  const malformed = `  ${shown}  malformed entry: not shown`;
-  if (!d || name === undefined) return malformed;
-  const shadowed = mine.has(name) ? '   not used: your entry of this name stands' : '';
-  if (d.inference !== undefined) {
-    const provider = objectOf(d.inference)?.provider;
-    if (typeof provider !== 'string') return malformed;
-    return `  ${shown}  model key ${printable(provider)}${providerKeyInUse(provider, d.value_hash, model) ? ', in use' : ''}${shadowed}`;
-  }
-  if (d.browser !== undefined) {
-    const sites = stringsOf(objectOf(d.browser)?.sites);
-    if (!sites) return malformed;
-    return `  ${shown}  web login · ${sites.map(printable).join(', ') || '—'}${shadowed}`;
-  }
-  const hosts = stringsOf(d.hosts);
-  if (!hosts) return malformed;
-  return `  ${shown}  [[credential:${printable(name)}]] · ${hosts.map(printable).join(', ') || '—'}${shadowed}`;
-}
-
-function renderHeldSet(o: HeldCredentialSet, mine: Set<string>, model: ModelKeyState | undefined): string[] {
-  const lines = ['', `held by ${printable(o.holder)} (read-only: only its holder changes these)${o.verified ? '' : ` — not verified: ${printable(o.why ?? '')}`}`];
-  const defs: unknown[] = Array.isArray(o.definitions) ? o.definitions : [];
-  if (!defs.length) lines.push('  no credentials');
-  const width = Math.max(0, ...defs.map((d) => {
-    const name = objectOf(d)?.name;
-    return typeof name === 'string' ? printable(name).length : 1;
-  }));
-  for (const d of defs) {
-    let line: string;
-    try {
-      line = heldEntryLine(d, width, mine, model);
-    } catch {
-      line = `  ${'?'.padEnd(width)}  malformed entry: not shown`;
-    }
-    lines.push(line);
-  }
   return lines;
 }
 
@@ -669,7 +600,8 @@ function renderModelKeys(keys: CredentialDefinition[], model: ModelKeyState | un
   const inUse = model && model !== 'old' ? model : undefined;
   const width = Math.max(0, ...keys.map((d) => d.name.length));
   for (const d of keys) {
-    const state = !inUse ? '' : keyInUse(d, model) ? 'in use' : 'kept, not in use';
+    const p = d.inference!.provider;
+    const state = !inUse ? '' : inUse.source === 'credentials' && inUse.provider === p ? 'in use' : 'kept, not in use';
     lines.push(`  ${d.name.padEnd(width)}  ${state}`.trimEnd());
   }
   if (model === null) lines.push('  in use: unknown — the agent is not running');
@@ -776,9 +708,8 @@ async function modelSetOp(ag: AgenticID, sealId: Hash, provider: string, defs: C
   return quietOf(io)(async () => {
     const out = await cred.setModelKey(sealId, provider, value, at).catch(conflict);
     recordModelKeyMark(markKey, { valueHash: out.valueHash, keyMark });
-    if (io.json) return emitOk({ sealId, version: out.version, name, provider, valueHash: out.valueHash, pushWarning: out.pushWarning ?? null, ...(out.notice ? { notice: out.notice } : {}) });
+    if (io.json) return emitOk({ sealId, version: out.version, name, provider, valueHash: out.valueHash, pushWarning: out.pushWarning ?? null });
     io.out(`${stored ? 'changed' : 'added'} ${name}`);
-    if (out.notice) io.out(out.notice);
     if (out.pushWarning) return io.out(`stored, but not applied to the running agent: ${out.pushWarning} — it applies on the next boot`);
     // LEGACY(model-key): the parenthesis goes with the images that read only the request.
     if (state === null) return io.out('the agent is not running: it takes the key when it starts on a current image (an image from before model keys in cred skips it and keeps the key given at create/reset)');
@@ -830,7 +761,6 @@ export async function ensureModelKey(ag: AgenticID, sealId: Hash, provider: stri
   if (!cur) return 'unsupported';
   const name = modelKeyName(provider);
   if (cur.definitions.some((d) => d.name === name)) return 'kept';
-  if ((cur.others ?? []).some((o) => o.verified && o.definitions.some((d) => d.name === name))) return 'kept';
   io.out(`the agent has no ${provider} model key yet`);
   const value = (await pickModelKey(provider, keyPromptOf(io)))!;
   const out = await cred.setModelKey(sealId, provider, value, at).catch(conflict);
@@ -855,7 +785,6 @@ export function renderPending(list: PendingCredentialRequest[]): string[] {
   for (const p of open) {
     lines.push(`${printable(p.auth_req_id.slice(0, 10))}  ${printable(p.op)} ${printable(p.name)}   (the request lapses ${dateText(p.expires_at)})`);
     lines.push(...factLines(p));
-    if (typeof p.holder === 'string' && p.holder) lines.push(`  held by ${printable(p.holder)}: only its holder answers a reveal or login of it`);
     if (p.reason) lines.push(`  the agent says: ${printable(JSON.stringify(p.reason))}`);
     lines.push(`  answer: ${answerHint(p)}`);
   }
@@ -1291,10 +1220,9 @@ export async function credOp(ag: AgenticID, sealId: Hash, args: string[], io: Cr
       const shownLogins = cur.definitions.some((d) => d.mcp || d.browser) ? logins : undefined;
       if (io.json) {
         return emitOk({ sealId, version: cur.version, ownerEpoch: cur.ownerEpoch, credentials: cur.definitions,
-          ...(cur.others?.length ? { others: cur.others } : {}),
           ...(shownLogins !== undefined ? { logins: shownLogins } : {}), modelInUse: state === 'old' ? null : state });
       }
-      for (const l of renderCredentials(cur.definitions, cur.version, shownLogins, state, (cur.others ?? []))) io.out(l);
+      for (const l of renderCredentials(cur.definitions, cur.version, shownLogins, state)) io.out(l);
       return;
     }
     case 'set': {
@@ -1322,8 +1250,7 @@ export async function credOp(ag: AgenticID, sealId: Hash, args: string[], io: Cr
       }
       const others = cur.definitions.filter((d) => d.name !== name).map(inputOf);
       const out = await cred.put(sealId, [...others, entry], { baseVersion: cur.version, ...at }).catch(conflict);
-      if (io.json) return emitOk({ sealId, version: out.version, name, applied: out.applied, pushWarning: out.pushWarning ?? null, ...(out.notice ? { notice: out.notice } : {}) });
-      if (out.notice) io.out(out.notice);
+      if (io.json) return emitOk({ sealId, version: out.version, name, applied: out.applied, pushWarning: out.pushWarning ?? null });
       const gives = (entry.tokenRequest?.take ?? []).map((t) => `[[credential:${derivedName(name, t)}]]`);
       io.out(gives.length && entry.use === 'token_only'
         ? `${stored ? 'changed' : 'added'} ${name}; the agent asks for a token request on ${name} and then uses ${gives.join(', ')}`
@@ -1346,9 +1273,8 @@ export async function credOp(ag: AgenticID, sealId: Hash, args: string[], io: Cr
       // a web login is forgotten by the agent's browser first.
       if (def.mcp || def.browser) return disconnectOp(cred, sealId, name, io, at);
       const out = await cred.remove(sealId, name, at).catch(conflict);
-      if (io.json) return emitOk({ sealId, version: out.version, removed: name, pushWarning: out.pushWarning ?? null, ...(out.notice ? { notice: out.notice } : {}) });
+      if (io.json) return emitOk({ sealId, version: out.version, removed: name, pushWarning: out.pushWarning ?? null });
       io.out(`removed ${name}. Revoke it at its provider too: removing it here does not.`);
-      if (out.notice) io.out(out.notice);
       if (out.pushWarning) io.out(`the running agent did not take it: ${out.pushWarning} — the agent can use ${name} until its next boot`);
       return;
     }
@@ -1369,9 +1295,8 @@ export async function credOp(ag: AgenticID, sealId: Hash, args: string[], io: Cr
         }
         return conflict(e);
       });
-      if (io.json) return emitOk({ sealId, version: out.version, name, allowReveal: allow, pushWarning: out.pushWarning ?? null, ...(out.notice ? { notice: out.notice } : {}) });
+      if (io.json) return emitOk({ sealId, version: out.version, name, allowReveal: allow, pushWarning: out.pushWarning ?? null });
       io.out(`${name}: the agent ${allow ? 'may read the value itself' : 'must ask you to read the value'}`);
-      if (out.notice) io.out(out.notice);
       if (out.pushWarning) io.out(`the running agent did not take it: ${out.pushWarning} — it applies on the next boot`);
       return;
     }

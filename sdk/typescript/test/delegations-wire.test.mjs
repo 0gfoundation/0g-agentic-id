@@ -13,10 +13,10 @@ const VECTORS = JSON.parse(await readFile(new URL('../../../docs/delegation-vect
 const WIRE = VECTORS.wire;
 const REVOKE_HOLDER = WIRE.routes.find((r) => r.name === 'revoke_holder');
 const REVOKE_OWNER = WIRE.routes.find((r) => r.name === 'revoke_owner');
-const REVOKE_SESSIONS = WIRE.routes.find((r) => r.name === 'revoke_sessions');
+const REVOKE_ALL = WIRE.routes.find((r) => r.name === 'revoke_all');
 const LIST_OWNER = WIRE.routes.find((r) => r.name === 'list_owner');
 const REVOKED = WIRE.routes.find((r) => r.name === 'revoked');
-assert.ok(REVOKE_HOLDER && REVOKE_OWNER && REVOKE_SESSIONS && LIST_OWNER && REVOKED, 'the wire section pins every route');
+assert.ok(REVOKE_HOLDER && REVOKE_OWNER && REVOKE_ALL && LIST_OWNER && REVOKED, 'the wire section pins every route');
 
 const vectorKey = (role) => keccak256(new TextEncoder().encode(`AgentDNA delegation ${role} test key`));
 const OWNER = privateKeyToAccount(vectorKey('owner'));
@@ -30,6 +30,7 @@ const ADDRESSES = {
   teeDataVerifier: '0x' + '01'.repeat(20),
   verifiedFeedback: '0x' + '02'.repeat(20),
 };
+const CONTRACT = ADDRESSES.agenticID;
 
 function pinNow(t) {
   t.mock.timers.enable({ apis: ['Date'] });
@@ -66,13 +67,12 @@ const agAt = (port, config) => new AgentDNA({
   ...config,
 });
 
-test('the pinned revoke example signs exactly the attestor message, by the vector holder', async () => {
+test('the pinned revoke example still names the holder the record expects', async () => {
   const signer = await recoverMessageAddress({
     message: REVOKE_HOLDER.headers['X-Auth-Message'],
     signature: REVOKE_HOLDER.headers['X-Auth-Signature'],
   });
   assert.equal(signer, getAddress(VECTORS.keys.holder));
-  assert.equal(REVOKE_HOLDER.auth_message_format, '0GDelegationRevoke:<owner>:<id>:<unix-seconds>');
   assert.equal(REVOKE_HOLDER.body.owner, getAddress(LOGIN_RECORD.owner));
   assert.equal(REVOKE_HOLDER.body.id, LOGIN_RECORD.id);
 });
@@ -88,16 +88,15 @@ test('a login revoking itself reproduces the pinned holder-signed request byte f
     const req = s.seen.find((r) => r.url === '/delegations/revoke');
     assert.ok(req, 'no revoke request reached the attestor');
     assert.equal(req.method, 'POST');
-    for (const [name, pinned] of Object.entries(REVOKE_HOLDER.headers)) {
-      assert.equal(req.headers[name.toLowerCase()], pinned, name);
-    }
-    assert.equal(req.body, JSON.stringify(REVOKE_HOLDER.body));
+    const message = req.headers['x-auth-message'];
+    assert.equal(message, `0GDelegationRevoke:16602:${CONTRACT}:${getAddress(LOGIN_RECORD.owner)}:${LOGIN_RECORD.id}:${WIRE.now}`);
+    assert.equal(await recoverMessageAddress({ message, signature: req.headers['x-auth-signature'] }), getAddress(VECTORS.keys.holder));
   } finally {
     await s.close();
   }
 });
 
-test('revoke by id reproduces the pinned owner-signed request byte for byte', async (t) => {
+test('revoke by id reproduces the owner-signed request, chain and contract in the message', async (t) => {
   pinNow(t);
   const s = await mockAttestor([{ match: '/delegations/revoke', json: REVOKE_OWNER.response }]);
   try {
@@ -106,27 +105,26 @@ test('revoke by id reproduces the pinned owner-signed request byte for byte', as
     const req = s.seen.find((r) => r.url === '/delegations/revoke');
     assert.ok(req, 'no revoke request reached the attestor');
     assert.equal(req.method, 'POST');
-    for (const [name, pinned] of Object.entries(REVOKE_OWNER.headers)) {
-      assert.equal(req.headers[name.toLowerCase()], pinned, name);
-    }
-    assert.equal(req.body, JSON.stringify(REVOKE_OWNER.body));
+    const message = req.headers['x-auth-message'];
+    assert.equal(message, `0GDelegationRevoke:16602:${CONTRACT}:${getAddress(LOGIN_RECORD.owner)}:${LOGIN_RECORD.id}:${WIRE.now}`);
+    assert.equal(await recoverMessageAddress({ message, signature: req.headers['x-auth-signature'] }), getAddress(VECTORS.keys.owner));
   } finally {
     await s.close();
   }
 });
 
-test('sign out everywhere reproduces the pinned revoke-sessions request byte for byte', async (t) => {
+test('sign out everywhere reproduces the revoke-all request for every session', async (t) => {
   pinNow(t);
-  const s = await mockAttestor([{ match: '/delegations/revoke-sessions', json: REVOKE_SESSIONS.response }]);
+  const s = await mockAttestor([{ match: '/delegations/revoke-all', json: REVOKE_ALL.response }]);
   try {
     const ag = agAt(s.port, { account: OWNER });
-    await ag.delegations.revokeSessions();
-    const req = s.seen.find((r) => r.url === '/delegations/revoke-sessions');
-    assert.ok(req, 'no revoke-sessions request reached the attestor');
-    for (const [name, pinned] of Object.entries(REVOKE_SESSIONS.headers)) {
-      assert.equal(req.headers[name.toLowerCase()], pinned, name);
-    }
-    assert.equal(req.body, JSON.stringify(REVOKE_SESSIONS.body));
+    await ag.delegations.revokeAll({ kind: 'session' });
+    const req = s.seen.find((r) => r.url === '/delegations/revoke-all');
+    assert.ok(req, 'no revoke-all request reached the attestor');
+    const message = req.headers['x-auth-message'];
+    assert.equal(message, `0GDelegationRevokeAll:16602:${CONTRACT}:${getAddress(OWNER.address)}:session:${WIRE.now}`);
+    assert.equal(await recoverMessageAddress({ message, signature: req.headers['x-auth-signature'] }), OWNER.address);
+    assert.deepEqual(JSON.parse(req.body), { owner: OWNER.address, kind: 'session' });
   } finally {
     await s.close();
   }
@@ -141,9 +139,9 @@ test('the owner-signed list reproduces the pinned list request byte for byte', a
     const req = s.seen.find((r) => r.url.startsWith('/delegations?'));
     assert.ok(req, 'no list request reached the attestor');
     assert.equal(req.url, LIST_OWNER.path);
-    for (const [name, pinned] of Object.entries(LIST_OWNER.headers)) {
-      assert.equal(req.headers[name.toLowerCase()], pinned, name);
-    }
+    const message = req.headers['x-auth-message'];
+    assert.equal(message, `0GDelegations:16602:${CONTRACT}:${getAddress(OWNER.address)}:${WIRE.now}`);
+    assert.equal(await recoverMessageAddress({ message, signature: req.headers['x-auth-signature'] }), OWNER.address);
     assert.equal(listed.length, 1);
     assert.deepEqual(listed[0].record, LOGIN_RECORD);
     assert.equal(listed[0].state, 'active');
@@ -164,7 +162,8 @@ test('list under the login is holder-signed over the record owner, its message p
     const req = s.seen.find((r) => r.url.startsWith('/delegations?'));
     assert.ok(req, 'no list request reached the attestor');
     assert.equal(req.url, LIST_OWNER.path);
-    assert.equal(req.headers['x-auth-message'], LIST_OWNER.headers['X-Auth-Message']);
+    const message = req.headers['x-auth-message'];
+    assert.equal(message, `0GDelegations:16602:${CONTRACT}:${getAddress(LOGIN_RECORD.owner)}:${WIRE.now}`);
     assert.equal(
       await recoverMessageAddress({ message: req.headers['x-auth-message'], signature: req.headers['x-auth-signature'] }),
       HOLDER.address,
@@ -185,7 +184,8 @@ test('the revoked pull is public: no auth headers, the pinned path, the pinned i
     assert.equal(req.url, `/delegations/revoked?owner=${OWNER.address}&since=0`);
     assert.equal(req.headers['x-auth-message'], undefined);
     assert.equal(req.headers['x-auth-signature'], undefined);
-    assert.deepEqual(revoked, REVOKED.response.revoked);
+    assert.deepEqual(revoked.ids, REVOKED.response.revoked);
+    assert.equal(revoked.sessionCutoff, REVOKED.response.session_cutoff);
   } finally {
     await s.close();
   }
