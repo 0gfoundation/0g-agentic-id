@@ -514,7 +514,7 @@ fn the_month_and_its_midnights() {
     assert_eq!((from, to), (midnight(2026, 1, 1), midnight(2026, 1, 2)));
 }
 
-const KEYS: settle::KeySource = settle::KeySource {
+pub(super) const KEYS: settle::KeySource = settle::KeySource {
     chain_id: 16602,
     contract: Address::repeat_byte(0x5b),
 };
@@ -1014,7 +1014,7 @@ async fn a_number_that_is_taken_already_goes_up() {
     assert_eq!(row.key_address, Some(address_of(&number_three)));
 }
 
-fn settings() -> crate::config::StorageAccounts {
+pub(super) fn settings() -> crate::config::StorageAccounts {
     crate::config::StorageAccounts {
         account_url: "https://account.test".into(),
         signin_domain: "account.test".into(),
@@ -1075,7 +1075,7 @@ async fn an_agent_with_a_card(
     account
 }
 
-const AWAY: &str = "the 0G account service cannot be reached at the moment; try again";
+pub(super) const AWAY: &str = "the 0G account service cannot be reached at the moment; try again";
 
 #[tokio::test]
 async fn a_look_tells_each_owner_what_the_storage_has_and_changes_nothing() {
@@ -2431,7 +2431,7 @@ async fn a_wanted_card_that_is_ending_is_told_as_ending() {
 
 /// An agent on the new storage: files in its own account, its owner's card
 /// live, its key made. `ready` then asks one `cards` and the standings.
-async fn an_agent_in_order(
+pub(super) async fn an_agent_in_order(
     store: Arc<MemoryStorageStore>,
     service: Arc<MockAccountService>,
     files: Arc<MockAgentFiles>,
