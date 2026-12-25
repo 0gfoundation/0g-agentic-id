@@ -1821,6 +1821,34 @@ impl KillWorld {
         .with_clock(|| 1_798_190_000)
     }
 
+    async fn the_end_is_as_before(&self, agent: SealId) {
+        let row = self.store.get(agent).await.unwrap().unwrap();
+        assert_eq!(row.card_id.as_deref(), Some(self.wang_card.as_str()));
+        assert_eq!(row.card_owner, Some(WANG));
+        assert_eq!(row.wanted_card, None, "nothing was asked for");
+        assert_eq!(row.key_number, 1, "Wang's key is still the one");
+        assert_eq!(row.key_owner, Some(WANG));
+        let cards = self.service.cards(&self.account).await.unwrap();
+        assert!(
+            cards
+                .iter()
+                .any(|card| card.id == self.wang_card && card.state == CardState::Active),
+            "Wang's card still pays: {cards:?}"
+        );
+        assert!(
+            cards
+                .iter()
+                .any(|card| card.id == self.offer && card.state == CardState::Offered),
+            "the offer is still open: {cards:?}"
+        );
+        let keys = self.service.keys();
+        let wangs = keys
+            .iter()
+            .find(|key| key.address == address_of(&[1; 32]))
+            .expect("Wang's key");
+        assert!(!wangs.revoked, "Wang's key is still live");
+    }
+
     async fn the_end_is_whole(&self, agent: SealId) {
         let row = self.store.get(agent).await.unwrap().unwrap();
         assert_eq!(row.card_id.as_deref(), Some(self.offer.as_str()), "{row:?}");

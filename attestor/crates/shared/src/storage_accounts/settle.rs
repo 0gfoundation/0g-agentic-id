@@ -482,19 +482,7 @@ pub(crate) async fn guest_key(
         }
         if left > 0 && left < GUEST_LEFT {
             match service.extend_key(&old.key_id, now + GUEST_LIFE).await {
-                Ok(()) => {
-                    let row = GuestRow {
-                        expires_at: now + GUEST_LIFE,
-                        ..old.clone()
-                    };
-                    store
-                        .put_guest(&row)
-                        .await
-                        .map_err(|error| SettleError::Unavailable("store", format!("{error}")))?;
-                    let secret =
-                        derive_guest(kms, keys, account_id, reader, old.key_number).await?;
-                    return Ok(Guest { row, secret });
-                }
+                Ok(()) => {}
                 Err(AccountError::Unavailable { op, why }) => {
                     return Err(SettleError::Unavailable(op, why))
                 }
@@ -508,6 +496,18 @@ pub(crate) async fn guest_key(
                         "the account service said neither yes nor no".into(),
                     ))
                 }
+            }
+            if left > 0 && old.month_micros >= budget {
+                let row = GuestRow {
+                    expires_at: now + GUEST_LIFE,
+                    ..old.clone()
+                };
+                store
+                    .put_guest(&row)
+                    .await
+                    .map_err(|error| SettleError::Unavailable("store", format!("{error}")))?;
+                let secret = derive_guest(kms, keys, account_id, reader, old.key_number).await?;
+                return Ok(Guest { row, secret });
             }
         }
     }
