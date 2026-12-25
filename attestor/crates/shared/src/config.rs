@@ -97,29 +97,27 @@ pub struct Config {
     pub tapp_socket: Option<String>,
     /// App identifier registered in TappRegistry. Shared by `GetAppSigner`
     /// (stable business EOA) and `GetSecretResource` (per-seal agentSeal keys). Required when
-    /// either `mock_tee=false` or `mock_kms=false`. Also surfaced to the
-    /// frontend as the "attestor" slot in the trust-roots ack modal.
+    /// either `mock_tee=false` or `mock_kms=false`. Also in `/config`, for
+    /// whoever checks this attestor's code against the registry.
     pub app_id: Option<String>,
 
-    // ── Trust-roots ack (TappRegistry + SandboxServing) ───────────────
+    // ── The apps an agent depends on (TappRegistry + SandboxServing) ──
     //
-    // Three Tapp apps the user is asked to acknowledge before their first
-    // deploy: attestor itself (`app_id` above), the KMS it derives keys
-    // from, and the sandbox it launches containers on. The frontend reads
-    // each app's composeHash / nodes / user-ack version from TappRegistry
-    // and (for the sandbox slot only) additionally pulls
-    // `SandboxServing.services[provider]` for url / pricing / createFee.
-    // A single batch tx (`TappRegistry.acknowledgeApps`) acks all missing
-    // ones at once.
+    // The KMS this attestor derives keys from, and the sandbox provider it
+    // launches containers on for whoever pays from a deposit. Only that
+    // payer acknowledges an app (`TappRegistry.acknowledgeApps`), and only
+    // the provider's: SandboxServing settles nothing without it. The
+    // frontend reads `SandboxServing.services[provider]` for url / pricing /
+    // createFee.
     //
-    // All four fields are Option so mock / dev setups keep working; when
-    // any is unset the frontend treats the ack flow as disabled.
+    // All four fields are Option so mock / dev setups keep working; a check
+    // whose field is unset is off.
     /// Tapp appId of the KMS attestor derives its master secret from.
     pub kms_app_id: Option<String>,
     /// Tapp appId of the sandbox provider attestor launches containers on.
     pub sandbox_app_id: Option<String>,
     /// Provider address registered in SandboxServing — the frontend reads
-    /// `services[this]` to render the sandbox slot's pricing / service URL.
+    /// `services[this]` to render its pricing / service URL.
     pub sandbox_provider_addr: Option<Address>,
     /// The broker that sells sandboxes to 0G accounts (`crate::broker`).
     /// None: sandboxes are paid from a deposit at `sandbox_app_id` only.

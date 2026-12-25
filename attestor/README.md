@@ -471,7 +471,7 @@ load-bearing ones, grouped:
 | env | Meaning |
 |---|---|
 | `ATTESTOR_APP_ID` | Attestor's own appId registered on TappRegistry |
-| `ATTESTOR_KMS_APP_ID` / `ATTESTOR_SANDBOX_APP_ID` | The other two Tapp apps to trust (used for the trust-roots ack) |
+| `ATTESTOR_KMS_APP_ID` / `ATTESTOR_SANDBOX_APP_ID` | The KMS this attestor derives keys from, and the sandbox provider for deposits. A wallet that pays from a deposit acknowledges the provider's app |
 | `ATTESTOR_TAPP_IP` / `ATTESTOR_TAPP_PORT` | Local gRPC endpoint of tapp-server, which provides the stable app signer and per-seal KMS-derived keys (via `material`); production signing/discovery require the local socket. Inside docker, resolved via `host.docker.internal` |
 | `MOCK_TEE` / `MOCK_KMS` | Dev mock switches |
 | `MOCK_APP_PRIVATE_KEY` / `MOCK_APP_ETH_ADDRESS` | Required when `MOCK_TEE=true`. The priv key must derive the address (validated on startup) |
