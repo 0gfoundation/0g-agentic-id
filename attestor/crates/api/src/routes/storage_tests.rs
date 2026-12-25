@@ -863,6 +863,48 @@ async fn a_retry_that_makes_a_sandbox_is_refused_and_leaves_no_trace() {
 }
 
 #[tokio::test]
+async fn a_retry_that_makes_a_sandbox_asks_the_chains_owner() {
+    let storage = MockAgentStorage::new();
+    let s = make_setup(storage.clone());
+    let buyer = PrivateKeySigner::random();
+    s.chain.set_owner_of(buyer.address());
+    s.repo
+        .set_agent_id(s.seal_id, alloy::primitives::U256::from(7u64))
+        .await
+        .unwrap();
+    {
+        let mut rows = s.repo.by_seal.lock().unwrap();
+        let d = rows.get_mut(&s.seal_id).unwrap();
+        d.container_stage = StageStatus::Failed {
+            at: Utc::now(),
+            reason: "it stopped".into(),
+        };
+    }
+    let env = signed_envelope_for(&priv_of(&buyer), "create", "");
+    let (status, body) = call(
+        &s.state,
+        Method::POST,
+        "/retry",
+        Some(
+            serde_json::to_string(&attestor_shared::RetryRequest {
+                seal_id: s.seal_id,
+                owner: buyer.address(),
+                sandbox_envelope: Some(env),
+            })
+            .unwrap(),
+        ),
+        HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(
+        storage.calls(),
+        vec![StorageCall::Ready(s.seal_id, buyer.address())],
+        "the row still names the former owner; the card asked for is the buyer's"
+    );
+}
+
+#[tokio::test]
 async fn a_retry_that_only_resumes_asks_nothing_of_storage() {
     let storage = MockAgentStorage::new();
     let s = make_setup(storage.clone());
