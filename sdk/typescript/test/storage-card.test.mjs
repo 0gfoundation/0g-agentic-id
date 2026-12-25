@@ -497,7 +497,61 @@ test('the account service side of the same deadline says no_answer', async () =>
   const err = await ag.giveCard(SEAL, { accountService: { url: `http://127.0.0.1:${acc.address().port}`, signinDomain: 'galileo-account.0g.ai' } })
     .then(() => null, (e) => e);
   assert.ok(err, 'a giveCard whose sign-in never answers ends');
-  assert.equal(['no_answer', 'storage_off'].includes(err.code ?? ''), true, `no_answer or the attestor's last error, not a hang (${String(err)}`);
+  assert.equal(err.code, 'no_answer', `the account service side ends as no_answer (${String(err)})`);
   void ASE2;
   acc.close(); att.server.close();
+});
+
+test('the wallet\'s own time is not counted against the whole giveCard', async () => {
+  const acc = createServer((req, res) => {
+    req.on('end', () => {
+      const url = new URL(req.url, 'http://x');
+      const json = (code, o) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(o)); };
+      if (url.pathname === '/v1/auth/wallet/nonce') return json(200, { nonce: 'n' });
+      if (url.pathname === '/v1/auth/wallet/verify') return json(200, { session: 's', expires_at: 9 });
+      if (url.pathname === '/v1/accounts') return json(200, { accounts: [{ id: GIVER_ID, kind: 'personal', name: '', status: 'active', role: 'owner', principal_id: 'p' }] });
+      if (url.pathname === `/v1/accounts/${GIVER_ID}/balance`) return json(200, { balances: [{ product: 'storage', spendable_micros: 5000000 }] });
+      if (url.pathname === `/v1/accounts/${GIVER_ID}/sponsorships`) return json(200, { sponsorships: [] });
+      if (url.pathname === '/v1/sponsorships') return json(201, { sponsorship: { id: 'off-1', sponsor_id: GIVER_ID, beneficiary_id: 'dst', products: ['storage'], cap_micros: 1000000, status: 'offered', cause: '', created_at: 1, accepted_at: 0, ends_at: 0, expires_at: 9 } });
+      res.writeHead(404).end();
+    });
+    req.resume();
+  });
+  acc.unref();
+  await new Promise((r) => acc.listen(0, '127.0.0.1', r));
+  const att = await attestorServer({ state: 'none', account: STORAGE_ACCOUNT });
+  const { AgentStorage } = await loadOnce();
+  const slowWallet = {
+    account: OWNER,
+    walletClient: {
+      signMessage: async ({ message }) => { await new Promise((r) => setTimeout(r, 200)); return OWNER.signMessage({ message }); },
+    },
+  };
+  const ag = new AgentStorage({
+    attestorUrl: `http://127.0.0.1:${att.port}`,
+    account: OWNER,
+    walletClient: slowWallet.walletClient,
+    chain: { id: 16602 },
+    attestorConfig: async () => ({ storage: { chain_id: 16602, card_micros: 1000000, confirm_url: null } }),
+  }, { wholeLimitMs: 150 });
+  const result = await ag.giveCard(SEAL, { accountService: { url: `http://127.0.0.1:${acc.address().port}`, signinDomain: 'galileo-account.0g.ai' } })
+    .then((r) => ({ ok: true, r }), (e) => ({ ok: false, e }));
+  assert.ok(result.ok, `a wallet that takes 200 ms a signature does not eat the limit (${result.ok ? '' : result.e.message})`);
+  assert.equal(result.r.state, 'active');
+  acc.close(); att.server.close();
+});
+
+test('a deadline that is over before the first request ends in words, not undefined', async () => {
+  const att = await attestorServer({ state: 'none', account: STORAGE_ACCOUNT });
+  const { AgentStorage } = await loadOnce();
+  const ag = new AgentStorage({
+    attestorUrl: `http://127.0.0.1:${att.port}`,
+    account: OWNER, walletClient: { signMessage: ({ message }) => OWNER.signMessage({ message }) }, chain: { id: 16602 },
+    attestorConfig: async () => { await new Promise((r) => setTimeout(r, 60)); return { storage: { chain_id: 16602, card_micros: 1000000, confirm_url: null } }; },
+  }, { wholeLimitMs: 5 });
+  const err = await ag.giveCard(SEAL, { accountService: { url: 'http://127.0.0.1:1', signinDomain: 'x' } }).then(() => null, (e) => e);
+  assert.ok(err instanceof Error, `an Error, not ${String(err)}`);
+  assert.match(err.message, /the attestor did not answer in time/);
+  assert.match(err.message, /storage status/);
+  att.server.close();
 });
