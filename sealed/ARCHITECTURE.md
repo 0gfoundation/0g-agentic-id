@@ -612,6 +612,10 @@ account; the sign socket refuses to (`internal/proxy/signrules.go`).
   how many bytes the commit adds (`uploader.plan`); above the limit it uploads
   nothing and reports `storage refused: full`. Every answer of the attestor to a
   commit says both numbers anew.
+- **One way.** A sealed from before 0.7.0 cannot read a v2 pointer, so an agent on
+  v2 no longer starts on one, and a clone on one cannot merge from it. The
+  storage accounts are switched on at the attestor only once every such version
+  is delisted.
 
 ### Commits
 
