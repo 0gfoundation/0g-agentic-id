@@ -588,3 +588,33 @@ test('a busy accept is signed once and sent again: the same message, up to four 
   assert.ok(messages.every((m) => m === messages[0]), `the same message went out again (${JSON.stringify(messages)})`);
   att.server.close(); acc.server.close();
 });
+
+test('a signature that has grown old at the wallet is not sent a second time: the accept is signed anew', async (t) => {
+  const signatures = [];
+  const att = await attestorServer({ acceptBusy: 1, state: 'waiting' });
+  const acc = await accountServer({});
+  const { AgentStorage } = await loadOnce();
+  const real = Date.now;
+  let ahead = 0;
+  Date.now = () => real() + ahead;
+  t.after(() => { Date.now = real; });
+  const ag = new AgentStorage({
+    attestorUrl: `http://127.0.0.1:${att.port}`,
+    account: OWNER,
+    walletClient: { signMessage: async ({ message }) => {
+      if (message.includes(':accept-') && !signatures.length) ahead += 250_000;
+      if (message.includes(':accept-')) signatures.push(message);
+      return OWNER.signMessage({ message });
+    } },
+    chain: { id: 16602 },
+    attestorConfig: async () => ({ storage: { chain_id: 16602, card_micros: 1000000, confirm_url: null } }),
+  }, { busyRetryMs: 5, busyLimitMs: 60_000 });
+  const result = await ag.giveCard(SEAL, { accountService: { url: `http://127.0.0.1:${acc.port}`, signinDomain: 'galileo-account.0g.ai' } });
+  assert.equal(result.state, 'active');
+  assert.equal(signatures.length, 2, JSON.stringify(signatures));
+  const age = (m) => Math.floor(Date.now() / 1000) - Number(m.split(':')[2]);
+  const sent = att.seen().filter((r) => r.path === '/storage/account/accept').map((r) => r.headers['x-auth-message']);
+  assert.deepEqual(sent, signatures);
+  assert.ok(age(sent[1]) < 60, `the second one is ${age(sent[1])} s old`);
+  att.server.close(); acc.server.close();
+});

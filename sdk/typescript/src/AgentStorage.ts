@@ -307,7 +307,7 @@ export class AgentStorage {
   }
 
   private async acceptWithRetry(sealId: `0x${string}`, offerId: string, deadline: { at: number }): Promise<AgentStorageStatus> {
-    const busyWall = Math.min(deadline.at, Date.now() + this.busyLimitMs);
+    let busyUntil: number | undefined;
     const held: { message?: string; signature?: string } = {};
     for (;;) {
       try {
@@ -319,8 +319,9 @@ export class AgentStorage {
         }, deadline, held);
       } catch (e) {
         if (!(e instanceof AgentStorageError) || e.code !== 'storage_busy') throw e;
-        if (Date.now() + this.busyRetryMs >= busyWall) throw e;
-        await new Promise((r) => setTimeout(r, Math.min(this.busyRetryMs, Math.max(0, busyWall - Date.now()))));
+        busyUntil ??= Date.now() + this.busyLimitMs;
+        if (Date.now() + this.busyRetryMs >= Math.min(busyUntil, deadline.at)) throw e;
+        await new Promise((r) => setTimeout(r, this.busyRetryMs));
       }
     }
   }
