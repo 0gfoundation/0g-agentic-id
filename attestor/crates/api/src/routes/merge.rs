@@ -355,9 +355,9 @@ mod tests {
     async fn a_hybrid_source_key_reaches_the_clone_hybrid() {
         let s = setup().await;
         *s.chain.clone_gate.merge_verdict.lock().unwrap() = Some((U256::from(5u64), true));
-        let crypto = s.state.crypto.as_ref();
+        let crypto = s.state.crypto.clone();
         let source_kp = crypto.derive_agent_seal(SOURCE_SEAL).await.unwrap();
-        let sealed = data_key::seal(crypto, SOURCE_SEAL, &source_kp, &DATA_KEY)
+        let sealed = data_key::seal(crypto.as_ref(), SOURCE_SEAL, &source_kp, &DATA_KEY)
             .await
             .unwrap();
         s.chain.seed_idata(
@@ -437,6 +437,175 @@ mod tests {
         // Allowed then, not now.
         *s.chain.clone_gate.merge_verdict.lock().unwrap() = Some((five, false));
         assert_eq!(at(100).await.unwrap_err().status, StatusCode::FORBIDDEN);
+    }
+
+    fn merge_access() -> attestor_shared::agent_storage::StorageAccess {
+        attestor_shared::agent_storage::StorageAccess {
+            version: 1,
+            relayer: "https://storage.test".into(),
+            chain_id: 1,
+            payouts: "0xcc1C3838D7E0DD987780fff7f28EAC7c70C5489b".into(),
+            write: None,
+            read: vec![attestor_shared::agent_storage::ReadKey {
+                account: "01a2aca3-50b1-7315-952e-6da267aba852".into(),
+                key: alloy::primitives::B256::with_last_byte(2),
+            }],
+        }
+    }
+
+    fn storage_state(
+        s: &mut Setup,
+        access: Option<attestor_shared::agent_storage::StorageAccess>,
+    ) -> Arc<attestor_shared::agent_storage::mocks::MockAgentStorage> {
+        let storage = attestor_shared::agent_storage::mocks::MockAgentStorage::new();
+        *storage.merge.lock().unwrap() = access;
+        let mut state = s.state.clone();
+        state.storage = storage.clone();
+        s.state = state;
+        storage
+    }
+
+    #[tokio::test]
+    async fn the_clone_opens_the_sources_read_with_its_own_seal() {
+        let mut s = setup().await;
+        *s.chain.clone_gate.merge_verdict.lock().unwrap() = Some((U256::from(5u64), true));
+        let access = merge_access();
+        let storage = storage_state(&mut s, Some(access.clone()));
+        let Json(resp) = call(&s, request(&s.clone_kp.priv_key)).await.unwrap();
+        let bytes = resp.encrypted_read.expect("the clone is told how to read the source");
+        let opened = s
+            .state
+            .crypto
+            .ecies_decrypt(&bytes, &s.clone_kp.priv_key)
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&opened).unwrap(),
+            serde_json::to_value(&access).unwrap(),
+            "the clone's seal opens the field and finds exactly what the stand-in gave"
+        );
+        assert!(
+            matches!(
+                storage.calls().as_slice(),
+                [attestor_shared::agent_storage::mocks::StorageCall::ForMerge {
+                    source: SOURCE_SEAL,
+                    reader: CLONE_SEAL,
+                }]
+            ),
+            "{:?}",
+            storage.calls()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_read_goes_to_the_clone_even_when_the_entries_keys_are_hybrid() {
+        let mut s = setup().await;
+        *s.chain.clone_gate.merge_verdict.lock().unwrap() = Some((U256::from(5u64), true));
+        let crypto = s.state.crypto.clone();
+        let source_kp = crypto.derive_agent_seal(SOURCE_SEAL).await.unwrap();
+        let sealed = data_key::seal(crypto.as_ref(), SOURCE_SEAL, &source_kp, &DATA_KEY)
+            .await
+            .unwrap();
+        s.chain.seed_idata(
+            vec![IntelligentData {
+                description: r#"{"role":"skills/"}"#.into(),
+                data_hash: B256::repeat_byte(0x33),
+            }],
+            vec![sealed],
+        );
+        storage_state(&mut s, Some(merge_access()));
+        let Json(resp) = call(&s, request(&s.clone_kp.priv_key)).await.unwrap();
+        let bytes = resp.encrypted_read.expect("hybrid entries still tell how to read");
+        s.state
+            .crypto
+            .ecies_decrypt(&bytes, &s.clone_kp.priv_key)
+            .unwrap();
+        let hybrid = data_key::seal(
+            crypto.as_ref(),
+            CLONE_SEAL,
+            &crypto.derive_agent_seal(CLONE_SEAL).await.unwrap(),
+            &DATA_KEY,
+        )
+        .await
+        .unwrap();
+        assert!(
+            hybrid_kem::open(
+                &s.clone_kp.priv_key,
+                &hybrid_kem::agent_kem_key(&s.state.crypto.derive_pq_root(CLONE_SEAL).await.unwrap()),
+                hybrid_kem::CONTEXT_DATA_KEY,
+                &resp.entries[0].sealed_key
+            )
+            .unwrap()
+                == DATA_KEY,
+            "the entries go the hybrid way, the read field the ECIES way"
+        );
+    }
+
+    #[tokio::test]
+    async fn nothing_read_is_said_when_the_source_stores_as_before() {
+        let mut s = setup().await;
+        *s.chain.clone_gate.merge_verdict.lock().unwrap() = Some((U256::from(5u64), true));
+        storage_state(&mut s, None);
+        let Json(resp) = call(&s, request(&s.clone_kp.priv_key)).await.unwrap();
+        assert_eq!(resp.encrypted_read, None);
+    }
+
+    #[tokio::test]
+    async fn an_unavailable_read_keeps_the_source_keys_too() {
+        let mut s = setup().await;
+        *s.chain.clone_gate.merge_verdict.lock().unwrap() = Some((U256::from(5u64), true));
+        let storage = storage_state(&mut s, Some(merge_access()));
+        storage.refuse("for_merge", attestor_shared::agent_storage::StorageError::Unavailable("not at the moment".into()));
+        let err = call(&s, request(&s.clone_kp.priv_key)).await.unwrap_err();
+        assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE, "{}", err.message);
+        assert_eq!(err.code, "storage_unavailable", "{}", err.message);
+        assert!(
+            serde_json::to_string(&err.details).unwrap().find("entries").is_none(),
+            "no key of the source went out: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_merge_never_asks_for_a_read() {
+        let mut s = setup().await;
+        let storage = storage_state(&mut s, Some(merge_access()));
+        *s.chain.clone_gate.merge_verdict.lock().unwrap() = Some((U256::from(5u64), false));
+        let e = call(&s, request(&s.clone_kp.priv_key)).await.unwrap_err();
+        assert_eq!(e.status, StatusCode::FORBIDDEN);
+        assert!(storage.calls().is_empty(), "{:?}", storage.calls());
+    }
+
+    #[tokio::test]
+    async fn the_read_field_survives_a_blocked_request_too() {
+        let mut s = setup().await;
+        *s.chain.clone_gate.merge_verdict.lock().unwrap() = Some((U256::from(5u64), true));
+        let access = merge_access();
+        let storage = storage_state(&mut s, Some(access));
+        let mut at_100 = request(&s.clone_kp.priv_key);
+        at_100.block = Some(100);
+        let source_kp = s
+            .state
+            .crypto
+            .derive_agent_seal(SOURCE_SEAL)
+            .await
+            .unwrap();
+        let old = s
+            .state
+            .crypto
+            .ecies_encrypt(&[0x7u8; 32], &source_kp.pub_key)
+            .unwrap();
+        s.chain.past.lock().unwrap().insert(
+            100,
+            ((
+                U256::from(5u64),
+                true
+            ), vec![IntelligentData {
+                description: r#"{"role":"skills/"}"#.into(),
+                data_hash: B256::repeat_byte(0x11),
+            }], vec![Bytes::from(old)]),
+        );
+        let Json(resp) = call(&s, at_100).await.unwrap();
+        assert!(resp.encrypted_read.is_some(), "a merge from a past block reads the same storage");
+        assert_eq!(storage.calls().len(), 1);
     }
 
     #[tokio::test]
