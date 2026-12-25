@@ -276,6 +276,7 @@ impl Inner {
         bearer: Option<&str>,
         idem: Option<&str>,
         body: Option<&serde_json::Value>,
+        extra_headers: &[(&'static str, String)],
         timeout: std::time::Duration,
     ) -> Result<(u16, Vec<u8>, Option<String>), Transport> {
         let mut request = self
@@ -290,6 +291,9 @@ impl Inner {
         }
         if let Some(body) = body {
             request = request.json(body);
+        }
+        for (name, value) in extra_headers {
+            request = request.header(*name, value.as_str());
         }
         let mut response = request.send().await.map_err(|e| Transport::of(&e))?;
         let status = response.status().as_u16();
@@ -336,6 +340,7 @@ impl Inner {
                     Some(&session.token),
                     idem.as_deref(),
                     body.as_ref(),
+                    &[],
                     self.limits.call,
                 )
                 .await;
@@ -420,6 +425,7 @@ impl Inner {
                 None,
                 None,
                 None,
+                &[],
                 self.limits.call,
             )
             .await
@@ -445,6 +451,7 @@ impl Inner {
                         None,
                         None,
                         Some(&body),
+                        &[],
                         self.limits.call,
                     )
                     .await
@@ -1015,21 +1022,23 @@ impl Inner {
             return Err(refused(OP, "not_found"));
         }
         let user = AccountUser::Owner;
+        let spend_path = format!("/v1/accounts/{account_id}/spend?from={from}&to={to}");
         let spend = self.send(
             user,
             OP,
             "GET",
-            &format!("/v1/accounts/{account_id}/spend?from={from}&to={to}"),
+            &spend_path,
             None,
             None,
             200,
             false,
         );
+        let balance_path = format!("/v1/accounts/{account_id}/balance");
         let balance = self.send(
             user,
             OP,
             "GET",
-            &format!("/v1/accounts/{account_id}/balance"),
+            &balance_path,
             None,
             None,
             200,
@@ -1058,13 +1067,7 @@ impl Inner {
         })
     }
 
-    pub(crate) async fn standing(
-        &self,
-        private_key: &[u8; 32],
-    ) -> Result<crate::account_service::Standing, AccountError> {
-        let _ = private_key;
-        Err(unavailable("standing", "the client does not do this yet"))
-    }
+
 
     pub(crate) async fn send_notices_code(&self, address: &str) -> Result<(), AccountError> {
         let _ = address;

@@ -1482,6 +1482,228 @@ async fn money_needs_both_answers() {
     ));
 }
 
+
+type StandingAnswerFn =
+    Arc<dyn Fn(u64) -> (u16, String, Option<String>) + Send + Sync>;
+
+async fn standing_rig(
+    answer: StandingAnswerFn,
+) -> (String, Arc<Mutex<Vec<u64>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_server = seen.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let answer = answer.clone();
+            let seen_server = seen_server.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    match socket.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf).to_string();
+                let signed_at = head
+                    .lines()
+                    .find_map(|l| {
+                        let (name, value) = l.split_once(':')?;
+                        (name.trim().eq_ignore_ascii_case("x-0g-signed-at"))
+                            .then(|| value.trim().parse().ok())?
+                    })
+                    .unwrap_or(0);
+                seen_server.lock().unwrap().push(signed_at);
+                let (status, body, date) = answer(signed_at);
+                let date_line = date
+                    .map(|d| format!("Date: {d}\r\n"))
+                    .unwrap_or_default();
+                let out = format!(
+                    "HTTP/1.1 {status} answered\r\nContent-Type: application/json\r\n{date_line}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(out.as_bytes()).await;
+            });
+        }
+    });
+    (format!("http://{addr}"), seen)
+}
+
+fn standing_service(relayer: &str) -> HttpAccountService {
+    let mut set = settings("http://127.0.0.1:9");
+    set.relayer = relayer.to_string();
+    HttpAccountService::new(&set, 16602, OWNER_KEY, NOTICES_KEY)
+        .unwrap()
+        .with_limits(quick_limits())
+        .unwrap()
+}
+
+#[test]
+fn the_recorded_standing_signature_is_reproduced() {
+    let payouts: alloy::primitives::Address =
+        "0xcc1C3838D7E0DD987780fff7f28EAC7c70C5489b".parse().unwrap();
+    let digest = standing::standing_digest(payouts, 16602, 1798190000);
+    let digest_text: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(
+        digest_text,
+        "d5e59f7dd2adfd85c68f7b5e3640c989d3b33ad3c59ae9f245a0468ca5327526"
+    );
+    let signature = standing::standing_signature(&[0x42; 32], &digest);
+    assert_eq!(
+        signature,
+        "0x57414ec4657b064a0c068530a15e00ad7914f169252842e664d94f054629f5b94aadc42dc28c8819d4b6af0e23e7851ee52549ed77efc2a4c463178801faa0d800"
+    );
+    let bytes: Vec<u8> = (2..signature.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&signature[i..i + 2], 16).unwrap())
+        .collect();
+    assert_eq!(bytes[64], 0);
+}
+
+#[tokio::test]
+async fn standing_reads_the_verdicts() {
+    let answers = [
+        (r#"{"accountId":"a","principalId":"p","keyId":"k","verdict":"serve","reason":"","resetsAt":0}"#.to_string(), true, "", None),
+        (r#"{"accountId":"a","principalId":"p","keyId":"k","verdict":"stop","reason":"sponsor_cap","resetsAt":1798805606}"#.to_string(), false, "sponsor_cap", Some(1798805606)),
+    ];
+    for (body, serves, reason, resets_at) in answers {
+        let (url, seen) = standing_rig(Arc::new(move |_| (200, body.clone(), None))).await;
+        let service = standing_service(&url);
+        let standing = service.inner.standing(&[0x42; 32]).await.unwrap();
+        assert_eq!(standing.serves, serves);
+        assert_eq!(standing.reason, reason);
+        assert_eq!(standing.resets_at, resets_at);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_verdict_nobody_knows_is_unreadable() {
+    let (url, _) = standing_rig(Arc::new(|_| {
+        (
+            200,
+            r#"{"verdict":"maybe"}"#.into(),
+            None,
+        )
+    }))
+    .await;
+    let service = standing_service(&url);
+    let result = service.inner.standing(&[0x42; 32]).await;
+    assert!(matches!(
+        result,
+        Err(AccountError::Unavailable { why, .. }) if why == "the answer cannot be read"
+    ));
+}
+
+#[tokio::test]
+async fn a_flat_refusal_about_the_key_is_an_answer() {
+    let (url, _) = standing_rig(Arc::new(|_| {
+        (
+            401,
+            r#"{"code":"Unauthenticated","reason":"ACCOUNT","message":"no","retry":false,"accountReason":"key_unknown","consoleUrl":"https://console.test/x"}"#.into(),
+            None,
+        )
+    }))
+    .await;
+    let service = standing_service(&url);
+    let standing = service.inner.standing(&[0x42; 32]).await.unwrap();
+    assert!(!standing.serves);
+    assert_eq!(standing.reason, "key_unknown");
+    assert_eq!(standing.resets_at, None);
+    let (url, _) = standing_rig(Arc::new(|_| {
+        (
+            401,
+            r#"{"code":"Unauthenticated","reason":"ACCOUNT","message":"no","retry":false,"accountReason":"no_funds","consoleUrl":"","resetsAt":1798805606}"#.into(),
+            None,
+        )
+    }))
+    .await;
+    let service = standing_service(&url);
+    let standing = service.inner.standing(&[0x42; 32]).await.unwrap();
+    assert!(!standing.serves);
+    assert_eq!(standing.reason, "no_funds");
+    assert_eq!(standing.resets_at, Some(1798805606));
+}
+
+#[tokio::test]
+async fn a_clock_off_by_an_hour_is_put_right_with_one_more_call() {
+    let server_time = unix_now() as u64 + 3600;
+    let date = chrono::DateTime::from_timestamp(server_time as i64, 0)
+        .unwrap()
+        .format("%a, %d %b %Y %H:%M:%S GMT")
+        .to_string();
+    let (url, seen) = standing_rig(Arc::new(move |signed_at| {
+        if signed_at.abs_diff(server_time) <= 300 {
+            (
+                200,
+                r#"{"verdict":"serve","reason":"","resetsAt":0}"#.into(),
+                None,
+            )
+        } else {
+            (
+                401,
+                r#"{"code":"Unauthenticated","reason":"AUTHORIZATION_EXPIRED","message":"clock","retry":true}"#.into(),
+                Some(date.clone()),
+            )
+        }
+    }))
+    .await;
+    let service = standing_service(&url);
+    let standing = service.inner.standing(&[0x42; 32]).await.unwrap();
+    assert!(standing.serves);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[1], server_time);
+}
+
+#[tokio::test]
+async fn a_clock_that_stays_wrong_is_unavailable_after_two() {
+    let server_time = unix_now() as u64 + 3600;
+    let date = chrono::DateTime::from_timestamp(server_time as i64, 0)
+        .unwrap()
+        .format("%a, %d %b %Y %H:%M:%S GMT")
+        .to_string();
+    let (url, seen) = standing_rig(Arc::new(move |_| {
+        (
+            401,
+            r#"{"code":"Unauthenticated","reason":"AUTHORIZATION_EXPIRED","message":"clock","retry":true}"#.into(),
+            Some(date.clone()),
+        )
+    }))
+    .await;
+    let service = standing_service(&url);
+    let result = service.inner.standing(&[0x42; 32]).await;
+    assert!(matches!(
+        result,
+        Err(AccountError::Unavailable { why, .. }) if why == "status 401"
+    ));
+    assert_eq!(seen.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn anything_else_from_the_relayer_is_unavailable() {
+    for status in [429u16, 500, 302, 404] {
+        let (url, _) = standing_rig(Arc::new(move |_| (status, String::new(), None))).await;
+        let service = standing_service(&url);
+        let result = service.inner.standing(&[0x42; 32]).await;
+        assert!(
+            matches!(result, Err(AccountError::Unavailable { .. })),
+            "{status}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn from_config_is_none_without_the_settings() {
     let vars = [

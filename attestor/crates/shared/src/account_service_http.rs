@@ -12,6 +12,7 @@ use std::time::Duration;
 
 mod calls;
 mod session;
+mod standing;
 #[cfg(test)]
 mod tests;
 
@@ -86,9 +87,6 @@ impl HttpAccountService {
         Ok(self)
     }
 
-    fn user(&self, user: AccountUser) -> &session::User {
-        &self.inner.users[user as usize]
-    }
 }
 
 pub async fn from_config(
