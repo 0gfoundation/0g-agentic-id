@@ -2,9 +2,9 @@ use super::session::{unavailable, unix_now};
 use super::Inner;
 use crate::account_service::{AccountError, Standing as StandingAnswer};
 use alloy::primitives::Address;
+use alloy::sol_types::SolStruct;
 use k256::ecdsa::SigningKey;
 use serde::Deserialize;
-use alloy::sol_types::SolStruct;
 
 alloy::sol! {
     #[derive(Debug)]
@@ -39,7 +39,11 @@ pub(crate) fn standing_digest(payouts: Address, chain_id: u64, signed_at: u64) -
         chain_id: chain_id,
         verifying_contract: payouts,
     };
-    Standing { signedAt: signed_at }.eip712_signing_hash(&domain).0
+    Standing {
+        signedAt: signed_at,
+    }
+    .eip712_signing_hash(&domain)
+    .0
 }
 
 pub(crate) fn standing_signature(key: &[u8; 32], digest: &[u8; 32]) -> String {
@@ -103,9 +107,7 @@ impl Inner {
                                 return Ok(StandingAnswer {
                                     serves: false,
                                     reason: word,
-                                    resets_at: flat
-                                        .resets_at
-                                        .filter(|t| *t != 0),
+                                    resets_at: flat.resets_at.filter(|t| *t != 0),
                                 });
                             }
                         }

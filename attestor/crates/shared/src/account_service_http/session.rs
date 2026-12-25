@@ -55,11 +55,7 @@ impl SessionStore {
 
     pub(crate) fn forget(&self, token: &str) {
         self.with(|state| {
-            if state
-                .session
-                .as_ref()
-                .is_some_and(|s| s.token == token)
-            {
+            if state.session.as_ref().is_some_and(|s| s.token == token) {
                 state.session = None;
             }
         });
@@ -95,9 +91,7 @@ impl User {
 }
 
 pub(crate) fn address_of(key: &[u8; 32]) -> Address {
-    let verifying: VerifyingKey = *SigningKey::from_bytes(key.into())
-        .unwrap()
-        .verifying_key();
+    let verifying: VerifyingKey = *SigningKey::from_bytes(key.into()).unwrap().verifying_key();
     let uncompressed = verifying.to_encoded_point(false);
     let hash = keccak256(&uncompressed.as_bytes()[1..]);
     let mut bytes = [0u8; 20];
@@ -112,7 +106,10 @@ pub(crate) fn eip191(key: &[u8; 32], text: &str) -> String {
     let (signature, rec) = signing.sign_prehash_recoverable(&digest).unwrap();
     let mut bytes = signature.to_bytes().to_vec();
     bytes.push(rec.to_byte() + 27);
-    format!("0x{}", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>())
+    format!(
+        "0x{}",
+        bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    )
 }
 
 pub(crate) fn signin_message(

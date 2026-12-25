@@ -85,7 +85,6 @@ impl HttpAccountService {
         self.inner.limits = limits;
         Ok(self)
     }
-
 }
 
 pub async fn from_config(
@@ -119,7 +118,10 @@ impl AccountService for HttpAccountService {
         self.inner.open(agent).await
     }
 
-    async fn add_key(&self, key: &NewKey) -> Result<AddedKey, crate::account_service::AccountError> {
+    async fn add_key(
+        &self,
+        key: &NewKey,
+    ) -> Result<AddedKey, crate::account_service::AccountError> {
         self.inner.add_key(key).await
     }
 
@@ -135,7 +137,10 @@ impl AccountService for HttpAccountService {
         self.inner.revoke_key(key_id).await
     }
 
-    async fn cards(&self, account_id: &str) -> Result<Vec<Card>, crate::account_service::AccountError> {
+    async fn cards(
+        &self,
+        account_id: &str,
+    ) -> Result<Vec<Card>, crate::account_service::AccountError> {
         self.inner.cards(account_id).await
     }
 
@@ -164,7 +169,10 @@ impl AccountService for HttpAccountService {
         self.inner.money(account_id, from, to).await
     }
 
-    async fn standing(&self, private_key: &[u8; 32]) -> Result<Standing, crate::account_service::AccountError> {
+    async fn standing(
+        &self,
+        private_key: &[u8; 32],
+    ) -> Result<Standing, crate::account_service::AccountError> {
         self.inner.standing(private_key).await
     }
 

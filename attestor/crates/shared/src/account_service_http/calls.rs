@@ -144,9 +144,7 @@ pub(crate) struct BalanceEntry {
 }
 
 pub(crate) fn key_message(account_id: &str, principal_id: &str, nonce: &str) -> String {
-    format!(
-        "0G account key\naccount: {account_id}\nprincipal: {principal_id}\nnonce: {nonce}"
-    )
+    format!("0G account key\naccount: {account_id}\nprincipal: {principal_id}\nnonce: {nonce}")
 }
 
 #[derive(serde::Serialize)]
@@ -163,8 +161,11 @@ struct RegisterKey {
     kind: String,
 }
 
-
-fn card_of(entry: &SponsorshipEntry, account_id: &str, now: i64) -> Option<crate::account_service::Card> {
+fn card_of(
+    entry: &SponsorshipEntry,
+    account_id: &str,
+    now: i64,
+) -> Option<crate::account_service::Card> {
     if entry.beneficiary_id != account_id || !entry.products.iter().any(|p| p == "storage") {
         return None;
     }
@@ -247,9 +248,7 @@ pub(crate) fn classify(status: u16, body: &[u8], expected: u16, due_json: bool) 
         return Mapped::Unavailable("the answer cannot be read".into());
     }
     match status {
-        200..=299 | 300..=399 | 429 | 500..=599 => {
-            Mapped::Unavailable(format!("status {status}"))
-        }
+        200..=299 | 300..=399 | 429 | 500..=599 => Mapped::Unavailable(format!("status {status}")),
         401 => Mapped::Unauthorized(error_code(body)),
         409 => match error_code(body).as_deref() {
             Some("key_taken") => Mapped::KeyTaken,
@@ -613,11 +612,7 @@ impl Inner {
         }
     }
 
-    async fn finish_open(
-        &self,
-        agent: &SealId,
-        account_id: &str,
-    ) -> Result<String, AccountError> {
+    async fn finish_open(&self, agent: &SealId, account_id: &str) -> Result<String, AccountError> {
         const OP: &str = "open";
         let list = self
             .send(
@@ -736,7 +731,9 @@ impl Inner {
             }
         };
         let mut calls: Vec<
-            std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, AccountError>> + Send + '_>>,
+            std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<Vec<u8>, AccountError>> + Send + '_>,
+            >,
         > = Vec::new();
         for what in puts {
             let path = format!("/v1/principals/{principal_id}/limits/storage/{what}");
@@ -880,11 +877,7 @@ impl Inner {
             .await?;
         let services: ServicesAnswer = serde_json::from_slice(&list)
             .map_err(|_| unavailable(OP, "the answer cannot be read"))?;
-        if let Some(found) = services
-            .services
-            .iter()
-            .find(|entry| entry.name == name)
-        {
+        if let Some(found) = services.services.iter().find(|entry| entry.name == name) {
             if !id_is_uuid(&found.id) {
                 return Err(unavailable(OP, "the answer cannot be read"));
             }
@@ -1031,7 +1024,10 @@ impl Inner {
                     .cards_of(account_id)
                     .await?
                     .iter()
-                    .find(|card| card.id == card_id && card.state == crate::account_service::CardState::Active)
+                    .find(|card| {
+                        card.id == card_id
+                            && card.state == crate::account_service::CardState::Active
+                    })
                     .cloned()
                 {
                     Some(card) => Ok(card),
@@ -1048,9 +1044,8 @@ impl Inner {
         account_id: &str,
         op: &'static str,
     ) -> Result<crate::account_service::Card, AccountError> {
-        let wrapper: SponsorshipAnswer =
-            serde_json::from_slice(answer)
-                .map_err(|_| unavailable(op, "the answer cannot be read"))?;
+        let wrapper: SponsorshipAnswer = serde_json::from_slice(answer)
+            .map_err(|_| unavailable(op, "the answer cannot be read"))?;
         let entry = wrapper
             .sponsorship
             .ok_or_else(|| unavailable(op, "the answer cannot be read"))?;
@@ -1095,12 +1090,9 @@ impl Inner {
         {
             Ok(_) => Ok(()),
             Err(AccountError::Refused { code, .. }) if code == "sponsorship_state" => {
-                match self
-                    .cards_of(account_id)
-                    .await?
-                    .iter()
-                    .find(|card| card.id == card_id && card.state == crate::account_service::CardState::Over)
-                {
+                match self.cards_of(account_id).await?.iter().find(|card| {
+                    card.id == card_id && card.state == crate::account_service::CardState::Over
+                }) {
                     Some(_) => Ok(()),
                     None => Err(refused(OP, "sponsorship_state")),
                 }
@@ -1121,27 +1113,9 @@ impl Inner {
         }
         let user = AccountUser::Owner;
         let spend_path = format!("/v1/accounts/{account_id}/spend?from={from}&to={to}");
-        let spend = self.send(
-            user,
-            OP,
-            "GET",
-            &spend_path,
-            None,
-            None,
-            200,
-            false,
-        );
+        let spend = self.send(user, OP, "GET", &spend_path, None, None, 200, false);
         let balance_path = format!("/v1/accounts/{account_id}/balance");
-        let balance = self.send(
-            user,
-            OP,
-            "GET",
-            &balance_path,
-            None,
-            None,
-            200,
-            false,
-        );
+        let balance = self.send(user, OP, "GET", &balance_path, None, None, 200, false);
         let (spend, balance) = tokio::join!(spend, balance);
         let spend: SpendAnswer = serde_json::from_slice(&spend?)
             .map_err(|_| unavailable(OP, "the answer cannot be read"))?;
@@ -1164,8 +1138,6 @@ impl Inner {
                 .and_then(|entry| (entry.reclaim_at != 0).then_some(entry.reclaim_at)),
         })
     }
-
-
 
     pub(crate) async fn send_notices_code(&self, address: &str) -> Result<(), AccountError> {
         const OP: &str = "send_notices_code";
