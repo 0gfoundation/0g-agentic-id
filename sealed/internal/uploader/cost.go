@@ -41,6 +41,7 @@ func UpdateGasFor(entries int) int64 {
 // may mint the data key of a role new on chain, which ApplyWith would mint
 // the same way (resolveKey).
 func (u *Uploader) PlanCommit(ctx context.Context, plaintexts map[string][]byte, up *UpstreamCommit) (CommitPlan, error) {
+	u.refreshStorage(ctx)
 	chainEntries, err := u.chain.IntelligentDatasOf(ctx, u.tokenID)
 	if err != nil {
 		return CommitPlan{}, fmt.Errorf("uploader.PlanCommit: read chain entries: %w", err)
@@ -188,7 +189,8 @@ func (u *Uploader) planManifest(
 }
 
 // CommitFunds is the seal wallet against a planned commit: its balance, and
-// what the plan's storage submits and update take at the gas price now.
+// what the plan's storage submits (none under 0G Storage v2) and update take
+// at the gas price now.
 func (u *Uploader) CommitFunds(ctx context.Context, p CommitPlan) (WalletFunds, error) {
 	r, ok := u.chain.(FundsReader)
 	if !ok {
@@ -203,7 +205,10 @@ func (u *Uploader) CommitFunds(ctx context.Context, p CommitPlan) (WalletFunds, 
 	if err != nil {
 		return WalletFunds{}, err
 	}
-	gas := int64(p.Uploads) * StorageSubmitGas
+	var gas int64
+	if u.uploadsPayGas() {
+		gas = int64(p.Uploads) * StorageSubmitGas
+	}
 	if p.Send {
 		gas += UpdateGasFor(p.Entries)
 	}

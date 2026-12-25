@@ -60,7 +60,7 @@ func convertRetiredFramework(ctx context.Context, adapter framework.Framework, e
 			Name:      e.Role,
 			Plaintext: e.Plaintext,
 			Entry: func(ctx context.Context, me manifest.Entry) ([]byte, error) {
-				return loadManifestEntry(ctx, me, e.DataKey, e.Indexer)
+				return loadManifestEntry(ctx, me, e.DataKey, e.At)
 			},
 		})
 	}

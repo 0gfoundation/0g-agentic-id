@@ -48,6 +48,7 @@ func (u *Uploader) pushLeafWith(
 			RootHash: "0x" + hex.EncodeToString(root[:]),
 			Indexer:  u.indexerURL,
 			Size:     len(ciphertext),
+			Storage:  u.storageTag,
 		},
 		Encryption: "AES-GCM-256",
 		Upstream:   ref,

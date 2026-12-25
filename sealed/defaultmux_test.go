@@ -19,7 +19,7 @@ func TestDefaultServeMux_NoDebugRoutes(t *testing.T) {
 		_, pattern := mux.Handler(httptest.NewRequest(http.MethodGet, path, nil))
 		return pattern
 	}
-	for _, path := range []string{"/debug/pprof/", "/debug/pprof/goroutine", "/debug/pprof/heap", "/debug/vars"} {
+	for _, path := range []string{"/debug/pprof/", "/debug/pprof/goroutine", "/debug/pprof/heap", "/debug/vars", "/debug/requests", "/debug/events"} {
 		if route(defaultMuxAtInit, path) == "" {
 			t.Errorf("no library registered %s on the default mux; this test no longer shows anything", path)
 		}

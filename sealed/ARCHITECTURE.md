@@ -16,7 +16,7 @@ External components it integrates with:
 |---|---|
 | attestor | After the sandbox comes up, it initiates RA against attestor to receive `agent_seal_priv`. See [`attestor/`](../attestor/README.md) for details |
 | AgenticID contract | Reads `intelligentDatasOf` / `sealedKeysOf`, signs `update` txs that push evolution on chain |
-| 0G storage | The actual carrier for each iData's encrypted plaintext; sealed downloads via the `0g-storage-client` CLI and uploads in-process via the same client's Go SDK (`internal/dataplane/upload.go`), so the signing key never leaves sealed |
+| 0G storage | The actual carrier for each iData's encrypted plaintext. sealed uses 0G Storage v2 when the attestor's `GET /config` advertises `storage_v2`, and v1 otherwise (§5, 0G Storage v1 and v2). v1 downloads run the `0g-storage-client` CLI and v1 uploads run in-process through the same client's Go SDK (`internal/dataplane/upload.go`); v2 reads and uploads run in-process through the v2 SDK's relayer client (`internal/dataplane/v2.go`). The signing key never leaves sealed |
 | the agent framework | 0g-harness, the one adapter sealed builds (`main.go` calls `harness.New()`): sealed runs the harness from an official version package as a subprocess on `127.0.0.1:8794`, as the `agent` user (§1, §6). The adapter interface is framework-agnostic (see `FRAMEWORK_ADAPTER.md`) |
 
 This document describes **the form actually running in current code** and **why it's organized that way**.
@@ -90,12 +90,15 @@ Phase 1  provision        GET /provision (generation, certificate_required) →
                               dropped rather than fatal)
                           and, in the clear, `owner_since` (the unix time the live owner
                           got the agent; 0 when it was never transferred; §7)
-                          then scrub SEAL_BOOT_TICKET / SANDBOX_SEAL_KEY / SANDBOX_SEAL_ATTESTATION / API_KEY
+                          then scrub SEAL_BOOT_TICKET / SANDBOX_SEAL_KEY / SANDBOX_SEAL_ATTESTATION / API_KEY;
+                          GET /config: storage_v2 advertised → 0G Storage v2, else v1
+                          (three tries; unread → v1; on v1, read again before a
+                          commit at most every 10 min)
                           ↓
 Phase 2  chain bootstrap  WaitForMint(sealId) → agentId
                           IntelligentDatasOf(agentId) → []IntelligentData
                           SealedKeysOf(agentId) → map[dataHash][]sealedKey
-                          per-row download (0g-storage) + AES-GCM decrypt
+                          per-row download (0G Storage, read order of §5) + AES-GCM decrypt
                             (except a clone's `upstream` record: an upstream
                              merge reads it, nothing restores it — §5)
                           ↓
@@ -288,12 +291,15 @@ sealed/
 │                                 linked libraries register on it
 ├── legacy_migration.go           LEGACY(framework-migration): converts an agent bound to a retired
 │                                 framework (§1)
+├── storage.go                    reads storage_v2 from the attestor's GET /config before Phase 2,
+│                                 and again on v1 before a commit: 0G Storage v2 or v1 (§5)
 ├── cmd/loader/                   the loader, PID 1 of the image (§1)
 ├── internal/
 │   ├── config/                   env parsing, runtime parameters
 │   ├── chain/                    AgenticID contract view + tx wrappers
 │   ├── dataplane/                ECIES-decrypt sealedKey + AES-GCM decrypt/encrypt iData +
-│   │                             0g-storage Download (CLI) / Upload (in-process Go SDK)
+│   │                             0G Storage Download (v2 relayer, v1 CLI, attestor map) /
+│   │                             Upload (v1 in-process Go SDK) / UploadV2 (v2 relayer)
 │   ├── attestorhttp/             attestor HTTP client, TLS-pinned by the provider-signed statement
 │   ├── eip712/                   EIP-712 domain, digest and signer recovery for the v3 certificate
 │   │                             and the attestor TLS statement
@@ -327,8 +333,8 @@ sealed/
 
 ### One-line per-package summary
 
-- **chain**: all AgenticID chain views / txs funnel through here; outside code never gets an `*ethclient.Client`, only a semantic API (`WaitForMint` / `IntelligentDatasOf` / `Update` etc.). The one transaction sent elsewhere is the 0G storage flow submission, which `dataplane.Upload` sends through the storage SDK
-- **dataplane**: iData crypto plus the 0g-storage transfers; no AgenticID calls. `UnsealDataKey(sealed, priv) → dataKey`, `Decrypt(ct, key)`, `Encrypt(pt, key)`; `Download` runs `0g-storage-client download` through `privsep.RootCommand` (resolved only in root-only `PATH` directories; installed at `/usr/local/bin` by `images/harness/Dockerfile`, at the SDK version pinned in `go.mod`), into a root-only scratch directory; `Upload` runs in-process through the same client's Go SDK and submits the 0G storage flow transaction itself (the SDK talks to `CHAIN_RPC_URL`), signed with the agent_seal key sealed holds — no child process, no temp file — with a 90s cap per blob. Sharing sealed's process, an upload is not isolated: a panic in a goroutine the SDK starts, or memory exhausted during an upload, ends sealed (`QUIRKS.md`)
+- **chain**: all AgenticID chain views / txs funnel through here; outside code never gets an `*ethclient.Client`, only a semantic API (`WaitForMint` / `IntelligentDatasOf` / `Update` etc.). The one transaction sent elsewhere is the 0G Storage v1 flow submission, which `dataplane.Upload` sends through the storage SDK; a v2 upload sends none
+- **dataplane**: iData crypto plus the 0g-storage transfers; no AgenticID calls. `UnsealDataKey(sealed, priv) → dataKey`, `Decrypt(ct, key)`, `Encrypt(pt, key)`; `AdvertisedV2` reads `storage_v2` from `GET /config`; `Download(root, location)` reads in the order of §5 (0G Storage v1 and v2); `UploadV2` uploads through the v2 relayer, signed with the agent_seal key, which it registers as a storage key first, capped at 90s per blob; a v1 `Download` runs `0g-storage-client download` through `privsep.RootCommand` (resolved only in root-only `PATH` directories; installed at `/usr/local/bin` by `images/harness/Dockerfile`, at the SDK version pinned in `go.mod`), into a root-only scratch directory; `Upload` runs in-process through the same client's Go SDK and submits the 0G storage flow transaction itself (the SDK talks to `CHAIN_RPC_URL`), signed with the agent_seal key sealed holds — no child process, no temp file — with a 90s cap per blob. Sharing sealed's process, an upload is not isolated: a panic in a goroutine the SDK starts, or memory exhausted during an upload, ends sealed (`QUIRKS.md`)
 - **framework**: defines the `Framework` interface (adapter protocol) + `RuntimeContext` + `RoleSpec{Name, Shape}` + shared types like `StartParams`, `StartResult`. **Does not depend on any specific framework**
 - **settings**: `Doc` (provider / model / thinking / the opaque `others` section / version picks) is the owner's document and the only persisted half; `Resolved` adds what the platform computes at Start — endpoint, output budget, whether the model takes a reasoning bound — and is persisted nowhere, because a stored copy goes stale and then fights the computed value (`settings.go:10-15`)
 - **framework/harness**: the 0g-harness adapter, the one `main.go` builds (§6)
@@ -395,7 +401,7 @@ always Stop + Start.
 **Two plaintext forms** (DirectoryManifest only, §7 covers details):
 
 - **empty-ptr form**: what `EvolutionFor` outputs. Every entry's StoragePtr field is zero. The sha256 of this plaintext equals the "watcher-facing contentHash" that `chainSnapshot[dim].ContentHash` should hold.
-- **filled-ptr form**: before `pushManifest` uploads, each entry's StoragePtr is filled with the corresponding 0g-storage root + size, then marshaled, encrypted, and uploaded. The on-chain `dataDescription.storage_ptr.root_hash` points at this filled-ptr blob.
+- **filled-ptr form**: before `pushManifest` uploads, each entry's StoragePtr is filled with the corresponding 0g-storage hash (a v1 root, or a v2 data hash) + size, then marshaled, encrypted, and uploaded. The on-chain `dataDescription.storage_ptr.root_hash` points at this filled-ptr blob.
 
 The next bootstrap pulls the filled-ptr form from chain. **You must** call `manifest.StripStoragePtrs` to convert it back to empty-ptr before sha256-ing; otherwise the result won't match what watcher computes and you get phantom drift on every restart (this was one of §7's fixes).
 
@@ -561,6 +567,47 @@ pushManifest(role, plaintext, dataKey, oldChainEntry):
 
 Reusing StoragePtrs is the performance-critical step: an unchanged 5MB skill should not be re-uploaded to 0g-storage.
 
+### 0G Storage v1 and v2
+
+The attestor decides which storage an agent writes: its `GET /config` names
+`storage_v2` (`{"relayer", "chain_id", "payouts"}`) or not. sealed reads it
+before Phase 2 (`storage.go`, three tries); absent or unreadable, sealed is on
+v1. On v1 it reads it again before a commit (`uploader.ApplyWith`,
+`uploader.PlanCommit`), at most once every 10 minutes, and moves to v2 once it
+is advertised: reads and uploads use v2 from then on, for the rest of the
+process. A process on v2 does not go back to v1.
+
+- **Pointer** (`dataplane.Pointer`). A v1 entry's
+  `dataDescription.storage_ptr` is `{"root_hash", "indexer", "size"}`; a v2
+  entry's is `{"root_hash": "0x<v2 data hash>", "indexer": "<relayer URL>",
+  "size", "storage": "0g-storage-v2"}`. The entry's `dataHash` is that hash.
+  Manifest entries name only `root_hash` and `size` and are read from where
+  their manifest's pointer says, so one manifest can name v1 and v2 blobs.
+- **Reads** (`dataplane.Download`). With v2 advertised, or for a v2 pointer,
+  each of up to 10 attempts (backoff from 2 s, doubling to 60 s) asks in this
+  order, and the first that answers wins: (1) the relayer, by hash (an open
+  read, checked against the data hash); (2) the v1 indexer through the CLI
+  (the pointer's, or `INDEXER_URL` for a v2 pointer); (3) with v2 advertised,
+  the attestor's map, `GET /storage/v2/map/{v1root}` → `{"data_hash",
+  "size"}`, whose v2 file is accepted only when its v1 Merkle root, recomputed
+  with the v1 SDK, is the root asked for. A v1 root never answers on v2, so old
+  data costs one miss there. Without v2 advertised, a v1 pointer is read as
+  before: the CLI, 10 attempts.
+- **Uploads** (`dataplane.UploadV2`). The relayer takes the blob signed by
+  agentSeal, under the chain id and StoragePayouts `/config` names (a relayer
+  naming another signing domain is refused). Before the first upload of a
+  boot, sealed asks the relayer for the key's standing; on `401 key_unknown` it
+  registers agentSeal as a storage key through the attestor: `POST
+  /storage/v2/nonce` `{"agent_seal"}` → `{"nonce", "account", "principal"}`,
+  then `POST /storage/v2/key` `{"agent_seal", "nonce", "signature"}`, the
+  signature agentSeal's over `account.RegistrationMessage(account, principal,
+  nonce)`; `409 key_taken` counts as registered. The attestor decides which
+  account the key is registered in. Errors read `0g-storage upload: <cause>`
+  on one line (`0g-storage upload: storage key: <cause>` for the standing and
+  the registration).
+- **Cost.** A v2 upload sends no transaction: `CommitFunds` and `FundsFor`
+  count only the AgenticID update.
+
 ### Upstream merge
 
 A clone takes in its source's later persona, skills and memory without
@@ -609,7 +656,8 @@ applying   inside watcher.Exclusive: a planned unit (not left for the owner) tha
            the apply journal (/var/lib/sealed/merge-apply/)
            the commit is planned against the seal wallet (uploader.PlanCommit: the
            blobs ApplyWith would upload, what earlier attempts uploaded counted out;
-           CommitFunds: × StorageSubmitGas, plus UpdateGasFor(entries), at the gas
+           CommitFunds: × StorageSubmitGas under 0G Storage v1, none under v2, plus
+           UpdateGasFor(entries), at the gas
            price now): a wallet that cannot pay it → the units are put back before
            anything is uploaded, failed, the reason says what it holds and needs
            then ONE update: the merged content and the new `upstream` record
@@ -627,7 +675,7 @@ applying   inside watcher.Exclusive: a planned unit (not left for the owner) tha
            the old record, and the next merge, from the old base, asks about them
            again). A seal wallet short of gas (the
            node's "insufficient funds", or uploader.FundsFor) is not retried (each
-           attempt pays for the uploads again): the units are put back. Putting back
+           attempt pays again): the units are put back. Putting back
            leaves a unit that no longer holds what the merge wrote (the agent's
            memory upkeep wrote it since)
            a committed merge that changed the persona restarts the harness (it reads
@@ -961,7 +1009,7 @@ The env surface:
 | `CHAIN_RPC_URL` | RPC of the 0G chain where the AgenticID contract lives — the attestor worker injects its own `ATTESTOR_CHAIN_RPC` (mainnet for `agentdna.0g.ai`, Galileo testnet for `agentdna-testnet.0g.ai`). Public, so it must not embed a credential: sealed prints it in the boot log (`/log`, `/log.html`, owner-authenticated), and the attestor serves its source, `ATTESTOR_CHAIN_RPC`, in `GET /config` |
 | `AGENTIC_ID_ADDR` | AgenticID contract address |
 | `VERIFIED_FEEDBACK_ADDR` | VerifiedFeedbackRegistry **proxy** address, injected by the attestor worker next to `AGENTIC_ID_ADDR` (from its `ATTESTOR_VERIFIED_FEEDBACK_ADDR`). It is the EIP-191 version `0x00` intended validator every serve-proof signature is bound to. If it is unset, malformed or the zero address, sealed logs one `WARN` line at boot and emits **no** `X-Agent-Proof`, the same path as an agent without a chain identity. Once the chain client has dialled, sealed also reads its `getIdentityRegistry()`: unless that is `AGENTIC_ID_ADDR` (no code, a revert or an unreadable result after retries count as not), it logs a `WARN` naming both addresses and takes the same no-proof path. It never falls back to the legacy `personal_sign` wrap, which the registry rejects |
-| `INDEXER_URL` | 0g-storage indexer URL; fallback used when the `dataDescription`'s indexer field is empty. Public, so it must not embed a credential: it is recorded in each uploaded entry's on-chain `dataDescription` (as the attestor records it at mint), printed in the boot log (`/log`, `/log.html`, owner-authenticated) and passed to the `0g-storage-client` download CLI as a command-line argument |
+| `INDEXER_URL` | 0G Storage v1 indexer URL; used when the `dataDescription`'s indexer field is empty, and for the v1 step of a v2 pointer's read (§5). Public, so it must not embed a credential: it is recorded in each entry uploaded to v1 in the on-chain `dataDescription` (as the attestor records it at mint), printed in the boot log (`/log`, `/log.html`, owner-authenticated) and passed to the `0g-storage-client` download CLI as a command-line argument |
 | `API_KEY` | the inference credential, forwarded by attestor in the deploy / Recreate envelope. It is read once into `settings.Resolved.APIKey` and is never part of the settings document and never persisted; scrubbed from the environment after provisioning. The harness does not receive it: sealed's inference route sets it (through the credential proxy), and the harness holds a placeholder; only for a provider sealed knows no endpoint of does the key go into the harness's environment (`internal/framework/harness/spawn.go` `holdInferenceKey`; [CONFIG_SURFACE.md](CONFIG_SURFACE.md) §7) |
 | `SEAL_SECRET_ENV` | (optional) the owner's secret env (today only `API_KEY`), ECIES-sealed by the SDK to the agentSeal public key so the owner's wallet prompt shows ciphertext only (issue #166). Opened after Phase 2 with `agentSeal_priv`; applied only when its `owner` equals the live on-chain owner; wins over a plain `API_KEY`. V2 binds the provider; v3 binds its routing hash and accepted registry version/digest, reading that historical snapshot on every boot (including stop/start). Plaintext/v1 keys are compute-only. Invalid ciphertext logs `FAIL`, records `secret_env_not_applied: <reason>`, and refuses plaintext fallback and settings rendering (`internal/secretenv`). Provider mismatch requires reset with the matching key |
 | `SANDBOX_PROXY_DOMAIN` + `DAYTONA_SANDBOX_ID` | used to build `AGENT_PUBLIC_URL`, in the form `http://8080-<sandbox_id>.<proxy_domain>`; the agent's own exposed port is hard-coded `:8080` by sealed proxy |
@@ -1063,8 +1111,9 @@ chat. Apply's outcomes:
 funds", a data-less revert of the seal wallet's own transaction) from the
 rest; `commitretry.go::commitFailureStatus` turns either into the warning.
 Every failure is also checked against the seal wallet (`fundsShortfall`):
-when its balance is under the failed step's gas (a storage submit 450k, an
-update 350k, the largest measured on Galileo, rounded up) at the current gas
+when its balance is under the failed step's gas (a storage submit 450k under
+0G Storage v1, none under v2; an update 350k; the largest measured on Galileo,
+rounded up) at the current gas
 price, it is the funds case at once, and the warning names the wallet and
 both amounts ("the agent's wallet 0x… has 0.10 OG, about 0.90 OG is needed
 for its next transaction"). That covers a failure whose error names no
@@ -1098,8 +1147,8 @@ roots** the TEE was running. Internally, each role in `currentSnapshot` tracks
 two fields:
 - `content_hash` = sha256(local plaintext) — used for drift detection only, **not**
   carried in the envelope
-- `data_hash` = the root hash of the encrypted blob on 0g-storage (what the chain
-  references) — this is what goes into the envelope's `data_hashes`
+- `data_hash` = the hash of the encrypted blob on 0g-storage, its v1 root or its
+  v2 data hash (what the chain references) — this is what goes into the envelope's `data_hashes`
 
 Drift detection uses only `content_hash`, but serve-proof has to
 carry `data_hash` so verifiers can cross-check that "what's on chain

@@ -33,6 +33,7 @@
 package uploader
 
 import (
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -42,6 +43,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 
 	"seal-verify/internal/chain"
+	"seal-verify/internal/dataplane"
 	"seal-verify/internal/framework"
 	"seal-verify/internal/state"
 )
@@ -63,11 +65,7 @@ type onChainDescription struct {
 	Upstream *upstreamRef `json:"upstream,omitempty"`
 }
 
-type storagePtr struct {
-	RootHash string `json:"root_hash"`
-	Indexer  string `json:"indexer"`
-	Size     int    `json:"size"`
-}
+type storagePtr = dataplane.Pointer
 
 // roleOf returns the role tag inside a JSON-wrapped dataDescription.
 // Falls back to the raw string if the description doesn't parse as JSON
@@ -121,6 +119,9 @@ type Uploader struct {
 	agentSealPub  []byte // 33-byte compressed secp256k1 pubkey
 
 	indexerURL string // recorded into dataDescription.storage_ptr.indexer
+	storageTag string
+
+	storageSource func(context.Context) *dataplane.V2
 
 	// roleLocks serializes Apply's per-role work in case any future code
 	// path invokes Apply outside the single watcher goroutine (today only
@@ -175,8 +176,33 @@ func New(
 		rpcURL:     rpcURL,
 		signer:     priv,
 	}
-	return newWith(adapter, agent, chainClient, storage, tokenID, agentSealPriv, pub, indexerURL), nil
+	u := newWith(adapter, agent, chainClient, storage, tokenID, agentSealPriv, pub, indexerURL)
+	if v2 := dataplane.ActiveV2(); v2 != nil {
+		u.useV2(*v2)
+	}
+	return u, nil
 }
+
+func (u *Uploader) SetStorageSource(f func(context.Context) *dataplane.V2) { u.storageSource = f }
+
+func (u *Uploader) useV2(v dataplane.V2) {
+	u.indexerURL = v.Relayer
+	u.storageTag = dataplane.StorageV2
+	if s, ok := u.storage.(interface{ useV2(dataplane.V2) }); ok {
+		s.useV2(v)
+	}
+}
+
+func (u *Uploader) refreshStorage(ctx context.Context) {
+	if !u.uploadsPayGas() || u.storageSource == nil {
+		return
+	}
+	if v2 := u.storageSource(ctx); v2 != nil {
+		u.useV2(*v2)
+	}
+}
+
+func (u *Uploader) uploadsPayGas() bool { return u.storageTag == "" }
 
 // newWith builds an Uploader from already-validated dependencies. Used by
 // New (production path) and by tests that inject mock chain / storage.

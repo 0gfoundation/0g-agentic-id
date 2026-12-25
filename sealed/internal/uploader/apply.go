@@ -60,6 +60,7 @@ func (u *Uploader) Apply(ctx context.Context, plaintexts map[string][]byte) erro
 // merged content and the record of what it merged together). The caller
 // keeps it from running beside another Apply (watcher.Exclusive).
 func (u *Uploader) ApplyWith(ctx context.Context, plaintexts map[string][]byte, up *UpstreamCommit) error {
+	u.refreshStorage(ctx)
 	chainEntries, err := u.chain.IntelligentDatasOf(ctx, u.tokenID)
 	if err != nil {
 		return fmt.Errorf("uploader.Apply: read chain entries: %w", err)

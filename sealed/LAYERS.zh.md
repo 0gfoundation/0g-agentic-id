@@ -69,7 +69,7 @@
 内容：
 - Debian 和固定版本的 node；python3；给 owner 的 agent 用的浏览器（Chromium、Playwright MCP
   服务器和 TigerVNC 的 X 服务器，由 `sealed-browser-mcp` 运行，见 [images/harness/browser](images/harness/browser/README.zh.md)）；读 owner 上传的 PDF 用的 `pdftotext`（poppler-utils）；
-- sealed 要用的工具：git、procps、0g-storage-client（编镜像时 sealed 的 `go.mod` 固定的那个版本；要用别的版本的 sealed，就要新镜像）；
+- sealed 要用的工具：git、procps、0g-storage-client（编镜像时 Dockerfile 的 `STORAGE_CLIENT_VERSION` 那个版本，测试保证它等于 sealed 的 `go.mod` 固定的版本；要用别的版本的 sealed，就要新镜像）；
 - 加载器。
 
 base 不带 sealed，也不带 harness 包：两者都按信任合约的名单从制品发布处取（第 10 节）。新镜像的容器启动之前，能在它上面跑的 sealed 和 harness 包要先发布、登记（第 8 节）。托管程序的 launcher 也不在 base 里：它是 sealed 程序的一部分，随 sealed 版本一起换。

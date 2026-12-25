@@ -21,6 +21,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 
 	"seal-verify/internal/chain"
+	"seal-verify/internal/dataplane"
 	"seal-verify/internal/framework"
 	"seal-verify/internal/logger"
 	"seal-verify/internal/manifest"
@@ -43,7 +44,7 @@ type Chain interface {
 }
 
 // Blobs downloads one ciphertext from 0g-storage (dataplane.Download).
-type Blobs func(ctx context.Context, root [32]byte, indexer string) ([]byte, error)
+type Blobs func(ctx context.Context, root [32]byte, at dataplane.Location) ([]byte, error)
 
 // Files is the adapter itself: the merged result is written through it
 // (Restore, RestoreEntry, RemoveEntry), so each file lands where and as the
@@ -651,17 +652,17 @@ func (s *Service) againBase(ctx context.Context, du DeferredUnit, tRef, bRef *ro
 	}
 	name := unitName(du.Role, du.Path)
 	var key []byte
-	indexer := s.deps.FallbackIndexer
+	at := dataplane.Location{Indexer: s.deps.FallbackIndexer}
 	for _, r := range []*roleRef{tRef, bRef} {
 		if r != nil && r.Key != nil {
-			key, indexer = r.Key, r.Indexer
+			key, at = r.Key, r.At
 			break
 		}
 	}
 	if key == nil {
 		return UnitBase{}, nil, fmt.Sprintf("%s, left for the owner last time, has no base now (no key for its role), so it is for the agent as a unit without one.", name)
 	}
-	o, err := s.open(ctx, &roleRef{Role: du.Role, DataHash: h, Key: key, Indexer: indexer})
+	o, err := s.open(ctx, &roleRef{Role: du.Role, DataHash: h, Key: key, At: at})
 	if err != nil {
 		return UnitBase{}, nil, fmt.Sprintf("%s, left for the owner last time, has no base now (%v), so it is for the agent as a unit without one.", name, err)
 	}

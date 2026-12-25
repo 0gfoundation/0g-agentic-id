@@ -130,9 +130,10 @@ safety and merges the files both sides changed.
   `/restart harness`. A sealed restart during the commit starts the harness
   on the merged files; when the next start puts them back (the commit did
   not land), the harness is restarted the same way to take the persona back.
-- **Cost.** Before the commit, its cost (the storage uploads and the update)
-  is checked against the agent's wallet; a wallet that cannot pay it puts
-  the files back before anything is spent, and says how much is needed.
+- **Cost.** Before the commit, its cost (the storage uploads, which take no
+  gas under 0G Storage v2, and the update) is checked against the agent's
+  wallet; a wallet that cannot pay it puts the files back before anything is
+  spent, and says how much is needed.
 - **A commit whose outcome is unknown.** When the update's transaction may
   still land (still pending after the wait, or the chain unreadable), the
   merged files stay on disk, and every commit after it carries the new

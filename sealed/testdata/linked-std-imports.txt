@@ -54,6 +54,7 @@ hash/adler32
 hash/crc32
 hash/fnv
 html
+html/template
 io
 io/fs
 io/ioutil
@@ -66,6 +67,7 @@ math
 math/big
 math/bits
 math/rand
+math/rand/v2
 mime
 mime/multipart
 net
@@ -75,6 +77,7 @@ net/http/httptrace
 net/http/httputil
 net/http/pprof
 net/netip
+net/textproto
 net/url
 os
 os/exec

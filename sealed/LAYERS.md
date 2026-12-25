@@ -164,8 +164,9 @@ Contents:
   `sealed-browser-mcp`, [images/harness/browser](images/harness/browser/README.md));
   `pdftotext` (poppler-utils) for the PDFs the owner uploads;
 - the tools sealed runs: git, procps, 0g-storage-client (the CLI at the
-  version sealed's `go.mod` pinned when the image was built; a sealed version
-  that needs another needs a new image);
+  Dockerfile's `STORAGE_CLIENT_VERSION`, which a test keeps equal to the
+  version sealed's `go.mod` pins, as of when the image was built; a sealed
+  version that needs another needs a new image);
 - the loader.
 
 Base carries no sealed and no harness package: both come from the trust

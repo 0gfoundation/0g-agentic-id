@@ -77,8 +77,8 @@ bug —— 这是 agent 的质量问题，由声誉系统来表达。
 | host 读不到容器内存 | TDX 硬件内存加密 + attestation |
 | 磁盘持久化是加密的 | `agent_seal_priv` 从不以明文写盘；只 provision 到内存 |
 | 框架子进程拿不到 | 0g-harness 的 spawn.go 用显式 whitelist（`PATH`、`HOME`（agent 自己的家目录 `/home/agent`）、`DSH_HOME`（框架目录树的绝对路径，非机密）、bridge 端口和 token、设置给出的模型变量、框架拿到模型 key 时的 `SEAL_MODEL_API_KEY`、`AGENT_PUBLIC_URL`、`SEAL_SIGN_SOCK`、`AGENT_SEAL`、`SEAL_OWNER`、凭据代理的变量）构造子进程 env，不继承 bootstrap 的 env——密钥材料永不穿越子进程边界 |
-| 存储上传不让它离开进程 | `dataplane.Upload` 在 sealed 进程内通过 0g-storage-client Go SDK 上传（`internal/dataplane/upload.go`），SDK 的交易签名器直接由 sealed 已持有的密钥构造，所以密钥从不交给任何子进程 —— 不进参数列表（`/proc/<pid>/cmdline` 对所有本地用户可读，降权后的 agent 也不例外），不进环境变量，不经文件描述符，也不落文件。blob 从内存直接交给 SDK（不写临时文件）。本次上传一旦结束（比如在 90s 截止时被放弃），SDK 就不能再用这把密钥签名或发送交易：签名器拒绝签名，fullnode 客户端也拒绝发送，provider 的每次重试都一样；只有截止那一刻已经在线路上的发送仍可能到达节点，这和 CLI 在截止时被杀掉的情形相同。代价是体积和故障隔离。SDK 往这个进程里多链接了约 360 个非标准库包（大部分是 go-ethereum 的 node 栈；细节见 `QUIRKS.md`），并经由它们带进了标准库的 `net/http/pprof` 和 `expvar`（见下一行）；`TestLinkedPackages_Reviewed` 同时钉住这些非标准库包和它们直接导入的标准库包。上传现在也和 sealed 共用一个进程：SDK 自己起的 goroutine 里一旦 panic，或上传期间内存耗尽，结束的是 sealed，连同 agent 一起（作为 PID 1 时容器也一起结束；0g-harness 镜像里加载器会重新启动 sealed，10 分钟内最多 5 次），而以前只会结束一次 CLI 运行（`runBounded` 只 recover 调用 SDK 的那个 goroutine；见 `QUIRKS.md`）。钉住的 SDK 版本还会在 2 MiB 以上 blob 的提交每次被回滚、或回执查询失败后，留下一个永久阻塞的 goroutine，以前 CLI 运行结束退出时会把它一并带走；`Upload` 给它们能累积的数量设了上限（见 `QUIRKS.md`）。下载仍经 `privsep.RootCommand`（只在仅 root 可写的 `PATH` 目录中解析）运行 0g-storage-client CLI，下载不涉及密钥；镜像（`images/harness/Dockerfile`）把它装到 `/usr/local/bin`。由 `internal/dataplane` 的测试钉住：`Upload` 不起任何子进程（一道源码检查：上传路径上不出现任何启动进程的 API，`internal/privsep` 的命令构造函数也算在内；再加 root 侧的结构测试不给 `Upload` 列任何可运行的二进制）、源码里出现启动进程 API 的依赖是一份审查过的固定清单、SDK 接线与 CLI 一致、签名和发送随上传结束而停止 |
-| 没有 HTTP endpoint 暴露它 | sealed 的 mux 只提供派生的签名和公开地址，从不返回 priv 字节。profile 和进程变量也不对外提供：被链接进来的库（`net/http/pprof`、`expvar`）在 init 时注册到 `http.DefaultServeMux` 上的 `/debug/pprof/*` 和 `/debug/vars` 路由，sealed 启动时通过替换这个 mux 一并丢掉（`defaultmux.go`） |
+| 存储上传不让它离开进程 | `dataplane.Upload` 在 sealed 进程内通过 0g-storage-client Go SDK 上传（`internal/dataplane/upload.go`），SDK 的交易签名器直接由 sealed 已持有的密钥构造，所以密钥从不交给任何子进程 —— 不进参数列表（`/proc/<pid>/cmdline` 对所有本地用户可读，降权后的 agent 也不例外），不进环境变量，不经文件描述符，也不落文件。blob 从内存直接交给 SDK（不写临时文件）。本次上传一旦结束（比如在 90s 截止时被放弃），SDK 就不能再用这把密钥签名或发送交易：签名器拒绝签名，fullnode 客户端也拒绝发送，provider 的每次重试都一样；只有截止那一刻已经在线路上的发送仍可能到达节点，这和 CLI 在截止时被杀掉的情形相同。代价是体积和故障隔离。SDK 往这个进程里多链接了约 360 个非标准库包（大部分是 go-ethereum 的 node 栈；细节见 `QUIRKS.md`），并经由它们带进了标准库的 `net/http/pprof` 和 `expvar`（见下一行）；`TestLinkedPackages_Reviewed` 同时钉住这些非标准库包和它们直接导入的标准库包。上传现在也和 sealed 共用一个进程：SDK 自己起的 goroutine 里一旦 panic，或上传期间内存耗尽，结束的是 sealed，连同 agent 一起（作为 PID 1 时容器也一起结束；0g-harness 镜像里加载器会重新启动 sealed，10 分钟内最多 5 次），而以前只会结束一次 CLI 运行（`runBounded` 只 recover 调用 SDK 的那个 goroutine；见 `QUIRKS.md`）。钉住的 SDK 版本还会在 2 MiB 以上 blob 的提交每次被回滚、或回执查询失败后，留下一个永久阻塞的 goroutine，以前 CLI 运行结束退出时会把它一并带走；`Upload` 给它们能累积的数量设了上限（见 `QUIRKS.md`）。下载仍经 `privsep.RootCommand`（只在仅 root 可写的 `PATH` 目录中解析）运行 0g-storage-client CLI，下载不涉及密钥；镜像（`images/harness/Dockerfile`）把它装到 `/usr/local/bin`。由 `internal/dataplane` 的测试钉住：`Upload` 不起任何子进程（一道源码检查：上传路径上不出现任何启动进程的 API，`internal/privsep` 的命令构造函数也算在内；再加 root 侧的结构测试不给 `Upload` 列任何可运行的二进制）、源码里出现启动进程 API 的依赖是一份审查过的固定清单、SDK 接线与 CLI 一致、签名和发送随上传结束而停止。在 0G Storage v2 下，`dataplane.UploadV2`（`internal/dataplane/v2.go`）在同一进程内通过 v2 SDK 的 relayer client 上传：密钥签 relayer 的 EIP-712 上传和 standing 声明，以及账户服务的登记消息，交给 attestor 的只是这个签名（`/storage/v2/key`），从不是密钥。v2 SDK 又多链接了约 90 个非标准库包，其中有 grpc（sealed 不发任何 gRPC 调用），并经由 grpc 带进 `golang.org/x/net/trace`（见下一行）；`TestUploadV2Path_NamesNoProcessAPI` 钉住 v2 上传路径上不出现任何启动进程的 API |
+| 没有 HTTP endpoint 暴露它 | sealed 的 mux 只提供派生的签名和公开地址，从不返回 priv 字节。profile 和进程变量也不对外提供：被链接进来的库（`net/http/pprof`、`expvar`）在 init 时注册到 `http.DefaultServeMux` 上的 `/debug/pprof/*` 和 `/debug/vars` 路由，以及 `golang.org/x/net/trace` 注册在那里的 `/debug/requests` 和 `/debug/events`，sealed 启动时通过替换这个 mux 一并丢掉（`defaultmux.go`） |
 | provisioning 链路不会泄漏它 | attestor 用 ECIES 把 `agent_seal_priv` 加密到临时 `container_pubkey`；只有持有配对 `container_privkey` 的一方能解开。这对 keypair **不是**在本容器内生成的 —— 是 0g-Sandbox 封装层生成、把私钥那一半作为 `SANDBOX_SEAL_KEY` 注入进来，Phase 0 只做一件事：把它跟 `attestation.pubkey` 互证（`internal/config/config.go`）。因此 sandbox 封装层在这一跳里属于 TCB；这一跳之所以还站得住，靠的是 attestor 只会加密到 v3 证书携带的那个 pubkey —— 证书须由它信任的 sandbox provider 的 key 签发、并绑定该 provider 的 chain、TappRegistry、appId 和注册 epoch —— 或加密到它从这样一张证书记录下来的 pubkey。provision 成功后 sealed 会把密钥字节清零、并 unset 掉环境变量，但代码里记着一条 `/proc/<pid>/environ` 注意事项（`config.go:265-282`）。完整流程 + 各道闸门见下文 [信任链](#信任链agent_seal_priv-如何到达-tee) |
 
 任何对 sealed 的未来变更，只要可能跨越这条边界 —— 即使是间接的
@@ -519,7 +519,7 @@ task_hash = keccak256(method ‖ uri ‖ keccak256(reqBody) ‖ keccak256(respBo
 
 ### 状态绑定需要一个**已激活**的 agent（为什么新 agent 的 `data_hashes` 可能为空）
 
-`data_hashes` 是 agent **当前** iData 的 0g-storage root，每一条都可与
+`data_hashes` 是 agent **当前** iData 的 0g-storage 哈希（v1 root 或 v2 data hash），每一条都可与
 `intelligentDatasOf(tokenId)` 交叉校验。serve 路径只签"当前运行的 plaintext
 被链上某个 storage root 佐证"的那些 role —— 它**不会**签一个纯本地的 content
 hash（对方拿到也没法独立拉取内容验证）。data-bound 声誉的前提是数据可被独立取回。
@@ -760,7 +760,7 @@ agent 进程是 sealed 此后以 root 身份所做一切的不可信输入，所
   运行哪个包的安装脚本，后者指向 root 的工具链按路径打开的文件，而那可能在
   agent 目录树里；两者都只来自镜像（它的信任库和工具链归 root 所有的配置）。
   sealed 自己的进程以 root 身份、在同一个环境里运行，同样的规则也适用于它：
-  启动时、在它的第一个 TLS 连接（链 RPC、attestor、存储 indexer、推理
+  启动时、在它的第一个 TLS 连接（链 RPC、attestor、存储 indexer 和 relayer、推理
   router）之前，无论 `SSL_CERT_FILE` 和 `SSL_CERT_DIR` 指向什么，都将其移除
   （`ScrubTrustEnv`），所以它信任的 CA 来自镜像。只在它们指向仅 root 可写的
   文件时保留是不够的：`/proc/self/environ` 是 root 所有、权限 0400 的文件，
@@ -849,7 +849,13 @@ agent 进程的 spawn 之外设工作目录（root 命令的工作目录经 `Roo
 `--key` 参数形式的密钥，而 `/proc` 会把进程参数暴露给容器内的每个 uid。所以
 `dataplane.Upload` 不运行它，而是在 sealed 进程内通过该客户端的 Go SDK 上传
 （`internal/dataplane/upload.go`；见上表），上传期间密钥隔离结论同样成立。
-下载仍运行这个 CLI，经由 `privsep.RootCommand`，且不涉及密钥。
+在 0G Storage v2 下，relayer client 同样在进程内运行（`dataplane.UploadV2`）。
+v1 下载仍运行这个 CLI，经由 `privsep.RootCommand`，且不涉及密钥；v2 的读也不涉及密钥。
+
+**读到的内容要对得上链上的名字。** v2 读一边收一边对照 data hash 校验（v2 SDK）。
+经 attestor 映射（`GET /storage/v2/map/{v1root}`，用于搬到 v2 的 v1 数据）读一个
+v1 root 时，sealed 用 v1 SDK 从收到的字节重算 v1 Merkle root，等于链上写的 root
+才收下，所以映射没法换掉内容。
 
 经 socket 签名这件事，跟任何钱包里
 `eth_signTransaction` / `personal_sign` 的工作方式同构：钱包担保
