@@ -229,14 +229,27 @@ export class AgentStorage {
     what: string,
     route: { method: 'GET' | 'POST'; path: string; body?: Record<string, unknown>; timeoutMs: number },
     deadline?: { at: number },
+    held?: { message?: string; signature?: string },
   ): Promise<AgentStorageStatus> {
     requireDelegatedAgent(this.ctx, sealId, `storage ${what}`);
     requireDelegatedPermission(this.ctx, 'settings', `storage ${what}`);
     const { walletClient, account } = requireRequestSigner(this.ctx);
-    const message = storageAuthMessage(sealId, Math.floor(Date.now() / 1000), what);
-    const signedAt = Date.now();
-    const signature = await walletClient.signMessage({ account, message });
-    if (deadline) deadline.at += Date.now() - signedAt;
+    const unixOf = (m: string) => Number(m.split(':')[2]);
+    let message: string;
+    let signature: string;
+    if (held?.message && held.signature && Math.floor(Date.now() / 1000) - unixOf(held.message) <= SIGN_FRESH_SECS) {
+      message = held.message;
+      signature = held.signature;
+    } else {
+      message = storageAuthMessage(sealId, Math.floor(Date.now() / 1000), what);
+      const signedAt = Date.now();
+      signature = await walletClient.signMessage({ account, message });
+      if (deadline) deadline.at += Date.now() - signedAt;
+      if (held) {
+        held.message = message;
+        held.signature = signature;
+      }
+    }
     const payload = route.body === undefined ? undefined : JSON.stringify(route.body);
     const ATTEMPTS = 3;
     let lastErr: unknown;
@@ -295,6 +308,7 @@ export class AgentStorage {
 
   private async acceptWithRetry(sealId: `0x${string}`, offerId: string, deadline: { at: number }): Promise<AgentStorageStatus> {
     const busyWall = Math.min(deadline.at, Date.now() + this.busyLimitMs);
+    const held: { message?: string; signature?: string } = {};
     for (;;) {
       try {
         return await this.request(sealId, `accept-${offerId}`, {
@@ -302,7 +316,7 @@ export class AgentStorage {
           path: '/storage/account/accept',
           body: { seal_id: sealId.toLowerCase(), sponsorship: offerId },
           timeoutMs: 40_000,
-        }, deadline);
+        }, deadline, held);
       } catch (e) {
         if (!(e instanceof AgentStorageError) || e.code !== 'storage_busy') throw e;
         if (Date.now() + this.busyRetryMs >= busyWall) throw e;
@@ -420,6 +434,7 @@ export interface OfferStorageCardOpts {
 }
 
 const RUNWAY_SECS_WHEN_REPLACING = 7 * 86400;
+const SIGN_FRESH_SECS = 240;
 
 function inBrowser(): boolean {
   return (globalThis as { window?: unknown }).window !== undefined;

@@ -39,7 +39,7 @@ function attestorServer(p = {}) {
     req.on('data', (c) => chunks.push(c));
     req.on('end', () => {
       const url = new URL(req.url, 'http://x');
-      seen.push({ method: req.method, path: url.pathname, raw: Buffer.concat(chunks).toString('utf8') });
+      seen.push({ method: req.method, path: url.pathname, headers: req.headers, raw: Buffer.concat(chunks).toString('utf8') });
       const json = (code, o) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(o)); };
       const body = () => ({ account: current.account, state: current.state, cap_micros: current.cap, used_micros: 0,
         held_bytes: 0, max_bytes: 21474836480, paid_until: null, kept_until: null, offers: current.offers, needed: true });
@@ -554,4 +554,28 @@ test('a deadline that is over before the first request ends in words, not undefi
   assert.match(err.message, /the attestor did not answer in time/);
   assert.match(err.message, /storage status/);
   att.server.close();
+});
+
+test('a busy accept is signed once and sent again: the same message, up to four requests', async () => {
+  const signatures = [];
+  const att = await attestorServer({ acceptBusy: 3, state: 'waiting' });
+  const acc = await accountServer({});
+  const { AgentStorage } = await loadOnce();
+  const ag = new AgentStorage({
+    attestorUrl: `http://127.0.0.1:${att.port}`,
+    account: OWNER,
+    walletClient: { signMessage: async ({ message }) => { signatures.push(message); return OWNER.signMessage({ message }); } },
+    chain: { id: 16602 },
+    attestorConfig: async () => ({ storage: { chain_id: 16602, card_micros: 1000000, confirm_url: null } }),
+  }, { busyRetryMs: 5, busyLimitMs: 60_000 });
+  const result = await ag.giveCard(SEAL, { accountService: { url: `http://127.0.0.1:${acc.port}`, signinDomain: 'galileo-account.0g.ai' } });
+  assert.equal(result.state, 'active');
+  assert.equal(att.acceptHits(), 4, 'three busy answers, then the good one');
+  const acceptSignatures = signatures.filter((m) => m.includes(':accept-'));
+  assert.equal(acceptSignatures.length, 1, `the wallet signed accept once (${JSON.stringify(signatures)})`);
+  const acceptRequests = att.seen().filter((r) => r.method === 'POST' && r.path === '/storage/account/accept');
+  assert.equal(acceptRequests.length, 4);
+  const messages = acceptRequests.map((r) => r.headers['x-auth-message']);
+  assert.ok(messages.every((m) => m === messages[0]), `the same message went out again (${JSON.stringify(messages)})`);
+  att.server.close(); acc.server.close();
 });
