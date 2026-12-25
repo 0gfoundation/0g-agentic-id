@@ -103,7 +103,7 @@ pub async fn connect(url: &str) -> anyhow::Result<PgPool> {
 // Take the write-intent table lock before row locks. Otherwise an online
 // schema bootstrap can hold a Share lock while waiting for our row lock's
 // transaction, and our later UPDATE waits to upgrade its table lock.
-async fn deployment_tx(pool: &PgPool) -> anyhow::Result<Transaction<'_, Postgres>> {
+pub(crate) async fn deployment_tx(pool: &PgPool) -> anyhow::Result<Transaction<'_, Postgres>> {
     let mut tx = pool.begin().await?;
     sqlx::query("LOCK TABLE deployments IN ROW EXCLUSIVE MODE")
         .execute(&mut *tx)

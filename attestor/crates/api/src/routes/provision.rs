@@ -206,7 +206,7 @@ async fn provision(
             "authorized sandbox ID is not persisted yet",
         ));
     }
-    let _owner = match d.agent_id {
+    let owner = match d.agent_id {
         Some(agent) => {
             let owner = state.chain.owner_of(agent).await?;
             if auth.owner != Some(owner) {
@@ -444,6 +444,17 @@ async fn provision(
             },
         );
 
+    let commits = state
+        .chain
+        .attestor_may_update()
+        .await
+        .map_err(|e| ApiError::unavailable(format!("AgenticID could not be asked: {e}")))?;
+    let encrypted_storage = if commits {
+        storage_for_boot(state, req.seal_id, owner, &record.pubkey).await?
+    } else {
+        None
+    };
+
     // A fresh opaque status token per boot; only its hash is stored, beside
     // the settings actually served.
     let token = status::new_status_token();
@@ -478,11 +489,13 @@ async fn provision(
             "boot authorization changed during provisioning",
         ));
     }
+    wait_for_open_commit(state, req.seal_id).await?;
     Ok(ProvisionResponse {
         encrypted_agent_seal_priv: encrypted.into(),
         encrypted_settings,
         encrypted_credentials,
-        encrypted_storage: None,
+        encrypted_storage,
+        commits: commits.then(|| "attestor".to_string()),
         encrypted_status_binding: encrypted_status_binding.into(),
         owner_since: attestor_shared::credentials_repo::epoch_time_backfilled(
             state.chain.as_ref(),
@@ -500,6 +513,52 @@ async fn provision(
             None
         }),
     })
+}
+
+const COMMIT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+const COMMIT_LOOK: std::time::Duration = std::time::Duration::from_millis(500);
+
+async fn wait_for_open_commit(state: &AppState, seal_id: SealId) -> ApiResult<()> {
+    let until = tokio::time::Instant::now() + COMMIT_WAIT;
+    while state.commits.is_open(seal_id).await? {
+        if tokio::time::Instant::now() >= until {
+            return Err(ApiError::with_code(
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "commit_running",
+                "what the agent saved last is still on its way to the chain; retry",
+            ));
+        }
+        tokio::time::sleep(COMMIT_LOOK).await;
+    }
+    Ok(())
+}
+
+async fn storage_for_boot(
+    state: &AppState,
+    seal_id: SealId,
+    owner: alloy::primitives::Address,
+    pubkey: &[u8],
+) -> ApiResult<Option<alloy::primitives::Bytes>> {
+    let access = state
+        .storage
+        .for_boot(seal_id, owner)
+        .await
+        .map_err(|e| {
+            ApiError::with_code(
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "storage_unavailable",
+                e.to_string(),
+            )
+        })?;
+    let Some(access) = access else {
+        return Ok(None);
+    };
+    let document = serde_json::to_vec(&access).map_err(|e| ApiError::internal(e.to_string()))?;
+    let sealed = state
+        .crypto
+        .ecies_encrypt(&document, pubkey)
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(Some(sealed.into()))
 }
 
 async fn credentials_for_boot(state: &AppState, seal_id: SealId) -> Option<Vec<u8>> {
@@ -918,6 +977,7 @@ pub(crate) mod tests {
             ways: attestor_shared::mocks::deposit_only(),
             sandbox_grantee: None,
             storage: Arc::new(attestor_shared::agent_storage::NoStorage),
+            commits: attestor_shared::commits::InMemoryCommitStore::new(),
         };
         set_identity(&mut state, identity());
         (state, repo, seal_id)
@@ -937,6 +997,82 @@ pub(crate) mod tests {
 
     fn decrypt(state: &AppState, ct: &[u8], private: [u8; 32]) -> Vec<u8> {
         state.crypto.ecies_decrypt(ct, &private).unwrap()
+    }
+
+    fn a_commit(seal: B256) -> attestor_shared::commits::AgentCommit {
+        attestor_shared::commits::AgentCommit::parse(
+            &serde_json::json!({
+                "v": 1, "seal_id": seal, "agent_id": "1", "base": B256::ZERO,
+                "entries": [{"description": "{}", "hash": B256::ZERO}], "sealed_keys": ["0xaa"], "files": [],
+            })
+            .to_string(),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_boot_is_told_who_commits_and_gets_its_storage_only_then() {
+        use attestor_shared::agent_storage::{mocks::MockAgentStorage, StorageAccess, StorageError};
+        use std::sync::atomic::Ordering;
+        let (mut state, repo, seal) = setup(None).await;
+        let (chain, storage) = (Arc::new(MockChain::new()), MockAgentStorage::new());
+        state.chain = chain.clone();
+        state.storage = storage.clone();
+        let access = StorageAccess {
+            version: 1,
+            relayer: "https://storage.test".into(),
+            chain_id: 1,
+            payouts: "0x".into(),
+            write: None,
+            read: vec![],
+        };
+        *storage.boot.lock().unwrap() = Some(access.clone());
+        let resp = call(&state, first(&repo, seal).await).await.unwrap();
+        assert_eq!((&resp.commits, &resp.encrypted_storage), (&None, &None));
+        assert!(!serde_json::to_string(&resp).unwrap().contains("commits"));
+
+        chain.updates.allowed.store(true, Ordering::SeqCst);
+        let resp = call(&state, later(&repo, seal).await).await.unwrap();
+        assert_eq!(resp.commits.as_deref(), Some("attestor"));
+        let sealed = decrypt(&state, &resp.encrypted_storage.unwrap(), CONTAINER_PRIV);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&sealed).unwrap(),
+            serde_json::to_value(&access).unwrap()
+        );
+        *storage.boot.lock().unwrap() = None;
+        let resp = call(&state, later(&repo, seal).await).await.unwrap();
+        assert_eq!((resp.commits.as_deref(), resp.encrypted_storage), (Some("attestor"), None));
+
+        storage.refuse("for_boot", StorageError::Unavailable("not now".into()));
+        let e = call(&state, later(&repo, seal).await).await.unwrap_err();
+        assert_eq!((e.status, e.code), (StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable"));
+        chain.updates.unreadable.store(true, Ordering::SeqCst);
+        let e = call(&state, later(&repo, seal).await).await.unwrap_err();
+        assert_eq!(e.status, StatusCode::SERVICE_UNAVAILABLE, "never an answer that sounds like the old way");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_boot_waits_for_what_the_agent_saved_last() {
+        use attestor_shared::commits::{CommitStore, InMemoryCommitStore, Outcome};
+        let (mut state, repo, seal) = setup(None).await;
+        let commits = InMemoryCommitStore::new();
+        state.commits = commits.clone();
+        commits.submit(&a_commit(seal), [7; 32], Utc::now()).await.unwrap();
+        let e = call(&state, first(&repo, seal).await).await.unwrap_err();
+        assert_eq!((e.status, e.code), (StatusCode::SERVICE_UNAVAILABLE, "commit_running"));
+
+        let worker = commits.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+            let open = worker.claim("w", Utc::now()).await.unwrap().unwrap();
+            worker.settle(seal, open.number, "w", &Outcome::Stale, Utc::now()).await.unwrap();
+        });
+        let started = tokio::time::Instant::now();
+        call(&state, later(&repo, seal).await).await.unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(6));
+        let started = tokio::time::Instant::now();
+        call(&state, later(&repo, seal).await).await.unwrap();
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO, "nothing open, nothing waited for");
     }
 
     /// Decrypt the settings document the handler sealed to the container.

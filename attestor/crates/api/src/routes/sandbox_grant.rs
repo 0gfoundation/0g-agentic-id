@@ -356,6 +356,7 @@ mod tests {
             ways: attestor_shared::mocks::deposit_only(),
             sandbox_grantee: grantee,
             storage: Arc::new(attestor_shared::agent_storage::NoStorage),
+            commits: attestor_shared::commits::InMemoryCommitStore::new(),
         }
     }
 
@@ -875,6 +876,7 @@ mod tests {
             cfg: belonging_config,
             sandbox_grantee: Some(case["resourceId"].as_str().expect("the grantee").to_string()),
             storage: Arc::new(attestor_shared::agent_storage::NoStorage),
+            commits: attestor_shared::commits::InMemoryCommitStore::new(),
             ..make_state(double.clone(), None)
         };
         let envelope = SandboxEnvelope {

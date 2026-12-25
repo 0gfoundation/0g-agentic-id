@@ -5,6 +5,7 @@
 mod failed_deploy_tests;
 #[cfg(test)]
 mod stop_tests;
+mod commits;
 mod jobs;
 mod lineage;
 mod lost_creates;
@@ -148,6 +149,7 @@ async fn main() -> anyhow::Result<()> {
         )
     })?;
 
+    let saved = attestor_shared::commits::PostgresCommitStore::new(pool.clone());
     let stores = attestor_shared::placements::Stores::over(pool.clone());
     let placements = stores.placements.clone();
     let placement_queries: std::sync::Arc<dyn attestor_shared::placements::PlacementsQuery> =
@@ -196,6 +198,7 @@ async fn main() -> anyhow::Result<()> {
         notes,
         placement_queries,
     };
+    tokio::spawn(commits::run(ctx.chain.clone(), saved, worker_id.clone()));
     match lost_creates::elsewhere(&ctx).await {
         Ok(lost_creates::Elsewhere {
             agents: 0,

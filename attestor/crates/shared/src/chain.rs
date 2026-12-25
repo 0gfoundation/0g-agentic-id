@@ -352,6 +352,7 @@ where
     submit_pool: sqlx::PgPool,
     /// AgenticID's `trustRegistry()` answer (`TRUST_REGISTRY_TTL`).
     trust_registry_answer: AnswerCache<Option<Address>>,
+    may_update_answer: AnswerCache<bool>,
     _t: PhantomData<T>,
 }
 
@@ -443,6 +444,7 @@ where
             submit_lock: tokio::sync::Mutex::new(()),
             submit_pool,
             trust_registry_answer: AnswerCache::new(TRUST_REGISTRY_TTL),
+            may_update_answer: AnswerCache::new(TRUST_REGISTRY_TTL),
             _t: PhantomData,
         })
     }
@@ -1122,6 +1124,95 @@ where
         tracing::info!(?tx_hash, %agent_id, "alloy: setAgentURI submitted");
         Ok(tx_hash)
     }
+
+    async fn attestor_may_update(&self) -> anyhow::Result<bool> {
+        if let Some(answer) = self.may_update_answer.get(std::time::Instant::now()) {
+            return Ok(answer);
+        }
+        let c = AgenticID::new(self.contract_addr, self.provider.clone());
+        let version = c.VERSION().call().await?._0;
+        let answer = agentic_id_lets_attestors_update(&version)
+            && c.isTrustedAttestor(self.sender).call().await?._0;
+        self.may_update_answer
+            .put(std::time::Instant::now(), answer);
+        Ok(answer)
+    }
+
+    async fn update_i_data(
+        &self,
+        agent_id: AgentId,
+        entries: Vec<IntelligentData>,
+        sealed_keys: Vec<Bytes>,
+    ) -> anyhow::Result<TxHash> {
+        let call_data = AgenticID::updateCall {
+            tokenId: agent_id,
+            newDatas: entries
+                .into_iter()
+                .map(|d| AgenticID::IntelligentData {
+                    dataDescription: d.description,
+                    dataHash: d.data_hash,
+                })
+                .collect(),
+            sealedKeys: sealed_keys,
+        }
+        .abi_encode();
+        let mut tx = TransactionRequest::default()
+            .with_from(self.sender)
+            .with_to(self.contract_addr)
+            .with_input(call_data);
+        let gas = match self.provider.estimate_gas(&tx).await {
+            Ok(gas) => gas as u128,
+            Err(e) if is_execution_revert(&e) => {
+                return Err(UpdateRefused::Reverts(decode_err(e).to_string()).into())
+            }
+            Err(e) => return Err(decode_err(e)),
+        };
+        if gas > MOST_UPDATE_GAS {
+            return Err(UpdateRefused::TooMuchGas(gas).into());
+        }
+        tx.set_gas_limit((gas * GAS_LIMIT_BUFFER_NUMERATOR) / GAS_LIMIT_BUFFER_DENOMINATOR);
+        tx.set_max_priority_fee_per_gas(self.priority_fee_wei);
+        tx.set_max_fee_per_gas(self.max_fee_wei);
+        let pending = crate::nonce_submit::with_nonce_lock(
+            &self.submit_pool,
+            self.sender.as_slice(),
+            "update",
+            crate::nonce_submit::SUBMIT_TIMEOUT,
+            || async {
+                let _guard = self.submit_lock.lock().await;
+                self.provider.send_transaction(tx).await.map_err(decode_err)
+            },
+        )
+        .await?;
+        let tx_hash = *pending.tx_hash();
+        tracing::info!(?tx_hash, %agent_id, gas, "alloy: update submitted");
+        Ok(tx_hash)
+    }
+
+    async fn updates_left(&self) -> anyhow::Result<Option<u64>> {
+        let balance = self.provider.get_balance(self.sender).await?;
+        let price = U256::from(self.max_fee_wei) * U256::from(TYPICAL_UPDATE_GAS);
+        if price.is_zero() {
+            return Ok(None);
+        }
+        Ok(Some((balance / price).try_into().unwrap_or(u64::MAX)))
+    }
+}
+
+const MOST_UPDATE_GAS: u128 = 6_000_000;
+const TYPICAL_UPDATE_GAS: u64 = 600_000;
+
+#[derive(Debug, thiserror::Error)]
+pub enum UpdateRefused {
+    #[error("AgenticID refuses the update: {0}")]
+    Reverts(String),
+    #[error("the update takes {0} gas, more than one save may")]
+    TooMuchGas(u128),
+}
+
+pub fn agentic_id_lets_attestors_update(version: &str) -> bool {
+    let mut parts = version.trim().split('.').map(|p| p.parse::<u64>());
+    matches!((parts.next(), parts.next()), (Some(Ok(major)), Some(Ok(minor))) if (major, minor) >= (1, 5))
 }
 
 // Silence unused imports when generic bound uses them transitively.

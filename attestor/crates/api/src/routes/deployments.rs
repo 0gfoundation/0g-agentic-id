@@ -527,6 +527,7 @@ mod tests {
                     ways: attestor_shared::mocks::deposit_only(),
                     sandbox_grantee: None,
                     storage: Arc::new(attestor_shared::agent_storage::NoStorage),
+                    commits: attestor_shared::commits::InMemoryCommitStore::new(),
                 },
                 owner,
             )

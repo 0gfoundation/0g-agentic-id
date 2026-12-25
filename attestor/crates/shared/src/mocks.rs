@@ -312,9 +312,42 @@ pub struct MockChain {
     trust_registry_failure: AtomicBool,
     /// (kind, hash) pairs the trust registry lists.
     listed: Mutex<Vec<(B256, B256)>>,
+    pub updates: MockUpdates,
+}
+
+#[derive(Default)]
+pub struct MockUpdates {
+    pub allowed: AtomicBool,
+    pub unreadable: AtomicBool,
+    pub left: Mutex<Option<u64>>,
+    pub errors: Mutex<Vec<anyhow::Error>>,
+    pub sent: Mutex<Vec<(AgentId, Vec<IntelligentData>, Vec<Bytes>)>>,
+    pub next: Mutex<Vec<UpdateFate>>,
+    pub fates: Mutex<HashMap<TxHash, UpdateFate>>,
+    pub reads: Mutex<Vec<anyhow::Result<Vec<IntelligentData>>>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateFate {
+    Mined,
+    Reverted,
+    Pending,
+    Dropped,
 }
 
 impl MockChain {
+    pub fn mine(&self, tx_hash: TxHash, success: bool) {
+        self.tx_to_receipt.lock().unwrap().insert(
+            tx_hash,
+            ReceiptSummary {
+                tx_hash,
+                block_number: 0,
+                success,
+                agent_id: None,
+            },
+        );
+    }
+
     pub fn set_operator_continuity_failure(&self, fail: bool) {
         self.operator_continuity_failure
             .store(fail, Ordering::SeqCst);
@@ -415,6 +448,7 @@ impl MockChain {
             trust_registry: Mutex::new(None),
             trust_registry_failure: AtomicBool::new(false),
             listed: Mutex::new(Vec::new()),
+            updates: MockUpdates::default(),
         }
     }
 
@@ -751,6 +785,10 @@ impl ChainClient for MockChain {
         &self,
         _agent_id: AgentId,
     ) -> anyhow::Result<Vec<IntelligentData>> {
+        let mut first = self.updates.reads.lock().unwrap();
+        if !first.is_empty() {
+            return first.remove(0);
+        }
         Ok(self.idata.lock().unwrap().clone())
     }
 
@@ -852,6 +890,73 @@ impl ChainClient for MockChain {
         );
         tracing::info!(?tx_hash, %agent_id, %uri, "mock chain: setAgentURI");
         Ok(tx_hash)
+    }
+
+    async fn transaction_outcome(&self, tx_hash: TxHash) -> anyhow::Result<TransactionOutcome> {
+        if let Some(receipt) = self.tx_to_receipt.lock().unwrap().get(&tx_hash) {
+            return Ok(TransactionOutcome::Mined(receipt.clone()));
+        }
+        Ok(match self.updates.fates.lock().unwrap().get(&tx_hash) {
+            Some(UpdateFate::Pending) => TransactionOutcome::Pending,
+            _ => TransactionOutcome::Unknown,
+        })
+    }
+
+    async fn attestor_may_update(&self) -> anyhow::Result<bool> {
+        anyhow::ensure!(
+            !self.updates.unreadable.load(Ordering::SeqCst),
+            "the chain does not answer"
+        );
+        Ok(self.updates.allowed.load(Ordering::SeqCst))
+    }
+
+    async fn update_i_data(
+        &self,
+        agent_id: AgentId,
+        entries: Vec<IntelligentData>,
+        sealed_keys: Vec<Bytes>,
+    ) -> anyhow::Result<TxHash> {
+        let error = {
+            let mut errors = self.updates.errors.lock().unwrap();
+            (!errors.is_empty()).then(|| errors.remove(0))
+        };
+        if let Some(error) = error {
+            return Err(error);
+        }
+        let fate = {
+            let mut next = self.updates.next.lock().unwrap();
+            if next.is_empty() {
+                UpdateFate::Mined
+            } else {
+                next.remove(0)
+            }
+        };
+        let tx_hash = self.next_tx_hash();
+        self.updates.fates.lock().unwrap().insert(tx_hash, fate);
+        self.updates
+            .sent
+            .lock()
+            .unwrap()
+            .push((agent_id, entries.clone(), sealed_keys.clone()));
+        if matches!(fate, UpdateFate::Mined | UpdateFate::Reverted) {
+            self.tx_to_receipt.lock().unwrap().insert(
+                tx_hash,
+                ReceiptSummary {
+                    tx_hash,
+                    block_number: 0,
+                    success: fate == UpdateFate::Mined,
+                    agent_id: None,
+                },
+            );
+        }
+        if fate == UpdateFate::Mined {
+            self.seed_idata(entries, sealed_keys);
+        }
+        Ok(tx_hash)
+    }
+
+    async fn updates_left(&self) -> anyhow::Result<Option<u64>> {
+        Ok(*self.updates.left.lock().unwrap())
     }
 }
 

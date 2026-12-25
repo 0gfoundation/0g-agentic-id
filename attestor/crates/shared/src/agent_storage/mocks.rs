@@ -31,6 +31,7 @@ pub struct MockAgentStorage {
     pub boot: Mutex<Option<StorageAccess>>,
     pub merge: Mutex<Option<StorageAccess>>,
     pub list: Mutex<HashMap<SealId, ListedStorage>>,
+    pub own: Mutex<Option<OwnAccount>>,
     refusals: Mutex<HashMap<&'static str, StorageError>>,
     takes: Mutex<HashMap<&'static str, Duration>>,
     calls: Mutex<Vec<StorageCall>>,
@@ -55,6 +56,7 @@ impl MockAgentStorage {
             boot: Default::default(),
             merge: Default::default(),
             list: Default::default(),
+            own: Default::default(),
             refusals: Default::default(),
             takes: Default::default(),
             calls: Default::default(),
@@ -138,6 +140,13 @@ impl AgentStorage for MockAgentStorage {
         self.take("for_merge", StorageCall::ForMerge { source, reader })
             .await?;
         Ok(self.merge.lock().unwrap().clone())
+    }
+
+    async fn own_account(&self, _agent: SealId) -> Result<Option<OwnAccount>, StorageError> {
+        if let Some(error) = self.refusals.lock().unwrap().get("own_account") {
+            return Err(error.clone());
+        }
+        Ok(self.own.lock().unwrap().clone())
     }
 
     async fn listed(

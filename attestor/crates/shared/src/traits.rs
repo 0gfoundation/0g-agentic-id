@@ -240,6 +240,23 @@ pub trait ChainClient: Send + Sync {
     /// Two-phase deploy: mint with empty URI first, fill via this call
     /// once the canonical AgentCard JSON is uploaded.
     async fn set_agent_uri(&self, agent_id: AgentId, uri: String) -> anyhow::Result<TxHash>;
+
+    async fn attestor_may_update(&self) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
+    async fn update_i_data(
+        &self,
+        _agent_id: AgentId,
+        _entries: Vec<IntelligentData>,
+        _sealed_keys: Vec<Bytes>,
+    ) -> anyhow::Result<TxHash> {
+        anyhow::bail!("update_i_data: not supported by this chain client")
+    }
+
+    async fn updates_left(&self) -> anyhow::Result<Option<u64>> {
+        Ok(None)
+    }
 }
 
 // ── Crypto ──────────────────────────────────────────────────────────────

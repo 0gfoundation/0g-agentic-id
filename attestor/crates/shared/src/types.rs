@@ -1534,6 +1534,8 @@ pub struct ProvisionResponse {
     /// key. Omitted when it stores as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encrypted_storage: Option<Bytes>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commits: Option<String>,
     /// ECIES-encrypted `{"token":"<64 lowercase hex>"}`: the opaque per-boot
     /// status token. The attestor stores only its SHA-256.
     pub encrypted_status_binding: Bytes,
@@ -1681,7 +1683,7 @@ pub struct StorageUploadResult {
 }
 
 // ── Chain: mint params + receipt ────────────────────────────────────────
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct IntelligentData {
     pub description: String,
     pub data_hash: DataHash,

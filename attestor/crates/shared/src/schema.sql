@@ -550,3 +550,39 @@ CREATE TABLE IF NOT EXISTS placed_creates (
 );
 CREATE INDEX IF NOT EXISTS placed_creates_payer ON placed_creates (payer);
 CREATE INDEX IF NOT EXISTS placed_creates_sent_at ON placed_creates (sent_at);
+
+CREATE TABLE IF NOT EXISTS agent_commits (
+    seal_id      BYTEA NOT NULL REFERENCES deployments(seal_id) ON DELETE CASCADE,
+    number       BIGINT NOT NULL,
+    state        TEXT NOT NULL CHECK (state IN ('queued', 'sending', 'done', 'stale', 'failed')),
+    boot         BYTEA NOT NULL,
+    last         BOOLEAN NOT NULL,
+    payload_hash BYTEA NOT NULL,
+    payload      TEXT,
+    version      BYTEA NOT NULL,
+    tx_hash      BYTEA,
+    reason       TEXT,
+    worker       TEXT,
+    kept_at      TIMESTAMPTZ,
+    paid_until   TIMESTAMPTZ,
+    created_at   TIMESTAMPTZ NOT NULL,
+    sent_at      TIMESTAMPTZ,
+    settled_at   TIMESTAMPTZ,
+    PRIMARY KEY (seal_id, number)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS agent_commits_one_open ON agent_commits (seal_id) WHERE state IN ('queued', 'sending');
+CREATE INDEX IF NOT EXISTS agent_commits_open ON agent_commits (created_at) WHERE state IN ('queued', 'sending');
+CREATE INDEX IF NOT EXISTS agent_commits_version ON agent_commits (seal_id, version);
+CREATE INDEX IF NOT EXISTS agent_commits_undone ON agent_commits (settled_at) WHERE state IN ('stale', 'failed');
+
+CREATE TABLE IF NOT EXISTS agent_files (
+    seal_id BYTEA NOT NULL REFERENCES deployments(seal_id) ON DELETE CASCADE,
+    account TEXT NOT NULL,
+    hash    BYTEA NOT NULL,
+    size    BIGINT NOT NULL,
+    since   BIGINT NOT NULL,
+    until   BIGINT,
+    PRIMARY KEY (seal_id, account, hash, since)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS agent_files_named ON agent_files (seal_id, account, hash) WHERE until IS NULL;
+CREATE INDEX IF NOT EXISTS agent_files_held ON agent_files (account, hash) INCLUDE (size);

@@ -11,6 +11,7 @@ pub mod broker;
 pub mod broker_http;
 pub mod broker_mocks;
 pub mod chain;
+pub mod commits;
 pub mod config;
 pub mod credentials_repo;
 pub mod crypto;

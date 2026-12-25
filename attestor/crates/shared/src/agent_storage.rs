@@ -81,6 +81,12 @@ pub struct OwnStorage {
     pub held_bytes: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnAccount {
+    pub account: String,
+    pub max_bytes: u64,
+}
+
 /// A key to read with in another agent's storage account.
 #[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct ReadKey {
@@ -223,6 +229,12 @@ pub trait AgentStorage: Send + Sync {
         agent: SealId,
         owner: Address,
     ) -> Result<Option<StorageAccess>, StorageError>;
+
+    /// The agent's own storage account and the most it may hold, from the table
+    /// alone. None: it has none.
+    async fn own_account(&self, _agent: SealId) -> Result<Option<OwnAccount>, StorageError> {
+        Ok(None)
+    }
 
     /// What `reader` needs to read everything that `source` has stored. None
     /// when nothing of it is on the new storage.

@@ -11,6 +11,7 @@ mod agent_seal_pubkey;
 mod attestor_tls;
 mod avatar;
 mod clone;
+mod commit;
 mod config;
 pub(crate) mod credentials;
 pub(crate) mod delegations;
@@ -150,6 +151,10 @@ pub fn router(state: AppState) -> Router {
         .route("/probe", post(probe::handle))
         .route("/status", post(status::handle))
         .route("/merge/keys", post(merge::handle_keys))
+        .route(
+            "/agent/commit",
+            post(commit::handle).layer(axum::extract::DefaultBodyLimit::max(commit::MOST_BYTES)),
+        )
         // GET and POST alike are owner-gated: the settings document is the
         // owner's, so it is not in any public tier and this is the only way
         // to read it.
