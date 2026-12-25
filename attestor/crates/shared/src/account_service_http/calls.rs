@@ -78,6 +78,26 @@ pub(crate) struct KeyEntry {
 }
 
 #[derive(Deserialize)]
+pub(crate) struct SponsorshipAnswer {
+    #[serde(default)]
+    pub(crate) sponsorship: Option<SponsorshipEntry>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct MeInvitations {
+    #[serde(default)]
+    pub(crate) invitations: Vec<InvitationEntry>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct InvitationEntry {
+    #[serde(default)]
+    pub(crate) id: String,
+    #[serde(default)]
+    pub(crate) account_id: String,
+}
+
+#[derive(Deserialize)]
 pub(crate) struct SponsorshipsAnswer {
     #[serde(default)]
     pub(crate) sponsorships: Vec<SponsorshipEntry>,
@@ -592,27 +612,103 @@ impl Inner {
                 if !id_is_uuid(&invitation.id) {
                     return Err(unavailable(OP, "the answer cannot be read"));
                 }
-                match self
-                    .send(
-                        AccountUser::Notices,
-                        OP,
-                        "POST",
-                        &format!("/v1/me/invitations/{}/accept", invitation.id),
-                        None,
-                        None,
-                        200,
-                        false,
-                    )
-                    .await
-                {
-                    Ok(_) => Ok(account_id),
-                    Err(AccountError::Refused { code, .. }) if code == "invitation_closed" => {
-                        Ok(account_id)
-                    }
-                    Err(error) => Err(error),
-                }
+                self.accept_invitation(&invitation.id, &account_id).await
             }
             Err(AccountError::Refused { code, .. }) if code == "already_member" => Ok(account_id),
+            Err(AccountError::Refused { code, .. }) if code == "already_invited" => {
+                self.finish_open(&agent, &account_id).await
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn finish_open(
+        &self,
+        agent: &SealId,
+        account_id: &str,
+    ) -> Result<String, AccountError> {
+        const OP: &str = "open";
+        let list = self
+            .send(
+                AccountUser::Notices,
+                OP,
+                "GET",
+                "/v1/me/invitations",
+                None,
+                None,
+                200,
+                false,
+            )
+            .await?;
+        let list: MeInvitations = serde_json::from_slice(&list)
+            .map_err(|_| unavailable(OP, "the answer cannot be read"))?;
+        if let Some(waiting) = list
+            .invitations
+            .iter()
+            .find(|entry| entry.account_id == account_id)
+        {
+            if !id_is_uuid(&waiting.id) {
+                return Err(unavailable(OP, "the answer cannot be read"));
+            }
+            return self.accept_invitation(&waiting.id, account_id).await;
+        }
+        let invitee = format!("{:#x}", self.users[AccountUser::Notices as usize].address);
+        let mut invitation = match self
+            .send(
+                AccountUser::Owner,
+                OP,
+                "POST",
+                &format!("/v1/accounts/{account_id}/invitations"),
+                Some(format!("agentdna-inv-{agent:#x}-{account_id}-2")),
+                Some(serde_json::json!({
+                    "invitee": invitee,
+                    "invitee_kind": "wallet",
+                    "role": "billing",
+                })),
+                201,
+                false,
+            )
+            .await
+        {
+            Ok(answer) => {
+                let invitation: IdAnswer = serde_json::from_slice(&answer)
+                    .map_err(|_| unavailable(OP, "the answer cannot be read"))?;
+                invitation
+            }
+            Err(AccountError::Refused { code, .. }) if code == "already_invited" => {
+                return Err(refused(OP, "already_invited"))
+            }
+            Err(error) => return Err(error),
+        };
+        if !id_is_uuid(&invitation.id) {
+            return Err(unavailable(OP, "the answer cannot be read"));
+        }
+        self.accept_invitation(&invitation.id, account_id).await
+    }
+
+    async fn accept_invitation(
+        &self,
+        invitation_id: &str,
+        account_id: &str,
+    ) -> Result<String, AccountError> {
+        const OP: &str = "open";
+        match self
+            .send(
+                AccountUser::Notices,
+                OP,
+                "POST",
+                &format!("/v1/me/invitations/{invitation_id}/accept"),
+                None,
+                None,
+                200,
+                false,
+            )
+            .await
+        {
+            Ok(_) => Ok(account_id.to_string()),
+            Err(AccountError::Refused { code, .. }) if code == "invitation_closed" => {
+                Ok(account_id.to_string())
+            }
             Err(error) => Err(error),
         }
     }
@@ -640,39 +736,50 @@ impl Inner {
         let principal_id = self
             .principal_of(&key.account_id, &name, format!("{:#x}", key.holder))
             .await?;
-        let (limits, budget) = match key.role {
-            crate::account_service::KeyRole::Own => (vec!["publish", "delete"], None),
-            crate::account_service::KeyRole::Guest { month_micros, .. } => (
-                vec!["publish", "delete", "upload"],
-                Some(month_micros),
-            ),
+        let mut puts = vec!["publish", "delete"];
+        let budget = match key.role {
+            crate::account_service::KeyRole::Own => None,
+            crate::account_service::KeyRole::Guest { month_micros, .. } => {
+                puts.push("upload");
+                Some(month_micros)
+            }
         };
-        for what in limits {
-            self.send(
-                AccountUser::Owner,
-                OP,
-                "PUT",
-                &format!("/v1/principals/{principal_id}/limits/storage/{what}"),
-                None,
-                Some(serde_json::json!({"value": 0})),
-                204,
-                false,
-            )
-            .await?;
+        let mut calls: Vec<
+            std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, AccountError>> + Send + '_>>,
+        > = Vec::new();
+        for what in puts {
+            let path = format!("/v1/principals/{principal_id}/limits/storage/{what}");
+            calls.push(Box::pin(async move {
+                self.send(
+                    AccountUser::Owner,
+                    OP,
+                    "PUT",
+                    &path,
+                    None,
+                    Some(serde_json::json!({"value": 0})),
+                    204,
+                    false,
+                )
+                .await
+            }));
         }
         if let Some(month_micros) = budget {
-            self.send(
-                AccountUser::Owner,
-                OP,
-                "PUT",
-                &format!("/v1/principals/{principal_id}/budgets/month?product=storage"),
-                None,
-                Some(serde_json::json!({"amount_micros": month_micros})),
-                204,
-                false,
-            )
-            .await?;
+            let path = format!("/v1/principals/{principal_id}/budgets/month?product=storage");
+            calls.push(Box::pin(async move {
+                self.send(
+                    AccountUser::Owner,
+                    OP,
+                    "PUT",
+                    &path,
+                    None,
+                    Some(serde_json::json!({"amount_micros": month_micros})),
+                    204,
+                    false,
+                )
+                .await
+            }));
         }
+        futures::future::try_join_all(calls).await?;
         let nonce_answer = self
             .send(
                 AccountUser::Owner,
@@ -950,13 +1057,13 @@ impl Inner {
         account_id: &str,
         op: &'static str,
     ) -> Result<crate::account_service::Card, AccountError> {
-        let wrapper: std::collections::HashMap<String, SponsorshipEntry> =
+        let wrapper: SponsorshipAnswer =
             serde_json::from_slice(answer)
                 .map_err(|_| unavailable(op, "the answer cannot be read"))?;
         let entry = wrapper
-            .get("sponsorship")
+            .sponsorship
             .ok_or_else(|| unavailable(op, "the answer cannot be read"))?;
-        card_of(entry, account_id, unix_now())
+        card_of(&entry, account_id, unix_now())
             .ok_or_else(|| unavailable(op, "the answer cannot be read"))
     }
 
