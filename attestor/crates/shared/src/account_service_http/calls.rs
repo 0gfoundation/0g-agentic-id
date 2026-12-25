@@ -152,6 +152,33 @@ struct RegisterKey {
     kind: String,
 }
 
+
+fn card_of(entry: &SponsorshipEntry, account_id: &str, now: i64) -> Option<crate::account_service::Card> {
+    if entry.beneficiary_id != account_id || !entry.products.iter().any(|p| p == "storage") {
+        return None;
+    }
+    let state = match entry.status.as_str() {
+        "offered" => {
+            if entry.expires_at != 0 && entry.expires_at <= now {
+                crate::account_service::CardState::Over
+            } else {
+                crate::account_service::CardState::Offered
+            }
+        }
+        "active" => crate::account_service::CardState::Active,
+        "handing_back" => crate::account_service::CardState::HandingBack,
+        _ => crate::account_service::CardState::Over,
+    };
+    Some(crate::account_service::Card {
+        id: entry.id.clone(),
+        sponsor_id: entry.sponsor_id.clone(),
+        state,
+        cap_micros: entry.cap_micros,
+        ends_at: (entry.ends_at != 0).then_some(entry.ends_at),
+        expires_at: (entry.expires_at != 0).then_some(entry.expires_at),
+    })
+}
+
 pub(crate) enum Mapped {
     Ok(Vec<u8>),
     InProgress,
@@ -824,8 +851,38 @@ impl Inner {
         &self,
         account_id: &str,
     ) -> Result<Vec<crate::account_service::Card>, AccountError> {
-        let _ = account_id;
-        Err(unavailable("cards", "the client does not do this yet"))
+        const OP: &str = "cards";
+        if !id_is_uuid(account_id) {
+            return Err(refused(OP, "not_found"));
+        }
+        self.cards_of(account_id).await
+    }
+
+    async fn cards_of(
+        &self,
+        account_id: &str,
+    ) -> Result<Vec<crate::account_service::Card>, AccountError> {
+        const OP: &str = "cards";
+        let answer = self
+            .send(
+                AccountUser::Owner,
+                OP,
+                "GET",
+                &format!("/v1/accounts/{account_id}/sponsorships"),
+                None,
+                None,
+                200,
+                false,
+            )
+            .await?;
+        let list: SponsorshipsAnswer = serde_json::from_slice(&answer)
+            .map_err(|_| unavailable(OP, "the answer cannot be read"))?;
+        let now = unix_now();
+        Ok(list
+            .sponsorships
+            .iter()
+            .filter_map(|entry| card_of(entry, account_id, now))
+            .collect())
     }
 
     pub(crate) async fn take_card(
@@ -833,8 +890,67 @@ impl Inner {
         account_id: &str,
         card_id: &str,
     ) -> Result<crate::account_service::Card, AccountError> {
-        let _ = (account_id, card_id);
-        Err(unavailable("take_card", "the client does not do this yet"))
+        const OP: &str = "take_card";
+        if !id_is_uuid(account_id) || !id_is_uuid(card_id) {
+            return Err(refused(OP, "not_found"));
+        }
+        if let Some(card) = self
+            .cards_of(account_id)
+            .await?
+            .iter()
+            .find(|card| card.id == card_id)
+            .cloned()
+        {
+            if card.state == crate::account_service::CardState::Active {
+                return Ok(card);
+            }
+        } else {
+            return Err(refused(OP, "not_found"));
+        }
+        match self
+            .send(
+                AccountUser::Owner,
+                OP,
+                "POST",
+                &format!("/v1/sponsorships/{card_id}/accept"),
+                None,
+                None,
+                200,
+                false,
+            )
+            .await
+        {
+            Ok(answer) => self.card_from_answer(&answer, account_id, OP).await,
+            Err(AccountError::Refused { code, .. }) if code == "sponsorship_state" => {
+                match self
+                    .cards_of(account_id)
+                    .await?
+                    .iter()
+                    .find(|card| card.id == card_id && card.state == crate::account_service::CardState::Active)
+                    .cloned()
+                {
+                    Some(card) => Ok(card),
+                    None => Err(refused(OP, "sponsorship_state")),
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn card_from_answer(
+        &self,
+        answer: &[u8],
+        account_id: &str,
+        op: &'static str,
+    ) -> Result<crate::account_service::Card, AccountError> {
+        let wrapper: std::collections::HashMap<String, SponsorshipEntry> =
+            serde_json::from_slice(answer)
+                .map_err(|_| unavailable(op, "the answer cannot be read"))?;
+        let entry = wrapper
+            .get("sponsorship")
+            .ok_or_else(|| unavailable(op, "the answer cannot be read"))?;
+        card_of(entry, account_id, unix_now())
+            .ok_or_else(|| unavailable(op, "the answer cannot be read"))
     }
 
     pub(crate) async fn leave_card(
@@ -842,8 +958,50 @@ impl Inner {
         account_id: &str,
         card_id: &str,
     ) -> Result<(), AccountError> {
-        let _ = (account_id, card_id);
-        Err(unavailable("leave_card", "the client does not do this yet"))
+        const OP: &str = "leave_card";
+        if !id_is_uuid(account_id) || !id_is_uuid(card_id) {
+            return Err(refused(OP, "not_found"));
+        }
+        if let Some(card) = self
+            .cards_of(account_id)
+            .await?
+            .iter()
+            .find(|card| card.id == card_id)
+            .cloned()
+        {
+            if card.state == crate::account_service::CardState::Over {
+                return Ok(());
+            }
+        } else {
+            return Err(refused(OP, "not_found"));
+        }
+        match self
+            .send(
+                AccountUser::Owner,
+                OP,
+                "POST",
+                &format!("/v1/sponsorships/{card_id}/leave"),
+                None,
+                None,
+                200,
+                false,
+            )
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(AccountError::Refused { code, .. }) if code == "sponsorship_state" => {
+                match self
+                    .cards_of(account_id)
+                    .await?
+                    .iter()
+                    .find(|card| card.id == card_id && card.state == crate::account_service::CardState::Over)
+                {
+                    Some(_) => Ok(()),
+                    None => Err(refused(OP, "sponsorship_state")),
+                }
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub(crate) async fn money(

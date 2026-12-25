@@ -36,7 +36,7 @@ fn quick_limits() -> Limits {
     }
 }
 
-type Override = Box<dyn Fn(&Recorded) -> Option<(u16, String)> + Send + Sync>;
+type Override = Box<dyn Fn(&Recorded) -> Option<Reaction> + Send + Sync>;
 
 
 fn pattern_matches(pattern: &str, key: &str) -> bool {
@@ -80,8 +80,10 @@ impl Fake {
                 headers: HashMap::new(),
                 body: body.to_vec(),
             };
-            if let Some(answer) = over(&recorded) {
-                return answer;
+            if let Some(reaction) = over(&recorded) {
+                if let Reaction::Answer { status, body } = reaction {
+                    return (status, String::from_utf8_lossy(&body).to_string());
+                }
             }
         }
         let key = format!("{method} {}", path.split('?').next().unwrap_or(path));
@@ -134,6 +136,11 @@ fn rig_with(fake: Arc<Fake>) -> Rig {
     let handler_fake = fake.clone();
     let handler: crate::broker_http::standin::Handler =
         Arc::new(move |recorded: &Recorded| {
+            if let Some(over) = &handler_fake.over {
+                if let Some(reaction) = over(recorded) {
+                    return reaction;
+                }
+            }
             let (status, body) =
                 handler_fake.answer(&recorded.method, &recorded.path, &recorded.body);
             Reaction::Answer {
@@ -295,10 +302,10 @@ async fn a_failed_sign_in_holds_the_user_off_but_not_the_other_one() {
                     .windows(notices_wallet.len())
                     .any(|w| w == notices_wallet.as_bytes())
             {
-                return Some((
-                    500,
-                    r#"{"error":{"code":"boom","message":"down"}}"#.into(),
-                ));
+                return Some(Reaction::Answer {
+                    status: 500,
+                    body: br#"{"error":{"code":"boom","message":"down"}}"#.to_vec(),
+                });
             }
             None
         })),
@@ -1201,6 +1208,203 @@ async fn a_bad_key_id_is_refused_without_a_call() {
         );
     }
     assert_eq!(rig.server.requests.lock().unwrap().len(), 0);
+}
+
+
+const CARD_ID: &str = "01a2aca3-50b1-7315-952e-6da267aba852";
+const OTHER_ACCOUNT: &str = "01a2aca3-50a5-7649-b79c-ba65d427dd3e";
+
+fn sponsorship(id: &str, beneficiary: &str, products: &str, status: &str, ends_at: i64, expires_at: i64) -> String {
+    format!(r#"{{"id":"{id}","sponsor_id":"{OTHER_ACCOUNT}","beneficiary_id":"{beneficiary}","products":{products},"cap_micros":1000000,"status":"{status}","cause":"","created_at":0,"accepted_at":0,"ends_at":{ends_at},"expires_at":{expires_at}}}"#)
+}
+
+fn cards_routes(list: String) -> Vec<((&'static str, &'static str), Vec<(u16, String)>)> {
+    vec![
+        (("GET", "/v1/accounts/*/sponsorships"), vec![(200, list)]),
+        (("POST", "/v1/sponsorships/*/accept"), vec![(200, format!(r#"{{"sponsorship":{}}}"#, sponsorship(CARD_ID, ORG_ID, r#"["storage"]"#, "active", 0, 0)))]),
+        (("POST", "/v1/sponsorships/*/leave"), vec![(200, format!(r#"{{"sponsorship":{}}}"#, sponsorship(CARD_ID, ORG_ID, r#"["storage"]"#, "ended", 0, 0)))]),
+    ]
+}
+
+use crate::account_service::CardState;
+
+#[tokio::test]
+async fn the_recorded_list_of_cards_is_mapped() {
+    let list = format!(
+        r#"{{"sponsorships":[{},{},{},{},{},{}]}}"#,
+        sponsorship("01a2aca3-5213-7ca2-8544-76b84d859f9b", ORG_ID, r#"["storage"]"#, "handing_back", 1800784714, 0),
+        sponsorship("01a2aca3-514c-73a1-a697-8bee62cf341f", ORG_ID, r#"["storage"]"#, "ended", 0, 0),
+        sponsorship(CARD_ID, ORG_ID, r#"["storage"]"#, "whatever_nobody_knows", 0, 0),
+        sponsorship("01a2aca3-52e9-7582-8a7d-54a22c2c1d9e", ORG_ID, r#"["sandbox"]"#, "offered", 0, 1798797513),
+        sponsorship("01a2aca3-52ea-7582-8a7d-54a22c2c1d9f", OTHER_ACCOUNT, r#"["storage"]"#, "offered", 0, 1798797513),
+        sponsorship("01a2aca3-52eb-7582-8a7d-54a22c2c1d90", ORG_ID, r#"["storage"]"#, "offered", 0, 1798797513),
+    );
+    let rig = rig(&cards_routes(list));
+    let service = service(&rig);
+    let cards = service.inner.cards(ORG_ID).await.unwrap();
+    assert_eq!(cards.len(), 4);
+    assert_eq!(cards[0].state, CardState::HandingBack);
+    assert_eq!(cards[0].ends_at, Some(1800784714));
+    assert_eq!(cards[1].state, CardState::Over);
+    assert_eq!(cards[2].state, CardState::Over);
+    assert_eq!(cards[3].state, CardState::Offered);
+    assert_eq!(cards[3].expires_at, Some(1798797513));
+    assert!(cards.iter().all(|c| c.id != "01a2aca3-52e9-7582-8a7d-54a22c2c1d9e"));
+    assert!(cards.iter().all(|c| c.id != "01a2aca3-52ea-7582-8a7d-54a22c2c1d9f"));
+}
+
+#[tokio::test]
+async fn an_offer_past_its_time_is_over() {
+    let list = format!(
+        r#"{{"sponsorships":[{}]}}"#,
+        sponsorship(CARD_ID, ORG_ID, r#"["storage"]"#, "offered", 0, unix_now() - 10)
+    );
+    let rig = rig(&cards_routes(list));
+    let service = service(&rig);
+    let cards = service.inner.cards(ORG_ID).await.unwrap();
+    assert_eq!(cards[0].state, CardState::Over);
+}
+
+#[tokio::test]
+async fn an_active_card_is_taken_without_a_call() {
+    let list = format!(
+        r#"{{"sponsorships":[{}]}}"#,
+        sponsorship(CARD_ID, ORG_ID, r#"["storage"]"#, "active", 0, 0)
+    );
+    let rig = rig(&cards_routes(list));
+    let service = service(&rig);
+    let card = service.inner.take_card(ORG_ID, CARD_ID).await.unwrap();
+    assert_eq!(card.id, CARD_ID);
+    assert_eq!(card.state, CardState::Active);
+    assert_eq!(count_prefix(&rig, "POST", "/v1/sponsorships/"), 0);
+    service.inner.leave_card(ORG_ID, CARD_ID).await.unwrap();
+    assert_eq!(count_prefix(&rig, "POST", "/v1/sponsorships/"), 1);
+}
+
+#[tokio::test]
+async fn an_over_card_is_left_without_a_call() {
+    let list = format!(
+        r#"{{"sponsorships":[{}]}}"#,
+        sponsorship(CARD_ID, ORG_ID, r#"["storage"]"#, "ended", 0, 0)
+    );
+    let rig = rig(&cards_routes(list));
+    let service = service(&rig);
+    service.inner.leave_card(ORG_ID, CARD_ID).await.unwrap();
+    assert_eq!(count_prefix(&rig, "POST", "/v1/sponsorships/"), 0);
+}
+
+#[tokio::test]
+async fn a_card_of_another_account_is_refused_without_a_call() {
+    let list = format!(
+        r#"{{"sponsorships":[{}]}}"#,
+        sponsorship(CARD_ID, OTHER_ACCOUNT, r#"["storage"]"#, "offered", 0, 0)
+    );
+    let rig = rig(&cards_routes(list));
+    let service = service(&rig);
+    for account in [ORG_ID, "../x"] {
+        let result = service.inner.take_card(account, CARD_ID).await;
+        assert!(matches!(result, Err(AccountError::Refused { code, .. }) if code == "not_found"), "{account}");
+        let result = service.inner.leave_card(account, CARD_ID).await;
+        assert!(matches!(result, Err(AccountError::Refused { code, .. }) if code == "not_found"), "{account}");
+    }
+    assert_eq!(count_prefix(&rig, "POST", "/v1/sponsorships/"), 0);
+}
+
+#[tokio::test]
+async fn a_state_conflict_reads_the_list_once_more() {
+    let now = unix_now();
+    let fresh = format!(
+        r#"{{"sponsorships":[{}]}}"#,
+        sponsorship(CARD_ID, ORG_ID, r#"["storage"]"#, "offered", 0, now + 3600)
+    );
+    let active = format!(
+        r#"{{"sponsorships":[{}]}}"#,
+        sponsorship(CARD_ID, ORG_ID, r#"["storage"]"#, "active", 0, 0)
+    );
+    let mut routes = cards_routes(fresh.clone());
+    routes.push((
+        ("POST", "/v1/sponsorships/*/accept"),
+        vec![(
+            409,
+            r#"{"error":{"code":"sponsorship_state","message":"no"}}"#.into(),
+        )],
+    ));
+    routes.push((
+        ("GET", "/v1/accounts/*/sponsorships"),
+        vec![(200, fresh), (200, active)],
+    ));
+    let taking = rig(&routes);
+    let taking_service = service(&taking);
+    let card = match taking_service.inner.take_card(ORG_ID, CARD_ID).await {
+        Ok(card) => card,
+        Err(e) => panic!("{e:?}"),
+    };
+    assert_eq!(card.state, CardState::Active);
+    assert_eq!(count_prefix(&taking, "GET", "/v1/accounts/"), 2);
+
+    let ended = format!(
+        r#"{{"sponsorships":[{}]}}"#,
+        sponsorship(CARD_ID, ORG_ID, r#"["storage"]"#, "active", 0, 0)
+    );
+    let mut routes = cards_routes(ended);
+    routes.push((
+        ("POST", "/v1/sponsorships/*/leave"),
+        vec![(
+            409,
+            r#"{"error":{"code":"sponsorship_state","message":"no"}}"#.into(),
+        )],
+    ));
+    let leaving = rig(&routes);
+    let leaving_service = service(&leaving);
+    match leaving_service.inner.leave_card(ORG_ID, CARD_ID).await {
+        Err(AccountError::Refused { code, .. }) => assert_eq!(code, "sponsorship_state"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn an_answer_that_got_lost_is_finished_by_the_second_try() {
+    let now = unix_now();
+    let fresh = format!(
+        r#"{{"sponsorships":[{}]}}"#,
+        sponsorship(CARD_ID, ORG_ID, r#"["storage"]"#, "offered", 0, now + 3600)
+    );
+    let active = format!(
+        r#"{{"sponsorships":[{}]}}"#,
+        sponsorship(CARD_ID, ORG_ID, r#"["storage"]"#, "active", 0, 0)
+    );
+    let once = Arc::new(AtomicUsize::new(0));
+    let cut_once = once.clone();
+    let rig = rig_with(Arc::new(Fake {
+        routes: Mutex::new({
+            let mut map = HashMap::new();
+            map.insert(
+                "GET /v1/accounts/*/sponsorships".to_string(),
+                vec![(200, fresh), (200, active)].into(),
+            );
+            map
+        }),
+        over: Some(Box::new(move |recorded: &Recorded| {
+            if recorded.method == "POST"
+                && recorded.path.starts_with("/v1/sponsorships/")
+                && cut_once.fetch_add(1, Ordering::SeqCst) == 0
+            {
+                return Some(Reaction::Cut);
+            }
+            None
+        })),
+        verifies: AtomicUsize::new(0),
+    }));
+    let service = service(&rig);
+    let first = service.inner.take_card(ORG_ID, CARD_ID).await;
+    assert!(matches!(
+        first,
+        Err(AccountError::Unavailable { why, .. }) if why == "the answer broke off"
+    ));
+    let card = service.inner.take_card(ORG_ID, CARD_ID).await.unwrap();
+    assert_eq!(card.state, CardState::Active);
+    assert_eq!(count_prefix(&rig, "POST", "/v1/sponsorships/"), 1);
+    assert_eq!(count_prefix(&rig, "GET", "/v1/accounts/"), 2);
 }
 
 #[tokio::test]
