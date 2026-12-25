@@ -59,12 +59,12 @@ func blob(t *testing.T, n int) []byte {
 
 func TestParseStorage(t *testing.T) {
 	key := "0x" + strings.Repeat("11", 32)
-	good := `{"version":1,"relayer":"https://relayer.example","chain_id":16602,"payouts":"` + testPayouts.Hex() + `","max_bytes":4096,"write":{"account":"a","key":"` + key + `"},"read":[{"account":"b","key":"` + key + `"}]}`
+	good := `{"version":1,"relayer":"https://relayer.example","chain_id":16602,"payouts":"` + testPayouts.Hex() + `","write":{"account":"a","key":"` + key + `","max_bytes":4096,"held_bytes":17},"read":[{"account":"b","key":"` + key + `"}]}`
 	v, err := ParseStorage([]byte(good))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if v.Relayer != "https://relayer.example" || v.ChainID != 16602 || v.Payouts != testPayouts || v.Write.Account != "a" || v.MaxBytes != 4096 || len(v.Read) != 1 || v.Read[0].Account != "b" {
+	if v.Relayer != "https://relayer.example" || v.ChainID != 16602 || v.Payouts != testPayouts || v.Write.Account != "a" || v.MaxBytes != 4096 || v.HeldBytes != 17 || len(v.Read) != 1 || v.Read[0].Account != "b" {
 		t.Fatalf("ParseStorage = %+v", v)
 	}
 	for _, c := range []struct{ name, from, to, err string }{

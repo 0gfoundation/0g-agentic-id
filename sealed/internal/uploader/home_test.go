@@ -12,8 +12,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ethereum/go-ethereum/common"
-
 	"seal-verify/internal/chain"
 	"seal-verify/internal/dataplane"
 	"seal-verify/internal/framework"
@@ -31,7 +29,6 @@ type houses struct {
 	asked    int
 	refuse   error
 	gone     map[[32]byte]bool
-	most     int64
 	reads    bool
 }
 
@@ -82,8 +79,6 @@ func (h *houses) others() []string {
 
 func (h *houses) Account() string { return h.mine }
 
-func (h *houses) MaxBytes() int64 { return h.most }
-
 func (h *houses) Served(hash [32]byte) (string, bool) {
 	a, ok := h.served[hash]
 	return a, ok
@@ -105,17 +100,18 @@ type taken struct {
 	chain   *mockChain
 	commits []Commit
 	fail    error
+	room    Room
 }
 
-func (c *taken) Commit(ctx context.Context, commit Commit) (common.Hash, error) {
+func (c *taken) Commit(ctx context.Context, commit Commit) (Room, error) {
 	c.commits = append(c.commits, commit)
 	if c.fail != nil {
-		return common.Hash{}, c.fail
+		return c.room, c.fail
 	}
 	updates := c.chain.updateCount
-	h, err := c.chain.Update(ctx, commit.AgentID, commit.Entries, commit.SealedKeys, nil)
+	_, err := c.chain.Update(ctx, commit.AgentID, commit.Entries, commit.SealedKeys, nil)
 	c.chain.updateCount = updates
-	return h, err
+	return c.room, err
 }
 
 func (h *uploadHarness) nextBoot(t *testing.T, storage StorageClient, home Home) *Uploader {
@@ -382,31 +378,77 @@ func TestMove_DefaultsAreDroppedNotMoved(t *testing.T) {
 	}
 }
 
+func storedIn(hs *houses, account string) int64 {
+	var total int64
+	for _, ct := range hs.accounts[account] {
+		total += int64(len(ct))
+	}
+	return total
+}
+
 func TestApply_MoreThanTheCardPaysForIsNotUploaded(t *testing.T) {
+	var refused *dataplane.Refused
 	h := onV1(t)
 	hs := newHouses(h.storage, "mine")
-	hs.most = 100
 	h.nextBoot(t, hs, hs)
 	c := &taken{chain: h.chain}
 	h.up.SetCommitter(c)
-	err := h.up.Apply(context.Background(), h.plaintexts())
-	var refused *dataplane.Refused
-	if !errors.As(err, &refused) || refused.Reason != TooMuchData || hs.uploads != 0 || len(c.commits) != 0 {
+	p, err := h.up.PlanCommit(context.Background(), h.plaintexts(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.up.room = Room{Held: 1000, Max: 1000 + p.Bytes - 1}
+	if err = h.up.Apply(context.Background(), h.plaintexts()); !errors.As(err, &refused) || refused.Error() != "storage refused: full" || hs.uploads != 0 || len(c.commits) != 0 {
 		t.Fatalf("err = %v, %d uploads", err, hs.uploads)
 	}
-	hs.most = 1 << 20
+	h.up.room.Max++
+	c.room = Room{Held: 2000, Max: 2100}
 	apply(t, h)
-	var total int64
-	for _, f := range c.commits[0].Files {
-		total += int64(f.Size)
+	if got := storedIn(hs, "mine"); got != p.Bytes || h.up.room != c.room {
+		t.Fatalf("stored %d bytes, planned %d, room %+v", got, p.Bytes, h.up.room)
 	}
-	if expected := h.up.expectedBytes(h.plaintexts(), h.chain.entries, nil); expected < total || expected > total+400 {
-		t.Fatalf("expected %d bytes, stored %d", expected, total)
+	hs.uploads = 0
+	h.stubManifestRole(t, "skills/", map[string][]byte{"a.md": []byte("a1"), "b.md": bytes.Repeat([]byte("b"), 90)})
+	if err = h.up.Apply(context.Background(), h.plaintexts()); !errors.As(err, &refused) || hs.uploads != 0 {
+		t.Fatalf("err = %v, %d uploads", err, hs.uploads)
 	}
-	hs.most = total - 1
-	h.stubLeafRole("APPEND_SYSTEM.md", []byte("personb"))
-	if err := h.up.Apply(context.Background(), h.plaintexts()); !errors.As(err, &refused) || len(c.commits) != 1 {
-		t.Fatalf("err = %v, %d commits", err, len(c.commits))
+	before := storedIn(hs, "mine")
+	h.up.room.Max = 10000
+	if p, err = h.up.PlanCommit(context.Background(), h.plaintexts(), nil); err != nil {
+		t.Fatal(err)
+	}
+	apply(t, h)
+	if got := storedIn(hs, "mine") - before; got != p.Bytes || hs.uploads != 2 {
+		t.Fatalf("stored %d bytes more in %d uploads, planned %d", got, hs.uploads, p.Bytes)
+	}
+}
+
+func TestApply_AFullAccountStillTakesWhatAddsNothing(t *testing.T) {
+	h := onV1(t)
+	hs := newHouses(h.storage, "mine")
+	h.nextBoot(t, hs, hs)
+	c := &taken{chain: h.chain, room: Room{Held: 500, Max: 400}}
+	h.up.SetCommitter(c)
+	apply(t, h)
+	h.adapter.defaults["APPEND_SYSTEM.md"] = []byte("persona")
+	apply(t, h)
+	if len(c.commits) != 2 || len(h.chain.entries) != 1 {
+		t.Fatalf("%d commits, %d entries", len(c.commits), len(h.chain.entries))
+	}
+}
+
+func TestMove_CopiesCountAgainstTheCard(t *testing.T) {
+	h, hs, c := ofAnotherAccount(t)
+	all := storedIn(hs, "source")
+	h.up.room = Room{Max: all - 1}
+	var refused *dataplane.Refused
+	if err := h.up.Apply(context.Background(), h.plaintexts()); !errors.As(err, &refused) || hs.uploads != 0 {
+		t.Fatalf("err = %v, %d uploads", err, hs.uploads)
+	}
+	h.up.room = Room{Max: all}
+	apply(t, h)
+	if len(c.commits) != 1 || storedIn(hs, "mine") != all {
+		t.Fatalf("%d commits, %d of %d bytes", len(c.commits), storedIn(hs, "mine"), all)
 	}
 }
 
@@ -428,6 +470,28 @@ func TestApply_SaysWhatItHandsInBeforeItDoes(t *testing.T) {
 	}
 	if len(said) != 2 || said["APPEND_SYSTEM.md"] != sha256Hex([]byte("persona")) || said["skills/"] != sha256Hex(h.adapter.evo["skills/"]) {
 		t.Fatalf("said %v", said)
+	}
+}
+
+func TestApply_KeepsOnlyTheManifestsOnChain(t *testing.T) {
+	h := onV1(t)
+	hs := newHouses(h.storage, "mine")
+	h.nextBoot(t, hs, hs)
+	c := &taken{chain: h.chain}
+	h.up.SetCommitter(c)
+	reads := 0
+	for i := range 4 {
+		h.stubManifestRole(t, "skills/", map[string][]byte{"a.md": []byte("a" + strings.Repeat("x", i)), "b.md": []byte("b1")})
+		apply(t, h)
+		if i == 0 {
+			reads = h.storage.downloadCount
+		}
+	}
+	if len(h.up.manifests) != 1 || h.up.manifests[h.findRoleOnChain(t, "skills/").DataHash] == nil {
+		t.Fatalf("%d manifests kept", len(h.up.manifests))
+	}
+	if h.storage.downloadCount != reads || len(c.commits) != 4 {
+		t.Fatalf("a manifest this container wrote was read again")
 	}
 }
 

@@ -26,7 +26,8 @@ type V2 struct {
 	Write   StorageKey
 	Read    []StorageKey
 
-	MaxBytes int64
+	HeldBytes int64
+	MaxBytes  int64
 }
 
 func (v V2) domain() relayauth.Domain {
@@ -67,13 +68,16 @@ func ParseSource(raw []byte) (*V2, error) { return parseV2(raw, false) }
 
 func parseV2(raw []byte, writes bool) (*V2, error) {
 	var in struct {
-		Version  int              `json:"version"`
-		Relayer  string           `json:"relayer"`
-		ChainID  uint64           `json:"chain_id"`
-		Payouts  string           `json:"payouts"`
-		Write    storageKeyJSON   `json:"write"`
-		Read     []storageKeyJSON `json:"read"`
-		MaxBytes int64            `json:"max_bytes"`
+		Version int    `json:"version"`
+		Relayer string `json:"relayer"`
+		ChainID uint64 `json:"chain_id"`
+		Payouts string `json:"payouts"`
+		Write   struct {
+			storageKeyJSON
+			HeldBytes int64 `json:"held_bytes"`
+			MaxBytes  int64 `json:"max_bytes"`
+		} `json:"write"`
+		Read []storageKeyJSON `json:"read"`
 	}
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return nil, errors.New("storage: not the JSON object expected")
@@ -98,7 +102,8 @@ func parseV2(raw []byte, writes bool) (*V2, error) {
 	if err != nil {
 		return nil, fmt.Errorf("storage: read: %w", err)
 	}
-	v := &V2{Relayer: in.Relayer, ChainID: in.ChainID, Payouts: common.HexToAddress(in.Payouts), Write: write, Read: read, MaxBytes: in.MaxBytes}
+	v := &V2{Relayer: in.Relayer, ChainID: in.ChainID, Payouts: common.HexToAddress(in.Payouts), Write: write, Read: read,
+		HeldBytes: in.Write.HeldBytes, MaxBytes: in.Write.MaxBytes}
 	if _, err := relayclient.New(v.Relayer, nil, v.domain(), relayclient.Options{}); err != nil {
 		return nil, fmt.Errorf("storage: %w", err)
 	}

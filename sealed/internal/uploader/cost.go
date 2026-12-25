@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"strings"
 
 	"github.com/ethereum/go-ethereum/crypto"
 
@@ -23,6 +24,7 @@ type CommitPlan struct {
 	Uploads int
 	Entries int
 	Send    bool
+	Bytes   int64
 }
 
 // UpdateGasFor is the gas an AgenticID update carrying entries takes,
@@ -49,6 +51,10 @@ func (u *Uploader) PlanCommit(ctx context.Context, plaintexts map[string][]byte,
 	if err != nil {
 		return CommitPlan{}, fmt.Errorf("uploader.PlanCommit: read sealedKeysOf: %w", err)
 	}
+	return u.plan(ctx, plaintexts, up, chainEntries, chainSealedKeys)
+}
+
+func (u *Uploader) plan(ctx context.Context, plaintexts map[string][]byte, up *UpstreamCommit, chainEntries []chain.IntelligentData, chainSealedKeys map[[32]byte][]byte) (CommitPlan, error) {
 	var p CommitPlan
 	for _, r := range u.adapter.Roles() {
 		chainEntry := findChainEntry(chainEntries, r.Name)
@@ -88,14 +94,16 @@ func (u *Uploader) PlanCommit(ctx context.Context, plaintexts map[string][]byte,
 				p.Send = true
 				if _, reused := u.uploaded.whole(r.Name, kid, contentHashHex); !reused {
 					p.Uploads++
+					p.Bytes += int64(len(plaintext)) + blobExtra
 				}
 				continue
 			}
-			n, same, err := u.planManifest(ctx, r.Name, plaintext, dataKey, chainEntry, basis, away)
+			n, bytes, same, err := u.planManifest(ctx, r.Name, plaintext, dataKey, chainEntry, basis, away)
 			if err != nil {
 				return CommitPlan{}, err
 			}
 			p.Uploads += n
+			p.Bytes += bytes
 			if !same {
 				p.Send = true
 			}
@@ -109,12 +117,14 @@ func (u *Uploader) PlanCommit(ctx context.Context, plaintexts map[string][]byte,
 		sum := sha256.Sum256(up.Plaintext)
 		if _, reused := u.pending.leaf(UpstreamRole, basisOf(onChain), hex.EncodeToString(sum[:])); !reused {
 			p.Uploads++
+			p.Bytes += int64(len(up.Plaintext)) + blobExtra
 		}
 	case onChain != nil:
 		p.Entries++
 		if u.onV1(onChain) {
 			p.Send = true
 			p.Uploads++
+			p.Bytes += int64(pointerOf(onChain.DataDescription).Size)
 		}
 	}
 	return p, nil
@@ -131,15 +141,15 @@ func (u *Uploader) planManifest(
 	oldEntry *chain.IntelligentData,
 	basis string,
 	away bool,
-) (uploads int, same bool, err error) {
+) (uploads int, bytesUp int64, same bool, err error) {
 	newManifest, err := manifest.Unmarshal(plaintext)
 	if err != nil {
-		return 0, false, fmt.Errorf("parse new manifest for %s: %w", role, err)
+		return 0, 0, false, fmt.Errorf("parse new manifest for %s: %w", role, err)
 	}
 	var oldManifest *manifest.Manifest
 	if oldEntry != nil {
 		if oldManifest, err = u.fetchOldManifest(ctx, oldEntry, dataKey); err != nil {
-			return 0, false, fmt.Errorf("fetch prior manifest for %s: %w", role, err)
+			return 0, 0, false, fmt.Errorf("fetch prior manifest for %s: %w", role, err)
 		}
 	}
 	held := resolveHeld(role, newManifest, oldManifest)
@@ -156,8 +166,11 @@ func (u *Uploader) planManifest(
 	for i := range newManifest.Entries {
 		e := &newManifest.Entries[i]
 		if away && held[e.Path] {
-			if _, ok := u.pending.blob(role, e.Path, basis, e.ContentHash); !ok {
+			if ptr, ok := u.pending.blob(role, e.Path, basis, e.ContentHash); ok {
+				e.StoragePtr = ptr
+			} else {
 				fresh++
+				bytesUp += int64(e.StoragePtr.Size)
 			}
 			continue
 		}
@@ -180,23 +193,26 @@ func (u *Uploader) planManifest(
 			continue
 		}
 		fresh++
-	}
-	if fresh > 0 {
-		return fresh + 1, false, nil
+		e.StoragePtr = manifest.StoragePtr{RootHash: "0x" + strings.Repeat("0", 64), Size: e.Size + blobExtra}
+		bytesUp += int64(e.StoragePtr.Size)
 	}
 	filled, err := newManifest.Marshal()
 	if err != nil {
-		return 0, false, fmt.Errorf("marshal filled manifest for %s: %w", role, err)
+		return 0, 0, false, fmt.Errorf("marshal filled manifest for %s: %w", role, err)
+	}
+	bytesUp += int64(len(filled)) + blobExtra
+	if fresh > 0 {
+		return fresh + 1, bytesUp, false, nil
 	}
 	if oldManifest != nil && !away {
 		if prior, err := oldManifest.Marshal(); err == nil && bytes.Equal(prior, filled) {
-			return 0, true, nil
+			return 0, 0, true, nil
 		}
 	}
 	if _, ok := u.uploaded.whole(role, kid, sha256Hex(filled)); ok {
-		return 0, false, nil
+		return 0, 0, false, nil
 	}
-	return 1, false, nil
+	return 1, bytesUp, false, nil
 }
 
 // CommitFunds is the seal wallet against a planned commit: its balance, and

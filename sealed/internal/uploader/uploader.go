@@ -124,7 +124,8 @@ type Uploader struct {
 	fallbackIndexer string
 	home            Home
 	committer       Committer
-	children        map[[32]byte][]manifest.StoragePtr
+	manifests       map[[32]byte]*manifest.Manifest
+	room            Room
 	stuck           map[[32]byte]bool
 	untold          bool
 	handingIn       func(map[string]string)
@@ -194,6 +195,7 @@ func (u *Uploader) useV2(v dataplane.V2) {
 	u.storageTag = dataplane.StorageV2
 	u.home = v2Home{v2: v}
 	u.untold = len(v.Read) > 0
+	u.room = Room{Held: v.HeldBytes, Max: v.MaxBytes}
 }
 
 func (u *Uploader) uploadsPayGas() bool { return u.storageTag == "" }
@@ -225,7 +227,7 @@ func newWith(
 		roleLocks:     make(map[string]*sync.Mutex),
 
 		fallbackIndexer: indexerURL,
-		children:        map[[32]byte][]manifest.StoragePtr{},
+		manifests:       map[[32]byte]*manifest.Manifest{},
 		stuck:           map[[32]byte]bool{},
 	}
 }

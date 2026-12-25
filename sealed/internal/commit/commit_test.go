@@ -16,11 +16,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 
 	"seal-verify/internal/attestorhttp"
 	"seal-verify/internal/chain"
+	"seal-verify/internal/dataplane"
 	"seal-verify/internal/uploader"
 )
 
@@ -112,11 +112,11 @@ func world(t *testing.T, d *desk) (*Attestor, *fakeChain, uploader.Commit) {
 }
 
 func TestCommit_SendsWhatTheContractSays(t *testing.T) {
-	d := &desk{status: 200, body: `{"commit":7,"tx_hash":"0x` + strings.Repeat("0f", 32) + `"}`}
+	d := &desk{status: 200, body: `{"commit":7,"tx_hash":"0x` + strings.Repeat("0f", 32) + `","held_bytes":12,"max_bytes":34}`}
 	a, fc, c := world(t, d)
-	tx, err := a.Commit(context.Background(), c)
-	if err != nil || tx != common.HexToHash("0x"+strings.Repeat("0f", 32)) || fc.reads != 0 {
-		t.Fatalf("Commit = %s, %v, %d chain reads", tx, err, fc.reads)
+	room, err := a.Commit(context.Background(), c)
+	if err != nil || room != (uploader.Room{Held: 12, Max: 34}) || fc.reads != 0 {
+		t.Fatalf("Commit = %+v, %v, %d chain reads", room, err, fc.reads)
 	}
 	body := d.got[0]
 	seal := "0x" + strings.Repeat("ab", 32)
@@ -214,6 +214,19 @@ func TestCommit_AnUnknownOutcomeIsNotARefusal(t *testing.T) {
 	}
 	a, _, c = world(t, &desk{status: 400, body: `{"error":{"code":"files_missing","message":"m"}}`})
 	if _, err := a.Commit(context.Background(), c); err == nil || errors.Is(err, uploader.ErrUnsettled) || !strings.Contains(err.Error(), "files_missing") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestCommit_AFullAccountSaysSoAndHowFull(t *testing.T) {
+	a, _, c := world(t, &desk{status: 413, body: `{"error":{"code":"storage_full","message":"m"},"held_bytes":90,"max_bytes":100}`})
+	room, err := a.Commit(context.Background(), c)
+	var refused *dataplane.Refused
+	if !errors.As(err, &refused) || err.Error() != "storage refused: full" || room != (uploader.Room{Held: 90, Max: 100}) {
+		t.Fatalf("%+v, %v", room, err)
+	}
+	a, _, c = world(t, &desk{status: 413, body: `{"error":{"code":"commit_too_large","message":"m"}}`})
+	if _, err = a.Commit(context.Background(), c); err == nil || errors.As(err, &refused) && refused.Reason == "full" && strings.Contains(err.Error(), "refused") {
 		t.Fatalf("err = %v", err)
 	}
 }

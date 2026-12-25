@@ -146,7 +146,7 @@ func (u *Uploader) pushManifest(
 	filledSum := sha256Hex(filled)
 	if fresh == 0 {
 		if prior, ok := u.uploaded.whole(role, kid, filledSum); ok {
-			u.keepChildren(prior.DataHash, newManifest)
+			u.manifests[prior.DataHash] = newManifest
 			logger.Logf("uploader.Apply: %s reuses the manifest uploaded earlier for this content (%s)", role, rootHexOf(prior))
 			return prior, nil
 		}
@@ -186,7 +186,7 @@ func (u *Uploader) pushManifest(
 		DataHash:        mRoot,
 	}
 	u.uploaded.keepWhole(role, kid, filledSum, entry)
-	u.keepChildren(mRoot, newManifest)
+	u.manifests[mRoot] = newManifest
 	return entry, nil
 }
 
@@ -230,6 +230,9 @@ func (u *Uploader) fetchOldManifest(
 	oldEntry *chain.IntelligentData,
 	dataKey []byte,
 ) (*manifest.Manifest, error) {
+	if m := u.manifests[oldEntry.DataHash]; m != nil {
+		return m, nil
+	}
 	root, err := rootOf(oldEntry.DataDescription)
 	if err != nil {
 		return nil, err
@@ -242,5 +245,10 @@ func (u *Uploader) fetchOldManifest(
 	if err != nil {
 		return nil, fmt.Errorf("decrypt manifest blob: %w", err)
 	}
-	return manifest.Unmarshal(plaintext)
+	m, err := manifest.Unmarshal(plaintext)
+	if err != nil {
+		return nil, err
+	}
+	u.manifests[oldEntry.DataHash] = m
+	return m, nil
 }

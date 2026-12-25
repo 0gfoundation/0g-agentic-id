@@ -8,12 +8,7 @@ import (
 	"math/big"
 	"time"
 
-	"github.com/ethereum/go-ethereum/common"
-
 	"seal-verify/internal/chain"
-	"seal-verify/internal/dataplane"
-	"seal-verify/internal/framework"
-	"seal-verify/internal/manifest"
 )
 
 type File struct {
@@ -32,7 +27,7 @@ type Commit struct {
 }
 
 type Committer interface {
-	Commit(ctx context.Context, c Commit) (common.Hash, error)
+	Commit(ctx context.Context, c Commit) (Room, error)
 }
 
 var ErrUnsettled = errors.New("the attestor may still send this commit")
@@ -59,14 +54,11 @@ func (u *Uploader) commit(ctx context.Context, base, entries []chain.Intelligent
 	if err != nil {
 		return fmt.Errorf("uploader.Apply: the files of the commit: %w", err)
 	}
-	var bytes int64
-	for _, f := range files {
-		bytes += int64(f.Size)
+	room, err := u.committer.Commit(ctx, Commit{AgentID: u.tokenID, Base: base, Entries: entries, SealedKeys: sealedKeys, Files: files, Last: last})
+	if room.Max > 0 {
+		u.room = room
 	}
-	if err := u.fits(bytes); err != nil {
-		return fmt.Errorf("uploader.Apply: %w", err)
-	}
-	if _, err := u.committer.Commit(ctx, Commit{AgentID: u.tokenID, Base: base, Entries: entries, SealedKeys: sealedKeys, Files: files, Last: last}); err != nil {
+	if err != nil {
 		return fmt.Errorf("%s%w", commitFailed, err)
 	}
 	return nil
@@ -92,20 +84,9 @@ func (u *Uploader) filesOf(ctx context.Context, entries []chain.IntelligentData,
 			return nil, fmt.Errorf("%s: %w", role, err)
 		}
 		add(account, "0x"+hex.EncodeToString(e.DataHash[:]), p.Size)
-		if role == UpstreamRole || u.shapeOf(role) != framework.DirectoryManifest {
-			continue
-		}
-		children, ok := u.children[e.DataHash]
-		if !ok {
-			key, err := dataplane.UnsealDataKey(sealedKeys[i], u.agentSealPriv)
-			if err != nil {
-				return nil, err
-			}
-			m, err := u.fetchOldManifest(ctx, e, key)
-			if err != nil {
-				return nil, err
-			}
-			children = u.keepChildren(e.DataHash, m)
+		children, err := u.childrenOf(ctx, e, sealedKeys[i])
+		if err != nil {
+			return nil, err
 		}
 		for _, c := range children {
 			add(account, c.RootHash, c.Size)
@@ -130,15 +111,4 @@ func (u *Uploader) accountOf(ctx context.Context, hash [32]byte) (string, error)
 	default:
 		return "", errors.New("its file is in no storage account of this agent")
 	}
-}
-
-func (u *Uploader) keepChildren(root [32]byte, m *manifest.Manifest) []manifest.StoragePtr {
-	out := make([]manifest.StoragePtr, 0, len(m.Entries))
-	for _, e := range m.Entries {
-		if e.StoragePtr.RootHash != "" {
-			out = append(out, e.StoragePtr)
-		}
-	}
-	u.children[root] = out
-	return out
 }

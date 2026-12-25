@@ -18,7 +18,6 @@ type Home interface {
 	Account() string
 	Holds(ctx context.Context, hash [32]byte) (bool, error)
 	Served(hash [32]byte) (account string, ok bool)
-	MaxBytes() int64
 }
 
 type v2Home struct{ v2 dataplane.V2 }
@@ -30,8 +29,6 @@ func (h v2Home) Served(hash [32]byte) (string, bool) { return dataplane.AccountO
 func (h v2Home) Holds(ctx context.Context, hash [32]byte) (bool, error) {
 	return h.v2.Holds(ctx, hash)
 }
-
-func (h v2Home) MaxBytes() int64 { return h.v2.MaxBytes }
 
 func pointerOf(desc string) dataplane.Pointer {
 	var d onChainDescription
@@ -113,26 +110,54 @@ func (u *Uploader) copyEntry(ctx context.Context, e *chain.IntelligentData, seal
 		return err
 	}
 	at := u.locationOf(e)
-	if role := roleOf(e.DataDescription); role != UpstreamRole && u.shapeOf(role) == framework.DirectoryManifest {
-		dataKey, err := dataplane.UnsealDataKey(sealedKey, u.agentSealPriv)
+	children, err := u.childrenOf(ctx, e, sealedKey)
+	if err != nil {
+		return err
+	}
+	for _, c := range children {
+		hash, err := hashOf(c.RootHash)
 		if err != nil {
 			return err
 		}
-		m, err := u.fetchOldManifest(ctx, e, dataKey)
-		if err != nil {
+		if err := u.copyHere(ctx, hash, at); err != nil {
 			return err
-		}
-		for _, c := range u.keepChildren(e.DataHash, m) {
-			hash, err := hashOf(c.RootHash)
-			if err != nil {
-				return err
-			}
-			if err := u.copyHere(ctx, hash, at); err != nil {
-				return err
-			}
 		}
 	}
 	return u.copyHere(ctx, e.DataHash, at)
+}
+
+func (u *Uploader) keepManifestsOf(entries []chain.IntelligentData) {
+	kept := map[[32]byte]*manifest.Manifest{}
+	for _, e := range entries {
+		if m := u.manifests[e.DataHash]; m != nil {
+			kept[e.DataHash] = m
+		}
+	}
+	u.manifests = kept
+}
+
+func (u *Uploader) childrenOf(ctx context.Context, e *chain.IntelligentData, sealedKey []byte) ([]manifest.StoragePtr, error) {
+	role := roleOf(e.DataDescription)
+	if role == UpstreamRole || u.shapeOf(role) != framework.DirectoryManifest {
+		return nil, nil
+	}
+	m := u.manifests[e.DataHash]
+	if m == nil {
+		dataKey, err := dataplane.UnsealDataKey(sealedKey, u.agentSealPriv)
+		if err != nil {
+			return nil, err
+		}
+		if m, err = u.fetchOldManifest(ctx, e, dataKey); err != nil {
+			return nil, err
+		}
+	}
+	out := make([]manifest.StoragePtr, 0, len(m.Entries))
+	for _, c := range m.Entries {
+		if c.StoragePtr.RootHash != "" {
+			out = append(out, c.StoragePtr)
+		}
+	}
+	return out, nil
 }
 
 func (u *Uploader) bringHome(ctx context.Context, entries []chain.IntelligentData, keys map[[32]byte][]byte) ([]chain.IntelligentData, error) {
@@ -204,54 +229,58 @@ func (u *Uploader) moveUpstream(ctx context.Context, e *chain.IntelligentData, d
 	return &moved, nil
 }
 
-const (
-	sealedBlobExtra   = 12 + 16
-	manifestEntryRoom = 160
-)
+const blobExtra = 12 + 16
 
-func (u *Uploader) expectedBytes(plaintexts map[string][]byte, entries []chain.IntelligentData, up *UpstreamCommit) int64 {
-	var total int64
-	for _, r := range u.adapter.Roles() {
-		plaintext, ok := plaintexts[r.Name]
-		if !ok {
-			if e := findChainEntry(entries, r.Name); e != nil {
-				total += int64(pointerOf(e.DataDescription).Size)
-				for _, c := range u.children[e.DataHash] {
-					total += int64(c.Size)
-				}
-			}
-			continue
-		}
-		if sha256.Sum256(plaintext) == sha256.Sum256(u.adapter.Defaults(r.Name)) {
-			continue
-		}
-		total += int64(len(plaintext)) + sealedBlobExtra
-		if r.Shape != framework.DirectoryManifest {
-			continue
-		}
-		if m, err := manifest.Unmarshal(plaintext); err == nil {
-			for _, e := range m.Entries {
-				total += int64(e.Size) + sealedBlobExtra + manifestEntryRoom
-			}
-		}
-	}
-	if up != nil {
-		total += int64(len(up.Plaintext)) + sealedBlobExtra
-	} else if e := findChainEntry(entries, UpstreamRole); e != nil {
-		total += int64(pointerOf(e.DataDescription).Size)
-	}
-	return total
-}
+const Full = "full"
 
-func (u *Uploader) fits(bytes int64) error {
-	if u.home == nil || u.home.MaxBytes() <= 0 || bytes <= u.home.MaxBytes() {
+type Room struct{ Held, Max int64 }
+
+func (u *Uploader) fits(ctx context.Context, plaintexts map[string][]byte, up *UpstreamCommit, entries []chain.IntelligentData, keys map[[32]byte][]byte) error {
+	if u.home == nil || u.room.Max <= 0 {
 		return nil
 	}
-	logger.Logf("uploader.Apply: the agent's data takes %d bytes, its storage card pays for %d", bytes, u.home.MaxBytes())
-	return &dataplane.Refused{Reason: TooMuchData}
+	p, err := u.plan(ctx, plaintexts, up, entries, keys)
+	if err != nil {
+		return err
+	}
+	copies, err := u.copyBytes(ctx, entries, keys)
+	if err != nil {
+		return err
+	}
+	more := p.Bytes + copies
+	if more == 0 || u.room.Held+more <= u.room.Max {
+		return nil
+	}
+	logger.Logf("uploader.Apply: this save adds %d bytes to the %d held, and the storage card pays for %d", more, u.room.Held, u.room.Max)
+	return &dataplane.Refused{Reason: Full}
 }
 
-const TooMuchData = "max_bytes"
+func (u *Uploader) copyBytes(ctx context.Context, entries []chain.IntelligentData, keys map[[32]byte][]byte) (int64, error) {
+	var total int64
+	for i := range entries {
+		e := &entries[i]
+		p := pointerOf(e.DataDescription)
+		if !u.keeps(roleOf(e.DataDescription)) || !p.V2() {
+			continue
+		}
+		held, err := u.home.Holds(ctx, e.DataHash)
+		if err != nil {
+			return 0, err
+		}
+		if held {
+			continue
+		}
+		total += int64(p.Size)
+		children, err := u.childrenOf(ctx, e, keys[e.DataHash])
+		if err != nil {
+			return 0, err
+		}
+		for _, c := range children {
+			total += int64(c.Size)
+		}
+	}
+	return total, nil
+}
 
 func hashOf(root string) ([32]byte, error) {
 	raw, err := hex.DecodeString(trim0x(root))

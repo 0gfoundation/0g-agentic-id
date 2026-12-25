@@ -88,10 +88,10 @@ func (u *Uploader) apply(ctx context.Context, plaintexts map[string][]byte, up *
 	}
 
 	base := chainEntries
-	if chainEntries, err = u.bringHome(ctx, chainEntries, chainSealedKeys); err != nil {
+	if err := u.fits(ctx, plaintexts, up, chainEntries, chainSealedKeys); err != nil {
 		return fmt.Errorf("uploader.Apply: %w", err)
 	}
-	if err := u.fits(u.expectedBytes(plaintexts, chainEntries, up)); err != nil {
+	if chainEntries, err = u.bringHome(ctx, chainEntries, chainSealedKeys); err != nil {
 		return fmt.Errorf("uploader.Apply: %w", err)
 	}
 
@@ -249,6 +249,7 @@ func (u *Uploader) apply(ctx context.Context, plaintexts map[string][]byte, up *
 		return err
 	}
 	u.untold = false
+	u.keepManifestsOf(newEntries)
 	// Everything kept for a retry is on chain now.
 	u.pending.reset()
 
