@@ -395,6 +395,7 @@ pub(crate) struct OwnerSigner {
 /// indexed `owner` column: an indexer that lags would let a seller keep
 /// reading and configuring an agent they sold. Pre-mint there is no on-chain
 /// owner, so the deployer recorded at `/deploy` is the only known authority.
+/// Fails closed on an RPC error.
 async fn live_owner(state: &AppState, d: &Deployment) -> Result<Address, String> {
     match d.agent_id {
         Some(agent_id) => state

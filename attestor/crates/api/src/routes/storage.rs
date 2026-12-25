@@ -20,6 +20,7 @@ use attestor_shared::sandbox::eip191_digest;
 use attestor_shared::{Deployment, SealId};
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::response::IntoResponse;
 use axum::Json;
 use serde::Deserialize;
 use serde_json::json;
@@ -32,7 +33,6 @@ const AUTH_WINDOW_SECS: i64 = 300;
 /// What the tapp app's owner signs over the notices document.
 const NOTICES_DOMAIN: &str = "AgentDNA.StorageNotices.v1";
 const NOTICES_MAX_BYTES: usize = 2 * 1024;
-
 
 /// The one answer every route gives a [`StorageError`]: its own `Display` is
 /// the message, the code and the fields beside `error` say what a client can
@@ -59,26 +59,19 @@ pub(crate) fn refused(error: StorageError) -> ApiError {
         StorageError::NoSuchOffer => {
             ApiError::with_code(StatusCode::NOT_FOUND, "no_such_offer", message)
         }
-        StorageError::WalletNeeded => ApiError::with_code(
-            StatusCode::FORBIDDEN,
-            "wallet_signature_needed",
-            message,
-        ),
-        StorageError::CardRefused { reason, now } => ApiError::with_code(
-            StatusCode::CONFLICT,
-            "card_refused",
-            message,
-        )
-        .with_details(json!({
-            "reason": reason,
-            "storage": serde_json::to_value(&*now).unwrap_or(json!(null)),
-        })),
-        StorageError::NoticesRefused(reason) => ApiError::with_code(
-            StatusCode::CONFLICT,
-            "notices_refused",
-            message,
-        )
-        .with_details(json!({ "reason": reason })),
+        StorageError::WalletNeeded => {
+            ApiError::with_code(StatusCode::FORBIDDEN, "wallet_signature_needed", message)
+        }
+        StorageError::CardRefused { reason, now } => {
+            ApiError::with_code(StatusCode::CONFLICT, "card_refused", message).with_details(json!({
+                "reason": reason,
+                "storage": serde_json::to_value(&*now).unwrap_or(json!(null)),
+            }))
+        }
+        StorageError::NoticesRefused(reason) => {
+            ApiError::with_code(StatusCode::CONFLICT, "notices_refused", message)
+                .with_details(json!({ "reason": reason }))
+        }
         StorageError::Busy => ApiError::with_code(StatusCode::CONFLICT, "storage_busy", message),
         StorageError::NotReady => ApiError::with_code(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -121,11 +114,7 @@ fn storage_auth_parts(headers: &HeaderMap) -> ApiResult<(String, Vec<u8>, Storag
 /// The message has to name this request's agent and ask for exactly this
 /// route's act — an `accept` message for another offer than the body's is
 /// refused here, before anybody is asked.
-fn message_matches(
-    seal_id: SealId,
-    parsed: &StorageMessage,
-    act: &StorageAct,
-) -> ApiResult<()> {
+fn message_matches(seal_id: SealId, parsed: &StorageMessage, act: &StorageAct) -> ApiResult<()> {
     if parsed.seal_id != seal_id || &parsed.act != act {
         return Err(ApiError::bad_request(
             "X-Auth-Message does not ask for what this request does",
@@ -238,7 +227,6 @@ pub async fn handle_accept(
     Ok((StatusCode::OK, Json(view)))
 }
 
-
 #[derive(Deserialize)]
 pub struct NoticesRequest {
     /// Exact UTF-8 JSON bytes covered by the signature. Never re-serialize.
@@ -274,9 +262,7 @@ fn notices_signing_message(document: &str) -> String {
 fn notices_parts_ok(doc: &NoticesDocument) -> bool {
     let address = doc.address.as_str();
     let code_ok = doc.code.as_deref().is_none_or(|code| {
-        code.len() >= 4
-            && code.len() <= 12
-            && code.bytes().all(|b| b.is_ascii_digit())
+        code.len() >= 4 && code.len() <= 12 && code.bytes().all(|b| b.is_ascii_digit())
     });
     address.len() <= 254
         && address.matches('@').count() == 1
@@ -293,14 +279,17 @@ fn notices_parts_ok(doc: &NoticesDocument) -> bool {
 pub async fn handle_notices(
     State(state): State<AppState>,
     Json(req): Json<NoticesRequest>,
-) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+) -> ApiResult<axum::response::Response> {
     if req.document.len() > NOTICES_MAX_BYTES {
-        return Err(ApiError::bad_request("the notices document is at most 2 KiB"));
+        return Err(ApiError::bad_request(
+            "the notices document is at most 2 KiB",
+        ));
     }
     let doc: NoticesDocument = serde_json::from_str(&req.document).map_err(|_| {
         ApiError::bad_request("the notices document is not the schema this route takes")
     })?;
-    if doc.chain_id != state.cfg.chain_id
+    if doc.schema != 1
+        || doc.chain_id != state.cfg.chain_id
         || doc.agentic_id_addr != state.cfg.agentic_id_addr
         || doc.tapp_registry_addr != state.cfg.tapp_registry_addr
         || state.cfg.app_id.as_deref() != Some(doc.attestor_app_id.as_str())
@@ -334,7 +323,7 @@ pub async fn handle_notices(
                 .await
                 .map_err(refused)?;
             tracing::info!("storage notices: a sign-in code was asked for");
-            Ok((StatusCode::ACCEPTED, Json(json!({"ok": true}))))
+            Ok((StatusCode::ACCEPTED, Json(json!({"ok": true}))).into_response())
         }
         Some(code) => {
             state
@@ -343,7 +332,8 @@ pub async fn handle_notices(
                 .await
                 .map_err(refused)?;
             tracing::info!("storage notices: the address was bound");
-            Ok((StatusCode::NO_CONTENT, Json(json!({}))))
+            // A 204 answers nothing; the body would only be dropped on the wire.
+            Ok(StatusCode::NO_CONTENT.into_response())
         }
     }
 }

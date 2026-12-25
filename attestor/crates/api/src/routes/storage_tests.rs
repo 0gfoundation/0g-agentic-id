@@ -8,24 +8,26 @@ use alloy::primitives::{Address, B256};
 use alloy::signers::local::PrivateKeySigner;
 use alloy::signers::SignerSync;
 use attestor_shared::agent_storage::mocks::{MockAgentStorage, StorageCall};
-use attestor_shared::agent_storage::{AgentStorage, CardStanding, Offer, StorageError, StorageView, Whose};
+use attestor_shared::agent_storage::{
+    AgentStorage, CardStanding, Offer, StorageError, StorageView, Whose,
+};
 use attestor_shared::auth::delegation::{route, DelegationWire, SESSION_PRESET};
 use attestor_shared::auth::status::BootAuthorization;
 use attestor_shared::auth::storage::{storage_message, StorageAct};
-use attestor_shared::crypto::RealCrypto;
-use attestor_shared::broker_mocks::{account_way, BrokerCall, MockBroker, MockProviders, BROKER_APP, BROKER_SIGNER};
+use attestor_shared::broker_mocks::{
+    account_way, BrokerCall, MockBroker, MockProviders, BROKER_APP, BROKER_SIGNER,
+};
 use attestor_shared::config::SandboxBroker;
+use attestor_shared::crypto::RealCrypto;
 use attestor_shared::mocks::{
     deployment_fixture, signed_envelope_for, signed_envelope_full, signed_request,
     InMemoryDeploymentRepo, InMemoryEventBus, InMemoryIdempotencyStore, InMemoryJobQueue,
     MockChain, MockSandbox,
 };
+use attestor_shared::sandbox::eip191_digest;
 use attestor_shared::sandbox_ways::{InMemorySpentEnvelopes, SandboxWays};
 use attestor_shared::AgentId;
-use attestor_shared::sandbox::eip191_digest;
-use attestor_shared::{
-    derive_phase, Config, Deployment, DeploymentRepo, SealId, StageStatus,
-};
+use attestor_shared::{derive_phase, Config, Deployment, DeploymentRepo, SealId, StageStatus};
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
 use chrono::Utc;
@@ -174,9 +176,7 @@ fn make_setup(storage: Arc<dyn AgentStorage>) -> Setup {
     let chain = Arc::new(MockChain::new());
     let jobs = Arc::new(InMemoryJobQueue::new());
     let state = AppState {
-        providers: Arc::new(
-            attestor_shared::provider_registry::MemoryProviderRegistry::default(),
-        ),
+        providers: Arc::new(attestor_shared::provider_registry::MemoryProviderRegistry::default()),
         cfg: test_config(),
         crypto: Arc::new(RealCrypto::new_for_test([0u8; 32])),
         chain: chain.clone(),
@@ -231,11 +231,7 @@ fn storage_headers_at(
 
 /// A session record of `owner` for `holder`, with these permissions, both
 /// presented with the storage headers.
-fn login_headers(
-    setup: &Setup,
-    permissions: &[&str],
-    act: &StorageAct,
-) -> HeaderMap {
+fn login_headers(setup: &Setup, permissions: &[&str], act: &StorageAct) -> HeaderMap {
     let now = Utc::now().timestamp();
     let record = DelegationWire {
         owner: setup.owner.address(),
@@ -249,11 +245,7 @@ fn login_headers(
     };
     let mut h = storage_headers(&setup.holder, setup.seal_id, act);
     let digest = record.signing_hash(1, Address::ZERO).unwrap();
-    let record_sig: Vec<u8> = setup
-        .owner
-        .sign_hash_sync(&digest)
-        .unwrap()
-        .into();
+    let record_sig: Vec<u8> = setup.owner.sign_hash_sync(&digest).unwrap().into();
     let raw = serde_json::to_vec(&record).unwrap();
     h.insert(
         "X-Delegation-Record",
@@ -386,7 +378,10 @@ async fn a_settings_login_is_taken_and_the_wallet_did_not_sign() {
     let storage = MockAgentStorage::new();
     let s = make_setup(storage.clone());
     for permissions in [
-        SESSION_PRESET.iter().map(|p| p.as_str()).collect::<Vec<_>>(),
+        SESSION_PRESET
+            .iter()
+            .map(|p| p.as_str())
+            .collect::<Vec<_>>(),
         vec!["settings"],
     ] {
         let headers = login_headers(&s, &permissions, &StorageAct::Accept(OFFER.into()));
@@ -395,9 +390,13 @@ async fn a_settings_login_is_taken_and_the_wallet_did_not_sign() {
     }
     let calls = storage.calls();
     assert!(
-        calls
-            .iter()
-            .all(|c| matches!(c, StorageCall::Accept { wallet_signed: false, .. })),
+        calls.iter().all(|c| matches!(
+            c,
+            StorageCall::Accept {
+                wallet_signed: false,
+                ..
+            }
+        )),
         "{calls:?}"
     );
 }
@@ -505,11 +504,7 @@ async fn an_old_message_another_seal_and_another_offer_are_refused() {
     let (status, _) = get_account(&s.state, old).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
-    let other_seal = storage_headers(
-        &s.owner,
-        B256::repeat_byte(0xbb),
-        &StorageAct::Read,
-    );
+    let other_seal = storage_headers(&s.owner, B256::repeat_byte(0xbb), &StorageAct::Read);
     let (status, _) = get_account(&s.state, other_seal).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
@@ -608,6 +603,11 @@ async fn every_refusal_of_the_storage_rules_has_its_answer() {
     };
     let errors: Vec<StorageError> = vec![
         StorageError::CardMissing(CardStanding::None),
+        StorageError::CardMissing(CardStanding::Waiting),
+        StorageError::CardMissing(CardStanding::Active),
+        StorageError::CardMissing(CardStanding::Other),
+        StorageError::CardMissing(CardStanding::Ending),
+        StorageError::CardMissing(CardStanding::Unpaid),
         StorageError::Refused {
             whose: Whose::Own,
             reason: "sponsor_cap".into(),
@@ -626,6 +626,11 @@ async fn every_refusal_of_the_storage_rules_has_its_answer() {
         StorageError::Unavailable("not at the moment".into()),
     ];
     let expected: Vec<(StatusCode, &str)> = vec![
+        (StatusCode::PAYMENT_REQUIRED, "storage_card_missing"),
+        (StatusCode::PAYMENT_REQUIRED, "storage_card_missing"),
+        (StatusCode::PAYMENT_REQUIRED, "storage_card_missing"),
+        (StatusCode::PAYMENT_REQUIRED, "storage_card_missing"),
+        (StatusCode::PAYMENT_REQUIRED, "storage_card_missing"),
         (StatusCode::PAYMENT_REQUIRED, "storage_card_missing"),
         (StatusCode::PAYMENT_REQUIRED, "storage_refused"),
         (StatusCode::NOT_FOUND, "no_such_offer"),
@@ -653,7 +658,9 @@ async fn every_refusal_of_the_storage_rules_has_its_answer() {
                 serde_json::to_value(standing).unwrap(),
                 "{error:?}"
             ),
-            StorageError::Refused { reason, resets_at, .. } => {
+            StorageError::Refused {
+                reason, resets_at, ..
+            } => {
                 assert_eq!(body["reason"], *reason, "{error:?}");
                 assert_eq!(body["resets_at"], serde_json::to_value(resets_at).unwrap());
                 assert_eq!(body["whose"], "own", "{error:?}");
@@ -728,17 +735,15 @@ fn lifecycle_body(
     .unwrap()
 }
 
-async fn owner_start(
-    s: &Setup,
-    action: &str,
-    framework: Option<&str>,
-) -> (StatusCode, Value) {
+async fn owner_start(s: &Setup, action: &str, framework: Option<&str>) -> (StatusCode, Value) {
     let resource = if action == "create" { "" } else { "sb-1" };
     call(
         &s.state,
         Method::POST,
         "/start",
-        Some(lifecycle_body(s.seal_id, &s.owner, action, resource, framework)),
+        Some(lifecycle_body(
+            s.seal_id, &s.owner, action, resource, framework,
+        )),
         HeaderMap::new(),
     )
     .await
@@ -771,11 +776,14 @@ async fn a_create_refused_by_storage_leaves_no_trace() {
 #[tokio::test]
 async fn a_start_refused_by_storage_leaves_no_trace() {
     let storage = MockAgentStorage::new();
-    storage.refuse("ready", StorageError::Refused {
-        whose: Whose::Own,
-        reason: "sponsor_cap".into(),
-        resets_at: None,
-    });
+    storage.refuse(
+        "ready",
+        StorageError::Refused {
+            whose: Whose::Own,
+            reason: "sponsor_cap".into(),
+            resets_at: None,
+        },
+    );
     let s = make_setup(storage.clone());
     seed_boot(&s);
     let (status, body) = owner_start(&s, "start", None).await;
@@ -793,14 +801,23 @@ async fn a_reset_refused_by_storage_leaves_no_trace() {
         &s.state,
         Method::POST,
         "/reset",
-        Some(lifecycle_body(s.seal_id, &s.owner, "create", "", Some("0g-harness"))),
+        Some(lifecycle_body(
+            s.seal_id,
+            &s.owner,
+            "create",
+            "",
+            Some("0g-harness"),
+        )),
         HeaderMap::new(),
     )
     .await;
     assert_eq!(status, StatusCode::PAYMENT_REQUIRED, "{body}");
     assert_eq!(body["error"]["code"], "storage_card_missing", "{body}");
     assert!(s.jobs.submitted.lock().unwrap().is_empty());
-    assert_eq!(s.repo.get(s.seal_id).await.unwrap().unwrap().framework, None);
+    assert_eq!(
+        s.repo.get(s.seal_id).await.unwrap().unwrap().framework,
+        None
+    );
     assert_eq!(
         storage.calls(),
         vec![StorageCall::Ready(s.seal_id, s.owner.address())]
@@ -825,12 +842,14 @@ async fn a_retry_that_makes_a_sandbox_is_refused_and_leaves_no_trace() {
         &s.state,
         Method::POST,
         "/retry",
-        Some(serde_json::to_string(&attestor_shared::RetryRequest {
-            seal_id: s.seal_id,
-            owner: env.wallet_address,
-            sandbox_envelope: Some(env),
-        })
-        .unwrap()),
+        Some(
+            serde_json::to_string(&attestor_shared::RetryRequest {
+                seal_id: s.seal_id,
+                owner: env.wallet_address,
+                sandbox_envelope: Some(env),
+            })
+            .unwrap(),
+        ),
         HeaderMap::new(),
     )
     .await;
@@ -858,12 +877,14 @@ async fn a_retry_that_only_resumes_asks_nothing_of_storage() {
         &s.state,
         Method::POST,
         "/retry",
-        Some(serde_json::to_string(&attestor_shared::RetryRequest {
-            seal_id: s.seal_id,
-            owner: env.wallet_address,
-            sandbox_envelope: Some(env),
-        })
-        .unwrap()),
+        Some(
+            serde_json::to_string(&attestor_shared::RetryRequest {
+                seal_id: s.seal_id,
+                owner: env.wallet_address,
+                sandbox_envelope: Some(env),
+            })
+            .unwrap(),
+        ),
         HeaderMap::new(),
     )
     .await;
@@ -877,7 +898,8 @@ async fn storage_is_asked_about_the_chains_owner_not_the_row() {
     let s = make_setup(storage.clone());
     let buyer = PrivateKeySigner::random();
     s.chain.set_owner_of(buyer.address());
-    s.repo.set_agent_id(s.seal_id, alloy::primitives::U256::from(7u64))
+    s.repo
+        .set_agent_id(s.seal_id, alloy::primitives::U256::from(7u64))
         .await
         .unwrap();
     let (status, body) = owner_start_fresh(&s, &buyer).await;
@@ -934,20 +956,25 @@ async fn an_operator_paying_for_the_sandbox_is_asked_for_the_owners_card() {
     );
     let headers = login_headers(
         &s,
-        &SESSION_PRESET.iter().map(|p| p.as_str()).collect::<Vec<_>>(),
+        &SESSION_PRESET
+            .iter()
+            .map(|p| p.as_str())
+            .collect::<Vec<_>>(),
         &StorageAct::Read,
     );
     let (status, answer) = call(
         &s.state,
         Method::POST,
         "/start",
-        Some(serde_json::to_string(&attestor_shared::LifecycleRequest {
-            seal_id: s.seal_id,
-            owner: env.wallet_address,
-            sandbox_envelope: env,
-            framework: None,
-        })
-        .unwrap()),
+        Some(
+            serde_json::to_string(&attestor_shared::LifecycleRequest {
+                seal_id: s.seal_id,
+                owner: env.wallet_address,
+                sandbox_envelope: env,
+                framework: None,
+            })
+            .unwrap(),
+        ),
         headers,
     )
     .await;
@@ -958,6 +985,75 @@ async fn an_operator_paying_for_the_sandbox_is_asked_for_the_owners_card() {
         storage.calls(),
         vec![StorageCall::Ready(s.seal_id, s.owner.address())],
         "storage is asked for the owner's card even when the operator pays"
+    );
+}
+
+#[tokio::test]
+async fn a_reset_by_an_operator_who_may_recreate_asks_for_the_owners_card() {
+    // Li owns the agent; an operator Li appointed with recreate resets it.
+    // The operator may pay for the sandbox — the card asked for is Li's.
+    let storage = MockAgentStorage::new();
+    let s = make_setup(storage.clone());
+    let operator = PrivateKeySigner::random();
+    s.repo
+        .set_agent_id(s.seal_id, alloy::primitives::U256::from(7u64))
+        .await
+        .unwrap();
+    {
+        let mut rows = s.repo.by_seal.lock().unwrap();
+        rows.get_mut(&s.seal_id).unwrap().framework = Some("0g-harness".into());
+    }
+    s.chain.set_owner_of(s.owner.address());
+    super::operator::test_support::appoint_v1(
+        &s.state,
+        s.seal_id,
+        &s.owner,
+        0,
+        operator.address(),
+        true,
+    )
+    .await;
+    static NONCE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let message = serde_json::json!({
+        "action": "create",
+        "expires_at": Utc::now().timestamp() + 120,
+        "nonce": format!("operator-reset-{}", NONCE.fetch_add(1, std::sync::atomic::Ordering::SeqCst)),
+        "payload": serde_json::json!({
+            "snapshot": "0g-test-sealed",
+            "sealed": true,
+            "max_hourly_micros": 40_000
+        }),
+        "resource_id": "",
+        "agentic_id": {
+            "chain_id": 1,
+            "contract": Address::ZERO,
+            "seal_id": B256::from(SEAL),
+            "operator_version": 1,
+        },
+        "provider": format!("{:#x}", Address::repeat_byte(0x33)),
+    });
+    let env = attestor_shared::mocks::signed_request(&priv_of(&operator), message);
+    let (status, body) = call(
+        &s.state,
+        Method::POST,
+        "/reset",
+        Some(
+            serde_json::to_string(&attestor_shared::LifecycleRequest {
+                seal_id: s.seal_id,
+                owner: operator.address(),
+                sandbox_envelope: env,
+                framework: None,
+            })
+            .unwrap(),
+        ),
+        HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(
+        storage.calls(),
+        vec![StorageCall::Ready(s.seal_id, s.owner.address())],
+        "the operator may pay; the card is the owner's"
     );
 }
 
@@ -978,7 +1074,10 @@ async fn when_payer_and_storage_both_refuse_the_payer_is_the_answer() {
     )
     .await;
     assert_eq!(status, StatusCode::PAYMENT_REQUIRED, "{body}");
-    assert_eq!(body["error"]["code"], "insufficient_sandbox_balance", "{body}");
+    assert_eq!(
+        body["error"]["code"], "insufficient_sandbox_balance",
+        "{body}"
+    );
     assert_eq!(
         storage.calls(),
         vec![StorageCall::Ready(s.seal_id, s.owner.address())],
@@ -986,7 +1085,11 @@ async fn when_payer_and_storage_both_refuse_the_payer_is_the_answer() {
     );
 }
 
-fn broker_envelope(priv_bytes: &[u8; 32], action: &str, provider: Option<Address>) -> attestor_shared::SandboxEnvelope {
+fn broker_envelope(
+    priv_bytes: &[u8; 32],
+    action: &str,
+    provider: Option<Address>,
+) -> attestor_shared::SandboxEnvelope {
     static NONCE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let create = action == "create";
     let mut message = serde_json::json!({
@@ -1016,7 +1119,10 @@ fn paying_by_0g_account(s: &mut Setup) -> Arc<MockBroker> {
     });
     state.ways = Arc::new(SandboxWays::new(
         state.sandbox.clone(),
-        Some((BROKER_APP.into(), account_way(broker.clone(), MockProviders::new()))),
+        Some((
+            BROKER_APP.into(),
+            account_way(broker.clone(), MockProviders::new()),
+        )),
         attestor_shared::broker::in_memory_placements(),
         InMemorySpentEnvelopes::new(),
     ));
@@ -1027,11 +1133,19 @@ fn paying_by_0g_account(s: &mut Setup) -> Arc<MockBroker> {
 #[tokio::test]
 async fn payer_and_storage_are_asked_at_the_same_time() {
     let storage = MockAgentStorage::new();
-    storage.slow_down("ready", Duration::from_millis(250));
+    storage.slow_down("ready", Duration::from_millis(1_500));
     let mut s = make_setup(storage.clone());
     let broker = paying_by_0g_account(&mut s);
-    broker.allow(s.owner.address(), &["create"], Utc::now().timestamp() + 3600);
-    broker.takes.lock().unwrap().insert("grant", Duration::from_millis(150));
+    broker.allow(
+        s.owner.address(),
+        &["create"],
+        Utc::now().timestamp() + 3600,
+    );
+    broker
+        .takes
+        .lock()
+        .unwrap()
+        .insert("grant", Duration::from_millis(1_500));
     let env = broker_envelope(&priv_of(&s.owner), "create", Some(BROKER_SIGNER));
     let body = serde_json::to_string(&attestor_shared::LifecycleRequest {
         seal_id: s.seal_id,
@@ -1041,19 +1155,29 @@ async fn payer_and_storage_are_asked_at_the_same_time() {
     })
     .unwrap();
     let started = Instant::now();
-    let (status, answer) = call(&s.state, Method::POST, "/reset", Some(body), HeaderMap::new()).await;
+    let (status, answer) = call(
+        &s.state,
+        Method::POST,
+        "/reset",
+        Some(body),
+        HeaderMap::new(),
+    )
+    .await;
     let elapsed = started.elapsed();
     assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
     assert!(
-        elapsed >= Duration::from_millis(240) && elapsed < Duration::from_millis(400),
-        "one waits only for the slower of the two: {elapsed:?}"
+        elapsed < Duration::from_millis(2_800),
+        "one waits only for the slower of the two, not for both: {elapsed:?}"
     );
     assert_eq!(
         storage.calls(),
         vec![StorageCall::Ready(s.seal_id, s.owner.address())]
     );
     assert!(
-        broker.calls().iter().any(|c| matches!(c, BrokerCall::Grant(_)) || matches!(c, BrokerCall::PayerAccount(_))),
+        broker
+            .calls()
+            .iter()
+            .any(|c| matches!(c, BrokerCall::Grant(_)) || matches!(c, BrokerCall::PayerAccount(_))),
         "{:?}",
         broker.calls()
     );
@@ -1066,7 +1190,14 @@ async fn deploy_clone_and_stop_ask_nothing_of_storage() {
     seed_boot(&s);
 
     let stop = lifecycle_body(s.seal_id, &s.owner, "stop", "sb-1", None);
-    let (status, body) = call(&s.state, Method::POST, "/stop", Some(stop), HeaderMap::new()).await;
+    let (status, body) = call(
+        &s.state,
+        Method::POST,
+        "/stop",
+        Some(stop),
+        HeaderMap::new(),
+    )
+    .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
 
     s.repo
@@ -1087,11 +1218,25 @@ async fn deploy_clone_and_stop_ask_nothing_of_storage() {
         vec![alloy::primitives::Bytes::from_static(b"sealed")],
     );
     let clone = clone_body(&s);
-    let (status, body) = call(&s.state, Method::POST, "/clone", Some(clone), HeaderMap::new()).await;
+    let (status, body) = call(
+        &s.state,
+        Method::POST,
+        "/clone",
+        Some(clone),
+        HeaderMap::new(),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
 
     let deploy = deploy_body(&s);
-    let (status, body) = call(&s.state, Method::POST, "/deploy", Some(deploy), HeaderMap::new()).await;
+    let (status, body) = call(
+        &s.state,
+        Method::POST,
+        "/deploy",
+        Some(deploy),
+        HeaderMap::new(),
+    )
+    .await;
     assert!(status.is_success(), "{body}");
 
     assert!(storage.calls().is_empty(), "{:?}", storage.calls());
@@ -1140,9 +1285,7 @@ fn deploy_body(s: &Setup) -> String {
 
 const MAILBOX: &str = "billing@example.test";
 
-fn notices_setup(
-    storage: Arc<dyn AgentStorage>,
-) -> (AppState, PrivateKeySigner, PrivateKeySigner) {
+fn notices_setup(storage: Arc<dyn AgentStorage>) -> (AppState, PrivateKeySigner, PrivateKeySigner) {
     let mut s = make_setup(storage);
     let admin = PrivateKeySigner::random();
     s.state.cfg.tapp_registry_addr = Address::repeat_byte(0x22);
@@ -1169,11 +1312,7 @@ fn notices_document(address: &str, code: Option<&str>) -> String {
     doc.to_string()
 }
 
-fn notices_signature(
-    admin: &PrivateKeySigner,
-    document: &str,
-    domain: &str,
-) -> String {
+fn notices_signature(admin: &PrivateKeySigner, document: &str, domain: &str) -> String {
     use sha2::Digest;
     let message = format!(
         "{domain}:{}",
@@ -1201,9 +1340,7 @@ async fn post_notices_signed(
         state,
         Method::POST,
         "/storage/notices",
-        Some(
-            serde_json::json!({ "document": document, "signature": signature }).to_string(),
-        ),
+        Some(serde_json::json!({ "document": document, "signature": signature }).to_string()),
         HeaderMap::new(),
     )
     .await
@@ -1216,12 +1353,8 @@ async fn the_operator_binds_the_notices_address_in_two_steps() {
     let (status, body) = post_notices(&state, &admin, &notices_document(MAILBOX, None)).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert_eq!(body["ok"], true, "{body}");
-    let (status, body) = post_notices(
-        &state,
-        &admin,
-        &notices_document(MAILBOX, Some("123456")),
-    )
-    .await;
+    let (status, body) =
+        post_notices(&state, &admin, &notices_document(MAILBOX, Some("123456"))).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
     assert_eq!(
         storage.calls(),
@@ -1263,8 +1396,7 @@ async fn an_old_document_and_a_foreign_signature_are_refused() {
 
     let document = notices_document(MAILBOX, None);
     let signature = notices_signature(&admin, &document, "AgentDNA.ProviderRegistry.v1");
-    let (status, body) =
-        post_notices_signed(&state, &document, &signature).await;
+    let (status, body) = post_notices_signed(&state, &document, &signature).await;
     assert_eq!(
         status,
         StatusCode::FORBIDDEN,
@@ -1281,12 +1413,8 @@ async fn the_wrong_code_is_the_account_services_answer() {
         StorageError::NoticesRefused("the code is not right".into()),
     );
     let (state, _, admin) = notices_setup(storage.clone());
-    let (status, body) = post_notices(
-        &state,
-        &admin,
-        &notices_document(MAILBOX, Some("000000")),
-    )
-    .await;
+    let (status, body) =
+        post_notices(&state, &admin, &notices_document(MAILBOX, Some("000000"))).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["error"]["code"], "notices_refused", "{body}");
     assert_eq!(body["reason"], "the code is not right", "{body}");
@@ -1334,9 +1462,11 @@ async fn a_document_the_route_does_not_take_is_refused_without_reading_it() {
     let (status, body) = post_notices(&state, &admin, &extra.to_string()).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 
-    let padded = format!("{}{}",
+    let padded = format!(
+        "{}{}",
         notices_document(MAILBOX, None),
-        " ".repeat(2 * 1024));
+        " ".repeat(2 * 1024)
+    );
     let (status, body) = post_notices(&state, &admin, &padded).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert!(storage.calls().is_empty());

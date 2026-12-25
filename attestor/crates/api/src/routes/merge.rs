@@ -121,18 +121,8 @@ pub async fn handle_keys(
             sealed_key,
         })
         .collect();
-    tracing::info!(
-        clone = %clone_agent_id,
-        source = %source_agent_id,
-        entries = entries.len(),
-        "merge keys: source keys re-sealed to the clone"
-    );
-    // What the clone needs to read the source's files. The keys above prove
-    // the clone may merge; this is read access to what it merged from. An
-    // error keeps the whole answer — no key of the source is handed out on
-    // the way to a refusal — and a field that cannot be sealed is never left
-    // out in silence: a reader would then look for the files on the old
-    // storage.
+    // What the clone needs to read the source's files: what it merged from
+    // and may therefore read. A refusal keeps the source's keys back too.
     let read = match state
         .storage
         .for_merge(source.seal_id, req.seal_id)
@@ -157,6 +147,12 @@ pub async fn handle_keys(
             return Err(super::storage::refused(error));
         }
     };
+    tracing::info!(
+        clone = %clone_agent_id,
+        source = %source_agent_id,
+        entries = entries.len(),
+        "merge keys: source keys re-sealed to the clone"
+    );
     Ok(Json(MergeKeysResponse {
         source_agent_id,
         entries,
@@ -549,14 +545,6 @@ mod tests {
             .crypto
             .ecies_decrypt(&bytes, &s.clone_kp.priv_key)
             .unwrap();
-        let hybrid = data_key::seal(
-            crypto.as_ref(),
-            CLONE_SEAL,
-            &crypto.derive_agent_seal(CLONE_SEAL).await.unwrap(),
-            &DATA_KEY,
-        )
-        .await
-        .unwrap();
         assert!(
             hybrid_kem::open(
                 &s.clone_kp.priv_key,

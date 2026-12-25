@@ -129,9 +129,6 @@ pub async fn handle(
             super::preflight::check_payer_ready(&state, principal.actor, way),
             state.storage.ready(req.seal_id, principal.owner)
         );
-        // Both were asked at once; whoever pays and whoever owns the agent's
-        // storage are not the same wallet, so the payer's refusal names the
-        // fix it knows how to name.
         payer?;
         storage.map_err(super::storage::refused)?;
     }
