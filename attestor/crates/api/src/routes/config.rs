@@ -24,6 +24,22 @@ pub struct SandboxBrokerInfo {
     pub signer: Option<String>,
 }
 
+/// Where storage paid from 0G accounts is bought (`ATTESTOR_ACCOUNT_*`,
+/// `ATTESTOR_STORAGE_*`). What a client needs to sign in and offer a card;
+/// the payouts contract is part of what is signed and is nobody else's
+/// business here.
+#[derive(Serialize)]
+pub struct StorageAccountsInfo {
+    pub relayer: String,
+    pub chain_id: u64,
+    pub account_url: String,
+    pub signin_domain: String,
+    pub card_micros: i64,
+    /// Where the owner confirms a card in their own account; there is no
+    /// page of ours yet.
+    pub confirm_url: Option<String>,
+}
+
 #[derive(Serialize)]
 pub struct ConfigResponse {
     pub sandbox_proxy_addr: String,
@@ -53,6 +69,9 @@ pub struct ConfigResponse {
     /// Absent where sandboxes are paid from a deposit only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sandbox_broker: Option<SandboxBrokerInfo>,
+    /// Absent where no 0G account pays for storage.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage: Option<StorageAccountsInfo>,
 
     // Protocol-domain siblings of agentic_id_addr, served so ONE URL
     // describes the whole environment (SDK bootstrap) — the attestor
@@ -152,6 +171,16 @@ pub async fn handle(
         }),
         None => None,
     };
+    let storage = state.cfg.storage_accounts.as_ref().map(|accounts| {
+        StorageAccountsInfo {
+            relayer: accounts.relayer.clone(),
+            chain_id: state.cfg.chain_id,
+            account_url: accounts.account_url.clone(),
+            signin_domain: accounts.signin_domain.clone(),
+            card_micros: accounts.card_micros,
+            confirm_url: None,
+        }
+    });
     Ok(Json(ConfigResponse {
         sandbox_proxy_addr: state.cfg.sandbox_proxy_addr.clone(),
         agent_serve_port: state.cfg.agent_serve_port,
@@ -174,6 +203,7 @@ pub async fn handle(
             .into_iter()
             .collect(),
         sandbox_broker,
+        storage,
         reputation_registry_addr: state
             .cfg
             .reputation_registry_addr
@@ -277,6 +307,7 @@ mod tests {
             sandbox_snapshot: String::new(),
             deposit_ack_app_ids: vec![],
             sandbox_broker: None,
+            storage: None,
             reputation_registry_addr: None,
             verified_feedback_addr: None,
             feedback_batcher_addr: None,

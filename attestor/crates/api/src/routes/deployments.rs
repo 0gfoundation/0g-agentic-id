@@ -119,6 +119,9 @@ struct OwnerDeployment {
     /// Who pays for the sandbox and where it runs, when a 0G account bought
     /// it; null when it was paid from a deposit.
     placement: Option<PlacementView>,
+    /// How the agent's storage is paid; null when no card pays for it or
+    /// nothing can be said. The public tier carries none of this.
+    storage: Option<attestor_shared::agent_storage::ListedStorage>,
     storage_stage: StageStatus,
     mint_stage: StageStatus,
     container_stage: StageStatus,
@@ -181,6 +184,7 @@ impl From<Deployment> for OwnerDeployment {
             agent_uri: d.agent_uri,
             sandbox_id: d.sandbox_id,
             placement: None,
+            storage: None,
             storage_stage: d.storage_stage,
             mint_stage: d.mint_stage,
             container_stage: d.container_stage,
@@ -235,7 +239,9 @@ pub async fn handle(
 }
 
 /// An owner's rows as the owner reads them. One query finds the placements of
-/// all their sandboxes; neither seller is asked.
+/// all their sandboxes; one more says how each agent's storage is paid. A list
+/// never fails because of storage: an unsayable one is null everywhere and a
+/// warning in the log.
 async fn owner_view(
     state: &AppState,
     rows: Vec<Deployment>,
@@ -246,7 +252,16 @@ async fn owner_view(
         .filter_map(|d| d.sandbox_id.clone())
         .filter(|id| !id.is_empty())
         .collect();
-    let placements = state.ways.placements(&sandboxes).await?;
+    let owners: Vec<(SealId, Address)> = rows.iter().map(|d| (d.seal_id, d.owner)).collect();
+    let (placements, listed) = tokio::join!(
+        state.ways.placements(&sandboxes),
+        state.storage.listed(&owners)
+    );
+    let placements = placements?;
+    let listed = listed.unwrap_or_else(|error| {
+        tracing::warn!(%error, "the storage of these agents cannot be said");
+        Default::default()
+    });
     let slim = matches!(slim, Some("1" | "true"));
     let releases = releases::load(&state.cfg.releases_file);
     let now = Utc::now();
@@ -262,9 +277,12 @@ async fn owner_view(
                 .as_deref()
                 .and_then(|id| placements.get(id).cloned())
                 .map(PlacementView::from);
+            let seal_id = d.seal_id;
+            let storage = listed.get(&seal_id).cloned();
             OwnerDeployment {
                 migrate,
                 placement,
+                storage,
                 ..OwnerDeployment::from(d.for_everybody())
             }
         })
@@ -892,8 +910,14 @@ mod tests {
             )
             .await
             .expect("the holder lists the owner's agents");
+            let first = out
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["seal_id"] == serde_json::json!("0x0000000000000000000000000000000000000000000000000000000000000001"))
+                .unwrap();
             assert_eq!(
-                out[0]["storage"],
+                first["storage"],
                 serde_json::to_value(listed_of(1)).unwrap(),
                 "{out}"
             );
