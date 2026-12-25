@@ -191,6 +191,7 @@ fn state_with(
         ways: attestor_shared::mocks::deposit_only(),
         sandbox_grantee: None,
         storage: Arc::new(attestor_shared::agent_storage::NoStorage),
+        commits: attestor_shared::commits::InMemoryCommitStore::new(),
     }
 }
 
@@ -232,6 +233,8 @@ fn config_stub() -> Config {
         console_enabled: true,
         console_origins: vec![],
         secret_env_enabled: false,
+        pq_keys_enabled: false,
+        pq_data_keys_enabled: false,
         cli_latest: String::new(),
         cli_notes: String::new(),
         releases_file: String::new(),

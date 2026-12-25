@@ -12,8 +12,8 @@ sandbox 里把链上一组加密的 iData 还原成可运行的 agent，跑起�
 | 组件 | 关系 |
 |---|---|
 | attestor | sandbox 起来后向 attestor 发起 RA，换 `agent_seal_priv`。详见 [`attestor/`](../attestor/README.zh.md) |
-| AgenticID 合约 | 读 `intelligentDatasOf` / `sealedKeysOf`、签 `update` tx 把演化推上链 |
-| 0G storage | 每条 iData 的加密 plaintext 真正的承载层；sealed 通过 `0g-storage-client` CLI 下载，通过同一 client 的 Go SDK 在进程内上传（`internal/dataplane/upload.go`），签名密钥从不离开 sealed |
+| AgenticID 合约 | 读 `intelligentDatasOf` / `sealedKeysOf`。把 agent 的改动写上链的 `update`，启动时 attestor 说由它发就由它发，否则由 sealed 用 agentSeal 发（§5，提交） |
+| 0G storage | 每条 iData 的加密 plaintext 真正的承载层。`/provision` 给了这个 agent 的存储账户钥匙时 sealed 用 0G Storage v2，否则用 v1（§5，0G Storage v1 与 v2）。v1 下载跑 `0g-storage-client` CLI，v1 上传通过同一 client 的 Go SDK 在进程内进行（`internal/dataplane/upload.go`）；v2 的读和上传通过 v2 SDK 的 relayer client 在进程内进行（`internal/dataplane/v2.go`）。密钥都不离开 sealed |
 | agent framework | 0g-harness，sealed 唯一构建的 adapter（`main.go` 调 `harness.New()`）：sealed 从官方版本包以 `agent` 用户把 harness 作为子进程运行，监听 `127.0.0.1:8794`（§1、§6）。adapter 接口本身框架无关（见 `FRAMEWORK_ADAPTER.zh.md`） |
 
 本文档讲**当前代码里实际跑的形态**和**为什么这么分**。
@@ -74,14 +74,16 @@ Phase 1  provision        GET /provision（generation、certificate_required）�
                             · 本次启动的 status 凭据      （缺了是致命的）
                             · owner 的 settings document （不透明 blob；未配置过的
                               agent 就没有，解密失败只记日志丢弃、不致命）
-                          另有明文的 owner 的 operator 授权（`operator_grant`；没有指定
-                          operator 时没有；链连上后再校验，§7）
+                            · 存储账户的钥匙              （没有就用 0G Storage v1；
+                              解不开是致命的）
+                          另有明文的 `commits`（`"attestor"`：update 由它发）和 `owner_since`（现任 owner 取得该 agent 的 unix 时间；
+                          从未转移过则为 0；§7）
                           然后 scrub SEAL_BOOT_TICKET / SANDBOX_SEAL_KEY / SANDBOX_SEAL_ATTESTATION / API_KEY
                           ↓
 Phase 2  chain bootstrap  WaitForMint(sealId) → agentId
                           IntelligentDatasOf(agentId) → []IntelligentData
                           SealedKeysOf(agentId) → map[dataHash][]sealedKey
-                          逐条 download (0g-storage) + AES-GCM decrypt
+                          逐条 download (0G Storage,§5) + AES-GCM decrypt
                             (克隆的 `upstream` 记录除外:upstream 合并时才读它,
                              不交给任何 restore —— §5)
                           ↓
@@ -162,10 +164,11 @@ root、不可 dump、设置 `no_new_privs`，只链接标准库和 `golang.org/x
 申请；否则什么都不申请，以 69 退出（`internal/provision` 的 `LayeredRequired`）。
 
 不是 PID 1 的 sealed 会处理 SIGTERM 和 SIGINT（`shutdown.go`）：停下监视器，停掉框架
-（之后不再重启它），等监视器手上那一轮跑完，然后以 0 退出，总共不超过 90 秒。它不另起
-提交：平台发出停止信号约 10 秒后就杀掉容器，一次 0G 存储上传就可能用掉大半。最后一次提交
-之后的改动留在磁盘上：sealed 在 `/var/lib/sealed/synced.json`（只有 root 能读写）记着
-这个容器每个角色最后和链上一致的版本，下次启动时链上没变而磁盘变了，就保留磁盘上的，由
+（之后不再重启它），等监视器手上那一轮跑完，提交由 attestor 发的再交最后一次提交（§5，
+提交），然后以 0 退出，总共不超过 90 秒。其他情况不另起提交：平台发出停止信号约 10 秒后就
+杀掉容器，一次 0G 存储 v1 的上传就可能用掉大半。最后一次提交之后的改动留在磁盘上：sealed 在
+`/var/lib/sealed/synced.json`（只有 root 能读写）记着这个容器每个角色最后和链上一致、或已经
+交出去的版本，下次启动时链上没变而磁盘变了，就保留磁盘上的，由
 监视器提交，不拿链上版本覆盖（`synced.go`；只对 adapter 经 `framework.UncommittedKeeper`
 指明的 role）。重建容器只留下链上的 iData。作为 PID 1 运行时 sealed 不处理这些信号。
 
@@ -226,17 +229,20 @@ sealed/
 ├── defaultmux.go                 init 时替换 http.DefaultServeMux，丢掉被链接进来的库
 │                                 在上面注册的 /debug 路由
 ├── legacy_migration.go           LEGACY(framework-migration)：转换绑定在退役框架上的 agent（§1）
+├── storage.go                    按 /provision 给的用 0G Storage v2 或 v1；每 30 分钟核对一次
+│                                 链上是不是这个容器的内容；停止时交最后一次提交（§5）
 ├── cmd/loader/                   加载器，镜像的 PID 1（§1）
 ├── internal/
 │   ├── config/                   env 解析、运行参数
 │   ├── chain/                    AgenticID 合约 view + tx 包装
 │   ├── dataplane/                ECIES 解 sealedKey + AES-GCM 解/加密 iData +
-│   │                             0g-storage Download（CLI）/ Upload（进程内 Go SDK）
+│   │                             0G Storage Download（v2 relayer、v1 CLI）/
+│   │                             Upload（v1 进程内 Go SDK）/ UploadV2（v2 relayer）
+│   ├── commit/                   POST /agent/commit：把提交交给 attestor（§5）
 │   ├── attestorhttp/             attestor HTTP 客户端，TLS 由 provider 签名的声明 pin 住
 │   ├── eip712/                   v3 证书与 attestor TLS 声明共用的 EIP-712 domain、摘要和
 │   │                             签名者恢复
 │   ├── provision/                v3 容器证书；/provision 的 boot claim、重试和响应解封装
-│   ├── opgrant/                  owner 的运行 operator 授权：校验它，以及它允许什么
 │   ├── report/                   /status 上报到 attestor
 │   ├── logger/                   结构化日志（公共写入 logger.Logf，被 proxy 暴露成 /log.html）
 │   ├── framework/                framework 适配器抽象 + 可选能力接口
@@ -253,7 +259,7 @@ sealed/
 │   │                             文件；markers.go 是共享的 marker 段 upsert/strip I/O
 │   ├── state/                    Agent 共享状态（chainSnapshot + currentSnapshot + phase）
 │   ├── manager/                  agent 进程生命周期 + 监工
-│   ├── uploader/                 drift → 0g-storage upload + 签名 chain.Update
+│   ├── uploader/                 drift → 0g-storage upload + 提交（chain.Update，或交给 attestor）
 │   ├── watcher/                  30s tick 跑 EvolutionFor、触发 uploader.Apply
 │   ├── sealmcp/                  把 agent socket 的端点作为 MCP 工具提供（socket 上的 POST /mcp）
 │   └── proxy/                    :8080 反向代理 + 签名 + 日志页
@@ -263,15 +269,15 @@ sealed/
 
 ### 各包职责一句话
 
-- **chain**：所有 AgenticID 链 view / tx 在这里收口，外面拿不到 `*ethclient.Client`，只能拿语义 API（`WaitForMint` / `IntelligentDatasOf` / `Update` 等）。唯一在别处发出的交易是 0G 存储的 flow 提交，由 `dataplane.Upload` 通过存储 SDK 发出
-- **dataplane**：iData 加解密 + 0g-storage 传输；不调用 AgenticID。`UnsealDataKey(sealed, priv) → dataKey`、`Decrypt(ct, key)`、`Encrypt(pt, key)`；`Download` 经 `privsep.RootCommand` 跑 `0g-storage-client download`（只在仅 root 可写的 `PATH` 目录中解析；由 `images/harness/Dockerfile` 按 `go.mod` 里钉住的 SDK 版本安装到 `/usr/local/bin`），输出写进仅 root 可访问的临时目录；`Upload` 通过同一 client 的 Go SDK 在进程内上传，并自己提交 0G 存储的 flow 交易（SDK 连 `CHAIN_RPC_URL`），用 sealed 持有的 agent_seal 密钥签名 —— 不起子进程、不写临时文件 —— 每个 blob 上限 90s。上传与 sealed 共用进程，因此没有隔离：SDK 自己起的 goroutine 里一旦 panic，或上传期间内存耗尽，结束的是 sealed（见 `QUIRKS.md`）
+- **chain**：所有 AgenticID 链 view / tx 在这里收口，外面拿不到 `*ethclient.Client`，只能拿语义 API（`WaitForMint` / `IntelligentDatasOf` / `Update` 等）。唯一在别处发出的交易是 0G Storage v1 的 flow 提交，由 `dataplane.Upload` 通过存储 SDK 发出；v2 上传不发交易
+- **dataplane**：iData 加解密 + 0g-storage 传输；不调用 AgenticID。`UnsealDataKey(sealed, priv) → dataKey`、`Decrypt(ct, key)`、`Encrypt(pt, key)`；`ParseStorage` 读出存储账户的钥匙；`Download(root, location)` 按 §5（0G Storage v1 与 v2）读；`UploadV2` 经 v2 relayer 上传，用存储账户的钥匙签名，每个 blob 上限 90s；v1 的 `Download` 经 `privsep.RootCommand` 跑 `0g-storage-client download`（只在仅 root 可写的 `PATH` 目录中解析；由 `images/harness/Dockerfile` 按 `go.mod` 里钉住的 SDK 版本安装到 `/usr/local/bin`），输出写进仅 root 可访问的临时目录；`Upload` 通过同一 client 的 Go SDK 在进程内上传，并自己提交 0G 存储的 flow 交易（SDK 连 `CHAIN_RPC_URL`），用 sealed 持有的 agent_seal 密钥签名 —— 不起子进程、不写临时文件 —— 每个 blob 上限 90s。上传与 sealed 共用进程，因此没有隔离：SDK 自己起的 goroutine 里一旦 panic，或上传期间内存耗尽，结束的是 sealed（见 `QUIRKS.md`）
 - **framework**：定义 `Framework` 接口（adapter 协议）+ `RuntimeContext` + `RoleSpec{Name, Shape}` + 共享类型如 `StartParams`、`StartResult`。**不依赖具体框架**
 - **settings**：`Doc`（provider / model / thinking / 不透明的 `others` 段 / 版本选择）是 owner 的 document，也是唯一被持久化的那一半；`Resolved` 再加上平台在 Start 时算出来的部分 —— endpoint、输出预算、模型吃不吃 reasoning bound —— 哪儿都不存，因为存下来的副本会过期、然后跟算出来的值打架（`settings.go:10-15`）
 - **framework/harness**：0g-harness adapter，`main.go` 构建的那一个（§6）
 - **manifest**：directory-manifest 的 `Manifest{SchemaVersion, Kind, Entries []Entry{Path, Kind, ContentHash, Size, StoragePtr}}` + 确定性序列化（按 Path 排序）+ `StripStoragePtrs` 把 entries 的 StoragePtr 置零以便算 watcher-facing hash + 确定性 tar.gz（用于 skill/canvas 子树）
 - **state**：`Agent` 持有 `chainSnapshot` + `currentSnapshot` 两个 `Snapshot{PerDim: map[string]DimEntry{ContentHash, DataHash}}`，所有 drift 比对都走这里
 - **manager**：`Start(ctx, params)` 调 adapter.Start spawn agent + 起 supervisor goroutine，agent 死了清状态 + 触发 onFailed
-- **uploader**：`Apply(plaintexts)` 拿 watcher 收集的"每个 role 当前 plaintext"，跟 chainSnapshot 比对，调 `pushLeaf` 或 `pushManifest` 上传 0g-storage，再签 `chain.Update`
+- **uploader**：`Apply(plaintexts)` 拿 watcher 收集的"每个 role 当前 plaintext"，跟 chainSnapshot 比对，调 `pushLeaf` 或 `pushManifest` 上传 0g-storage，再提交：交给 attestor，或自己发 `chain.Update`
 - **watcher**：30s ticker，跑 `EvolutionFor` 收每个 role 的现在 plaintext，调 `UpdateCurrentSnapshot` 算 drift，有 drift 就触发 OnDrift（接到 uploader.Apply）
 - **proxy**：:8080 上的标准库 `net/http`（`http.NewServeMux` + `ListenAndServe`），承担三个职责：(1) `/hello` 返回 agent 身份信息 + serve-proof，(2) 把 adapter 声明的路由反代给 harness（`127.0.0.1:8794`），把 agent 注册的 `/api/*` 服务反代给各自的 loopback backend，(3) `/log.html` / `/log/agent.html` 实时日志页
 
@@ -327,7 +333,7 @@ sealed 只构建一个 adapter，即 0g-harness（`main.go` 调 `harness.New()`�
 **两态 plaintext**（DirectoryManifest 专属，§7 详细讲）：
 
 - **empty-ptr 形态**：`EvolutionFor` 输出，每个 entry 的 StoragePtr 字段是 zero。这份 plaintext 的 sha256 = "watcher-facing contentHash"，是 `chainSnapshot[dim].ContentHash` 应该存的值。
-- **filled-ptr 形态**：`pushManifest` 上传前把每个 entry 的 StoragePtr 填上对应 0g-storage root + size，再 marshal，加密上传。链上 `dataDescription.storage_ptr.root_hash` 指向 filled-ptr 那个 blob。
+- **filled-ptr 形态**：`pushManifest` 上传前把每个 entry 的 StoragePtr 填上对应 0g-storage 哈希（v1 root 或 v2 data hash）+ size，再 marshal，加密上传。链上 `dataDescription.storage_ptr.root_hash` 指向 filled-ptr 那个 blob。
 
 下次 bootstrap 从链拿到的是 filled-ptr 形态，**必须**先 `manifest.StripStoragePtrs` 转成 empty-ptr 再 sha256 才能跟 watcher 算的对得上，否则每次重启都 phantom drift（这是 §7 的一个修复点）。
 
@@ -402,12 +408,12 @@ iData chain: dim=X hash=H placeholder (no on-chain entry) ← 链上没有，H �
                                           │
        ┌─ 对每个 role 决定 outcome ───────────────────────────────────┐
        │  isDefault → 略掉（§16.10：plaintext = defaults ↔ 无链条目） │
-       │  cachedChainHash == contentHash → 复用链上 entry 原样塞回    │
+       │  已同步 → 复用链上 entry 原样塞回                            │
        │  diverged → resolveKey → pushLeaf 或 pushManifest             │
        └───────────────────────────────────────────────────────────────┘
                                           │
        newEntries + newSealedKeys 准备好后                              ← wholesale 替换语义
-       chain.Update(agentID, newEntries, newSealedKeys, signerPriv)    ← 一笔 tx 替换整个 iData[]
+       提交：交给 attestor，或 chain.Update(agentID, newEntries, …)     ← 一笔 tx 替换整个 iData[]
                                           │
                                           ▼
        per role 调 agent.RecordChainUpload(role, contentHash, dataHash)
@@ -419,7 +425,7 @@ iData chain: dim=X hash=H placeholder (no on-chain entry) ← 链上没有，H �
 - **wholesale replace**：合约的 `update(tokenID, newDatas, sealedKeys)` 替换整个 iData 数组，不是 patch。要"删"一条 role 就让 newDatas 里不包含它（uploader.Apply 把 isDefault 的 role 自然剔除，所以"恢复默认 → 链上消失"）。
 - **三种 outcome**：unchanged 复用、isDefault 不带、diverged 真的上传。
 - **single tx coalescing**：30s 内连续 N 个 drift 在同一 tick 里被打包成一笔 tx，gas 只花一次。
-- **stale-chain-row 处理**：`apply.go` 在 tx 之前重新从链上拉 `chainEntries`，不依赖 chainSnapshot 缓存。
+- **已同步**：一个 role 只有在明文就是上次提交的那份、而且链上的条目正是这个容器自己写的或读过的那一条时，才算已同步。别人写上去的条目（这个 agent 的另一个容器写的，或节点落后）会在下一次提交时换成这个容器的；`storage.go` 每 30 分钟核对一次。
 - **duplicate-role hard-fail**：链上若出现两条相同 `dataDescription` 的 iData，bootstrap 立刻拒绝启动并上报 error。同一 role 配两个不同 `storage_root` 时 agent 身份不确定，fail loud 比静默挑一条更安全。
 - **`upstream` 记录**：克隆的 `upstream` role（见下文 *Upstream 合并*）归 sealed 自己所有：没有 adapter 声明它，bootstrap 既不下载也不 restore 它，`uploader.Apply` 在每次 update 里把链上条目和它的 sealed key 原样带上；它是唯一不会被丢掉的未声明 role。只有 upstream 合并会写一条新的（`uploader.ApplyWith`）。
 
@@ -481,6 +487,62 @@ pushManifest(role, plaintext, dataKey, oldChainEntry):
 
 复用 StoragePtr 是性能关键：一个 5MB 的 skill 没变就别再上传 5MB 进 0g-storage。
 
+### 0G Storage v1 与 v2
+
+agent 写哪种存储由 `/provision` 决定，每次启动都给一遍。答复里有 `encrypted_storage`
+就用 v2，内容是 `{"version": 1, "relayer", "chain_id", "payouts", "write": {"account",
+"key", "max_bytes", "held_bytes"}, "read": [{"account", "key"}]}`，用容器密钥加密；没有
+就用 v1。sealed 不再问别处，自己也没有开关。钥匙是 attestor 为这个 agent 和它的存储账户
+生成的：`write` 能上传和读，`read` 里的只能读，都不能公开文件、不能删除。agentSeal 不为
+存储账户签任何东西，签名 socket 会拒绝（`internal/proxy/signrules.go`）。
+
+- **指针**（`dataplane.Pointer`）。v1 条目的 `dataDescription.storage_ptr` 是
+  `{"root_hash", "indexer", "size"}`；v2 条目的是 `{"root_hash": "0x<v2 data hash>",
+  "indexer": "<relayer URL>", "size", "storage": "0g-storage-v2"}`。条目的 `dataHash`
+  就是这个哈希。manifest 的条目只写 `root_hash` 和 `size`，blob 和所属 manifest 在同一处。
+- **读**（`dataplane.Download`）。去哪里读看指针。v1 的 blob 经 CLI 从指针里的 indexer
+  下载（没写就用 `INDEXER_URL`）。v2 的 blob 先用 `write.key` 问，再依次用每把 `read`
+  钥匙问，只有答"没有这个文件"时才问下一把。最多 10 次，间隔从 2 秒起翻倍到 60 秒；因为
+  账户被拒（`no_funds`、`sponsor_cap` 等）时两次就停，报 `storage refused: <原因>`。启动时
+  因此读不出数据，上报的也是这一句。
+- **上传**（`dataplane.UploadV2`）写进 agent 自己的账户，不发交易。错误是一行
+  `0g-storage upload: <原因>`。
+- **从 v1 搬过来**。还指着 v1 的条目算没有同步：这个 role 连同它的文件重新写进存储账户
+  （超过大小上限的条目搬已提交的那份），克隆的 `upstream` 记录也一起搬。
+- **从别的账户搬过来**（克隆的源）：blob 原样复制（`uploader.bringHome`）。v2 里内容相同
+  哈希就相同，所以链上条目不变，交给 attestor 的只是新的文件清单。启动时拿到 `read` 钥匙
+  的，要一直交到清单被收下为止。谁都读不到的 `upstream` 记录不再带上。
+- **容量**。`held_bytes` 是账户现在存了多少，`max_bytes` 是存储卡最多付多少。上传或复制
+  之前，sealed 先算出这次提交会多出多少字节（`uploader.plan`）；超过上限就什么都不上传，报
+  `storage refused: full`。attestor 对每次提交的答复都会带上这两个数的最新值。
+
+### 提交
+
+`/provision` 的答复里有 `"commits": "attestor"`（AgenticID 1.5.0 起，合约允许受信任的
+attestor 发 update）时，sealed 把提交交给 attestor（`POST /agent/commit`，
+`internal/commit`），agent 的钱包不付钱。没有这个字段时，sealed 照旧用 agentSeal 发 `update`。
+
+请求带着提交的文本、本次启动的 status 凭据，以及 agentSeal 对
+`AgentCommit.v1:<seal>:<凭据的 sha256>:<文本的 sha256>` 的签名。提交里写明它基于哪个
+版本（sealed 从链上读到的各 dataHash 按顺序拼起来的 keccak256）、新的条目和对应的
+sealed key，以及这些条目在 v2 上用到的每个文件。
+
+| 答复 | sealed 怎么做 |
+|---|---|
+| 200 | 完成 |
+| 202 | 已收下：在 2 分钟内看着链上出现新条目 |
+| 409 `stale_commit` | 链上已不是它基于的版本：重新读，重新做 |
+| 409 `commit_running`、429 `commit_pace` | 到 `Retry-After` 之前不再提交 |
+| 413 `storage_full` | `storage refused: full` |
+| 没有答复、5xx，或 202 之后没按时上链 | attestor 可能还会发：把同一份提交再交一遍，得到的是第一次的答复 |
+
+attestor 收下的提交，不管交它的容器后来怎样都会执行；有提交没了结时，`/provision` 不给新的
+启动发钥匙。所以 sealed 在交出之前先把内容记下来（`synced.json` 里的 `handed`），同一个容器
+重启时，就能留住那次提交之后 agent 又改的东西，哪怕没看到它上链。
+
+**收到停止信号时**，提交由 attestor 发的 sealed 会再交最后一次，带上还没提交的改动
+（`handInLast`）：只要被收下就行，不用等上链。attestor 不把它算进次数限制，每次启动一次。
+
 ### Upstream 合并
 
 克隆把源 agent 之后的 persona、skills 和记忆合进来，自己的改动不丢
@@ -499,7 +561,8 @@ pulling    theirs:attestor POST /merge/keys——源当前跟踪的那几项，�
            克隆的 `upstream` 记录给出相同的 digest(只算跟踪的角色的 dataHash),且没有留给 owner 的单元 →
              nothing-new;从没合并过的克隆，源的跟踪角色还是铸造时那些 → 也是 nothing-new
              (不提交记录);记录打不开(比如它的 blob 没了)时当作没有记录
-           base:记录里的 merged 列表，每个 role 用 theirs 里同一 role 的密钥打开;
+           base:记录里的 merged 列表，每个 role 用 theirs 里同一 role 的密钥打开
+             (源之后换过数据密钥的:用它在记录那个区块时的密钥,POST /merge/keys 带 `block`,LEGACY(ecies-data-key));
              没有记录(或记录指向另一个来源)时，用克隆自己在 mint 区块的 iData,
              mint 区块对历史 ownerOf(clone) 调用做二分查找得到;历史读不到 → 没有 base;
              记录里留给 owner 的单元用它自己的 base:记录写明的那个 role blob 里的
@@ -520,20 +583,20 @@ applying   在 watcher.Exclusive 里:计划里的单元(留给 owner 的除外)�
            (Restore / RestoreEntry / RemoveEntry),写之前先把该单元原来的内容记进
            apply 日志(/var/lib/sealed/merge-apply/)
            先按 seal 钱包估算这次提交(uploader.PlanCommit:ApplyWith 要上传的 blob 数，
-           之前几次尝试已上传的不算;CommitFunds:× StorageSubmitGas,加上
-           UpdateGasFor(条目数),按当前 gas 价格):钱包付不起 → 什么都不上传，单元放回去,
+           之前几次尝试已上传的不算;CommitFunds:0G Storage v1 下 × StorageSubmitGas,v2 下
+           不算，加上 UpdateGasFor(条目数)(由 attestor 发 update 时不算),按当前 gas 价格):钱包付不起 → 什么都不上传，单元放回去,
            failed,原因里写明钱包有多少、大约需要多少
            然后只发一笔 update:合并后的内容和新的 `upstream` 记录(uploader.ApplyWith,
            内容取自 watcher.Read),每次尝试最多 20 分钟
            提交出错时，每次重试前、放回任何文件前，都等 seal 钱包没有待上链的交易
            (最多等 3 分钟)再查链:克隆的 `upstream` 条目已写着新记录的 source、
            digest 和合并 id(没有合并 id 的条目:比 source 和 digest)→ 已上链,
-           committed;否则重试两次，仍失败且链上没有新记录 → 已写的
-           单元放回去,failed;链读不到，或交易还在等 → 合并后的文件留在盘上,failed(放回去的话，
+           committed;attestor 说晚点再收的，等到那时再交(仍在 20 分钟内);否则重试两次，仍失败且链上没有新记录 → 已写的
+           单元放回去,failed;链读不到、交易还在等，或 attestor 可能还会发 → 合并后的文件留在盘上,failed(放回去的话，
            交易后来又上链时，下一次 watcher 提交会把合并撤掉;留在盘上的话，交易一直没上链时，
            watcher 会带着旧记录把它们提交上去，下一次合并从旧基准开始，会再问一遍这些单元)。
            seal 钱包的 gas 不够(节点答 "insufficient funds",或 uploader.FundsFor 算出
-           不够)时不重试(每次重试都要再付一遍上传的钱):单元放回去。放回时，内容已经
+           不够)时不重试(每次重试都要再付一遍钱):单元放回去。放回时，内容已经
            不是合并写入的那份的单元(之后被 agent 的记忆整理写过)保持原样
            合并改了 persona 并已提交时，harness 不在工作就重启它(它只在启动时读
            persona);在工作(有任务排队或在跑，有回合、命令或子 agent 在进行)就不重启,
@@ -666,57 +729,81 @@ mint 时的 `persona` seed 里恢复 pin，adapter 再经 `framework.LegacySetti
 |---|---|---|
 | `/healthz` | sandbox proxy / 运维 | 流动性探测，返回 200 + 一行 status |
 | `/hello` | verifier、attestor、运维 | 返回 agent 身份 + currentSnapshot 的 `data_hashes`（serve-proof envelope 走 `X-Agent-Proof` 头）|
-| `/_seal/auth` | **owner 钱包**；持有 `session` 的 operator | owner 用 EIP-191 签 `0GSealAuth:{sealId}:{ts}`，sealed 验签 == on-chain owner（或 operator，见下）后返回 owner 用于框架路由的 bearer `{token}`；proxy 在入口把它换成 harness 自己的（`framework.BearerTranslator`） |
-| `/_seal/settings` | **owner 钱包**；持有 `settings` 的 operator | `GET` 返回当前生效的 document；`POST` 换掉它、重渲染、重启 framework 进程。两者都要 owner 签名，且比对的是**链上实时** owner；`POST` 的签名还额外绑定 body 的 sha256 —— 否则签名只证明"谁在调用"，中途能改请求的人就能保着有效签名替换掉 document。这是热路径：换 model、换 thinking level 不用再重建容器。不持久：owner 的 document 仍在 attestor 手里，下次开机恢复回去（`internal/proxy/settings.go:40-53`）|
-| `/_seal/claim` | **owner 钱包**；持有 `session` 的 operator | 占单驾驶座（tag `0GSealClaim`，与设置推送一样绑定 body 摘要）；被挤下的客户端实例下一次驾驶请求得到 409。只在 proxy 内存里——重启即清空座位（`internal/proxy/occupancy.go`） |
-| `/_seal/clear` | **owner 钱包**；持有 `session` 的 operator | 清掉 agent 持久化的对话和它旁边的所有文件（其他会话、轮次记录、任务列表和收件箱），并重启 harness（tag `0GSealClear`，占座门控）（`CONVERSATION.zh.md`） |
-| `/_seal/credentials*`、`/_seal/oauth/callback` | **owner 钱包**；持有 `credentials` 的 operator，限它自己的凭据集和条目；回调来自发起登录一方的浏览器 | 各持有人（owner、operator）给 agent 的凭据：加载签名者自己的签名凭据集、列出条目、处理待办、读取使用记录、发起 MCP 登录；回调完成登录。与凭据代理、凭据 socket 和根证书一起提供（[CREDENTIALS.zh.md](CREDENTIALS.zh.md)） |
-| `/_seal/signatures` | **owner 钱包**；持有 `logs` 的 operator | 签名 socket 签过和拒绝过什么（`framework.SigningRules`）（tag `0GSealSignatures`，`?after=<seq>`），每个签名或拒绝一条记录，带能认出它的信息（消息的哈希和开头、typed data 的 digest 和 domain、交易的哈希、链、目标、金额、nonce 和方法选择器），保留最近 1000 条，sealed 重启后仍在（`internal/proxy/signlog.go`） |
-| `/_seal/compact` | **owner 钱包**；持有 `session` 的 operator | 立刻对默认对话运行 harness 自己的压缩，不重启（tag `0GSealCompact`，占座门控）：同一时间只跑一个、一条签名消息只接受一次——每种拒绝都答 409，harness 自己说"现在不行"时也是（`internal/proxy/compact.go`、`CONVERSATION.zh.md`） |
-| `/_seal/merge` | **owner 钱包**；持有 `merge` 的 operator | upstream 合并（§5，*Upstream 合并*）。`POST` 发起一次——tag `0GSealMerge`，绑定 body digest，占座门控，一条签名消息只接受一次（跨 sealed 重启也记得），body 为空或一个 JSON 对象：答 202 和状态，已有合并在跑时答 409。`GET` 返回当前或上一次合并的状态 `{merge_id, state, reason?, source_agent_id?, task_id?, started_at, updated_at, summary?, note?, units?, deferred?}`（`deferred`：已提交的合并留给 owner 的单元）——和 `GET /_seal/settings` 一样由 owner 签名（tag `0GSealMerge`，不带 body digest），还没合并过时答 404。`state` 取值 `checking`、`pulling`、`merging`、`applying`、`committed`、`nothing-new`、`failed`。合并作为 harness 任务运行（`framework.TaskRunner`；adapter 没有它时答 400 `unsupported_framework`）（`internal/proxy/merge.go`、`merge.go`） |
-| `/_seal/restart` | **owner 钱包**；持有 `session` 的 operator | 重启 harness（`{"layer":"harness"}`）或 sealed 本身（`{"layer":"sealed"}`，由加载器重新启动）——tag `0GSealRestart`，占座门控，一条签名消息只接受一次，先答 202 再重启。重启 sealed 要求分层流程，并且这次启动已经确认起来（启动中答 503；不在分层流程里答 501）（`internal/proxy/ownerrestart.go`、`ownerrestart.go`） |
+| `/_seal/auth` | **owner 钱包**；持有 `session` 的委托记录 | owner 用 EIP-191 签 `0GSealAuth:{sealId}:{ts}`，sealed 验签 == on-chain owner（或委托记录的持有者，§7）后返回 owner 用于框架路由的 bearer `{token}`；proxy 在入口把它换成 harness 自己的（`framework.BearerTranslator`） |
+| `/_seal/settings` | **owner 钱包**；持有 `settings` 的委托记录 | `GET` 返回当前生效的 document；`POST` 换掉它、重渲染、重启 framework 进程。两者都要 owner 签名，且比对的是**链上实时** owner；`POST` 的签名还额外绑定 body 的 sha256 —— 否则签名只证明"谁在调用"，中途能改请求的人就能保着有效签名替换掉 document。这是热路径：换 model、换 thinking level 不用再重建容器。不持久：owner 的 document 仍在 attestor 手里，下次开机恢复回去（`internal/proxy/settings.go:40-53`）|
+| `/_seal/claim` | **owner 钱包**；持有 `session` 的委托记录 | 占单驾驶座（tag `0GSealClaim`，与设置推送一样绑定 body 摘要）；被挤下的客户端实例下一次驾驶请求得到 409。只在 proxy 内存里——重启即清空座位（`internal/proxy/occupancy.go`） |
+| `/_seal/clear` | **owner 钱包**；持有 `session` 的委托记录 | 清掉 agent 持久化的对话和它旁边的所有文件（其他会话、轮次记录、任务列表和收件箱），并重启 harness（tag `0GSealClear`，占座门控）（`CONVERSATION.zh.md`） |
+| `/_seal/credentials*`、`/_seal/oauth/callback` | **owner 钱包**；持有 `credentials` 的 `session` 记录（`operator` 记录永远不能通过；凭据集只能由 owner 的钱包签名）；回调来自发起登录一方的浏览器 | owner 给 agent 的凭据：加载 owner 签名的凭据集、列出条目、处理待办、读取使用记录、发起 MCP 登录；回调完成登录。与凭据代理、凭据 socket 和根证书一起提供（[CREDENTIALS.zh.md](CREDENTIALS.zh.md)） |
+| `/_seal/signatures` | **owner 钱包**；持有 `logs` 的委托记录 | 签名 socket 签过和拒绝过什么（`framework.SigningRules`）（tag `0GSealSignatures`，`?after=<seq>`），每个签名或拒绝一条记录，带能认出它的信息（消息的哈希和开头、typed data 的 digest 和 domain、交易的哈希、链、目标、金额、nonce 和方法选择器），保留最近 1000 条，sealed 重启后仍在（`internal/proxy/signlog.go`） |
+| `/_seal/compact` | **owner 钱包**；持有 `session` 的委托记录 | 立刻对默认对话运行 harness 自己的压缩，不重启（tag `0GSealCompact`，占座门控）：同一时间只跑一个、一条签名消息只接受一次——每种拒绝都答 409，harness 自己说"现在不行"时也是（`internal/proxy/compact.go`、`CONVERSATION.zh.md`） |
+| `/_seal/merge` | **owner 钱包**；持有 `merge` 的委托记录 | upstream 合并（§5，*Upstream 合并*）。`POST` 发起一次——tag `0GSealMerge`，绑定 body digest，占座门控，一条签名消息只接受一次（跨 sealed 重启也记得），body 为空或一个 JSON 对象：答 202 和状态，已有合并在跑时答 409。`GET` 返回当前或上一次合并的状态 `{merge_id, state, reason?, source_agent_id?, task_id?, started_at, updated_at, summary?, note?, units?, deferred?}`（`deferred`：已提交的合并留给 owner 的单元）——和 `GET /_seal/settings` 一样由 owner 签名（tag `0GSealMerge`，不带 body digest），还没合并过时答 404。`state` 取值 `checking`、`pulling`、`merging`、`applying`、`committed`、`nothing-new`、`failed`。合并作为 harness 任务运行（`framework.TaskRunner`；adapter 没有它时答 400 `unsupported_framework`）（`internal/proxy/merge.go`、`merge.go`） |
+| `/_seal/restart` | **owner 钱包**；持有 `session` 的委托记录 | 重启 harness（`{"layer":"harness"}`）或 sealed 本身（`{"layer":"sealed"}`，由加载器重新启动）——tag `0GSealRestart`，占座门控，一条签名消息只接受一次，先答 202 再重启。重启 sealed 要求分层流程，并且这次启动已经确认起来（启动中答 503；不在分层流程里答 501）（`internal/proxy/ownerrestart.go`、`ownerrestart.go`） |
 | `/v1/*` | 用户、owner | harness 的 owner 接口，反代到 harness，只转发它的路由列出的 endpoint(`framework.Route.Endpoints`)(bearer 鉴权;响应一律不带 proof 签名——这是 owner↔agent 的操控通道);未声明的路径一律 404——没有 catch-all 转发 |
 | `/api/*` | 外部调用方 | agent 注册的服务(精确路径,经 sign socket 的 `/services` 注册),反代到 agent 的 loopback backend;响应先缓冲再带 proof 签名(`X-Agent-Proof`),backend 发 SSE 也一样。`/api/mcp/` 命名空间归 agent 的托管程序,用 `seal_service_publish` 发布([MCP_SERVICES.zh.md](MCP_SERVICES.zh.md));agent 不能在那里注册路径 |
 | `/v1/responses*` | owner | 长任务面(OpenAI Responses 子集):turn 归属服务端 id、断线不死、`starting_after` 续播、`POST /{id}/cancel` 停止。由 harness 自己提供,声明为 kind `responses`(`POST /v1/responses`、`GET /v1/responses/{id}`、`POST /v1/responses/{id}/cancel`;`internal/framework/harness/spawn.go` `FrameworkRoutes`) |
 | `/v1/inbox`、`/v1/events`、`/v1/activities`、`/v1/tasks`、`/v1/task-feed`、`/v1/proposals`、`/v1/schedules`、`/v1/files`、`/v1/memory`、`/v1/steer`、`/v1/sessions` | owner | 由 0g-harness 声明为 kind `inbox` / `events` / `activities` / `tasks` / `task-feed` / `proposals` / `schedules` / `files` / `memory` / `steer` / `sessions`:agent 根据雇主任务起草的技能提案，由 owner 审阅、应用、拒绝或撤回(`/v1/proposals`);agent 自己开的 turn 说的话(后台任务结束、提醒到点)、可续接的实时事件流(turn、活动、inbox、提醒的变化)、每个 turn / 后台命令 / subagent 及其执行者(`/v1/activities`)、owner 的任务(照 zgh 的任务模型:一件有自己会话和工作区、以结果记录收尾的工作)及其变化的事件流、owner 的其他会话、agent 设的提醒,以及把文件上传到 agent 的文件收件箱 `~/inbox`(不是消息收件箱 `/v1/inbox`)、下载或删除 agent 放进 `~/outbox` 的文件(或 `~/inbox` 里 owner 自己的文件),按需整理一次长期记忆(`POST /v1/memory/tidy`),以及 owner 给正在运行的那一轮的话(`POST /v1/steer`,在这一轮下一次调用模型之前读到;没有 owner 的轮次在运行时作为普通轮次排队)。SDK 只在声明了的 agent 上提供这些方法(`internal/framework/harness/spawn.go` `FrameworkRoutes`) |
 | `/log` + `/log.html` | 运维 | sealed bootstrap 实时日志（带 phase 着色） |
-| `/log/agent` + `/log/agent.html` | **owner 钱包**（tag `0GSealLog`）；持有 `logs` 的 operator | agent 子进程的 stdout/stderr（实时）；路径经 adapter 的 `SubprocessLogPath()` 解析。进程重启后，新日志开头是上一个进程的最后 40 行和它的日志最后写入的时间（崩溃时的堆栈不会被随后的重启抹掉）；一个进程什么都没写时，这段原样传给下一个日志，再重启也还看得到那次崩溃 |
+| `/log/agent` + `/log/agent.html` | **owner 钱包**（tag `0GSealLog`）；持有 `logs` 的委托记录 | agent 子进程的 stdout/stderr（实时）；路径经 adapter 的 `SubprocessLogPath()` 解析。进程重启后，新日志开头是上一个进程的最后 40 行和它的日志最后写入的时间（崩溃时的堆栈不会被随后的重启抹掉）；一个进程什么都没写时，这段原样传给下一个日志，再重启也还看得到那次崩溃 |
 | `unix:///run/seal-sign.sock` | **只允许容器内 agent 进程** | `/sign/personal_sign` / `/sign/typed_data` / `/sign/transaction`（用 `agent_seal_priv` 签名；永不签裸 hash，也永不签 EIP-191 version `0x00` —— serve-proof 所在的域，见下）+ `/services`（agent 注册 `/hello` 对外宣告的服务列表）+ `/settings`（agent 自己提配置变更 —— 见下）+ `/environment`（沙箱的资源上限和用量，以及 provider 的通知；由 sealed 替 agent 读取 0G runner 提供的只读文件：`internal/proxy/environment.go`）+ `/harness/restart`（重启 harness）+ `/mcp`（把上面这些端点和凭据 socket 的端点作为 MCP 工具提供；取值 socket 自己提供它的工具）+ `/service-host`（agent 的托管程序：[MCP_SERVICES.zh.md](MCP_SERVICES.zh.md)）+ `/skill-experiences`（在 agent 技能上运行的雇主任务的报告，Harness 取走后用于技能提案）|
-
-**owner 的运行 operator。** owner 路由也接受 owner 指定的 operator
-（`attestor/OPERATORS.zh.md`）的签名：同样的 `X-Auth-Message`，由 operator 的
-钱包签，前提是本次启动的授权列出了该路由 tag 所需的权限（见上表“谁用”一列；
-对照表是 `docs/delegation-permissions.json` 的 `sealed_tags`，与 attestor 和 SDK
-共用）。`/provision` 把 owner 当前的授权交给这次启动：owner 对
-`AgenticID.Operator.v1` 或 `.v2` 指令原始字节的 EIP-191 签名。链连上后 sealed
-校验它：指令针对本链、本 AgenticID 合约和本 seal，由指令里写的 owner 签名，且
-指定了 operator（`internal/opgrant`、`operatorgrant.go`）；校验不过的授权不生效，
-这次启动只由 owner 控制。授权在整次启动内不变，因为 attestor 上每次授权变更都会
-退役正在运行的启动。每个请求上，operator 的签名只在授权的签名者仍是链上实时
-owner、且授权未过期（`expires_at`）时有效；转移后容器对 operator 和对 owner 一样
-关闭。v1 授权（start、stop、recreate）在这里打不开任何路由；没有权限覆盖的 tag
-只属于 owner。sealed 的公开日志会记下 operator 的请求，每个 tag 每 5 分钟最多一条。
 
 **委托记录（delegation record）。** owner 路由也接受持有者签名的请求：
 `X-Delegation-Record`（记录 JSON 线格式的 base64）与 `X-Delegation-Signature`
 （owner 对该记录的 EIP-712 签名），持有者照 owner 的格式签同一个
-`X-Auth-Message`。每个请求（而非启动时一次性）用 `delegation.Check` 对照链上
-实时 owner、记录自身的规则（session 预设、有效期、覆盖的 agent）与撤销状态校验，
-且只对共享表 `sealed_tags` 列出的 tag 生效；表外的 tag 永不接受记录，资金与所有权
-只能由 owner 亲自签名。在记录之下通过 `/_seal/auth` 取得的 bearer 是为该持有者新铸
-的，绑定记录 id、随记录过期，并在每个框架路由上对照链上实时 owner 复查：转移后立即
-失效，撤销最迟在一次心跳（5 分钟）加一次抓取内生效，新铸 bearer 时会把表中过期与
-已撤销的条目清掉。状态心跳同时抓取 attestor 的
-`GET /delegations/revoked?owner=<owner>&since=<上次抓取>`（撤销的记录 id 与该 owner
-的 session 截止时间；`issued_at` 早于截止时间的 session 记录被拒），并保存在
-sealed 的状态目录里，重启不丢。attestor `GET /config` 里 `console_origins` 列出的
-浏览器源在 `/_seal/*`、`/hello` 与框架声明的路由上得到 CORS 应答——
-`Access-Control-Allow-Origin` 回该源、预检直接作答，方法覆盖
-`GET, POST, PUT, PATCH, DELETE, OPTIONS`，头覆盖控制台与 SDK 会发的全部
-（`Authorization`、`Content-Type`、`X-Auth-Message`、`X-Auth-Signature`、
-`X-Delegation-Record`、`X-Delegation-Signature`、`X-Client-Instance`、
-`X-Client-Address`、`x-agentic-client`）；永不
-`Allow-Credentials`、不经 cookie，空列表与未列出的源一样保持今天无 CORS 的行为。
+`X-Auth-Message`。记录是 `AgenticID.Delegation` v1，分为 `session`（owner 的浏览器，
+覆盖 owner 拥有的每个 agent，权限为固定的 session 预设）与 `operator`（代表 owner
+在列出的 agent 上行事的平台，权限只能来自 `delegations.operator_allowed`：
+`start`、`stop`、`status`、`session`、`logs`、`settings`、`merge`，永远没有
+`credentials`）。每个请求（而非启动时一次性）用 `delegation.Check` 对照链上
+实时 owner、记录自身的规则（类型、覆盖的 agent、权限、`issued_at`、有效期）与
+撤销状态校验，且只对共享表 `sealed_tags` 列出的 tag 生效；表外的 tag 永不接受
+记录，资金与所有权只能由 owner 亲自签名。规则来自共享表
+`docs/delegation-permissions.json`，顺序也是它的（`docs/delegations.zh.md`）：第一条
+不满足的规则给出拒绝名，其中有 `outside_operator_set`（operator 记录列出了
+`operator_allowed` 之外的权限）、`owner_not_live_owner` 与 `issued_before_owner`。
+sealed 在 `internal/delegation` 里保存这张表的各个列表，测试逐项对照文件钉住。
+
+`/provision` 应答 `owner_since`，即现任 owner 取得该 agent 的 unix 时间（从未转移
+过为 0）。sealed 在整次启动内保留它，每次记录校验都带上它：早于它签发的记录被拒
+（`issued_before_owner`），所以在 agent 最近一次易手之前签发的记录永远不再生效。
+字段缺失、为 null 或不是整数时取值为未知，而不是 0：此后每条记录都以
+`issued_before_owner` 拒绝，直到某次 provision 带来一个 unix 时间为止；sealed 对此
+只记一条日志。owner 自己的请求不受影响。在记录之下通过 `/_seal/auth` 铸出的 bearer
+同样带上它。记录之下的 `/_seal/auth` 对每个签名只受理一次：在签名有效期内重放返回
+409，与重放的持有人签名 POST 一样。一条记录至多保留 8 个 bearer，整张表至多 4096
+个（保留最新的）。该 bearer 绑定记录 id、随记录过期，并在每个框架路由上对照链上
+实时 owner 与撤销状态复查：转移后立即失效，撤销最迟在一次心跳（5 分钟）加一次抓取
+内生效，新铸 bearer 时会把表中过期与已撤销的条目清掉。在记录之下进行中的请求或
+流（包括 SSE 推送与 WebSocket 升级）在抓取判定该记录已撤销、session 截止时间覆盖
+它、或记录到期时被取消。owner 自己的 bearer 先行校验，从不等待这张表。公开的
+`/log` 对每条记录每小时只记一行，只写记录的类型与路由，不写持有人与记录 id，并只
+保留最近 5000 行。
+
+在记录之下推送的凭据集必须由 owner 的钱包签名（403
+`owner_signature_required`）；由 owner 自己签名推送的凭据集按本约定之前的顺序校验：
+由其他密钥签名或为其他 agent 制作的凭据集返回 400 `invalid_set`，过期的返回 409
+`stale_version`。
+
+**撤销（revocation）。** 启动时和之后的每次状态心跳抓取 attestor 的
+`GET /delegations/revoked?owner=<owner>&since=<下次起点>`（撤销的记录 id 与该
+owner 的 session 截止时间；`issued_at` 早于截止时间的 session 记录被拒），并保存在
+sealed 的状态目录里，重启不丢。应答里的 `as_of` 是 attestor 读取这些数据时的时钟；
+下次抓取从 `as_of` 减 60 秒开始，所以应答在路上时写入的撤销不会漏掉。没有
+`as_of`（较旧的 attestor）时，下次从本次请求开始的时间减 60 秒；这个值不会晚于
+请求开始的时间，也不会小于 0。同一时间至多运行一次抓取：已有抓取在运行时触发
+无效，心跳在一次抓取运行期间跳过自己的抓取，每次抓取 20 秒后放弃，所以不应答的
+attestor 既不会堆起抓取，也不会拖住心跳。抓取按 owner 路由所用的实时解析取得
+owner，解析失败时等下一次抓取再试。上一次成功抓取距今超过 10 分钟，或启动后还没有
+成功抓取过时，记录签名的请求与记录 bearer 返回 503
+`{"code":"revocations_stale"}`，而不是对照可能过期的撤销数据去校验。这样的请求
+同时立即发起一次抓取，每 30 秒至多一次（记录自身的签名验证通过后才计数），所以
+拒绝持续到这次抓取成功为止，而不是等到下一次心跳；成功抓取之后的下一个请求照常
+通过。owner 自己的签名和 bearer 不受影响。
+
+CORS 由沙箱的预览代理应答：它在 sealed 的 `:8080` 前面，对每个来源、每个预检
+都作答。sealed 只添加 `Access-Control-Expose-Headers: X-Agent-Proof`（代理不暴露
+这个头），不设置任何 `Access-Control-Allow-*` 头，不自行应答预检，也不转发上游的
+`Access-Control-Allow-Origin`，所以只有代理的那一份应答。attestor `GET /config`
+里的 `console_origins` 是 attestor 自己的允许清单，sealed 不读取该列表。
 
 带 proof 签名的只有三处:`/hello`、`/_seal/auth` 和 agent 注册的 `/api/*`
 服务——而且只在 `VERIFIED_FEEDBACK_ADDR` 可用且锚定(它的 `getIdentityRegistry()`
@@ -774,7 +861,7 @@ env 这一面：
 | `CHAIN_RPC_URL` | AgenticID 合约所在 0G 链的 RPC——由 attestor worker 注入其自身的 `ATTESTOR_CHAIN_RPC`（`agentdna.0g.ai` 为 mainnet，`agentdna-testnet.0g.ai` 为 Galileo testnet）。它是公开的，所以不能内嵌凭据：sealed 会把它打进启动日志（`/log`、`/log.html`，需 owner 鉴权），attestor 还会在 `GET /config` 里返回它的来源 `ATTESTOR_CHAIN_RPC` |
 | `AGENTIC_ID_ADDR` | AgenticID 合约地址 |
 | `VERIFIED_FEEDBACK_ADDR` | VerifiedFeedbackRegistry **proxy** 地址，由 attestor worker 注入在 `AGENTIC_ID_ADDR` 旁边（取自它的 `ATTESTOR_VERIFIED_FEEDBACK_ADDR`）。它是每个 serve-proof 签名所绑定的 EIP-191 version `0x00` intended validator。未设置、格式错误或为零地址时，sealed 在启动时记一行 `WARN`，并且**不**发 `X-Agent-Proof`，跟没有链上身份的 agent 走同一条路径。链客户端连上之后，sealed 还会读它的 `getIdentityRegistry()`：结果不是 `AGENTIC_ID_ADDR`（没有代码、revert、重试后仍读不出都算不是）就记一行点名两个地址的 `WARN`，走同一条不出 proof 的路径。永不回退到 registry 拒收的旧 `personal_sign` 包装 |
-| `INDEXER_URL` | 0g-storage 的 indexer URL，`dataDescription` 里 indexer 字段为空时 fallback。它是公开的，所以不能内嵌凭据：它会记进每个上传条目的链上 `dataDescription`（attestor 在 mint 时也这样记），打进启动日志（`/log`、`/log.html`，需 owner 鉴权），并作为命令行参数传给负责下载的 `0g-storage-client` CLI |
+| `INDEXER_URL` | 0G Storage v1 的 indexer URL；`dataDescription` 里 indexer 字段为空时用它（§5）。它是公开的，所以不能内嵌凭据：它会记进每个上传到 v1 的条目的链上 `dataDescription`（attestor 在 mint 时也这样记），打进启动日志（`/log`、`/log.html`，需 owner 鉴权），并作为命令行参数传给负责下载的 `0g-storage-client` CLI |
 | `API_KEY` | 推理凭据，由 attestor 在 deploy / Recreate envelope 里转发。它被读进 `settings.Resolved.APIKey` 一次，**不**属于 settings document、也不被持久化；provision 之后从环境里 scrub 掉。harness 拿不到它：由 sealed 的推理路由（经凭证代理）填上，harness 拿到的是占位值；只有 sealed 不知道 endpoint 的 provider，key 才进 harness 的环境变量（`internal/framework/harness/spawn.go` `holdInferenceKey`；[CONFIG_SURFACE.zh.md](CONFIG_SURFACE.zh.md) §7）|
 | `SEAL_SECRET_ENV` | （可选）owner 的 secret env（目前只有 `API_KEY`），由 SDK 用 ECIES 加密给 agentSeal 公钥，owner 钱包签名弹窗里只看到密文（issue #166）。Phase 2 之后用 `agentSeal_priv` 解开；其中的 `owner` 必须等于链上实时 owner 才生效；优先于明文 `API_KEY`。v2 绑定 provider；v3 绑定路由 hash 及已接受注册表的版本/摘要，每次启动（含 stop/start）读取该历史快照。明文/v1 key 仅属于 compute。密文校验失败时记 `FAIL` 和 `secret_env_not_applied: <reason>`，拒绝回退到明文 key 及渲染 settings（`internal/secretenv`）。provider 不匹配时需用对应 key 执行 reset |
 | `SANDBOX_PROXY_DOMAIN` + `DAYTONA_SANDBOX_ID` | 拼 `AGENT_PUBLIC_URL`，形如 `http://8080-<sandbox_id>.<proxy_domain>`；agent 自己暴露端口固定 `:8080`，由 sealed proxy 写死 |
@@ -857,13 +944,15 @@ sandbox 对账（见 attestor README）：sandbox 处于 started 但 `/healthz` 
 |---|---|---|---|
 | **成功**（drift 上链了，或无 drift）| `running` | 状态变回时上报 | 清零；重试退避重新开始 |
 | **失败，owner 能处理** —— 典型：agentSeal 钱包没 gas | `warning`，"agent data not committed to chain: …" | **立刻** | 计数 |
+| **存储账户不收或不给数据** | `warning`，"storage refused: <原因>" | **立刻** | 计数 |
+| **attestor 让晚点再交**（`commit_running`、`commit_pace`） | 不变 | 不上报；到那时之前不再提交 | 不计数 |
 | **失败，其他** —— 典型：0g-storage 上传超时、RPC 异常、indexer 不可达 | `warning`，"agent data not committed to chain (N attempts): …" | **连续 5 次**失败后，避免单次网络抖动显示出来 | 计数 |
 
 `status.go::severityOf` 把 owner 能处理的原因（"insufficient funds"、seal 钱包自己
 那笔交易不带数据的回滚）和其他原因分开；`commitretry.go::commitFailureStatus`
 把两者都变成 warning。每次失败都会拿 seal 钱包核对（`fundsShortfall`）：余额不够
-失败那一步按当前 gas 价格要付的 gas（存储上传按 45 万、update 按 35 万，取 Galileo
-上测到的最大值再往上取整），就立刻按钱不够处理，warning 里写出钱包地址和两个金额
+失败那一步按当前 gas 价格要付的 gas（存储上传在 0G Storage v1 下按 45 万、v2 下不算；
+update 按 35 万，由 attestor 发时不算；取 Galileo 上测到的最大值再往上取整），就立刻按钱不够处理，warning 里写出钱包地址和两个金额
 （"the agent's wallet 0x… has 0.10 OG, about 0.90 OG is needed for its next
 transaction"）。这既覆盖错误里没说原因的失败，也替换掉 "insufficient funds" 错误自带
 的金额——那是存储费（几个 wei），不是一次提交要花的钱。读不到余额时仍按错误本身分级。
@@ -887,7 +976,7 @@ attestor 那侧靠 15min 阈值兜底。
 serve-proof envelope 的 `data_hashes` 是一个 **`data_hash` root 的扁平列表**（TEE 当下
 在跑的那些）。内部,`currentSnapshot` 里每个 role 记两字段：
 - `content_hash` = sha256(本地 plaintext) —— 只用于 drift 检测,**不**进 envelope
-- `data_hash` = 该加密包在 0g-storage 的 root hash（链上引用的那个）—— 进 envelope 的
+- `data_hash` = 该加密包在 0g-storage 的哈希，即 v1 root 或 v2 data hash（链上引用的那个）—— 进 envelope 的
   `data_hashes` 的就是它
 
 drift 检测只用 `content_hash`，但 serve-proof 要带 `data_hash` 给 verifier

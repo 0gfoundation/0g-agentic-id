@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"maps"
 	"strings"
 	"sync"
 
@@ -36,7 +37,8 @@ type syncedRecord struct {
 	Owner  string `json:"owner"`
 	// Roles maps a role to the content hash (state.DimEntry.ContentHash)
 	// the container last had in sync with the chain.
-	Roles map[string]string `json:"roles"`
+	Roles  map[string]string `json:"roles"`
+	Handed map[string]string `json:"handed,omitempty"`
 }
 
 // loadSynced reads the record. ok is false when there is none or it cannot
@@ -60,14 +62,16 @@ func loadSynced() (rec syncedRecord, ok bool) {
 // keepsUncommitted reports whether bootstrap leaves a role's disk content in
 // place instead of restoring the chain version over it: the record is this
 // agent's under the same owner, the role's chain version is still the one
-// the container last had in sync, and the disk differs from it. diskHash ""
+// the container last had in sync or handed in, and the disk differs from it. diskHash ""
 // means the disk could not be read, and the chain version is restored.
 func keepsUncommitted(rec syncedRecord, ok bool, sealID, owner, role, chainHash, diskHash string) bool {
 	if !ok || owner == "" || !strings.EqualFold(rec.SealID, sealID) || !strings.EqualFold(rec.Owner, owner) {
 		return false
 	}
 	synced, has := rec.Roles[role]
-	return has && synced == chainHash && diskHash != "" && diskHash != chainHash
+	handed, sent := rec.Handed[role]
+	ours := has && synced == chainHash || sent && handed == chainHash
+	return ours && diskHash != "" && diskHash != chainHash
 }
 
 // forgetSynced writes rec without roles. A boot drops each role it restores
@@ -77,8 +81,11 @@ func keepsUncommitted(rec syncedRecord, ok bool, sealID, owner, role, chainHash,
 func forgetSynced(rec syncedRecord, roles []string) {
 	changed := false
 	for _, role := range roles {
-		if _, ok := rec.Roles[role]; ok {
+		_, synced := rec.Roles[role]
+		_, handed := rec.Handed[role]
+		if synced || handed {
 			delete(rec.Roles, role)
+			delete(rec.Handed, role)
 			changed = true
 		}
 	}
@@ -135,6 +142,16 @@ func (s *syncedStore) set(role, contentHash string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.rec.Roles[role] = contentHash
+	if s.rec.Handed[role] == contentHash {
+		delete(s.rec.Handed, role)
+	}
+	s.saveLocked()
+}
+
+func (s *syncedStore) handIn(contentHashes map[string]string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.rec.Handed = maps.Clone(contentHashes)
 	s.saveLocked()
 }
 

@@ -141,7 +141,7 @@ func TestUploadsCarryCommitments(t *testing.T) {
 			t.Fatalf("leaf commitments %+v, want %+v", d.Commitments, want)
 		}
 
-		dir, err := u.pushManifest(context.Background(), "skills/", plain, key, nil, "")
+		dir, err := u.pushManifest(context.Background(), "skills/", plain, key, nil, "", nil, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -153,7 +153,7 @@ func TestUploadsCarryCommitments(t *testing.T) {
 			continue
 		}
 		// Rebuild the filled manifest from storage to recompute the commitment.
-		ct, err := u.storage.(*mockStorage).Download(context.Background(), dir.DataHash)
+		ct, err := u.storage.(*mockStorage).Download(context.Background(), dir.DataHash, dataplane.Location{})
 		if err != nil {
 			t.Fatal(err)
 		}

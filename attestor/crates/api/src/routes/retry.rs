@@ -48,7 +48,7 @@ pub async fn handle(
         .map_err(|e| ApiError::bad_request(format!("envelope base64: {e}")))?;
     let canonical: CanonicalSignedMessage = attestor_shared::sandbox::parse_signed_object(&msg_bytes)
         .map_err(|e| ApiError::malformed_record(format!("envelope JSON: {e}")))?;
-    authorize_lifecycle(&state, &d, env).await?;
+    let owner = authorize_lifecycle(&state, &d, env).await?;
     check_owner_env(&canonical.payload)
         .map_err(|e| ApiError::bad_request(format!("sandbox envelope: {e}")))?;
     let way = state
@@ -56,8 +56,21 @@ pub async fn handle(
         .check_create(env, &canonical)
         .await
         .map_err(super::ways::refused)?;
-    if way == Way::Account && d.needs_fresh_sandbox() {
-        super::preflight::check_payer_ready(&state, env.wallet_address, way).await?;
+    // A retry that makes a sandbox is like a create: the payer is asked on
+    // the account way only, the owner's card on every way.
+    if d.needs_fresh_sandbox() {
+        let (payer, storage) = tokio::join!(
+            async {
+                if way == Way::Account {
+                    super::preflight::check_payer_ready(&state, env.wallet_address, way).await
+                } else {
+                    Ok(())
+                }
+            },
+            state.storage.ready(req.seal_id, owner)
+        );
+        payer?;
+        storage.map_err(super::storage::refused)?;
     }
 
     // Carry the resume context (ciphertext/root/sealed_key) in the job. It's
@@ -160,6 +173,8 @@ mod tests {
             console_enabled: true,
             console_origins: vec![],
             secret_env_enabled: false,
+            pq_keys_enabled: false,
+            pq_data_keys_enabled: false,
 
             cli_latest: String::new(),
             cli_notes: String::new(),
@@ -271,6 +286,7 @@ mod tests {
             ways: attestor_shared::mocks::deposit_only(),
             sandbox_grantee: None,
             storage: Arc::new(attestor_shared::agent_storage::NoStorage),
+            commits: attestor_shared::commits::InMemoryCommitStore::new(),
         };
         Setup {
             state,

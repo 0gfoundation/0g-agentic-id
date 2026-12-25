@@ -271,6 +271,9 @@ mod tests {
         ) -> anyhow::Result<attestor_shared::AgentSealKeyPair> {
             anyhow::bail!("kms node 10.0.0.7:8443 refused: dprf share 2/3 missing")
         }
+        async fn derive_pq_root(&self, _seal_id: SealId) -> anyhow::Result<[u8; 32]> {
+            anyhow::bail!("kms node 10.0.0.7:8443 refused: dprf share 2/3 missing")
+        }
         fn aes_gcm_encrypt(&self, p: &[u8], k: &[u8; 32]) -> anyhow::Result<Vec<u8>> {
             self.0.aes_gcm_encrypt(p, k)
         }

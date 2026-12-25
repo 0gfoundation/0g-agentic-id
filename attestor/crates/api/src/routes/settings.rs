@@ -102,7 +102,10 @@ pub async fn handle(
     }
 
     let d = load(&state, req.seal_id).await?;
-    authorize_owner(&state, &d, &msg, &sig, &headers).await?;
+    authorize_owner(&state, &d, &msg, &sig, &headers, |e| {
+        ApiError::internal(format!("owner_of: {e}"))
+    })
+    .await?;
 
     // Compare-and-swap, decided inside the UPDATE so two writers racing here
     // cannot both win. A stale base means the writer is working from a
@@ -195,7 +198,10 @@ pub async fn handle_get(
     }
 
     let d = load(&state, seal_id).await?;
-    authorize_owner(&state, &d, &msg, &sig, &headers).await?;
+    authorize_owner(&state, &d, &msg, &sig, &headers, |e| {
+        ApiError::internal(format!("owner_of: {e}"))
+    })
+    .await?;
 
     // The document goes back verbatim; `settings` is `serde_json::Value`
     // here only because that is how Postgres hands JSONB over. Nothing in
@@ -332,26 +338,57 @@ async fn authorize_owner(
     msg: &str,
     sig: &[u8],
     headers: &HeaderMap,
+    unread_owner: impl FnOnce(String) -> ApiError,
 ) -> ApiResult<()> {
+    authorize_signer(state, d, msg, sig, headers, unread_owner).await.map(|_| ())
+}
+
+/// Who asked for the owner's message: the owner's own wallet, or an operator
+/// the owner let act with `settings`. One function for `/settings` and the
+/// storage routes, so the two can never drift on what "the owner asked for
+/// this" means. `unread_owner` is the answer when the live owner cannot be
+/// read: `/settings` keeps its old one, the storage routes refuse with 503.
+pub(crate) async fn authorize_signer(
+    state: &AppState,
+    d: &Deployment,
+    msg: &str,
+    sig: &[u8],
+    headers: &HeaderMap,
+    unread_owner: impl FnOnce(String) -> ApiError,
+) -> ApiResult<OwnerSigner> {
     let digest = eip191_digest(msg.as_bytes());
     let signer = state
         .crypto
         .recover_signer(&digest, sig)
         .map_err(|e| ApiError::unauthorized(format!("signature recover failed: {e}")))?;
-    let owner = live_owner(state, d).await?;
-    if signer != owner {
-        super::lifecycle_auth::authorize_operator(
-            state,
-            d,
+    let owner = live_owner(state, d).await.map_err(unread_owner)?;
+    if signer == owner {
+        return Ok(OwnerSigner {
             owner,
-            signer,
-            route::SETTINGS,
-            headers,
-        )
-        .await?;
-        tracing::info!(seal_id = ?d.seal_id, operator = %signer, "settings access by the operator");
+            wallet_signed: true,
+        });
     }
-    Ok(())
+    super::lifecycle_auth::authorize_operator(
+        state,
+        d,
+        owner,
+        signer,
+        route::SETTINGS,
+        headers,
+    )
+    .await?;
+    tracing::info!(seal_id = ?d.seal_id, operator = %signer, "settings access by the operator");
+    Ok(OwnerSigner {
+        owner,
+        wallet_signed: false,
+    })
+}
+
+/// The owner, and whether the owner's own wallet signed (a login or an
+/// operator did not).
+pub(crate) struct OwnerSigner {
+    pub owner: Address,
+    pub wallet_signed: bool,
 }
 
 /// The agent's authority right now. Read from the chain, never from the
@@ -359,13 +396,13 @@ async fn authorize_owner(
 /// reading and configuring an agent they sold. Pre-mint there is no on-chain
 /// owner, so the deployer recorded at `/deploy` is the only known authority.
 /// Fails closed on an RPC error.
-async fn live_owner(state: &AppState, d: &Deployment) -> ApiResult<Address> {
+async fn live_owner(state: &AppState, d: &Deployment) -> Result<Address, String> {
     match d.agent_id {
         Some(agent_id) => state
             .chain
             .owner_of(agent_id)
             .await
-            .map_err(|e| ApiError::internal(format!("owner_of: {e}"))),
+            .map_err(|e| e.to_string()),
         None => Ok(d.owner),
     }
 }
@@ -392,7 +429,7 @@ fn digest_matches(digest_hex: &str, raw: &[u8]) -> bool {
     }
 }
 
-fn header_str(headers: &HeaderMap, name: &'static str) -> ApiResult<String> {
+pub(crate) fn header_str(headers: &HeaderMap, name: &'static str) -> ApiResult<String> {
     headers
         .get(name)
         .and_then(|v| v.to_str().ok())
@@ -400,7 +437,7 @@ fn header_str(headers: &HeaderMap, name: &'static str) -> ApiResult<String> {
         .ok_or_else(|| ApiError::unauthorized(format!("missing {name}")))
 }
 
-fn header_sig(headers: &HeaderMap, name: &'static str) -> ApiResult<Vec<u8>> {
+pub(crate) fn header_sig(headers: &HeaderMap, name: &'static str) -> ApiResult<Vec<u8>> {
     let raw = header_str(headers, name)?;
     hex::decode(raw.trim_start_matches("0x"))
         .map_err(|_| ApiError::bad_request(format!("{name} must be hex")))
@@ -463,6 +500,8 @@ mod tests {
             sandbox_snapshot: "0g-test-sealed".into(),
             sandbox_public_ports: vec![],
             secret_env_enabled: false,
+            pq_keys_enabled: false,
+            pq_data_keys_enabled: false,
 
             cli_latest: String::new(),
             cli_notes: String::new(),
@@ -559,6 +598,7 @@ mod tests {
             ways: attestor_shared::mocks::deposit_only(),
             sandbox_grantee: None,
             storage: Arc::new(attestor_shared::agent_storage::NoStorage),
+            commits: attestor_shared::commits::InMemoryCommitStore::new(),
             };
         Setup {
             state,

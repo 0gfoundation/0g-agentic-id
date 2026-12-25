@@ -44,6 +44,12 @@ async fn main() -> anyhow::Result<()> {
     // goes over local gRPC to tapp-server's GetSecretResource.
     let kms = build_kms_client(&cfg).await?;
     attestor_shared::kms::verify_material_honored(kms.as_ref()).await?;
+    attestor_shared::kms::verify_pq_switches(
+        kms.as_ref(),
+        cfg.pq_keys_enabled,
+        cfg.pq_data_keys_enabled,
+    )
+    .await?;
 
     let crypto = Arc::new(RealCrypto::new(
         kms.clone(),
@@ -151,11 +157,16 @@ async fn main() -> anyhow::Result<()> {
         stores.notes.clone(),
     );
     let sandbox: Arc<dyn SandboxClient> = ways.clone();
+    let commits = attestor_shared::commits::PostgresCommitStore::new(pool.clone());
     let storage = attestor_shared::storage_accounts::from_config(
         &cfg,
         kms.clone(),
         &pool,
-        Arc::new(attestor_shared::agent_storage::NoFiles),
+        Arc::new(attestor_shared::commits::FilesOnChain {
+            commits: commits.clone(),
+            chain: chain.clone(),
+            deployments: deployments.clone(),
+        }),
     )
     .await?;
 
@@ -175,6 +186,7 @@ async fn main() -> anyhow::Result<()> {
         ),
         sandbox_grantee,
         storage,
+        commits,
         jobs,
         events,
     };

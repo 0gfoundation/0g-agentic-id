@@ -1,0 +1,278 @@
+package commit
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ethereum/go-ethereum/crypto"
+
+	"seal-verify/internal/attestorhttp"
+	"seal-verify/internal/chain"
+	"seal-verify/internal/dataplane"
+	"seal-verify/internal/uploader"
+)
+
+type fakeChain struct {
+	mu      sync.Mutex
+	entries []chain.IntelligentData
+	reads   int
+	landsAt int
+	next    []chain.IntelligentData
+	err     error
+}
+
+func (c *fakeChain) IntelligentDatasOf(_ context.Context, id *big.Int) ([]chain.IntelligentData, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if id.Int64() != 42 {
+		return nil, fmt.Errorf("asked about agent %s", id)
+	}
+	c.reads++
+	if c.err != nil {
+		return nil, c.err
+	}
+	if c.landsAt > 0 && c.reads >= c.landsAt {
+		c.entries = c.next
+	}
+	return c.entries, nil
+}
+
+func entryOf(role string, b byte) chain.IntelligentData {
+	return chain.IntelligentData{DataDescription: `{"role":"` + role + `"}`, DataHash: [32]byte{b}}
+}
+
+type desk struct {
+	t      *testing.T
+	status int
+	body   string
+	header map[string]string
+	hangUp bool
+	got    []map[string]string
+}
+
+func (d *desk) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost || r.URL.Path != "/agent/commit" || r.Header.Get("Content-Type") != "application/json" {
+		d.t.Errorf("%s %s (%s)", r.Method, r.URL.Path, r.Header.Get("Content-Type"))
+	}
+	raw, _ := io.ReadAll(r.Body)
+	var body map[string]string
+	if err := json.Unmarshal(raw, &body); err != nil {
+		d.t.Errorf("body: %v", err)
+	}
+	d.got = append(d.got, body)
+	if d.hangUp {
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			d.t.Error(err)
+			return
+		}
+		_ = conn.Close()
+		return
+	}
+	for k, v := range d.header {
+		w.Header().Set(k, v)
+	}
+	w.WriteHeader(d.status)
+	_, _ = io.WriteString(w, d.body)
+}
+
+func world(t *testing.T, d *desk) (*Attestor, *fakeChain, uploader.Commit) {
+	t.Helper()
+	t.Setenv(attestorhttp.DevEnv, "true")
+	d.t = t
+	srv := httptest.NewServer(d)
+	t.Cleanup(srv.Close)
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := uploader.Commit{
+		AgentID:    big.NewInt(42),
+		Base:       []chain.IntelligentData{entryOf("a", 1), entryOf("b", 2)},
+		Entries:    []chain.IntelligentData{entryOf("a", 3), entryOf("b", 2)},
+		SealedKeys: [][]byte{{0xaa}, {0xbb}},
+		Files:      []uploader.File{{Account: "acc", Hash: "0x" + strings.Repeat("03", 32), Size: 9}},
+	}
+	fc := &fakeChain{entries: c.Base, next: c.Entries}
+	a := &Attestor{URL: srv.URL + "/", SealID: strings.Repeat("AB", 32), Priv: crypto.FromECDSA(key),
+		Token: func() string { return "tok" }, Chain: fc, watchFor: 40 * time.Millisecond, watchEvery: 2 * time.Millisecond}
+	return a, fc, c
+}
+
+func TestCommit_SendsWhatTheContractSays(t *testing.T) {
+	d := &desk{status: 200, body: `{"commit":7,"tx_hash":"0x` + strings.Repeat("0f", 32) + `","held_bytes":12,"max_bytes":34}`}
+	a, fc, c := world(t, d)
+	room, err := a.Commit(context.Background(), c)
+	if err != nil || room != (uploader.Room{Held: 12, Max: 34}) || fc.reads != 0 {
+		t.Fatalf("Commit = %+v, %v, %d chain reads", room, err, fc.reads)
+	}
+	body := d.got[0]
+	seal := "0x" + strings.Repeat("ab", 32)
+	base := crypto.Keccak256(append(append([]byte{}, c.Base[0].DataHash[:]...), c.Base[1].DataHash[:]...))
+	want := `{"v":1,"seal_id":"` + seal + `","agent_id":"42","base":"0x` + hex.EncodeToString(base) + `",` +
+		`"entries":[{"description":"{\"role\":\"a\"}","hash":"0x03` + strings.Repeat("00", 31) + `"},{"description":"{\"role\":\"b\"}","hash":"0x02` + strings.Repeat("00", 31) + `"}],` +
+		`"sealed_keys":["0xaa","0xbb"],"files":[{"account":"acc","hash":"0x` + strings.Repeat("03", 32) + `","size":9}]}`
+	if body["payload"] != want {
+		t.Fatalf("payload\n%s\nwant\n%s", body["payload"], want)
+	}
+	if len(body) != 3 || body["status_binding"] != "tok" {
+		t.Fatalf("body %v", body)
+	}
+	message := fmt.Sprintf("AgentCommit.v1:%s:%x:%x", seal, sha256.Sum256([]byte("tok")), sha256.Sum256([]byte(want)))
+	sig, err := hex.DecodeString(strings.TrimPrefix(body["agent_seal_signature"], "0x"))
+	if err != nil || len(sig) != 65 || sig[64] < 27 {
+		t.Fatalf("signature %q", body["agent_seal_signature"])
+	}
+	sig[64] -= 27
+	pub, err := crypto.SigToPub(crypto.Keccak256([]byte(message)), sig)
+	key, _ := crypto.ToECDSA(a.Priv)
+	if err != nil || crypto.PubkeyToAddress(*pub) != crypto.PubkeyToAddress(key.PublicKey) {
+		t.Fatalf("signed by another key or over another text (%v)", err)
+	}
+}
+
+func TestCommit_NoFilesIsAnEmptyList(t *testing.T) {
+	d := &desk{status: 200, body: `{"commit":1}`}
+	a, _, c := world(t, d)
+	c.Files = nil
+	if _, err := a.Commit(context.Background(), c); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(d.got[0]["payload"], `"files":[]}`) {
+		t.Fatalf("payload %s", d.got[0]["payload"])
+	}
+}
+
+func TestCommit_TakenIsWaitedForOnChain(t *testing.T) {
+	d := &desk{status: 202, body: `{"commit":3}`}
+	a, fc, c := world(t, d)
+	fc.landsAt = 4
+	if _, err := a.Commit(context.Background(), c); err != nil || fc.reads != 4 {
+		t.Fatalf("Commit = %v after %d reads", err, fc.reads)
+	}
+	a, fc, c = world(t, d)
+	if _, err := a.Commit(context.Background(), c); !errors.Is(err, uploader.ErrUnsettled) || !strings.Contains(err.Error(), "commit 3 is not on chain") {
+		t.Fatalf("err = %v", err)
+	}
+	if fc.reads < 2 {
+		t.Fatalf("%d reads", fc.reads)
+	}
+}
+
+func TestCommit_LaterAndStale(t *testing.T) {
+	for _, c := range []struct {
+		status int
+		code   string
+		retry  string
+		after  time.Duration
+	}{
+		{429, "commit_pace", "420", 7 * time.Minute},
+		{409, "commit_running", "8", 8 * time.Second},
+		{409, "commit_running", "0", minLater},
+		{429, "commit_pace", "999999", maxLater},
+		{429, "commit_pace", "", time.Minute},
+	} {
+		d := &desk{status: c.status, body: `{"error":{"code":"` + c.code + `","message":"m"}}`, header: map[string]string{"Retry-After": c.retry}}
+		a, _, commit := world(t, d)
+		_, err := a.Commit(context.Background(), commit)
+		var later *uploader.Later
+		if !errors.As(err, &later) || later.After != c.after || later.Why != c.code || errors.Is(err, uploader.ErrUnsettled) {
+			t.Fatalf("%+v: %v", c, err)
+		}
+	}
+	a, _, c := world(t, &desk{status: 409, body: `{"error":{"code":"stale_commit"}}`})
+	if _, err := a.Commit(context.Background(), c); !errors.Is(err, ErrStale) || errors.Is(err, uploader.ErrUnsettled) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestCommit_OneThatWasGivenUpIsNotAStaleOne(t *testing.T) {
+	for _, code := range []string{"commit_failed", "commits_off"} {
+		a, _, c := world(t, &desk{status: 409, body: `{"error":{"code":"` + code + `","message":"m"}}`})
+		_, err := a.Commit(context.Background(), c)
+		var later *uploader.Later
+		if err == nil || errors.Is(err, ErrStale) || errors.Is(err, uploader.ErrUnsettled) || errors.As(err, &later) || !strings.Contains(err.Error(), code) {
+			t.Fatalf("%s: %v", code, err)
+		}
+	}
+}
+
+func TestCommit_AnUnknownOutcomeIsNotARefusal(t *testing.T) {
+	a, fc, c := world(t, &desk{hangUp: true})
+	if _, err := a.Commit(context.Background(), c); !errors.Is(err, uploader.ErrUnsettled) || fc.reads != 1 {
+		t.Fatalf("err = %v after %d reads", err, fc.reads)
+	}
+	a, fc, c = world(t, &desk{hangUp: true})
+	fc.landsAt = 1
+	if _, err := a.Commit(context.Background(), c); err != nil {
+		t.Fatalf("the commit is on chain, err = %v", err)
+	}
+	a, _, c = world(t, &desk{status: 502, body: "bad gateway"})
+	if _, err := a.Commit(context.Background(), c); !errors.Is(err, uploader.ErrUnsettled) {
+		t.Fatalf("err = %v", err)
+	}
+	a, _, c = world(t, &desk{status: 400, body: `{"error":{"code":"files_missing","message":"m"}}`})
+	if _, err := a.Commit(context.Background(), c); err == nil || errors.Is(err, uploader.ErrUnsettled) || !strings.Contains(err.Error(), "files_missing") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestCommit_AnAnswerThatNamesNoCommitSettlesNothing(t *testing.T) {
+	for _, status := range []int{200, 202} {
+		for _, body := range []string{`{}`, `<html>back soon</html>`, ``} {
+			for _, last := range []bool{false, true} {
+				a, _, c := world(t, &desk{status: status, body: body})
+				c.Last = last
+				if _, err := a.Commit(context.Background(), c); !errors.Is(err, uploader.ErrUnsettled) || !strings.Contains(err.Error(), "names no commit") {
+					t.Fatalf("HTTP %d %q: %v", status, body, err)
+				}
+			}
+		}
+	}
+}
+
+func TestCommit_AFullAccountSaysSoAndHowFull(t *testing.T) {
+	a, _, c := world(t, &desk{status: 413, body: `{"error":{"code":"storage_full","message":"m"},"held_bytes":90,"max_bytes":100}`})
+	room, err := a.Commit(context.Background(), c)
+	var refused *dataplane.Refused
+	if !errors.As(err, &refused) || err.Error() != "storage refused: full" || room != (uploader.Room{Held: 90, Max: 100}) {
+		t.Fatalf("%+v, %v", room, err)
+	}
+	a, _, c = world(t, &desk{status: 413, body: `{"error":{"code":"commit_too_large","message":"m"}}`})
+	if _, err = a.Commit(context.Background(), c); err == nil || errors.As(err, &refused) && refused.Reason == "full" && strings.Contains(err.Error(), "refused") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestCommit_TheLastOneIsNotWaitedFor(t *testing.T) {
+	d := &desk{status: 202, body: `{"commit":3}`}
+	a, fc, c := world(t, d)
+	c.Last = true
+	if _, err := a.Commit(context.Background(), c); err != nil || fc.reads != 0 {
+		t.Fatalf("Commit = %v after %d reads", err, fc.reads)
+	}
+	if !strings.HasSuffix(d.got[0]["payload"], `,"last":true}`) {
+		t.Fatalf("payload %s", d.got[0]["payload"])
+	}
+}
+
+func TestCommit_NothingLeavesWithoutAToken(t *testing.T) {
+	d := &desk{status: 200}
+	a, _, c := world(t, d)
+	a.Token = func() string { return "" }
+	if _, err := a.Commit(context.Background(), c); err == nil || len(d.got) != 0 {
+		t.Fatalf("err = %v, %d requests", err, len(d.got))
+	}
+}

@@ -15,6 +15,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 
 	"seal-verify/internal/attestorhttp"
+	"seal-verify/internal/dataplane"
 )
 
 func TestParseU256(t *testing.T) {
@@ -36,7 +37,7 @@ func TestParseU256(t *testing.T) {
 func TestParseKeysAnswer(t *testing.T) {
 	raw := `{"source_agent_id":"0x5","entries":[{"data_description":"{\"role\":\"skills/\"}","data_hash":"` +
 		hashHex(h32(3)) + `","sealed_key":"0x0102"}]}`
-	a, err := parseKeysAnswer([]byte(raw))
+	a, err := parseKeysAnswer([]byte(raw), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,8 +51,50 @@ func TestParseKeysAnswer(t *testing.T) {
 		`{"source_agent_id":"0x5","entries":[{"data_hash":"` + hashHex(h32(3)) + `","sealed_key":"0102"}]}`,
 		`{"source_agent_id":"0x5","entries":[{"data_hash":"` + hashHex(h32(3)) + `","sealed_key":"0x"}]}`,
 	} {
-		if _, err := parseKeysAnswer([]byte(bad)); err == nil {
+		if _, err := parseKeysAnswer([]byte(bad), nil); err == nil {
 			t.Errorf("accepted %s", bad)
+		}
+	}
+}
+
+func TestParseKeysAnswer_TheReadKeysAreSealedToTheClone(t *testing.T) {
+	key, _ := crypto.GenerateKey()
+	read, _ := crypto.GenerateKey()
+	priv := crypto.FromECDSA(key)
+	seal := func(plain string) string {
+		ct, err := dataplane.SealDataKey([]byte(plain), crypto.CompressPubkey(&key.PublicKey))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return "0x" + hex.EncodeToString(ct)
+	}
+	answer := func(field string) []byte {
+		return []byte(`{"source_agent_id":"0x5","entries":[]` + field + `}`)
+	}
+	one := `{"account":"acc","key":"0x` + hex.EncodeToString(crypto.FromECDSA(read)) + `"}`
+	whole := func(keys string) string {
+		return `{"version":1,"relayer":"https://relayer.example","chain_id":16602,"payouts":"0xcc1C3838D7E0DD987780fff7f28EAC7c70C5489b","read":[` + keys + `]}`
+	}
+	a, err := parseKeysAnswer(answer(`,"encrypted_read":"`+seal(whole(one))+`"`), priv)
+	if err != nil || a.Storage == nil || a.Storage.Relayer != "https://relayer.example" || a.Storage.ChainID != 16602 ||
+		len(a.Storage.Read) != 1 || a.Storage.Read[0].Account != "acc" || !a.Storage.Read[0].Key.Equal(read) {
+		t.Fatalf("%+v, %v", a, err)
+	}
+	if a, err = parseKeysAnswer(answer(""), priv); err != nil || a.Storage != nil {
+		t.Fatalf("%+v, %v", a, err)
+	}
+	other, _ := crypto.GenerateKey()
+	for name, c := range map[string]struct {
+		field string
+		priv  []byte
+	}{
+		"another key": {seal(whole(one)), crypto.FromECDSA(other)},
+		"not hex":     {"0xzz", priv},
+		"a list only": {seal("[" + one + "]"), priv},
+		"a bad key":   {seal(whole(`{"account":"acc","key":"0x12"}`)), priv},
+	} {
+		if _, err := parseKeysAnswer(answer(`,"encrypted_read":"`+c.field+`"`), c.priv); err == nil || !strings.Contains(err.Error(), "encrypted_read") {
+			t.Errorf("%s: err = %v", name, err)
 		}
 	}
 }
@@ -85,12 +128,18 @@ func TestHTTPAttestor(t *testing.T) {
 	if err != nil || g != common.HexToAddress(gate) {
 		t.Fatalf("gate %s, %v", g.Hex(), err)
 	}
-	ans, err := a.MergeKeys(context.Background())
+	ans, err := a.MergeKeys(context.Background(), 0)
 	if err != nil || ans.Source.Int64() != 7 {
 		t.Fatalf("keys %+v, %v", ans, err)
 	}
 	if got["seal_id"] != "0x"+strings.ToLower(seal) || got["timestamp"] != float64(at.Unix()) {
 		t.Fatalf("request %v", got)
+	}
+	if _, has := got["block"]; has {
+		t.Fatalf("a request for the current keys names a block: %v", got)
+	}
+	if _, err := a.MergeKeys(context.Background(), 77); err != nil || got["block"] != float64(77) {
+		t.Fatalf("request at a block: %v, %v", got, err)
 	}
 	msg := "MergeKeys.v1:0x" + strings.ToLower(seal) + ":1765000000"
 	if mergeKeysMessage(seal, at.Unix()) != msg {
@@ -125,7 +174,7 @@ func TestHTTPAttestorRefusals(t *testing.T) {
 	if _, err := a.CloneGate(context.Background()); err == nil {
 		t.Fatal("zero gate accepted")
 	}
-	if _, err := a.MergeKeys(context.Background()); err == nil || !strings.Contains(err.Error(), "HTTP 403") {
+	if _, err := a.MergeKeys(context.Background(), 0); err == nil || !strings.Contains(err.Error(), "HTTP 403") {
 		t.Fatalf("403: %v", err)
 	}
 }

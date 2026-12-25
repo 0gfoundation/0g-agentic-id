@@ -3507,6 +3507,8 @@ mod route_tests {
             sandbox_serving_addr: None,
             sandbox_broker: broker,
             storage_accounts: None,
+            pq_keys_enabled: false,
+            pq_data_keys_enabled: false,
             reputation_registry_addr: None,
             verified_feedback_addr: None,
             feedback_batcher_addr: None,

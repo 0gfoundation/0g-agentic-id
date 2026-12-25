@@ -325,6 +325,8 @@ mod tests {
             sandbox_snapshot: "0g-test-sealed".into(),
             sandbox_public_ports: vec![],
             secret_env_enabled: false,
+            pq_keys_enabled: false,
+            pq_data_keys_enabled: false,
 
             cli_latest: String::new(),
             cli_notes: String::new(),
@@ -439,6 +441,7 @@ mod tests {
             ways: attestor_shared::mocks::deposit_only(),
             sandbox_grantee: None,
             storage: Arc::new(attestor_shared::agent_storage::NoStorage),
+            commits: attestor_shared::commits::InMemoryCommitStore::new(),
         };
         let token = new_status_token();
         repo.boot_authorizations.lock().unwrap().insert(

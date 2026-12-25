@@ -119,6 +119,9 @@ struct OwnerDeployment {
     /// Who pays for the sandbox and where it runs, when a 0G account bought
     /// it; null when it was paid from a deposit.
     placement: Option<PlacementView>,
+    /// How the agent's storage is paid; null when no card pays for it or
+    /// nothing can be said. The public tier carries none of this.
+    storage: Option<attestor_shared::agent_storage::ListedStorage>,
     storage_stage: StageStatus,
     mint_stage: StageStatus,
     container_stage: StageStatus,
@@ -181,6 +184,7 @@ impl From<Deployment> for OwnerDeployment {
             agent_uri: d.agent_uri,
             sandbox_id: d.sandbox_id,
             placement: None,
+            storage: None,
             storage_stage: d.storage_stage,
             mint_stage: d.mint_stage,
             container_stage: d.container_stage,
@@ -235,7 +239,9 @@ pub async fn handle(
 }
 
 /// An owner's rows as the owner reads them. One query finds the placements of
-/// all their sandboxes; neither seller is asked.
+/// all their sandboxes; one more says how each agent's storage is paid. A list
+/// never fails because of storage: an unsayable one is null everywhere and a
+/// warning in the log.
 async fn owner_view(
     state: &AppState,
     rows: Vec<Deployment>,
@@ -246,7 +252,16 @@ async fn owner_view(
         .filter_map(|d| d.sandbox_id.clone())
         .filter(|id| !id.is_empty())
         .collect();
-    let placements = state.ways.placements(&sandboxes).await?;
+    let owners: Vec<(SealId, Address)> = rows.iter().map(|d| (d.seal_id, d.owner)).collect();
+    let (placements, listed) = tokio::join!(
+        state.ways.placements(&sandboxes),
+        state.storage.listed(&owners)
+    );
+    let placements = placements?;
+    let listed = listed.unwrap_or_else(|error| {
+        tracing::warn!(%error, "the storage of these agents cannot be said");
+        Default::default()
+    });
     let slim = matches!(slim, Some("1" | "true"));
     let releases = releases::load(&state.cfg.releases_file);
     let now = Utc::now();
@@ -262,9 +277,12 @@ async fn owner_view(
                 .as_deref()
                 .and_then(|id| placements.get(id).cloned())
                 .map(PlacementView::from);
+            let seal_id = d.seal_id;
+            let storage = listed.get(&seal_id).cloned();
             OwnerDeployment {
                 migrate,
                 placement,
+                storage,
                 ..OwnerDeployment::from(d.for_everybody())
             }
         })
@@ -386,6 +404,7 @@ mod tests {
 
     mod delegation_listing {
         use super::*;
+        use attestor_shared::agent_storage::mocks::MockAgentStorage;
         use attestor_shared::auth::delegation::{DelegationWire, SESSION_PRESET};
         use attestor_shared::auth::delegation_store::in_memory;
         use attestor_shared::crypto::RealCrypto;
@@ -394,7 +413,9 @@ mod tests {
             MockChain, MockSandbox,
         };
         use attestor_shared::auth::delegation::route::DEPLOYMENTS;
+        use alloy::primitives::U256;
         use base64::Engine as _;
+        use tower::util::ServiceExt;
         use attestor_shared::{Config, DeploymentPhase, SealId};
         use alloy::primitives::B256;
         use alloy::signers::local::PrivateKeySigner;
@@ -491,6 +512,8 @@ mod tests {
                 console_enabled: false,
                 console_origins: vec![],
                 secret_env_enabled: false,
+                pq_keys_enabled: false,
+                pq_data_keys_enabled: false,
                 cli_latest: String::new(),
                 cli_notes: String::new(),
                 releases_file: String::new(),
@@ -527,6 +550,7 @@ mod tests {
                     ways: attestor_shared::mocks::deposit_only(),
                     sandbox_grantee: None,
                     storage: Arc::new(attestor_shared::agent_storage::NoStorage),
+                    commits: attestor_shared::commits::InMemoryCommitStore::new(),
                 },
                 owner,
             )
@@ -753,6 +777,178 @@ mod tests {
             .expect("a revoked record cannot read the deployments listing");
             assert_eq!(err.status, axum::http::StatusCode::UNAUTHORIZED);
             assert_eq!(err.code, "revoked");
+        }
+
+        fn many_rows(
+            storage: Arc<attestor_shared::agent_storage::mocks::MockAgentStorage>,
+            rows: u64,
+        ) -> (AppState, PrivateKeySigner) {
+            let (base, owner) = state();
+            let repo = Arc::new(InMemoryDeploymentRepo::new());
+            let now = Utc::now();
+            for n in 0..rows {
+                repo.seed(Deployment {
+                    seal_id: B256::from(U256::from(n + 1)),
+                    agent_seal_addr: Address::repeat_byte(3),
+                    owner: owner.address(),
+                    agent_id: Some(alloy::primitives::U256::from(n + 1)),
+                    agent_uri: String::new(),
+                    agent_card: serde_json::Value::Object(Default::default()),
+                    i_data: Vec::new(),
+                    framework: None,
+                    clone_params: None,
+                    phase: DeploymentPhase::Running,
+                    storage_stage: StageStatus::Confirmed { at: now },
+                    mint_stage: StageStatus::Confirmed { at: now },
+                    container_stage: StageStatus::Confirmed { at: now },
+                    sandbox_id: Some("sbx".into()),
+                    provisioned_at: Some(now),
+                    container_record: None,
+                    provision_deadline: None,
+                    provision_timeout_reason: None,
+                    start_seen_at: None,
+                    last_provision_error: None,
+                    last_provision_refusal: None,
+                    last_provision_error_at: None,
+                    container_status: None,
+                    settings: None,
+                    settings_last_good: None,
+                    settings_version: 0,
+                    settings_confirmed_version: 0,
+                    settings_attempts: 0,
+                    created_at: now,
+                    updated_at: now,
+                });
+            }
+            let mut state = base;
+            state.deployments = repo;
+            state.storage = storage;
+            (state, owner)
+        }
+
+        fn listed_of(agent: u64) -> attestor_shared::agent_storage::ListedStorage {
+            attestor_shared::agent_storage::ListedStorage {
+                state: attestor_shared::agent_storage::CardStanding::Active,
+                cap_micros: Some(1_000_000),
+                ends_at: Some(1_800_000_000i64 + agent as i64),
+            }
+        }
+
+        #[tokio::test]
+        async fn sixty_rows_are_the_storage_of_one_call() {
+            let storage =
+                attestor_shared::agent_storage::mocks::MockAgentStorage::new();
+            for agent in 1..=60u64 {
+                storage
+                    .list
+                    .lock()
+                    .unwrap()
+                    .insert(B256::from(U256::from(agent)), listed_of(agent).into());
+            }
+            let (state, owner) = many_rows(storage.clone(), 60);
+            let out = list_with(
+                &state,
+                &owner,
+                auth_headers(&owner, &owner, Utc::now().timestamp(), &record(&owner, &key(&HOLDER_PRIV), "session")),
+            )
+            .await
+            .expect("the owner lists their own agents");
+            let rows = out.as_array().unwrap();
+            assert_eq!(rows.len(), 60);
+            let listed = storage.list.lock().unwrap().clone();
+            for row in rows {
+                let seal: SealId = row["seal_id"].as_str().unwrap().parse().unwrap();
+                assert_eq!(
+                    row["storage"],
+                    serde_json::to_value(listed.get(&seal).unwrap()).unwrap(),
+                    "{}",
+                    row["seal_id"]
+                );
+            }
+            assert_eq!(
+                storage.calls().len(),
+                1,
+                "the list asks once, whatever its length: {:?}",
+                storage.calls()
+            );
+        }
+
+        #[tokio::test]
+        async fn a_broken_storage_never_fails_a_list_and_says_null() {
+            let storage =
+                attestor_shared::agent_storage::mocks::MockAgentStorage::new();
+            storage.refuse(
+                "listed",
+                attestor_shared::agent_storage::StorageError::Unavailable(
+                    "not at the moment".into(),
+                ),
+            );
+            let (state, owner) = many_rows(storage.clone(), 3);
+            let out = list_with(
+                &state,
+                &owner,
+                auth_headers(&owner, &owner, Utc::now().timestamp(), &record(&owner, &key(&HOLDER_PRIV), "session")),
+            )
+            .await
+            .expect("a list never fails because of storage");
+            for row in out.as_array().unwrap() {
+                assert_eq!(row["storage"], serde_json::Value::Null, "{}", row["seal_id"]);
+            }
+        }
+
+        #[tokio::test]
+        async fn a_login_listing_carries_the_storage_too() {
+            let storage =
+                attestor_shared::agent_storage::mocks::MockAgentStorage::new();
+            storage.list.lock().unwrap().insert(B256::from(U256::from(1u64)), listed_of(1).into());
+            let (state, owner) = many_rows(storage, 60);
+            let holder = key(&HOLDER_PRIV);
+            let out = list_with(
+                &state,
+                &owner,
+                auth_headers(&holder, &owner, Utc::now().timestamp(), &record(&owner, &holder, "session")),
+            )
+            .await
+            .expect("the holder lists the owner's agents");
+            let first = out
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["seal_id"] == serde_json::json!("0x0000000000000000000000000000000000000000000000000000000000000001"))
+                .unwrap();
+            assert_eq!(
+                first["storage"],
+                serde_json::to_value(listed_of(1)).unwrap(),
+                "{out}"
+            );
+        }
+
+        #[tokio::test]
+        async fn the_public_tier_says_nothing_of_storage() {
+            let storage =
+                attestor_shared::agent_storage::mocks::MockAgentStorage::new();
+            storage.list.lock().unwrap().insert(B256::from(U256::from(1u64)), listed_of(1).into());
+            let (state, _) = many_rows(storage, 2);
+            let response = crate::routes::router(state)
+                .oneshot(
+                    axum::http::Request::get("/deployments")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            for row in body.as_array().unwrap() {
+                assert!(
+                    row.get("storage").is_none(),
+                    "the public tier carries no storage: {row}"
+                );
+            }
         }
 
         #[tokio::test]

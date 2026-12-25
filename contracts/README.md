@@ -84,13 +84,13 @@ remappings = [
 `via_ir = true` is required because `giveFeedback`'s argument count causes
 stack too deep without it (details in [`../QUIRKS.md`](../QUIRKS.md)).
 CBOR remains enabled; `bytecode_hash = "none"` is not `--no-metadata`.
-With these settings the measured runtimes are AgenticID **23,788 bytes**,
+With these settings the measured runtimes are AgenticID **23,811 bytes**,
 TrustRegistry **5,905**, VerifiedFeedbackRegistry **12,902** and FeedbackBatcher
 **3,056**, all under the 24,576-byte EIP-170 gate; rerun
 `forge build --sizes --skip test --skip script` and `forge test` after changes rather than relying on
 the remaining margin. The size report excludes scripts and test-only upgrade mocks;
 `Eip170Size.t.sol` separately checks every production deployable in the full suite.
-The validation run passed 354 tests, with two fork cases skipped.
+The validation run passed 377 tests, with two fork cases skipped.
 
 ### The trust registry
 
@@ -272,7 +272,7 @@ In this case the agent has no `agentSeal`, cannot sign ServeProof, and cannot ac
 | `agentWallet` | Forwarded to the canonical registry's official 4-arg `setAgentWallet` (EIP-712 consent from `newWallet`, owner = AgenticID contract, deadline ≤ 5 min) | **Cleared** |
 | `authorizedUsers` | Owner can add/remove | **Cleared** |
 | `agentURI` / `metadata` | Owner (or trusted attestor for URI) writes via forward to canonical | Retained |
-| `IntelligentData[]` | **Seal bound** → only `agentSeal` may call `update` / `updateAt`; **seal unbound** → owner-only | Retained |
+| `IntelligentData[]` | **Seal bound** → `agentSeal`, and from 1.5.0 a trusted attestor (which so pays the gas of the agent's commits), may call `update` / `updateAt`; **seal unbound** → owner-only | Retained |
 
 ---
 
@@ -692,7 +692,7 @@ lowering it reopened still-valid consumed proofs to replay).
 
 ## 9. Tests
 
-376 Foundry tests across 35 suites (374 pass, 2 fork tests skip unless
+379 Foundry tests across 35 suites (377 pass, 2 fork tests skip unless
 `FORK_RPC` is set), all green under `forge test`. Coverage spans every
 `external` / `public` function and every documented error path.
 
@@ -707,7 +707,7 @@ lowering it reopened still-valid consumed proofs to replay).
 | `VersionedFeedback.t.sol` | 13 | attestVersionedFeedback (ServeProof v2): the v2 digest known-answer vector sealed pins (and v1's from the same fields), and the same with a non-ASCII model (hashed as UTF-8) / sealed and harness hashes recorded, both events / task reveal and the endpoint summary / only version 2 accepted / v1 and v2 signatures never pass as each other / every layer field signed / the v1 checks (agent, submitter, replay, already verified, self-feedback, pause) / getServeLayers zero for a v1 mark |
 | `FeedbackBatcher.t.sol` | 11 | EIP-7702 delegated batch (7702 cheatcodes): atomic write+attest for v1 and versioned proofs, bad-proof rollback, self-call guard vs direct/outsider calls, delegated EOA still receives ETH / safe-minted NFTs |
 | `Reputation.t.sol` | 24 | deprecated fork: giveFeedback ServeProof verification (legacy personal_sign digest) + revoke / appendResponse, all paths (incl. the inner-hash known-answer vector) |
-| `DataStorage.t.sol` | 13 | update / updateAt + empty / out-of-range / non-owner |
+| `DataStorage.t.sol` | 16 | update / updateAt + empty / out-of-range / non-owner / by a trusted attestor, one no longer trusted, one on an agent without a seal |
 | `Authorize.t.sol` | 9 | add/remove/query/clear authorization + duplicate / zero address / non-owner |
 | `AgentWallet.t.sol` | 8 | setAgentWallet EIP-712 + expired / replay / non-owner / unset |
 | `AgentURIAndMetadata.t.sol` | 9 | setAgentURI / setMetadata + overwrite / nonexistent |

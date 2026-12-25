@@ -214,7 +214,10 @@ contract MigrateTrust is Script {
         address impl = address(new AgenticID(address(fresh)));
         vm.prank(UpgradeableBeacon(beacon).owner());
         UpgradeableBeacon(beacon).upgradeTo(impl);
-        require(keccak256(bytes(AgenticID(agenticId).VERSION())) == keccak256("1.4.0"), "not on 1.4.0");
+        require(
+            keccak256(bytes(AgenticID(agenticId).VERSION())) == keccak256(bytes(AgenticID(impl).VERSION())),
+            "not on the new implementation"
+        );
         require(AgenticID(agenticId).trustRegistry() == address(fresh), "reads another registry");
         for (uint256 i; i < trusted.length; ++i) {
             require(ILegacyTrust(agenticId).isTrustedAttestor(c.attestors[i]) == trusted[i], "attestor changed");

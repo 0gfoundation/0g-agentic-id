@@ -21,7 +21,9 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 
 	"seal-verify/internal/chain"
+	"seal-verify/internal/dataplane"
 	"seal-verify/internal/framework"
+	"seal-verify/internal/hybridkem"
 	"seal-verify/internal/logger"
 	"seal-verify/internal/manifest"
 	"seal-verify/internal/privsep"
@@ -43,7 +45,7 @@ type Chain interface {
 }
 
 // Blobs downloads one ciphertext from 0g-storage (dataplane.Download).
-type Blobs func(ctx context.Context, root [32]byte, indexer string) ([]byte, error)
+type Blobs func(ctx context.Context, root [32]byte, at dataplane.Location) ([]byte, error)
 
 // Files is the adapter itself: the merged result is written through it
 // (Restore, RestoreEntry, RemoveEntry), so each file lands where and as the
@@ -64,6 +66,9 @@ type Deps struct {
 	// SealPriv is agent_seal_priv: it opens the data keys sealed to this
 	// clone. It never leaves sealed.
 	SealPriv []byte
+	// AgentKEM is the agent's ML-KEM key, which opens hybrid data keys
+	// together with SealPriv; nil without a post-quantum root.
+	AgentKEM *hybridkem.Key
 	// FallbackIndexer is used for a blob whose description names none.
 	FallbackIndexer string
 	// Committed is the clone's roles as the watcher commits them
@@ -550,7 +555,7 @@ func (s *Service) plan(ctx context.Context, tv *theirsVersion, base baseVersion)
 				}
 				// The base is theirs, read once theirs is open.
 				sides.BaseState, sameAsTheirs = BaseKnown, true
-				origin = DeferredUnit{Role: role, Base: hashHex(bRef.DataHash)}
+				origin = DeferredUnit{Role: role, Base: hashHex(bRef.DataHash), Storage: storageOf(bRef.At)}
 			case bRef.Key == nil && tRef == nil && !base.fromMint:
 				sides.BaseState = BaseRemovedRole
 			case bRef.Key == nil:
@@ -564,7 +569,7 @@ func (s *Service) plan(ctx context.Context, tv *theirsVersion, base baseVersion)
 					break
 				}
 				sides.Base, p.base[role] = o.units, o
-				origin = DeferredUnit{Role: role, Base: hashHex(bRef.DataHash)}
+				origin = DeferredUnit{Role: role, Base: hashHex(bRef.DataHash), Storage: storageOf(bRef.At)}
 			}
 		}
 		if sides.BaseState == BaseRemovedRole {
@@ -595,7 +600,7 @@ func (s *Service) plan(ctx context.Context, tv *theirsVersion, base baseVersion)
 		if len(again) > 0 {
 			sides.Again = map[string]UnitBase{}
 			for _, du := range again {
-				ub, o, note := s.againBase(ctx, du, tRef, bRef, blobs)
+				ub, o, note := s.againBase(ctx, du, tv, bRef, blobs)
 				if note != "" {
 					p.notes = append(p.notes, note)
 				}
@@ -638,7 +643,7 @@ func (s *Service) plan(ctx context.Context, tv *theirsVersion, base baseVersion)
 // theirs (a role keeps its data key across versions; blobs is the cache of
 // those opened); absent when the role had nothing then; none when it had
 // no base, or when that blob cannot be opened now (note says so).
-func (s *Service) againBase(ctx context.Context, du DeferredUnit, tRef, bRef *roleRef, blobs map[[32]byte]*opened) (UnitBase, *opened, string) {
+func (s *Service) againBase(ctx context.Context, du DeferredUnit, tv *theirsVersion, bRef *roleRef, blobs map[[32]byte]*opened) (UnitBase, *opened, string) {
 	switch {
 	case du.NoBase:
 		return UnitBase{}, nil, ""
@@ -650,18 +655,25 @@ func (s *Service) againBase(ctx context.Context, du DeferredUnit, tRef, bRef *ro
 		return UnitBase{Known: true, Hash: o.units[du.Path]}, o, ""
 	}
 	name := unitName(du.Role, du.Path)
-	var key []byte
-	indexer := s.deps.FallbackIndexer
+	var o *opened
+	var err error
+	tried := false
+	tRef := tv.refs[du.Role]
+	at := s.olderBlob(du.Storage, tv, tRef, bRef)
+	// theirs' key, or the one of the version last merged when the source
+	// has moved to a new one since (LEGACY(ecies-data-key): useOldKeys).
 	for _, r := range []*roleRef{tRef, bRef} {
-		if r != nil && r.Key != nil {
-			key, indexer = r.Key, r.Indexer
+		if r == nil || r.Key == nil {
+			continue
+		}
+		tried = true
+		if o, err = s.open(ctx, &roleRef{Role: du.Role, DataHash: h, Key: r.Key, At: at}); err == nil {
 			break
 		}
 	}
-	if key == nil {
+	if !tried {
 		return UnitBase{}, nil, fmt.Sprintf("%s, left for the owner last time, has no base now (no key for its role), so it is for the agent as a unit without one.", name)
 	}
-	o, err := s.open(ctx, &roleRef{Role: du.Role, DataHash: h, Key: key, Indexer: indexer})
 	if err != nil {
 		return UnitBase{}, nil, fmt.Sprintf("%s, left for the owner last time, has no base now (%v), so it is for the agent as a unit without one.", name, err)
 	}
@@ -1209,16 +1221,20 @@ func (s *Service) commit(ctx context.Context, record *uploader.UpstreamCommit, j
 			s.putBack(ctx, j)
 			return fmt.Errorf("commit: %w (the clone's files were put back)", err)
 		}
+		var later *uploader.Later
+		if errors.As(err, &later) && now().Add(later.After).Before(deadline) && pause(ctx, later.After) {
+			i--
+			continue
+		}
 		short := s.walletShort(ctx, err)
 		retry := short == "" && i < len(commitRetries) && now().Add(commitRetries[i]).Before(deadline)
 		if retry {
-			select {
-			case <-ctx.Done():
-				retry = false
-			case <-time.After(commitRetries[i]):
-			}
+			retry = pause(ctx, commitRetries[i])
 		}
 		landed, cerr := s.settled(ctx, record)
+		if cerr == nil && !landed && !retry && errors.Is(err, uploader.ErrUnsettled) {
+			cerr = uploader.ErrUnsettled
+		}
 		switch {
 		case cerr != nil:
 			// The transaction may still land: the merged files stay, and
@@ -1242,6 +1258,15 @@ func (s *Service) commit(ctx context.Context, record *uploader.UpstreamCommit, j
 			return fmt.Errorf("commit: %w (the clone's files were put back)", err)
 		}
 		logger.Logf("merge %s: the new record is not on chain; trying the commit again", s.mergeID())
+	}
+}
+
+func pause(ctx context.Context, d time.Duration) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(d):
+		return true
 	}
 }
 

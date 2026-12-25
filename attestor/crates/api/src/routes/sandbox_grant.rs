@@ -301,6 +301,8 @@ mod tests {
             console_enabled: true,
             console_origins: vec![],
             secret_env_enabled: false,
+            pq_keys_enabled: false,
+            pq_data_keys_enabled: false,
             cli_latest: String::new(),
             cli_notes: String::new(),
             releases_file: String::new(),
@@ -356,6 +358,7 @@ mod tests {
             ways: attestor_shared::mocks::deposit_only(),
             sandbox_grantee: grantee,
             storage: Arc::new(attestor_shared::agent_storage::NoStorage),
+            commits: attestor_shared::commits::InMemoryCommitStore::new(),
         }
     }
 
@@ -875,6 +878,7 @@ mod tests {
             cfg: belonging_config,
             sandbox_grantee: Some(case["resourceId"].as_str().expect("the grantee").to_string()),
             storage: Arc::new(attestor_shared::agent_storage::NoStorage),
+            commits: attestor_shared::commits::InMemoryCommitStore::new(),
             ..make_state(double.clone(), None)
         };
         let envelope = SandboxEnvelope {

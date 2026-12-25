@@ -5,6 +5,7 @@
 mod failed_deploy_tests;
 #[cfg(test)]
 mod stop_tests;
+mod commits;
 mod jobs;
 mod lineage;
 mod lost_creates;
@@ -62,6 +63,12 @@ async fn main() -> anyhow::Result<()> {
     // KMS for per-seal agentSeal derivation (same source as api).
     let kms = build_kms_client(&cfg).await?;
     attestor_shared::kms::verify_material_honored(kms.as_ref()).await?;
+    attestor_shared::kms::verify_pq_switches(
+        kms.as_ref(),
+        cfg.pq_keys_enabled,
+        cfg.pq_data_keys_enabled,
+    )
+    .await?;
 
     let crypto = Arc::new(RealCrypto::new(
         kms.clone(),
@@ -149,6 +156,7 @@ async fn main() -> anyhow::Result<()> {
         )
     })?;
 
+    let saved = attestor_shared::commits::PostgresCommitStore::new(pool.clone());
     let stores = attestor_shared::placements::Stores::over(pool.clone());
     let placements = stores.placements.clone();
     let placement_queries: std::sync::Arc<dyn attestor_shared::placements::PlacementsQuery> =
@@ -197,6 +205,11 @@ async fn main() -> anyhow::Result<()> {
         notes,
         placement_queries,
     };
+    tokio::spawn(commits::run(
+        ctx.chain.clone(),
+        saved.clone(),
+        worker_id.clone(),
+    ));
     match lost_creates::elsewhere(&ctx).await {
         Ok(lost_creates::Elsewhere {
             agents: 0,
@@ -277,7 +290,11 @@ async fn main() -> anyhow::Result<()> {
             &cfg,
             kms.clone(),
             &pool,
-            Arc::new(attestor_shared::agent_storage::NoFiles),
+            Arc::new(attestor_shared::commits::FilesOnChain {
+                commits: saved,
+                chain: ctx.chain.clone(),
+                deployments: ctx.deployments.clone(),
+            }),
         )
         .await?,
         pool.clone(),
@@ -646,6 +663,8 @@ mod tests {
             console_enabled: true,
             console_origins: vec![],
             secret_env_enabled: false,
+            pq_keys_enabled: false,
+            pq_data_keys_enabled: false,
             cli_latest: String::new(),
             cli_notes: String::new(),
             releases_file: String::new(),

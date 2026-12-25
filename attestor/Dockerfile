@@ -9,7 +9,7 @@
 # so `contracts/` has to sit alongside `attestor/` inside the build.
 # Requires `forge build` in contracts/ to have produced the artifact.
 
-FROM rust:1.85-bookworm AS builder
+FROM rust:1.88-bookworm AS builder
 
 # protoc for tonic-build (compiles crates/shared/proto/tapp_service.proto).
 RUN apt-get update \

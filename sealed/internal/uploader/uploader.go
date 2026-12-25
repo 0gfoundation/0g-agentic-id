@@ -42,7 +42,10 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 
 	"seal-verify/internal/chain"
+	"seal-verify/internal/dataplane"
 	"seal-verify/internal/framework"
+	"seal-verify/internal/hybridkem"
+	"seal-verify/internal/manifest"
 	"seal-verify/internal/state"
 )
 
@@ -63,11 +66,7 @@ type onChainDescription struct {
 	Upstream *upstreamRef `json:"upstream,omitempty"`
 }
 
-type storagePtr struct {
-	RootHash string `json:"root_hash"`
-	Indexer  string `json:"indexer"`
-	Size     int    `json:"size"`
-}
+type storagePtr = dataplane.Pointer
 
 // roleOf returns the role tag inside a JSON-wrapped dataDescription.
 // Falls back to the raw string if the description doesn't parse as JSON
@@ -119,8 +118,27 @@ type Uploader struct {
 	tokenID       *big.Int
 	agentSealPriv []byte
 	agentSealPub  []byte // 33-byte compressed secp256k1 pubkey
+	// agentKEM opens hybrid data keys (SetAgentKEM); nil without a
+	// post-quantum root.
+	agentKEM *hybridkem.Key
+	// hybridDataKeys seals new data keys to agentSeal and agentKEM together
+	// (SetHybridDataKeys).
+	hybridDataKeys bool
+	// keyGas is what the hybrid sealed keys add to the last update tried
+	// (CommitPlan.keyGas), for FundsFor.
+	keyGas int64
 
 	indexerURL string // recorded into dataDescription.storage_ptr.indexer
+	storageTag string
+
+	fallbackIndexer string
+	home            Home
+	committer       Committer
+	manifests       map[[32]byte]*manifest.Manifest
+	room            Room
+	stuck           map[[32]byte]bool
+	untold          bool
+	handingIn       func(map[string]string)
 
 	// roleLocks serializes Apply's per-role work in case any future code
 	// path invokes Apply outside the single watcher goroutine (today only
@@ -149,6 +167,18 @@ type Uploader struct {
 // SetCommitGate installs commitGate. Call it before the first Apply.
 func (u *Uploader) SetCommitGate(f func() error) { u.commitGate = f }
 
+// SetAgentKEM gives the uploader the agent's ML-KEM key, which opens the chain
+// entries' hybrid data keys. A key read from chain goes back as it was, so a
+// hybrid one is never re-sealed with ECIES. Call it before the first Apply.
+func (u *Uploader) SetAgentKEM(k *hybridkem.Key) { u.agentKEM = k }
+
+// SetHybridDataKeys has new data keys sealed to agentSeal and the agent's
+// ML-KEM key together, once the attestor says every sealed that may start this
+// agent opens them. Call it before the first Apply.
+func (u *Uploader) SetHybridDataKeys(on bool) { u.hybridDataKeys = on }
+
+func (u *Uploader) sealsHybrid() bool { return u.hybridDataKeys && u.agentKEM != nil }
+
 // SetPlaintextCommitments turns plaintext commitments on, for an adapter
 // that declares them (framework.PlaintextCommitter). Call it before the
 // first Apply.
@@ -175,8 +205,24 @@ func New(
 		rpcURL:     rpcURL,
 		signer:     priv,
 	}
-	return newWith(adapter, agent, chainClient, storage, tokenID, agentSealPriv, pub, indexerURL), nil
+	u := newWith(adapter, agent, chainClient, storage, tokenID, agentSealPriv, pub, indexerURL)
+	if v2 := dataplane.ActiveV2(); v2 != nil {
+		u.useV2(*v2)
+	}
+	return u, nil
 }
+
+func (u *Uploader) useV2(v dataplane.V2) {
+	u.indexerURL = v.Relayer
+	u.storageTag = dataplane.StorageV2
+	u.home = v2Home{v2: v}
+	u.untold = len(v.Read) > 0
+	u.room = Room{Held: v.HeldBytes, Max: v.MaxBytes}
+}
+
+func (u *Uploader) uploadsPayGas() bool { return u.storageTag == "" }
+
+func (u *Uploader) paysUpdate() bool { return u.committer == nil }
 
 // newWith builds an Uploader from already-validated dependencies. Used by
 // New (production path) and by tests that inject mock chain / storage.
@@ -201,6 +247,10 @@ func newWith(
 		agentSealPub:  agentSealPub,
 		indexerURL:    indexerURL,
 		roleLocks:     make(map[string]*sync.Mutex),
+
+		fallbackIndexer: indexerURL,
+		manifests:       map[[32]byte]*manifest.Manifest{},
+		stuck:           map[[32]byte]bool{},
 	}
 }
 

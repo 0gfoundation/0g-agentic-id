@@ -82,10 +82,10 @@ remappings = [
 `via_ir = true` 是必需的——`giveFeedback` 参数多会 stack too deep（细节见
 [`../QUIRKS.md`](../QUIRKS.md)）。
 CBOR 保持开启；`bytecode_hash = "none"` 不等于 `--no-metadata`。
-使用上述配置实测，runtime 分别为 AgenticID **23,788 字节**、TrustRegistry **5,905**、
+使用上述配置实测，runtime 分别为 AgenticID **23,811 字节**、TrustRegistry **5,905**、
 VerifiedFeedbackRegistry **12,902**、FeedbackBatcher **3,056**，均低于 24,576 字节的
 EIP-170 门槛。修改后应重新运行
-`forge build --sizes --skip test --skip script` 和 `forge test`，不要沿用旧的剩余空间估计。本轮验证通过 354 项测试，
+`forge build --sizes --skip test --skip script` 和 `forge test`，不要沿用旧的剩余空间估计。本轮验证通过 377 项测试，
 另有两个 fork 测试跳过。尺寸报告排除脚本和仅用于升级测试的 mock；全套测试中的
 `Eip170Size.t.sol` 另行检查所有生产部署合约。
 
@@ -260,7 +260,7 @@ AgenticID.register(agentURI, metadata[], intelligentDatas[], sealedKeys[])
 | `agentWallet` | 转发给 canonical 注册表官方 4 参 `setAgentWallet`（`newWallet` 的 EIP-712 同意签名，owner = AgenticID 合约，deadline ≤ 5 分钟）| **清空** |
 | `authorizedUsers` | owner 可增删 | **清空** |
 | `agentURI` / `metadata` | owner（URI 亦可由 trusted attestor）经转发写到 canonical | 保留 |
-| `IntelligentData[]` | **seal 已绑** → 仅 `agentSeal` 可调 `update` / `updateAt`（纯 `msg.sender` 门禁）；**seal 未绑** → owner 可改 | 保留 |
+| `IntelligentData[]` | **seal 已绑** → `agentSeal` 可调 `update` / `updateAt`，1.5.0 起受信 attestor 也可以（由它付 agent 提交的 gas）（纯 `msg.sender` 门禁）；**seal 未绑** → owner 可改 | 保留 |
 
 ---
 
@@ -628,7 +628,7 @@ AgenticID.iTransferFrom(from, to, tokenId, proofs[])
 
 ## 9. 测试
 
-376 个 Foundry tests / 35 suites（374 通过，2 个 fork 测试未设 `FORK_RPC`
+379 个 Foundry tests / 35 suites（377 通过，2 个 fork 测试未设 `FORK_RPC`
 时跳过），`forge test` 全绿。覆盖每个 `external` / `public` 函数和每条文档化
 的 error 路径。
 
@@ -643,7 +643,7 @@ AgenticID.iTransferFrom(from, to, tokenId, proofs[])
 | `VersionedFeedback.t.sol` | 13 | attestVersionedFeedback（ServeProof v2）：sealed 钉住的 v2 digest 已知答案向量（及同一组字段算出的 v1 向量），以及 model 含非 ASCII 字符的同一向量（按 UTF-8 哈希）/ 记下 sealed 与 harness 哈希、两个事件都发出 / task reveal 与按接口的 summary / 只接受 version 2 / v1 与 v2 签名不会被当成对方验过 / 每个层字段都在签名范围内 / v1 的各项校验（agent、submitter、重放、已有章、防自评、暂停）/ v1 的章 getServeLayers 返回零 |
 | `FeedbackBatcher.t.sol` | 11 | EIP-7702 委托批处理（7702 cheatcode）：v1 与带版本号 proof 的原子写+盖章、坏 proof 回滚、自调门禁 vs 直调/外人调用、已委托 EOA 仍能收 ETH / safeMint 的 NFT |
 | `Reputation.t.sol` | 24 | 已废弃分叉：giveFeedback ServeProof 验签（旧 personal_sign digest）+ revoke / appendResponse 全路径（含 inner hash 已知答案向量）|
-| `DataStorage.t.sol` | 13 | update / updateAt + 空 / 越界 / 非 owner |
+| `DataStorage.t.sol` | 16 | update / updateAt + 空 / 越界 / 非 owner / 受信 attestor、已不受信的 attestor、没有 seal 的 agent |
 | `Authorize.t.sol` | 9 | 授权增删查清 + 重复 / 零址 / 非 owner |
 | `AgentWallet.t.sol` | 8 | setAgentWallet EIP-712 + 过期 / 重放 / 非 owner / unset |
 | `AgentURIAndMetadata.t.sol` | 9 | setAgentURI / setMetadata + 覆写 / nonexistent |

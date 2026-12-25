@@ -1509,7 +1509,19 @@ pub struct ProvisionRequest {
     /// ProvisionBoot.v1 (`legacy`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sealed_hash: Option<B256>,
+    /// This boot's one-time ML-KEM-768 public key (1184 bytes). Sent only when
+    /// `GET /provision` answered `hybrid_kem`, together with `sealed_hash`, and
+    /// signed into the claim as ProvisionBoot.v3. Every ciphertext of the
+    /// answer is then hybrid (`hybrid_kem`): to this key and the container key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kem_public_key: Option<Bytes>,
     pub container_signature: Bytes,
+}
+
+impl ProvisionRequest {
+    pub fn kem_key(&self) -> Option<&[u8]> {
+        self.kem_public_key.as_ref().map(|key| key.as_ref())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1534,10 +1546,20 @@ pub struct ProvisionResponse {
     /// key. Omitted when it stores as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encrypted_storage: Option<Bytes>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commits: Option<String>,
     /// ECIES-encrypted `{"token":"<64 lowercase hex>"}`: the opaque per-boot
     /// status token. The attestor stores only its SHA-256.
     pub encrypted_status_binding: Bytes,
     pub owner_since: Option<i64>,
+    /// The agent's post-quantum root (32 bytes; `CryptoModule::derive_pq_root`).
+    /// Only in a hybrid answer, and only with `ATTESTOR_PQ_KEYS_ENABLED`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encrypted_pq_root: Option<Bytes>,
+    /// sealed is to seal data keys on chain in the hybrid form, and to move the
+    /// agent off ECIES ones (`ATTESTOR_PQ_DATA_KEYS_ENABLED`). Only with the root.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hybrid_data_keys: bool,
 }
 
 // ── /status ─────────────────────────────────────────────────────────────
@@ -1681,7 +1703,7 @@ pub struct StorageUploadResult {
 }
 
 // ── Chain: mint params + receipt ────────────────────────────────────────
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct IntelligentData {
     pub description: String,
     pub data_hash: DataHash,
@@ -1715,6 +1737,11 @@ pub struct MergeKeysRequest {
     /// Unix seconds; refused outside ±`MERGE_KEYS_MAX_SKEW_SECS`.
     pub timestamp: i64,
     pub agent_seal_signature: Bytes,
+    /// LEGACY(ecies-data-key): the source's keys as of this block instead of its current ones,
+    /// for the version the clone last merged. Not signed: the answer is sealed to the clone
+    /// either way, and an attestor from before this field answers with the current keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block: Option<u64>,
 }
 
 /// One of the source's current iData entries with its data key sealed to the
