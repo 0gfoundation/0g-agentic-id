@@ -206,7 +206,10 @@ func (m *Manager) Start(ctx context.Context, params StartParams) error {
 // starts the agent again afterwards. The shared agent state is left as it
 // is, because sealed's stop (shutdown.go) lets a commit the watcher has
 // under way finish with it. Idempotent.
-func (m *Manager) Stop(ctx context.Context) {
+func (m *Manager) Stop(ctx context.Context) { m.StopWithin(ctx, m.cfg.GracefulStopTimeout) }
+
+// StopWithin is Stop that kills the framework after graceful.
+func (m *Manager) StopWithin(ctx context.Context, graceful time.Duration) {
 	m.once.Do(func() {
 		close(m.stopCh)
 		m.baseCancel()
@@ -217,12 +220,12 @@ func (m *Manager) Stop(ctx context.Context) {
 	for !m.inFlight.CompareAndSwap(false, true) {
 		select {
 		case <-ctx.Done():
-			_ = m.adapter.Stop(ctx, m.cfg.GracefulStopTimeout)
+			_ = m.adapter.Stop(ctx, graceful)
 			return
 		case <-time.After(stopPollInterval):
 		}
 	}
-	_ = m.adapter.Stop(ctx, m.cfg.GracefulStopTimeout)
+	_ = m.adapter.Stop(ctx, graceful)
 }
 
 // stopPollInterval is how often Stop checks whether a reload or restart

@@ -18,7 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
-	"maps"
+	"slices"
 	"strings"
 	"sync"
 
@@ -37,9 +37,12 @@ type syncedRecord struct {
 	Owner  string `json:"owner"`
 	// Roles maps a role to the content hash (state.DimEntry.ContentHash)
 	// the container last had in sync with the chain.
-	Roles  map[string]string `json:"roles"`
-	Handed map[string]string `json:"handed,omitempty"`
+	Roles  map[string]string   `json:"roles"`
+	Handed map[string][]string `json:"handed,omitempty"`
+	Block  uint64              `json:"block,omitempty"`
 }
+
+const mostHanded = 200
 
 // loadSynced reads the record. ok is false when there is none or it cannot
 // be read; the boot then restores the chain version of every role.
@@ -69,8 +72,7 @@ func keepsUncommitted(rec syncedRecord, ok bool, sealID, owner, role, chainHash,
 		return false
 	}
 	synced, has := rec.Roles[role]
-	handed, sent := rec.Handed[role]
-	ours := has && synced == chainHash || sent && handed == chainHash
+	ours := has && synced == chainHash || slices.Contains(rec.Handed[role], chainHash)
 	return ours && diskHash != "" && diskHash != chainHash
 }
 
@@ -124,15 +126,17 @@ func shortHex(h string) string {
 	return h
 }
 
-// syncedStore is the record in memory, written through on every change.
+// syncedStore is the record in memory, written through on every change. block
+// is the oldest block this container still reads the chain at.
 type syncedStore struct {
-	mu  sync.Mutex
-	rec syncedRecord
+	mu    sync.Mutex
+	rec   syncedRecord
+	block func() uint64
 }
 
 // newSyncedStore starts a record for this agent and owner.
-func newSyncedStore(sealID, owner string) *syncedStore {
-	return &syncedStore{rec: syncedRecord{SealID: sealID, Owner: owner, Roles: map[string]string{}}}
+func newSyncedStore(sealID, owner string, block func() uint64) *syncedStore {
+	return &syncedStore{rec: syncedRecord{SealID: sealID, Owner: owner, Roles: map[string]string{}, Handed: map[string][]string{}}, block: block}
 }
 
 // set records role's content hash as the one in sync with the chain and
@@ -141,18 +145,62 @@ func newSyncedStore(sealID, owner string) *syncedStore {
 func (s *syncedStore) set(role, contentHash string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.onChainLocked(role, contentHash)
+	s.saveLocked()
+}
+
+func (s *syncedStore) onChainLocked(role, contentHash string) {
 	s.rec.Roles[role] = contentHash
-	if s.rec.Handed[role] == contentHash {
-		delete(s.rec.Handed, role)
+	if i := slices.Index(s.rec.Handed[role], contentHash); i >= 0 {
+		if s.rec.Handed[role] = s.rec.Handed[role][i+1:]; len(s.rec.Handed[role]) == 0 {
+			delete(s.rec.Handed, role)
+		}
+	}
+}
+
+func (s *syncedStore) handIn(contentHashes map[string]string) (undo func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	added := map[string]string{}
+	for role, h := range contentHashes {
+		list := s.rec.Handed[role]
+		if len(list) > 0 && list[len(list)-1] == h {
+			continue
+		}
+		added[role] = h
+		list = append(list, h)
+		s.rec.Handed[role] = list[max(0, len(list)-mostHanded):]
+	}
+	s.saveLocked()
+	return func() { s.takeBack(added) }
+}
+
+func (s *syncedStore) takeBack(contentHashes map[string]string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for role, h := range contentHashes {
+		list := s.rec.Handed[role]
+		for i := len(list) - 1; i >= 0; i-- {
+			if list[i] == h {
+				list = slices.Delete(list, i, i+1)
+				break
+			}
+		}
+		if s.rec.Handed[role] = list; len(list) == 0 {
+			delete(s.rec.Handed, role)
+		}
 	}
 	s.saveLocked()
 }
 
-func (s *syncedStore) handIn(contentHashes map[string]string) {
+func (s *syncedStore) stillHanded(rec syncedRecord, roles []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.rec.Handed = maps.Clone(contentHashes)
-	s.saveLocked()
+	for _, role := range roles {
+		if list := rec.Handed[role]; len(list) > 0 {
+			s.rec.Handed[role] = slices.Clone(list)
+		}
+	}
 }
 
 // setAll records every role at once (after a boot's restore) and writes the
@@ -161,12 +209,15 @@ func (s *syncedStore) setAll(roles map[string]string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for role, h := range roles {
-		s.rec.Roles[role] = h
+		s.onChainLocked(role, h)
 	}
 	s.saveLocked()
 }
 
 func (s *syncedStore) saveLocked() {
+	if s.block != nil {
+		s.rec.Block = s.block()
+	}
 	b, err := json.Marshal(&s.rec)
 	if err == nil {
 		err = framework.WriteState(syncedStateFile, b)

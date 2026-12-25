@@ -1,15 +1,9 @@
 package uploader
 
 import (
-	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
-	"fmt"
 
 	"seal-verify/internal/chain"
-	"seal-verify/internal/dataplane"
-	"seal-verify/internal/logger"
 )
 
 // UpstreamRole is the iData role of a clone's upstream record
@@ -84,82 +78,11 @@ func (u *Uploader) carried(onChain *chain.IntelligentData) *UpstreamCommit {
 	return u.carry
 }
 
-// upstreamEntry returns the upstream entry the update carries, with its
-// sealed key: a new one built from up (or from the record CarryUpstream
-// set), else the one on chain as it is, else none.
-func (u *Uploader) upstreamEntry(
-	ctx context.Context,
-	up *UpstreamCommit,
-	chainEntries []chain.IntelligentData,
-	chainSealedKeys map[[32]byte][]byte,
-	rekey bool,
-) (*chain.IntelligentData, []byte, error) {
-	onChain := findChainEntry(chainEntries, UpstreamRole)
-	if up != nil {
-		u.CarryUpstream(nil)
-	} else if c := u.carried(onChain); c != nil {
-		logger.Logf("uploader.Apply: carrying the upstream record of merge %s, whose own commit has not been seen on chain", c.Merge)
-		up = c
+func names(onChain *chain.IntelligentData, up *UpstreamCommit) bool {
+	if onChain == nil || up.Merge == "" {
+		return false
 	}
-	// LEGACY(ecies-data-key): the record moves with the roles. One that does
-	// not open (its blob gone from storage, say) stays as it is: nothing in
-	// it is worth stopping the others for (merge starts over without it).
-	var moved pendingKey
-	basis := basisOf(onChain)
-	moves := rekey && movable(onChain, chainSealedKeys)
-	if moves {
-		k, oldKey, b, err := u.rekeyOf(onChain, chainSealedKeys)
-		if err == nil && up == nil {
-			up, err = u.upstreamOnChain(ctx, onChain, oldKey)
-		}
-		if err != nil {
-			logger.Logf("uploader.Rekey: the upstream record keeps its data key: %v", err)
-			moves = false
-		} else {
-			moved, basis = k, b
-		}
-	}
-	if up == nil {
-		if onChain == nil {
-			return nil, nil, nil
-		}
-		sk, ok := chainSealedKeys[onChain.DataHash]
-		if !ok {
-			return nil, nil, fmt.Errorf("uploader.Apply: role %q has iData but no sealedKey", UpstreamRole)
-		}
-		if !u.onV1(onChain) {
-			return onChain, sk, nil
-		}
-		dataKey, err := dataplane.OpenDataKey(sk, u.agentSealPriv, u.agentKEM)
-		if err != nil {
-			return nil, nil, fmt.Errorf("uploader.Apply: unseal data_key: %w", err)
-		}
-		moved, err := u.moveUpstream(ctx, onChain, dataKey)
-		if err != nil {
-			return nil, nil, fmt.Errorf("uploader.Apply: move the upstream record: %w", err)
-		}
-		return moved, sk, nil
-	}
-	if len(up.Plaintext) == 0 || up.Source == "" || up.Digest == "" {
-		return nil, nil, fmt.Errorf("uploader.Apply: incomplete upstream record")
-	}
-	dataKey, sealedKey := moved.dataKey, moved.sealedKey
-	if !moves {
-		var err error
-		if dataKey, sealedKey, err = u.resolveKey(UpstreamRole, onChain, chainSealedKeys); err != nil {
-			return nil, nil, err
-		}
-	}
-	sum := sha256.Sum256(up.Plaintext)
-	contentHash := hex.EncodeToString(sum[:])
-	if e, ok := u.pending.leaf(UpstreamRole, basis, contentHash); ok {
-		logger.Logf("uploader.Apply: %s reuses the blob an earlier attempt uploaded (0x%x)", UpstreamRole, e.DataHash)
-		return &e, sealedKey, nil
-	}
-	e, err := u.pushLeafWith(ctx, UpstreamRole, up.Plaintext, dataKey, &upstreamRef{Source: up.Source, Digest: up.Digest, Merge: up.Merge, Deferred: up.Deferred})
-	if err != nil {
-		return nil, nil, err
-	}
-	u.pending.keepLeaf(UpstreamRole, basis, contentHash, e)
-	return &e, sealedKey, nil
+	var d onChainDescription
+	return json.Unmarshal([]byte(onChain.DataDescription), &d) == nil && d.Upstream != nil &&
+		d.Upstream.Merge == up.Merge && d.Upstream.Digest == up.Digest
 }

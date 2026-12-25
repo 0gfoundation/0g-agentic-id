@@ -38,6 +38,8 @@ import (
 	"fmt"
 	"math/big"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/ethereum/go-ethereum/crypto"
 
@@ -135,10 +137,18 @@ type Uploader struct {
 	home            Home
 	committer       Committer
 	manifests       map[[32]byte]*manifest.Manifest
+	versions        map[string][]outcome
 	room            Room
+	loose           map[[32]byte]int64
 	stuck           map[[32]byte]bool
+	missed          map[[32]byte]int
+	sure            int
+	looked          time.Time
 	untold          bool
-	handingIn       func(map[string]string)
+	handingIn       func(map[string]string) func()
+	onLanded        func(role, onChain string)
+	open            *handedIn
+	unsettled       atomic.Bool
 
 	// roleLocks serializes Apply's per-role work in case any future code
 	// path invokes Apply outside the single watcher goroutine (today only
@@ -250,7 +260,11 @@ func newWith(
 
 		fallbackIndexer: indexerURL,
 		manifests:       map[[32]byte]*manifest.Manifest{},
+		versions:        map[string][]outcome{},
+		loose:           map[[32]byte]int64{},
 		stuck:           map[[32]byte]bool{},
+		missed:          map[[32]byte]int{},
+		looked:          now(),
 	}
 }
 

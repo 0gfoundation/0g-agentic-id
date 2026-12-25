@@ -13,6 +13,7 @@ type Location struct {
 	Indexer string
 	V2      bool
 	From    *V2
+	Brief   bool
 }
 
 func (p Pointer) V2() bool { return p.Storage == StorageV2 }

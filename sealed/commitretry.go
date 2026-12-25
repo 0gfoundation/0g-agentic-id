@@ -20,11 +20,14 @@ import (
 // commitBackoff spaces the retries out: after n consecutive failures of the
 // same content the next attempt waits commitRetryFirst·2^(n-1), at most
 // commitRetryMax. A success, or new content to commit (the agent changed
-// something since), starts over.
+// something since), starts over. Commits the attestor sends (anyContent) wait
+// after a failure whatever the content, and at most attestorRetryMax.
 
 const (
 	commitRetryFirst = 30 * time.Second
 	commitRetryMax   = 30 * time.Minute
+	attestorRetryMax = 5 * time.Minute
+	anyContent       = "any"
 )
 
 type commitBackoff struct {
@@ -77,6 +80,9 @@ func (b *commitBackoff) Failed(now time.Time, content string) time.Duration {
 	}
 	b.failures++
 	d := delayAfter(b.failures)
+	if content == anyContent {
+		d = min(d, attestorRetryMax)
+	}
 	b.next = now.Add(d)
 	b.told = false
 	return d

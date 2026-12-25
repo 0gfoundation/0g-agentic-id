@@ -41,7 +41,6 @@ import (
 	"seal-verify/internal/agentdata"
 	"seal-verify/internal/attestorhttp"
 	"seal-verify/internal/chain"
-	"seal-verify/internal/commit"
 	"seal-verify/internal/config"
 	"seal-verify/internal/credentials"
 	"seal-verify/internal/credproxy"
@@ -64,7 +63,6 @@ import (
 	"seal-verify/internal/settings"
 	"seal-verify/internal/state"
 	"seal-verify/internal/uploader"
-	"seal-verify/internal/watcher"
 )
 
 const bootstrapTimeout = 10 * time.Minute
@@ -263,11 +261,11 @@ func runMainPipeline(cfg *config.Bootstrap, adapter manager.Adapter, agent *stat
 		if prov.Layered {
 			switchAfterRefusal(cfg)
 		}
-		var cause error = errors.New("the attestor did not provision this boot")
 		if prov.Unanswered {
-			cause = transient(errors.New("the attestor gave no answer within the provision window"))
+			unanswered(cfg)
+			return
 		}
-		failTrial(cfg, "provisioning", cause)
+		failTrial(cfg, "provisioning", errors.New("the attestor did not provision this boot"))
 		return
 	}
 	cfg.StatusBinding = report.NewBinding(prov.StatusToken)
@@ -296,7 +294,8 @@ func runMainPipeline(cfg *config.Bootstrap, adapter manager.Adapter, agent *stat
 		cfg.VerifiedFeedbackAddr = anchorValidator(ctx, c.IdentityRegistryOf, c.ContractAddr(),
 			cfg.VerifiedFeedbackAddr, validatorAnchorAttempts, validatorAnchorBackoff)
 	}
-	res, err := chainBootstrap(cfg.ChainRPC, cfg.ContractAddr, cfg.Attestation.SealID, agentSealPriv, prov.AgentKEM, cfg.FallbackIndexer, onDial)
+	notBefore := max(prov.CommitBlock, lastSeenBlock(cfg.Attestation.SealID))
+	res, err := chainBootstrap(cfg.ChainRPC, cfg.ContractAddr, cfg.Attestation.SealID, agentSealPriv, prov.AgentKEM, cfg.FallbackIndexer, notBefore, onDial)
 	if err != nil {
 		logger.Logf("FAIL bootstrap: %v", err)
 		report.Status(cfg.AttestorURL, agentSealPriv, cfg.Attestation.SealID, "error", storageOr(err, "bootstrap: "+err.Error()), cfg.StatusBinding)
@@ -537,8 +536,10 @@ type chainBootstrapResult struct {
 // chainBootstrap executes Phase 2 (mint observation, intelligentDatasOf,
 // sealedKey scan, per-entry download + decrypt). Returns nil + error on
 // any unrecoverable failure. onDial (may be nil) runs once the chain client
-// has dialled, before any later step can fail.
-func chainBootstrap(rpcURL, contractHex, sealIDHex string, agentSealPriv []byte, agentKEM *hybridkem.Key, fallbackIndexer string, onDial func(context.Context, *chain.Client)) (*chainBootstrapResult, error) {
+// has dialled, before any later step can fail. The chain is read at notBefore
+// or later: the block of the agent's last save, as far as the attestor or this
+// container's record knows it.
+func chainBootstrap(rpcURL, contractHex, sealIDHex string, agentSealPriv []byte, agentKEM *hybridkem.Key, fallbackIndexer string, notBefore uint64, onDial func(context.Context, *chain.Client)) (*chainBootstrapResult, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), bootstrapTimeout)
 	defer cancel()
 
@@ -566,19 +567,25 @@ func chainBootstrap(rpcURL, contractHex, sealIDHex string, agentSealPriv []byte,
 	}
 	logger.Logf("OK   minted agent_id: %s", agentID.String())
 
-	iDatas, err := c.IntelligentDatasOf(ctx, agentID)
-	if err != nil {
-		c.Close()
-		return nil, fmt.Errorf("intelligentDatasOf: %w", err)
+	c.BePatient(true)
+	defer c.BePatient(false)
+	if notBefore > 0 {
+		c.NotBefore(notBefore)
+		wctx, cancel := context.WithTimeout(ctx, floorTimeout)
+		err := c.WaitForFloor(wctx)
+		cancel()
+		if err != nil {
+			c.Close()
+			return nil, err
+		}
 	}
-	logger.Logf("OK   intelligent_datas: %d entries", len(iDatas))
 
-	sealedKeys, err := c.SealedKeysOf(ctx, agentID)
+	iDatas, sealedKeys, err := c.StateOf(ctx, agentID)
 	if err != nil {
 		c.Close()
-		return nil, fmt.Errorf("sealedKeysOf: %w", err)
+		return nil, fmt.Errorf("intelligentDatasOf and sealedKeysOf: %w", err)
 	}
-	logger.Logf("OK   sealedKeys collected: %d entries", len(sealedKeys))
+	logger.Logf("OK   intelligent_datas: %d entries with their sealedKeys", len(iDatas))
 
 	entries := make([]decryptedEntry, 0, len(iDatas))
 	allOK := true
@@ -591,13 +598,7 @@ func chainBootstrap(rpcURL, contractHex, sealIDHex string, agentSealPriv []byte,
 			logger.Logf("bootstrap[%d] role=%q: the clone's upstream record; read when merging, not restored", i, uploader.UpstreamRole)
 			continue
 		}
-		sealed, ok := sealedKeys[d.DataHash]
-		if !ok {
-			logger.Logf("FAIL bootstrap[%d]: no sealedKey for dataHash 0x%s", i, hex.EncodeToString(d.DataHash[:]))
-			allOK = false
-			continue
-		}
-		entry, err := decryptEntry(ctx, i, d, sealed, agentSealPriv, agentKEM, fallbackIndexer)
+		entry, err := decryptEntry(ctx, i, d, sealedKeys[i], agentSealPriv, agentKEM, fallbackIndexer)
 		if err != nil {
 			logger.Logf("FAIL bootstrap[%d] %v", i, err)
 			errors.As(err, &refused)
@@ -677,6 +678,98 @@ func decryptEntry(ctx context.Context, idx int, d chain.IntelligentData, sealedK
 		At:          at,
 		ContentHash: sha256Hex(plaintext),
 	}, nil
+}
+
+// restoreRoles is Phase A and B of startAgent: it brings the disk to what the
+// chain has of every declared role, except what the agent changed after its
+// last save, and seeds agent's chain snapshot. It returns the record this
+// container left at its last run and the roles whose disk it kept.
+func restoreRoles(ctx context.Context, adapter framework.Framework, idata framework.Framework, agent *state.Agent, res *chainBootstrapResult, sealID string) (prevSynced syncedRecord, kept []string, err error) {
+	roles := adapter.Roles()
+	// An adapter whose roles keep the agent's uncommitted edits
+	// (framework.UncommittedKeeper) reads what this container last had in
+	// sync with the chain (synced.go).
+	keeper, _ := any(adapter).(framework.UncommittedKeeper)
+	var havePrevSynced bool
+	if keeper != nil {
+		prevSynced, havePrevSynced = loadSynced()
+	}
+
+	// Phase A
+	type restoreRole struct {
+		role                            framework.RoleSpec
+		entry                           *decryptedEntry
+		contentHashForSeed, dataHashHex string
+	}
+	var restores []restoreRole
+	for _, r := range roles {
+		entry := findEntry(res.entries, r.Name)
+		if entry == nil {
+			continue
+		}
+		dataHashHex := "0x" + hex.EncodeToString(entry.DataHash[:])
+		// Manifest-shape plaintext from 0g-storage carries filled StoragePtr
+		// fields, but evoXxx() at watcher tick time produces the empty-ptr
+		// form — those two are the canonical pair (push_manifest.go:22-26).
+		// Seed chainSnapshot with sha256(empty-ptr) so drift detection
+		// compares apples to apples; otherwise every restart shows phantom
+		// drift on manifest roles and re-uploads them.
+		contentHashForSeed := entry.ContentHash
+		if r.Shape == framework.DirectoryManifest && len(entry.Plaintext) > 0 {
+			stripped, err := manifest.StripStoragePtrs(entry.Plaintext)
+			if err != nil {
+				return prevSynced, nil, fmt.Errorf("normalize manifest contentHash for %s: %w", r.Name, err)
+			}
+			contentHashForSeed = sha256Hex(stripped)
+		}
+		// The agent changed this role after its last commit, and the chain
+		// has not moved since: the disk stays, and the watcher's first tick
+		// commits it.
+		if keeper != nil && keeper.KeepsUncommitted(r.Name) {
+			if disk := diskContentHash(ctx, idata, r.Name); keepsUncommitted(prevSynced, havePrevSynced, sealID, res.owner, r.Name, contentHashForSeed, disk) {
+				logger.Logf("iData %s: keeping the agent's edits made after its last commit (disk %s, chain %s as last synced); the watcher commits them",
+					r.Name, shortHex(disk), shortHex(contentHashForSeed))
+				agent.SeedChainSnapshot(r.Name, contentHashForSeed, dataHashHex)
+				kept = append(kept, r.Name)
+				continue
+			}
+		}
+		restores = append(restores, restoreRole{role: r, entry: entry, contentHashForSeed: contentHashForSeed, dataHashHex: dataHashHex})
+	}
+	// What is restored from chain leaves the record first (synced.go).
+	if keeper != nil && havePrevSynced {
+		names := make([]string, len(restores))
+		for i, x := range restores {
+			names[i] = x.role.Name
+		}
+		forgetSynced(prevSynced, names)
+	}
+	for _, x := range restores {
+		r, entry := x.role, x.entry
+		if err := adapter.Restore(ctx, r.Name, entry.Plaintext); err != nil {
+			return prevSynced, nil, fmt.Errorf("restore %s: %w", r.Name, err)
+		}
+		if r.Shape == framework.DirectoryManifest && len(entry.Plaintext) > 0 {
+			if err := restoreManifestEntries(ctx, adapter, r.Name, entry.Plaintext, entry.DataKey, entry.At); err != nil {
+				return prevSynced, nil, fmt.Errorf("restore manifest entries for %s: %w", r.Name, err)
+			}
+		}
+		agent.SeedChainSnapshot(r.Name, x.contentHashForSeed, x.dataHashHex)
+	}
+
+	// Phase B
+	for _, r := range roles {
+		if findEntry(res.entries, r.Name) != nil {
+			continue
+		}
+		if err := adapter.Restore(ctx, r.Name, nil); err != nil {
+			return prevSynced, nil, fmt.Errorf("restore %s (defaults): %w", r.Name, err)
+		}
+		defaultHash := sha256Hex(adapter.Defaults(r.Name))
+		agent.SeedChainSnapshot(r.Name, defaultHash, "")
+		logger.Logf("iData entry %q absent on chain — Restored to defaults; will appear on chain when disk diverges", r.Name)
+	}
+	return prevSynced, kept, nil
 }
 
 // startAgent dispatches each decrypted entry to the framework adapter, seeds
@@ -763,90 +856,9 @@ func startAgent(
 	}
 	var idata framework.Framework = scrub.Wrap(adapter, heldValues)
 
-	// An adapter whose roles keep the agent's uncommitted edits
-	// (framework.UncommittedKeeper) reads what this container last had in
-	// sync with the chain (synced.go).
-	keeper, _ := any(adapter).(framework.UncommittedKeeper)
-	var (
-		prevSynced     syncedRecord
-		havePrevSynced bool
-	)
-	if keeper != nil {
-		prevSynced, havePrevSynced = loadSynced()
-	}
-
-	// Phase A
-	type restoreRole struct {
-		role                            framework.RoleSpec
-		entry                           *decryptedEntry
-		contentHashForSeed, dataHashHex string
-	}
-	var restores []restoreRole
-	for _, r := range roles {
-		entry := findEntry(res.entries, r.Name)
-		if entry == nil {
-			continue
-		}
-		dataHashHex := "0x" + hex.EncodeToString(entry.DataHash[:])
-		// Manifest-shape plaintext from 0g-storage carries filled StoragePtr
-		// fields, but evoXxx() at watcher tick time produces the empty-ptr
-		// form — those two are the canonical pair (push_manifest.go:22-26).
-		// Seed chainSnapshot with sha256(empty-ptr) so drift detection
-		// compares apples to apples; otherwise every restart shows phantom
-		// drift on manifest roles and re-uploads them.
-		contentHashForSeed := entry.ContentHash
-		if r.Shape == framework.DirectoryManifest && len(entry.Plaintext) > 0 {
-			stripped, err := manifest.StripStoragePtrs(entry.Plaintext)
-			if err != nil {
-				return fmt.Errorf("normalize manifest contentHash for %s: %w", r.Name, err)
-			}
-			contentHashForSeed = sha256Hex(stripped)
-		}
-		// The agent changed this role after its last commit, and the chain
-		// has not moved since: the disk stays, and the watcher's first tick
-		// commits it.
-		if keeper != nil && keeper.KeepsUncommitted(r.Name) {
-			if disk := diskContentHash(ctx, idata, r.Name); keepsUncommitted(prevSynced, havePrevSynced, sealID, res.owner, r.Name, contentHashForSeed, disk) {
-				logger.Logf("iData %s: keeping the agent's edits made after its last commit (disk %s, chain %s as last synced); the watcher commits them",
-					r.Name, shortHex(disk), shortHex(contentHashForSeed))
-				agent.SeedChainSnapshot(r.Name, contentHashForSeed, dataHashHex)
-				continue
-			}
-		}
-		restores = append(restores, restoreRole{role: r, entry: entry, contentHashForSeed: contentHashForSeed, dataHashHex: dataHashHex})
-	}
-	// What is restored from chain leaves the record first (synced.go).
-	if keeper != nil && havePrevSynced {
-		names := make([]string, len(restores))
-		for i, x := range restores {
-			names[i] = x.role.Name
-		}
-		forgetSynced(prevSynced, names)
-	}
-	for _, x := range restores {
-		r, entry := x.role, x.entry
-		if err := adapter.Restore(ctx, r.Name, entry.Plaintext); err != nil {
-			return fmt.Errorf("restore %s: %w", r.Name, err)
-		}
-		if r.Shape == framework.DirectoryManifest && len(entry.Plaintext) > 0 {
-			if err := restoreManifestEntries(ctx, adapter, r.Name, entry.Plaintext, entry.DataKey, entry.At); err != nil {
-				return fmt.Errorf("restore manifest entries for %s: %w", r.Name, err)
-			}
-		}
-		agent.SeedChainSnapshot(r.Name, x.contentHashForSeed, x.dataHashHex)
-	}
-
-	// Phase B
-	for _, r := range roles {
-		if findEntry(res.entries, r.Name) != nil {
-			continue
-		}
-		if err := adapter.Restore(ctx, r.Name, nil); err != nil {
-			return fmt.Errorf("restore %s (defaults): %w", r.Name, err)
-		}
-		defaultHash := sha256Hex(adapter.Defaults(r.Name))
-		agent.SeedChainSnapshot(r.Name, defaultHash, "")
-		logger.Logf("iData entry %q absent on chain — Restored to defaults; will appear on chain when disk diverges", r.Name)
+	prevSynced, kept, err := restoreRoles(ctx, adapter, idata, agent, res, sealID)
+	if err != nil {
+		return err
 	}
 
 	// Phase C. The upstream record never reaches an adapter (chainBootstrap
@@ -990,50 +1002,24 @@ func startAgent(
 
 	// The record of what this container has in sync with the chain starts
 	// from what Phase A and B seeded, and follows every confirmed commit.
-	var handedIn func(map[string]string)
-	if keeper != nil {
-		synced := newSyncedStore(sealID, res.owner)
-		handedIn = synced.handIn
-		inSync := make(map[string]string, len(roles))
-		for _, r := range roles {
-			inSync[r.Name] = agent.ChainEntry(r.Name).ContentHash
-		}
-		synced.setAll(inSync)
-		agent.SetChainUploadHook(func(dim, contentHash string) {
-			synced.set(dim, contentHash)
-			observeCommit(dim)
-		})
-	} else {
-		agent.SetChainUploadHook(func(dim, _ string) { observeCommit(dim) })
+	var record *syncedStore
+	if _, keeps := any(adapter).(framework.UncommittedKeeper); keeps {
+		record = startRecord(sealID, res.owner, agent, roles, prevSynced, kept, res.client)
 	}
+	agent.SetChainUploadHook(func(dim, _ string) { observeCommit(dim) })
 	for _, role := range []string{agentdata.RolePersona, agentdata.RoleSkills, agentdata.RolePublicMemory} {
 		observeCommit(role)
 	}
 
 	// Build the uploader. The watcher tick handler reuses this single
-	// instance to call upload.Apply each cycle.
-	upload, err := uploader.New(idata, agent, res.client, res.agentID,
-		agentSealPriv, cfg.ChainRPC, cfg.FallbackIndexer)
+	// instance to call upload.Apply each cycle. An upload under way when the
+	// agent changes owner is not committed.
+	pc, ok := any(adapter).(framework.PlaintextCommitter)
+	saving, err := newSaves(cfg, idata, ok && pc.CommitsPlaintext(), agent, res, agentSealPriv, commits, record, sealedProxy.OwnerLocked)
 	if err != nil {
-		return fmt.Errorf("init uploader: %w", err)
+		return err
 	}
-	upload.OnHandIn(handedIn)
-	if commits == commitsByAttestor {
-		upload.SetCommitter(&commit.Attestor{URL: cfg.AttestorURL, SealID: cfg.Attestation.SealID, Priv: agentSealPriv,
-			Token: cfg.StatusBinding.Token, Chain: res.client})
-	}
-	upload.SetAgentKEM(res.agentKEM)
-	upload.SetHybridDataKeys(res.hybridDataKeys)
-	if pc, ok := any(adapter).(framework.PlaintextCommitter); ok && pc.CommitsPlaintext() {
-		upload.SetPlaintextCommitments(true)
-	}
-	// An upload under way when the agent changes owner is not committed.
-	upload.SetCommitGate(func() error {
-		if sealedProxy.OwnerLocked() {
-			return errors.New("the agent now belongs to another owner; not committed")
-		}
-		return nil
-	})
+	upload := saving.upload
 
 	// Phase 1 seed: capture post-Restore + post-HandleLegacy disk state
 	// into currentSnapshot so /hello can report non-empty dataHashes
@@ -1454,16 +1440,9 @@ func startAgent(
 	// The handler asks the uploader to push the entire state in one
 	// wholesale chain.Update via upload.Apply.
 	watchCtx := context.Background()
-	w := watcher.New(idata, agent, watcher.Config{
-		OnDrift: func(plaintexts map[string][]byte, drifted []string) {
-			// An agent that belongs to another owner now is not written to
-			// from this container.
-			if sealedProxy.OwnerLocked() {
-				return
-			}
-			handleDrift(watchCtx, plaintexts, upload,
-				cfg.AttestorURL, agentSealPriv, cfg.Attestation.SealID, cfg.StatusBinding)
-		},
+	w := saving.watchFor(idata, agent, func(ctx context.Context, plaintexts map[string][]byte) {
+		handleDrift(ctx, plaintexts, upload,
+			cfg.AttestorURL, agentSealPriv, cfg.Attestation.SealID, cfg.StatusBinding)
 	})
 	// The owner's upstream merge (POST /_seal/merge; merge.go): adapters
 	// whose framework runs owner tasks. Building it first finishes an apply
@@ -1482,11 +1461,7 @@ func startAgent(
 		startMerges(cfg, adapter, idata, res, agentSealPriv, upload, w, sealedProxy, restartHarness)
 	}()
 	go w.Run(watchCtx)
-	go keepChain(watchCtx, w, upload.Behind, func(ctx context.Context, plaintexts map[string][]byte) {
-		if !sealedProxy.OwnerLocked() {
-			handleDrift(ctx, plaintexts, upload, cfg.AttestorURL, agentSealPriv, cfg.Attestation.SealID, cfg.StatusBinding)
-		}
-	})
+	go saving.keep(watchCtx)
 	if res.hybridDataKeys { // LEGACY(ecies-data-key)
 		go runRekey(watchCtx, upload, w, sealedProxy.OwnerLocked, func() {
 			commitSucceeded(cfg.AttestorURL, agentSealPriv, cfg.Attestation.SealID, cfg.StatusBinding)
@@ -1495,12 +1470,7 @@ func startAgent(
 	// A stop (shutdown.go) stops the agent before sealed exits. What the
 	// agent changed since its last commit stays on disk for the next boot
 	// (synced.go).
-	sealedStop.add(func(ctx context.Context) {
-		stopAgent(ctx, w, mgr)
-		if commits == commitsByAttestor && dataplane.ActiveV2() != nil && !sealedProxy.OwnerLocked() {
-			handInLast(ctx, w, upload.HandInLast)
-		}
-	})
+	sealedStop.add(func(ctx context.Context) { saving.stop(ctx, mgr) })
 
 	// Heartbeat: report.Status("running") on a slow ticker so the attestor
 	// can tell a healthy sandbox from one whose process is alive but stuck.
@@ -1609,7 +1579,13 @@ func handleDrift(
 	// zero — a death loop of "10 OKs + 1 kill" with no progress to chain.
 	// Inheriting ctx (watchCtx) here is effectively unbounded, gated only
 	// by the per-blob timeout downstream.
+	//
+	// Through the attestor every failure waits, whatever the content: an
+	// attempt that cannot go through costs a question and no upload.
 	key := driftKey(plaintexts)
+	if upload.ThroughAttestor() {
+		key = anyContent
+	}
 	if wait, first := commitRetry.Wait(time.Now(), key); wait > 0 {
 		if first {
 			logger.Logf("drift: the last commit of this content failed; the next attempt is in %s", wait.Round(time.Second))

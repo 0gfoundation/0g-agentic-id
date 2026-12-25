@@ -56,16 +56,12 @@ func (u *Uploader) Rekey(ctx context.Context, plaintexts func() map[string][]byt
 }
 
 func (u *Uploader) eciesEntries(ctx context.Context) (n int, err error) {
-	entries, err := u.chain.IntelligentDatasOf(ctx, u.tokenID)
+	st, err := u.readChain(ctx)
 	if err != nil {
-		return 0, fmt.Errorf("uploader.Rekey: read chain entries: %w", err)
+		return 0, fmt.Errorf("uploader.Rekey: %w", err)
 	}
-	keys, err := u.chain.SealedKeysOf(ctx, u.tokenID)
-	if err != nil {
-		return 0, fmt.Errorf("uploader.Rekey: read sealedKeysOf: %w", err)
-	}
-	for i := range entries {
-		if movable(&entries[i], keys) {
+	for i := range st.entries {
+		if movable(&st.entries[i], st.keys) {
 			n++
 		}
 	}
@@ -83,15 +79,15 @@ func movable(entry *chain.IntelligentData, keys map[[32]byte][]byte) bool {
 
 // planRekey counts what the move sends, with what else drifted.
 func (u *Uploader) planRekey(ctx context.Context, plaintexts map[string][]byte) (CommitPlan, error) {
-	entries, err := u.chain.IntelligentDatasOf(ctx, u.tokenID)
+	st, err := u.readChain(ctx)
 	if err != nil {
-		return CommitPlan{}, fmt.Errorf("uploader.Rekey: read chain entries: %w", err)
+		return CommitPlan{}, fmt.Errorf("uploader.Rekey: %w", err)
 	}
-	keys, err := u.chain.SealedKeysOf(ctx, u.tokenID)
+	p, err := u.decide(ctx, plaintexts, nil, st, applyMode{rekey: true}, nil)
 	if err != nil {
-		return CommitPlan{}, fmt.Errorf("uploader.Rekey: read sealedKeysOf: %w", err)
+		return CommitPlan{}, fmt.Errorf("uploader.Rekey: %w", err)
 	}
-	return u.plan(ctx, plaintexts, nil, entries, keys, true)
+	return p.CommitPlan, nil
 }
 
 // rekeyOf returns the data key entry's role moves to, with its sealed form,
@@ -133,9 +129,11 @@ func (u *Uploader) committedEntry(ctx context.Context, ptr manifest.StoragePtr, 
 	return u.committedBlob(ctx, root, at, oldKey)
 }
 
-// upstreamOnChain is the committed upstream record as a new commit of it, for
-// a move to a new key.
-func (u *Uploader) upstreamOnChain(ctx context.Context, entry *chain.IntelligentData, oldKey []byte) (*UpstreamCommit, error) {
+// recordOnChain is the committed upstream record as a new commit of it, for
+// a move to a new key or to the agent's own storage account.
+func (u *Uploader) recordOnChain(ctx context.Context, entry *chain.IntelligentData, oldKey []byte) (*UpstreamCommit, error) {
+	ctx, cancel := context.WithTimeout(ctx, recordTimeout)
+	defer cancel()
 	var d onChainDescription
 	if err := json.Unmarshal([]byte(entry.DataDescription), &d); err != nil {
 		return nil, err

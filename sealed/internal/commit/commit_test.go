@@ -31,7 +31,10 @@ type fakeChain struct {
 	landsAt int
 	next    []chain.IntelligentData
 	err     error
+	floor   uint64
 }
+
+func (c *fakeChain) NotBefore(block uint64) { c.floor = max(c.floor, block) }
 
 func (c *fakeChain) IntelligentDatasOf(_ context.Context, id *big.Int) ([]chain.IntelligentData, error) {
 	c.mu.Lock()
@@ -112,11 +115,11 @@ func world(t *testing.T, d *desk) (*Attestor, *fakeChain, uploader.Commit) {
 }
 
 func TestCommit_SendsWhatTheContractSays(t *testing.T) {
-	d := &desk{status: 200, body: `{"commit":7,"tx_hash":"0x` + strings.Repeat("0f", 32) + `","held_bytes":12,"max_bytes":34}`}
+	d := &desk{status: 200, body: `{"commit":7,"tx_hash":"0x` + strings.Repeat("0f", 32) + `","block":812,"held_bytes":12,"max_bytes":34}`}
 	a, fc, c := world(t, d)
 	room, err := a.Commit(context.Background(), c)
-	if err != nil || room != (uploader.Room{Held: 12, Max: 34}) || fc.reads != 0 {
-		t.Fatalf("Commit = %+v, %v, %d chain reads", room, err, fc.reads)
+	if err != nil || room != (uploader.Room{Held: 12, Max: 34}) || fc.reads != 0 || fc.floor != 812 {
+		t.Fatalf("Commit = %+v, %v, %d chain reads, not before block %d", room, err, fc.reads, fc.floor)
 	}
 	body := d.got[0]
 	seal := "0x" + strings.Repeat("ab", 32)
@@ -143,15 +146,53 @@ func TestCommit_SendsWhatTheContractSays(t *testing.T) {
 	}
 }
 
-func TestCommit_NoFilesIsAnEmptyList(t *testing.T) {
+func TestCommit_NoFilesIsAnEmptyListAndLooseOnesAreTold(t *testing.T) {
 	d := &desk{status: 200, body: `{"commit":1}`}
 	a, _, c := world(t, d)
 	c.Files = nil
 	if _, err := a.Commit(context.Background(), c); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasSuffix(d.got[0]["payload"], `"files":[]}`) {
-		t.Fatalf("payload %s", d.got[0]["payload"])
+	c.Loose = []uploader.File{{Account: "acc", Hash: "0x05", Size: 3}}
+	if _, err := a.Commit(context.Background(), c); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(d.got[0]["payload"], `"files":[]}`) || !strings.HasSuffix(d.got[1]["payload"], `"files":[],"loose":[{"account":"acc","hash":"0x05","size":3}]}`) {
+		t.Fatalf("payloads %s\n%s", d.got[0]["payload"], d.got[1]["payload"])
+	}
+}
+
+func TestAsk(t *testing.T) {
+	d := &desk{status: 200, body: `{"next_in":420,"block":77,"held_bytes":12,"max_bytes":34}`}
+	a, fc, _ := world(t, d)
+	s, err := a.Ask(context.Background(), big.NewInt(42), false)
+	if err != nil || s.Wait != 7*time.Minute || s.Room != (uploader.Room{Held: 12, Max: 34}) || fc.floor != 77 || fc.reads != 0 {
+		t.Fatalf("%+v, %v, not before block %d", s, err, fc.floor)
+	}
+	seal := "0x" + strings.Repeat("ab", 32)
+	if want := `{"v":1,"seal_id":"` + seal + `","agent_id":"42","ask":true}`; d.got[0]["payload"] != want || len(d.got[0]) != 3 {
+		t.Fatalf("asked %v", d.got[0])
+	}
+	if _, err = a.Ask(context.Background(), big.NewInt(42), true); err != nil || !strings.HasSuffix(d.got[1]["payload"], `"ask":true,"last":true}`) {
+		t.Fatalf("asked %v, %v", d.got[1], err)
+	}
+
+	var closed *uploader.Closed
+	var answered *uploader.Answered
+	for _, c := range []struct {
+		status int
+		code   string
+	}{{409, "commits_off"}, {403, "not_the_current_boot"}} {
+		a, _, _ := world(t, &desk{status: c.status, body: `{"error":{"code":"` + c.code + `","message":"m"},"held_bytes":1,"max_bytes":2}`})
+		if s, err := a.Ask(context.Background(), big.NewInt(42), false); !errors.As(err, &closed) || closed.Code != c.code || !errors.As(err, &answered) || s.Room.Max != 2 {
+			t.Fatalf("%s: %+v, %v", c.code, s, err)
+		}
+	}
+	for _, d := range []*desk{{hangUp: true}, {status: 502, body: "bad gateway"}} {
+		a, _, _ := world(t, d)
+		if _, err := a.Ask(context.Background(), big.NewInt(42), false); err == nil || errors.As(err, &answered) || errors.Is(err, uploader.ErrUnsettled) {
+			t.Fatalf("no answer: %v", err)
+		}
 	}
 }
 
@@ -168,6 +209,23 @@ func TestCommit_TakenIsWaitedForOnChain(t *testing.T) {
 	}
 	if fc.reads < 2 {
 		t.Fatalf("%d reads", fc.reads)
+	}
+	a, fc, c = world(t, d)
+	stop := make(chan struct{})
+	close(stop)
+	a.Hurry, a.watchFor = stop, time.Hour
+	if _, err := a.Commit(context.Background(), c); !errors.Is(err, uploader.ErrUnsettled) || fc.reads > 2 {
+		t.Fatalf("a stop does not end the wait: %v after %d reads", err, fc.reads)
+	}
+}
+
+func TestCommit_AListOfFilesThatChangesNoEntryIsNeverSeenOnChain(t *testing.T) {
+	for _, d := range []*desk{{hangUp: true}, {status: 202, body: `{"commit":3}`}} {
+		a, fc, c := world(t, d)
+		c.Entries = c.Base
+		if _, err := a.Commit(context.Background(), c); !errors.Is(err, uploader.ErrUnsettled) || fc.reads != 0 {
+			t.Fatalf("err = %v after %d reads; the chain cannot tell whether the list was taken", err, fc.reads)
+		}
 	}
 }
 
@@ -188,14 +246,19 @@ func TestCommit_LaterAndStale(t *testing.T) {
 		a, _, commit := world(t, d)
 		_, err := a.Commit(context.Background(), commit)
 		var later *uploader.Later
-		if !errors.As(err, &later) || later.After != c.after || later.Why != c.code || errors.Is(err, uploader.ErrUnsettled) {
+		if !errors.As(err, &later) || later.After != c.after || later.Why != c.code || !settled(err) {
 			t.Fatalf("%+v: %v", c, err)
 		}
 	}
 	a, _, c := world(t, &desk{status: 409, body: `{"error":{"code":"stale_commit"}}`})
-	if _, err := a.Commit(context.Background(), c); !errors.Is(err, ErrStale) || errors.Is(err, uploader.ErrUnsettled) {
+	if _, err := a.Commit(context.Background(), c); !errors.Is(err, uploader.ErrStale) || !settled(err) {
 		t.Fatalf("err = %v", err)
 	}
+}
+
+func settled(err error) bool {
+	var answered *uploader.Answered
+	return errors.As(err, &answered) && !errors.Is(err, uploader.ErrUnsettled)
 }
 
 func TestCommit_OneThatWasGivenUpIsNotAStaleOne(t *testing.T) {
@@ -203,7 +266,7 @@ func TestCommit_OneThatWasGivenUpIsNotAStaleOne(t *testing.T) {
 		a, _, c := world(t, &desk{status: 409, body: `{"error":{"code":"` + code + `","message":"m"}}`})
 		_, err := a.Commit(context.Background(), c)
 		var later *uploader.Later
-		if err == nil || errors.Is(err, ErrStale) || errors.Is(err, uploader.ErrUnsettled) || errors.As(err, &later) || !strings.Contains(err.Error(), code) {
+		if !settled(err) || errors.Is(err, uploader.ErrStale) || errors.As(err, &later) || !strings.Contains(err.Error(), code) {
 			t.Fatalf("%s: %v", code, err)
 		}
 	}
@@ -224,7 +287,7 @@ func TestCommit_AnUnknownOutcomeIsNotARefusal(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 	a, _, c = world(t, &desk{status: 400, body: `{"error":{"code":"files_missing","message":"m"}}`})
-	if _, err := a.Commit(context.Background(), c); err == nil || errors.Is(err, uploader.ErrUnsettled) || !strings.Contains(err.Error(), "files_missing") {
+	if _, err := a.Commit(context.Background(), c); !settled(err) || !strings.Contains(err.Error(), "files_missing") {
 		t.Fatalf("err = %v", err)
 	}
 }
@@ -235,7 +298,7 @@ func TestCommit_AnAnswerThatNamesNoCommitSettlesNothing(t *testing.T) {
 			for _, last := range []bool{false, true} {
 				a, _, c := world(t, &desk{status: status, body: body})
 				c.Last = last
-				if _, err := a.Commit(context.Background(), c); !errors.Is(err, uploader.ErrUnsettled) || !strings.Contains(err.Error(), "names no commit") {
+				if _, err := a.Commit(context.Background(), c); !errors.Is(err, uploader.ErrUnsettled) || settled(err) {
 					t.Fatalf("HTTP %d %q: %v", status, body, err)
 				}
 			}
@@ -247,7 +310,7 @@ func TestCommit_AFullAccountSaysSoAndHowFull(t *testing.T) {
 	a, _, c := world(t, &desk{status: 413, body: `{"error":{"code":"storage_full","message":"m"},"held_bytes":90,"max_bytes":100}`})
 	room, err := a.Commit(context.Background(), c)
 	var refused *dataplane.Refused
-	if !errors.As(err, &refused) || err.Error() != "storage refused: full" || room != (uploader.Room{Held: 90, Max: 100}) {
+	if !errors.As(err, &refused) || !settled(err) || err.Error() != "storage refused: full" || room != (uploader.Room{Held: 90, Max: 100}) {
 		t.Fatalf("%+v, %v", room, err)
 	}
 	a, _, c = world(t, &desk{status: 413, body: `{"error":{"code":"commit_too_large","message":"m"}}`})
@@ -256,11 +319,11 @@ func TestCommit_AFullAccountSaysSoAndHowFull(t *testing.T) {
 	}
 }
 
-func TestCommit_TheLastOneIsNotWaitedFor(t *testing.T) {
+func TestCommit_TheLastOneThatIsOnlyTakenIsNotSettled(t *testing.T) {
 	d := &desk{status: 202, body: `{"commit":3}`}
 	a, fc, c := world(t, d)
-	c.Last = true
-	if _, err := a.Commit(context.Background(), c); err != nil || fc.reads != 0 {
+	c.Last, a.watchFor = true, time.Hour
+	if _, err := a.Commit(context.Background(), c); !errors.Is(err, uploader.ErrUnsettled) || fc.reads > 1 {
 		t.Fatalf("Commit = %v after %d reads", err, fc.reads)
 	}
 	if !strings.HasSuffix(d.got[0]["payload"], `,"last":true}`) {
@@ -272,7 +335,10 @@ func TestCommit_NothingLeavesWithoutAToken(t *testing.T) {
 	d := &desk{status: 200}
 	a, _, c := world(t, d)
 	a.Token = func() string { return "" }
-	if _, err := a.Commit(context.Background(), c); err == nil || len(d.got) != 0 {
+	if _, err := a.Commit(context.Background(), c); err == nil || settled(err) || errors.Is(err, uploader.ErrUnsettled) || len(d.got) != 0 {
+		t.Fatalf("err = %v, %d requests", err, len(d.got))
+	}
+	if _, err := a.Ask(context.Background(), c.AgentID, false); err == nil || len(d.got) != 0 {
 		t.Fatalf("err = %v, %d requests", err, len(d.got))
 	}
 }

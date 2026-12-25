@@ -81,11 +81,13 @@ func (v V2) read(ctx context.Context, keys []StorageKey, hash [32]byte) ([]byte,
 	for _, k := range keys {
 		var body []byte
 		if body, err = v.readAs(ctx, k.Key, hash); err == nil {
-			remember(hash, k.Account)
+			if v.Write.Key != nil {
+				remember(hash, k.Account)
+			}
 			return body, nil
 		}
 		if !errors.Is(err, transfer.ErrNoSuchFile) {
-			return nil, refusal(err)
+			return nil, refusal(err, k.Account)
 		}
 	}
 	return nil, err
@@ -97,6 +99,10 @@ func (v V2) Holds(ctx context.Context, hash [32]byte) (bool, error) {
 	if account, ok := AccountOf(hash); ok {
 		return account == v.Write.Account, nil
 	}
+	return v.Look(ctx, hash)
+}
+
+func (v V2) Look(ctx context.Context, hash [32]byte) (bool, error) {
 	switch _, err := v.open(ctx, v.Write.Key, hash); {
 	case err == nil:
 		remember(hash, v.Write.Account)
@@ -104,12 +110,14 @@ func (v V2) Holds(ctx context.Context, hash [32]byte) (bool, error) {
 	case errors.Is(err, transfer.ErrNoSuchFile):
 		return false, nil
 	default:
-		return false, refusal(err)
+		return false, refusal(err, v.Write.Account)
 	}
 }
 
+var ReadBackoff = time.Second
+
 func backoff(ctx context.Context, attempt int) error {
-	delay := time.Duration(1<<uint(min(attempt, 6))) * time.Second
+	delay := time.Duration(1<<uint(min(attempt, 6))) * ReadBackoff
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
@@ -118,10 +126,10 @@ func backoff(ctx context.Context, attempt int) error {
 	}
 }
 
-func downloadV2(ctx context.Context, v V2, keys []StorageKey, hash [32]byte, pause func(context.Context, int) error) ([]byte, error) {
+func downloadV2(ctx context.Context, v V2, keys []StorageKey, hash [32]byte, attempts int, pause func(context.Context, int) error) ([]byte, error) {
 	var lastErr error
 	refused := 0
-	for i := 0; i < downloadAttempts; i++ {
+	for i := range attempts {
 		if i > 0 {
 			if err := pause(ctx, i); err != nil {
 				return nil, err
@@ -165,7 +173,7 @@ func UploadV2(ctx context.Context, ciphertext []byte, v V2) ([32]byte, error) {
 	defer cancel()
 	_, m, err := c.UploadFile(uctx, bytes.NewReader(ciphertext), int64(len(ciphertext)))
 	if err != nil {
-		return [32]byte{}, fmt.Errorf("0g-storage upload: %w", flatError{refusal(err)})
+		return [32]byte{}, fmt.Errorf("0g-storage upload: %w", flatError{refusal(err, v.Write.Account)})
 	}
 	h, err := parseRoot(m.DataHash)
 	if err != nil {

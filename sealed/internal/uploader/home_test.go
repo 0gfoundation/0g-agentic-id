@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/0gfoundation/0g-storage-v2-sdk/0g-storage-client/transfer"
+
 	"seal-verify/internal/chain"
 	"seal-verify/internal/dataplane"
 	"seal-verify/internal/framework"
@@ -32,6 +34,9 @@ type houses struct {
 	reads    bool
 	mangle   bool
 	onRead   func(root [32]byte)
+	doubts   int
+	looks    int
+	readErr  error
 }
 
 func newHouses(v1 *mockStorage, accounts ...string) *houses {
@@ -60,8 +65,11 @@ func (h *houses) Download(ctx context.Context, root [32]byte, at dataplane.Locat
 	if h.onRead != nil {
 		h.onRead(root)
 	}
+	if h.readErr != nil {
+		return nil, h.readErr
+	}
 	if h.gone[root] {
-		return nil, errors.New("attempt 10: no such file")
+		return nil, fmt.Errorf("attempt 10: %w", transfer.ErrNoSuchFile)
 	}
 	if !at.V2 {
 		return h.v1.Download(ctx, root, at)
@@ -72,7 +80,7 @@ func (h *houses) Download(ctx context.Context, root [32]byte, at dataplane.Locat
 			return ct, nil
 		}
 	}
-	return nil, fmt.Errorf("no such file 0x%x", root[:4])
+	return nil, fmt.Errorf("0x%x: %w", root[:4], transfer.ErrNoSuchFile)
 }
 
 func (h *houses) others() []string {
@@ -92,23 +100,50 @@ func (h *houses) Served(hash [32]byte) (string, bool) {
 	return a, ok
 }
 
-func (h *houses) Holds(_ context.Context, hash [32]byte) (bool, error) {
+func (h *houses) Holds(ctx context.Context, hash [32]byte) (bool, error) {
 	if a, ok := h.served[hash]; ok {
 		return a == h.mine, nil
 	}
+	return h.Look(ctx, hash)
+}
+
+func (h *houses) Look(_ context.Context, hash [32]byte) (bool, error) {
 	h.asked++
 	if h.refuse != nil {
+		h.Forget()
 		return false, h.refuse
 	}
 	_, ok := h.accounts[h.mine][hash]
+	if ok {
+		h.served[hash] = h.mine
+	}
 	return ok, nil
 }
 
+func (h *houses) Forget() {
+	h.doubts++
+	for hash, a := range h.served {
+		if a == h.mine {
+			delete(h.served, hash)
+		}
+	}
+}
+
+func (h *houses) Doubts() int { return h.doubts }
+
 type taken struct {
-	chain   *mockChain
-	commits []Commit
-	fail    error
-	room    Room
+	chain    *mockChain
+	commits  []Commit
+	fail     error
+	room     Room
+	asked    int
+	standing Standing
+	askFail  error
+}
+
+func (c *taken) Ask(context.Context, *big.Int, bool) (Standing, error) {
+	c.asked++
+	return c.standing, c.askFail
 }
 
 func (c *taken) Commit(ctx context.Context, commit Commit) (Room, error) {
@@ -306,11 +341,20 @@ func TestMove_ACopyCutOffIsFinishedByTheNext(t *testing.T) {
 	}
 }
 
-func TestMove_ACopyUnderAnotherHashIsNone(t *testing.T) {
+func TestMove_ACopyUnderAnotherHashIsNoneAndTheRoleIsWrittenAnew(t *testing.T) {
 	h, hs, c := ofAnotherAccount(t)
+	before := append([]chain.IntelligentData{}, h.chain.entries...)
 	hs.mangle = true
-	if err := h.up.Apply(context.Background(), h.plaintexts()); err == nil || !strings.Contains(err.Error(), "is stored as") || len(c.commits) != 0 {
-		t.Fatalf("err = %v, %d commits", err, len(c.commits))
+	apply(t, h)
+	if len(c.commits) != 1 || h.chain.entries[0] == before[0] || h.chain.entries[1] == before[1] || len(c.commits[0].Files) != 4 {
+		t.Fatalf("commits %+v", c.commits)
+	}
+	if len(c.commits[0].Loose) != 2 {
+		t.Fatalf("the two copies nobody names are not told: %+v", c.commits[0].Loose)
+	}
+	h.skillsIn(t, hs, "mine")
+	if away(t, h) || len(h.up.loose) != 0 {
+		t.Fatalf("still something to do, or %d loose files", len(h.up.loose))
 	}
 }
 
@@ -344,7 +388,7 @@ func TestMove_AChangeGoesAlong(t *testing.T) {
 	h, hs, c := ofAnotherAccount(t)
 	h.stubManifestRole(t, "skills/", map[string][]byte{"a.md": []byte("a2"), "b.md": []byte("b1")})
 	apply(t, h)
-	if len(c.commits) != 1 || len(c.commits[0].Files) != 4 || hs.uploads != 6 {
+	if len(c.commits) != 1 || len(c.commits[0].Files) != 4 || hs.uploads != 4 {
 		t.Fatalf("%d commits, %d uploads", len(c.commits), hs.uploads)
 	}
 	if got := h.skillsIn(t, hs, "mine").EntryByPath("a.md").ContentHash; got != manifest.HashHex([]byte("a2")) {
@@ -518,32 +562,43 @@ func TestMove_CopiesCountAgainstTheCard(t *testing.T) {
 	}
 }
 
-func TestApply_SaysWhatItHandsInBeforeItDoes(t *testing.T) {
+func TestApply_SaysWhatItHandsInBeforeItDoesAndTakesARefusalBack(t *testing.T) {
 	h := onV1(t)
 	hs := newHouses(h.storage, "mine")
 	h.nextBoot(t, hs, hs)
-	c := &taken{chain: h.chain, fail: ErrUnsettled}
+	c := &taken{chain: h.chain}
 	h.up.SetCommitter(c)
-	var said map[string]string
-	h.up.OnHandIn(func(m map[string]string) {
-		if len(c.commits) != 0 {
-			t.Error("said after it was handed in")
-		}
-		said = m
+	var said []map[string]string
+	undone := 0
+	at := 0
+	h.up.OnHandIn(func(m map[string]string) func() {
+		at = len(c.commits)
+		said = append(said, m)
+		return func() { undone++ }
 	})
-	if err := h.up.Apply(context.Background(), h.plaintexts()); err == nil {
-		t.Fatal("no error")
+	for _, step := range []struct {
+		fail   error
+		undone int
+	}{{&Answered{Err: errors.New("no")}, 1}, {errors.New("no token"), 2}, {ErrUnsettled, 2}} {
+		c.fail = step.fail
+		if err := h.up.Apply(context.Background(), h.plaintexts()); err == nil {
+			t.Fatal("no error")
+		}
+		if undone != step.undone || len(c.commits) != at+1 {
+			t.Fatalf("after %v: taken back %d times, want %d; said at %d of %d commits", step.fail, undone, step.undone, at, len(c.commits))
+		}
 	}
-	if len(said) != 2 || said["APPEND_SYSTEM.md"] != sha256Hex([]byte("persona")) || said["skills/"] != sha256Hex(h.adapter.evo["skills/"]) {
-		t.Fatalf("said %v", said)
+	for _, m := range said {
+		if len(m) != 2 || m["APPEND_SYSTEM.md"] != sha256Hex([]byte("persona")) || m["skills/"] != sha256Hex(h.adapter.evo["skills/"]) {
+			t.Fatalf("said %v", m)
+		}
 	}
+	c.fail = nil
+	apply(t, h)
 	h.adapter.defaults["APPEND_SYSTEM.md"] = []byte("persona")
-	c.commits = nil
-	if err := h.up.Apply(context.Background(), h.plaintexts()); err == nil {
-		t.Fatal("no error")
-	}
-	if _, ok := said["APPEND_SYSTEM.md"]; ok || len(said) != 1 {
-		t.Fatalf("a role that leaves the chain is said too: %v", said)
+	apply(t, h)
+	if m := said[len(said)-1]; len(m) != 1 || m["APPEND_SYSTEM.md"] != sha256Hex([]byte("persona")) || undone != 2 {
+		t.Fatalf("a role that leaves the chain: said %v, taken back %d times", m, undone)
 	}
 }
 
@@ -740,7 +795,7 @@ func TestMove_ARetryDoesNotUploadTheUpstreamRecordAgain(t *testing.T) {
 	}
 }
 
-func fileSet(files []File) map[File]bool {
+func asSet(files []File) map[File]bool {
 	out := map[File]bool{}
 	for _, f := range files {
 		out[f] = true
@@ -771,7 +826,7 @@ func TestCommit_NamesBaseEntriesKeysAndFiles(t *testing.T) {
 	for hash, ct := range hs.accounts["mine"] {
 		want[File{Account: "mine", Hash: "0x" + hex.EncodeToString(hash[:]), Size: len(ct)}] = true
 	}
-	if set := fileSet(got.Files); len(got.Files) != 4 || len(set) != 4 || !mapsEqual(set, want) {
+	if set := asSet(got.Files); len(got.Files) != 4 || len(set) != 4 || !mapsEqual(set, want) {
 		t.Fatalf("files %+v, want %+v", got.Files, want)
 	}
 }
@@ -808,7 +863,7 @@ func TestCommit_NamesTheFilesOfRolesThatDidNotChange(t *testing.T) {
 			t.Fatalf("file %+v", f)
 		}
 	}
-	if !fileSet(c.commits[0].Files)[File{Account: "mine", Hash: "0x" + hex.EncodeToString(persona[:]), Size: len(hs.accounts["mine"][persona])}] {
+	if !asSet(c.commits[0].Files)[File{Account: "mine", Hash: "0x" + hex.EncodeToString(persona[:]), Size: len(hs.accounts["mine"][persona])}] {
 		t.Fatal("the new persona is not among the files")
 	}
 }
@@ -846,7 +901,7 @@ func TestCommit_NamesAFileOnceThoughTwoEntriesHoldIt(t *testing.T) {
 	h.stubManifestRole(t, "skills/", map[string][]byte{"a.md": []byte("same"), "b.md": []byte("same"), "c.md": []byte("same")})
 	apply(t, h)
 	files := c.commits[1].Files
-	if len(fileSet(files)) != len(files) {
+	if len(asSet(files)) != len(files) {
 		t.Fatalf("a file twice in %+v", files)
 	}
 	m := h.skillsIn(t, hs, "mine")
@@ -861,7 +916,7 @@ func TestCommit_NamesNoFileThatIsNowhere(t *testing.T) {
 	h.nextBoot(t, hs, hs)
 	apply(t, h)
 	hs.accounts["mine"], hs.served = map[[32]byte][]byte{}, map[[32]byte]string{}
-	if files, err := h.up.filesOf(context.Background(), h.chain.entries, [][]byte{{1}, {2}}); err == nil {
+	if files, _, err := h.up.filesOf(context.Background(), h.chain.entries, [][]byte{{1}, {2}}); err == nil {
 		t.Fatalf("files %+v", files)
 	}
 }
@@ -958,7 +1013,7 @@ func TestFundsFor_ACommitThroughTheAttestorNeedsNoGas(t *testing.T) {
 	}
 }
 
-func TestApply_WhatAnotherContainerWroteDoesNotCountAsInSync(t *testing.T) {
+func TestApply_AnOwnVersionThatComesBackIsReplacedAgain(t *testing.T) {
 	h := onV1(t)
 	hs := newHouses(h.storage, "mine")
 	h.nextBoot(t, hs, hs)
@@ -976,9 +1031,11 @@ func TestApply_WhatAnotherContainerWroteDoesNotCountAsInSync(t *testing.T) {
 	}
 	hs.uploads = 0
 	h.chain.entries, h.chain.keys = mine, keys
-	why, err := h.up.Behind(context.Background())
-	if err != nil || !strings.HasPrefix(why, "APPEND_SYSTEM.md on chain is not what this container wrote") {
-		t.Fatalf("Behind = %q, %v", why, err)
+	if _, err := h.up.Behind(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.state.ChainEntry("APPEND_SYSTEM.md").ContentHash; got != sha256Hex([]byte("persona")) {
+		t.Fatalf("the next look at the disk does not see that the chain has the older persona: %s", got)
 	}
 	apply(t, h)
 	if got := decryptIn(t, h, hs, h.findRoleOnChain(t, "APPEND_SYSTEM.md")); string(got) != "persona 2" || hs.uploads != 0 || away(t, h) {

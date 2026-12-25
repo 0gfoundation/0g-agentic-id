@@ -35,10 +35,9 @@ const (
 	maxLater    = time.Hour
 )
 
-var ErrStale = errors.New("stale_commit: the chain moved on since it was read")
-
 type Reader interface {
 	IntelligentDatasOf(ctx context.Context, agentID *big.Int) ([]chain.IntelligentData, error)
+	NotBefore(block uint64)
 }
 
 type Attestor struct {
@@ -47,6 +46,7 @@ type Attestor struct {
 	Priv   []byte
 	Token  func() string
 	Chain  Reader
+	Hurry  <-chan struct{}
 
 	watchFor, watchEvery time.Duration
 }
@@ -64,7 +64,16 @@ type payload struct {
 	Entries    []entry         `json:"entries"`
 	SealedKeys []string        `json:"sealed_keys"`
 	Files      []uploader.File `json:"files"`
+	Loose      []uploader.File `json:"loose,omitempty"`
 	Last       bool            `json:"last,omitempty"`
+}
+
+type question struct {
+	V       int    `json:"v"`
+	SealID  string `json:"seal_id"`
+	AgentID string `json:"agent_id"`
+	Ask     bool   `json:"ask"`
+	Last    bool   `json:"last,omitempty"`
 }
 
 func Digest(entries []chain.IntelligentData) string {
@@ -80,10 +89,13 @@ func Message(sealID, token string, body []byte) string {
 	return fmt.Sprintf("AgentCommit.v1:%s:%x:%x", sealID, t, b)
 }
 
+func (a *Attestor) seal() string {
+	return "0x" + strings.ToLower(strings.TrimPrefix(a.SealID, "0x"))
+}
+
 func (a *Attestor) body(c uploader.Commit) ([]byte, error) {
-	seal := "0x" + strings.ToLower(strings.TrimPrefix(a.SealID, "0x"))
-	p := payload{V: 1, SealID: seal, AgentID: c.AgentID.String(), Base: Digest(c.Base),
-		Entries: make([]entry, 0, len(c.Entries)), SealedKeys: make([]string, 0, len(c.SealedKeys)), Files: c.Files, Last: c.Last}
+	p := payload{V: 1, SealID: a.seal(), AgentID: c.AgentID.String(), Base: Digest(c.Base),
+		Entries: make([]entry, 0, len(c.Entries)), SealedKeys: make([]string, 0, len(c.SealedKeys)), Files: c.Files, Loose: c.Loose, Last: c.Last}
 	for _, e := range c.Entries {
 		p.Entries = append(p.Entries, entry{Description: e.DataDescription, Hash: "0x" + hex.EncodeToString(e.DataHash[:])})
 	}
@@ -93,7 +105,11 @@ func (a *Attestor) body(c uploader.Commit) ([]byte, error) {
 	if p.Files == nil {
 		p.Files = []uploader.File{}
 	}
-	inner, err := json.Marshal(p)
+	return a.signed(p)
+}
+
+func (a *Attestor) signed(payload any) ([]byte, error) {
+	inner, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
 	}
@@ -101,11 +117,71 @@ func (a *Attestor) body(c uploader.Commit) ([]byte, error) {
 	if token == "" {
 		return nil, errors.New("this boot has no status token")
 	}
-	sig, err := report.SealSignature(a.Priv, Message(seal, token, inner))
+	sig, err := report.SealSignature(a.Priv, Message(a.seal(), token, inner))
 	if err != nil {
 		return nil, err
 	}
 	return json.Marshal(map[string]string{"payload": string(inner), "status_binding": token, "agent_seal_signature": sig})
+}
+
+type answer struct {
+	status int
+	raw    []byte
+	after  time.Duration
+
+	Commit int64  `json:"commit"`
+	TxHash string `json:"tx_hash"`
+	Block  uint64 `json:"block"`
+	NextIn int64  `json:"next_in"`
+	Held   int64  `json:"held_bytes"`
+	Max    int64  `json:"max_bytes"`
+	Error  struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+func (a answer) room() uploader.Room { return uploader.Room{Held: a.Held, Max: a.Max} }
+
+func (a answer) text() string {
+	return fmt.Sprintf("attestor POST %s: HTTP %d: %s", path, a.status, attestorhttp.Excerpt(a.raw))
+}
+
+func (a answer) refusal() error {
+	code := a.Error.Code
+	switch {
+	case a.status == http.StatusRequestEntityTooLarge && code == "storage_full":
+		return &uploader.Answered{Err: &dataplane.Refused{Reason: uploader.Full}, Over: true}
+	case a.status == http.StatusConflict && code == "stale_commit":
+		return &uploader.Answered{Err: uploader.ErrStale, Over: true}
+	case a.status == http.StatusTooManyRequests, a.status == http.StatusConflict && code == "commit_running":
+		return &uploader.Answered{Err: &uploader.Later{After: a.after, Why: code}, Over: true}
+	case a.status == http.StatusConflict && code == "commits_off", a.status == http.StatusForbidden && code == "not_the_current_boot":
+		return &uploader.Answered{Err: &uploader.Closed{Code: code, Text: code + ": " + a.Error.Message}}
+	default:
+		return &uploader.Answered{Err: errors.New(a.text()), Over: a.status == http.StatusConflict && code == "commit_failed"}
+	}
+}
+
+func (a *Attestor) Ask(ctx context.Context, agentID *big.Int, last bool) (uploader.Standing, error) {
+	body, err := a.signed(question{V: 1, SealID: a.seal(), AgentID: agentID.String(), Ask: true, Last: last})
+	if err != nil {
+		return uploader.Standing{}, err
+	}
+	ans, err := a.post(ctx, body)
+	if err != nil {
+		return uploader.Standing{}, err
+	}
+	standing := uploader.Standing{Room: ans.room(), Wait: time.Duration(ans.NextIn) * time.Second}
+	switch {
+	case ans.status == http.StatusOK:
+		a.Chain.NotBefore(ans.Block)
+		return standing, nil
+	case ans.status >= http.StatusInternalServerError:
+		return standing, errors.New(ans.text())
+	default:
+		return standing, ans.refusal()
+	}
 }
 
 func (a *Attestor) Commit(ctx context.Context, c uploader.Commit) (uploader.Room, error) {
@@ -113,49 +189,30 @@ func (a *Attestor) Commit(ctx context.Context, c uploader.Commit) (uploader.Room
 	if err != nil {
 		return uploader.Room{}, err
 	}
-	status, header, raw, err := a.post(ctx, body)
+	ans, err := a.post(ctx, body)
 	if err != nil {
 		if a.landed(ctx, c) {
 			return uploader.Room{}, nil
 		}
 		return uploader.Room{}, fmt.Errorf("%w: %v", uploader.ErrUnsettled, err)
 	}
-	var ans struct {
-		Commit int64  `json:"commit"`
-		TxHash string `json:"tx_hash"`
-		Held   int64  `json:"held_bytes"`
-		Max    int64  `json:"max_bytes"`
-		Error  struct {
-			Code string `json:"code"`
-		} `json:"error"`
-	}
-	_ = json.Unmarshal(raw, &ans)
-	code, room := ans.Error.Code, uploader.Room{Held: ans.Held, Max: ans.Max}
+	room := ans.room()
 	switch {
-	case (status == http.StatusOK || status == http.StatusAccepted) && ans.Commit == 0:
-		return room, fmt.Errorf("%w: attestor POST %s: HTTP %d names no commit: %s", uploader.ErrUnsettled, path, status, attestorhttp.Excerpt(raw))
-	case status == http.StatusOK && ans.TxHash == "":
-		logger.Logf("commit %d is taken; the chain did not have to change", ans.Commit)
+	case ans.status >= http.StatusInternalServerError, (ans.status == http.StatusOK || ans.status == http.StatusAccepted) && ans.Commit == 0:
+		return room, fmt.Errorf("%w: %s", uploader.ErrUnsettled, ans.text())
+	case ans.status == http.StatusOK:
+		a.Chain.NotBefore(ans.Block)
+		if ans.TxHash == "" {
+			logger.Logf("commit %d is taken; the chain did not have to change", ans.Commit)
+		} else {
+			logger.Logf("commit %d is on chain: tx=%s", ans.Commit, ans.TxHash)
+		}
 		return room, nil
-	case status == http.StatusOK:
-		logger.Logf("commit %d is on chain: tx=%s", ans.Commit, ans.TxHash)
-		return room, nil
-	case status == http.StatusAccepted && c.Last:
-		logger.Logf("commit %d is taken by the attestor, which carries it out", ans.Commit)
-		return room, nil
-	case status == http.StatusAccepted:
-		logger.Logf("commit %d is taken by the attestor; waiting for it on chain", ans.Commit)
+	case ans.status == http.StatusAccepted:
+		logger.Logf("commit %d is taken by the attestor, and not on chain yet", ans.Commit)
 		return room, a.wait(ctx, c, ans.Commit)
-	case status == http.StatusRequestEntityTooLarge && code == "storage_full":
-		return room, &dataplane.Refused{Reason: uploader.Full}
-	case status == http.StatusConflict && code == "stale_commit":
-		return room, ErrStale
-	case status == http.StatusTooManyRequests, status == http.StatusConflict && code == "commit_running":
-		return room, &uploader.Later{After: retryAfter(header), Why: code}
-	case status >= http.StatusInternalServerError:
-		return room, fmt.Errorf("%w: attestor POST %s: HTTP %d: %s", uploader.ErrUnsettled, path, status, attestorhttp.Excerpt(raw))
 	default:
-		return room, fmt.Errorf("attestor POST %s: HTTP %d: %s", path, status, attestorhttp.Excerpt(raw))
+		return room, ans.refusal()
 	}
 }
 
@@ -167,31 +224,36 @@ func retryAfter(h http.Header) time.Duration {
 	return min(max(time.Duration(n)*time.Second, minLater), maxLater)
 }
 
-func (a *Attestor) post(ctx context.Context, body []byte) (int, http.Header, []byte, error) {
+func (a *Attestor) post(ctx context.Context, body []byte) (answer, error) {
 	client, err := attestorhttp.Client(a.URL)
 	if err != nil {
-		return 0, nil, nil, fmt.Errorf("attestor client: %w", err)
+		return answer{}, fmt.Errorf("attestor client: %w", err)
 	}
 	long := *client
 	long.Timeout = postTimeout
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(a.URL, "/")+path, bytes.NewReader(body))
 	if err != nil {
-		return 0, nil, nil, err
+		return answer{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := long.Do(req)
 	if err != nil {
-		return 0, nil, nil, fmt.Errorf("attestor POST %s: %w", path, err)
+		return answer{}, fmt.Errorf("attestor POST %s: %w", path, err)
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxAnswer))
 	if err != nil {
-		return 0, nil, nil, fmt.Errorf("attestor POST %s: %w", path, err)
+		return answer{}, fmt.Errorf("attestor POST %s: %w", path, err)
 	}
-	return resp.StatusCode, resp.Header, raw, nil
+	ans := answer{status: resp.StatusCode, raw: raw, after: retryAfter(resp.Header)}
+	_ = json.Unmarshal(raw, &ans)
+	return ans, nil
 }
 
 func (a *Attestor) landed(ctx context.Context, c uploader.Commit) bool {
+	if Digest(c.Entries) == Digest(c.Base) {
+		return false
+	}
 	now, err := a.Chain.IntelligentDatasOf(ctx, c.AgentID)
 	return err == nil && Digest(now) == Digest(c.Entries)
 }
@@ -201,6 +263,9 @@ func (a *Attestor) wait(ctx context.Context, c uploader.Commit, n int64) error {
 	if limit == 0 {
 		limit, every = watchFor, watchEvery
 	}
+	if c.Last || Digest(c.Entries) == Digest(c.Base) {
+		limit = 0
+	}
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	for {
@@ -208,9 +273,11 @@ func (a *Attestor) wait(ctx context.Context, c uploader.Commit, n int64) error {
 			return nil
 		}
 		select {
+		case <-a.Hurry:
 		case <-ctx.Done():
-			return fmt.Errorf("%w: commit %d is not on chain after %s", uploader.ErrUnsettled, n, limit)
 		case <-time.After(every):
+			continue
 		}
+		return fmt.Errorf("%w: commit %d is not on chain yet", uploader.ErrUnsettled, n)
 	}
 }

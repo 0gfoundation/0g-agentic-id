@@ -211,7 +211,7 @@ func TestDownloadV2_StopsAtTheFirstAnswerThatIsNotMissing(t *testing.T) {
 	h := r.put("former", []byte("data"))
 	r.hotStatus, r.hotRefuse = 402, &relaywire.Error{Code: "PermissionDenied", Reason: "ACCOUNT", AccountReason: "sponsor_cap", Message: "no"}
 	pauses := 0
-	_, err := downloadV2(context.Background(), v, v.keys(), h, func(context.Context, int) error { pauses++; return nil })
+	_, err := downloadV2(context.Background(), v, v.keys(), h, downloadAttempts, func(context.Context, int) error { pauses++; return nil })
 	var refused *Refused
 	if !errors.As(err, &refused) || refused.Reason != "sponsor_cap" || err.Error() != "storage refused: sponsor_cap" {
 		t.Fatalf("err = %v", err)
@@ -229,7 +229,7 @@ func TestDownloadV2_StopsAtTheFirstAnswerThatIsNotMissing(t *testing.T) {
 func TestDownloadV2_TriesAgainWhatIsMissingEverywhere(t *testing.T) {
 	r, v := v2World(t, "former")
 	pauses := 0
-	_, err := downloadV2(context.Background(), v, v.keys(), [32]byte{1}, func(context.Context, int) error { pauses++; return nil })
+	_, err := downloadV2(context.Background(), v, v.keys(), [32]byte{1}, downloadAttempts, func(context.Context, int) error { pauses++; return nil })
 	if !errors.Is(err, transfer.ErrNoSuchFile) || strings.Contains(err.Error(), "\n") {
 		t.Fatalf("err = %v", err)
 	}
@@ -237,7 +237,7 @@ func TestDownloadV2_TriesAgainWhatIsMissingEverywhere(t *testing.T) {
 		t.Fatalf("%d pauses, %d asks", pauses, len(r.tickets))
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	if _, err := downloadV2(ctx, v, v.keys(), [32]byte{1}, func(ctx context.Context, _ int) error { cancel(); return ctx.Err() }); !errors.Is(err, context.Canceled) {
+	if _, err := downloadV2(ctx, v, v.keys(), [32]byte{1}, downloadAttempts, func(ctx context.Context, _ int) error { cancel(); return ctx.Err() }); !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v, want the context's", err)
 	}
 }

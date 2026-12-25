@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
+	"reflect"
 	"testing"
 
 	"seal-verify/internal/framework"
@@ -18,7 +20,7 @@ func TestKeepsUncommitted(t *testing.T) {
 		disk  = "d15c"
 	)
 	rec := syncedRecord{SealID: seal, Owner: owner, Roles: map[string]string{role: chain}}
-	handed := syncedRecord{SealID: seal, Owner: owner, Roles: map[string]string{role: "0ld"}, Handed: map[string]string{role: chain}}
+	handed := syncedRecord{SealID: seal, Owner: owner, Roles: map[string]string{role: "0ld"}, Handed: map[string][]string{role: {"first", chain, "last"}}}
 	cases := []struct {
 		name  string
 		rec   syncedRecord
@@ -39,6 +41,8 @@ func TestKeepsUncommitted(t *testing.T) {
 		{"role not in the record", syncedRecord{SealID: seal, Owner: owner, Roles: map[string]string{}}, true, owner, chain, disk, false},
 		{"disk unreadable", rec, true, owner, chain, "", false},
 		{"edited after a commit that landed unseen", handed, true, owner, chain, disk, true},
+		{"the first of several handed in", handed, true, owner, "first", disk, true},
+		{"the last of several handed in", handed, true, owner, "last", disk, true},
 		{"the commit handed in did not land", handed, true, owner, "0ld", disk, true},
 		{"handed in, and the chain is elsewhere", handed, true, owner, "beef", disk, false},
 		{"handed in before a transfer", handed, true, "0x00000000000000000000000000000000000000D2", chain, disk, false},
@@ -60,16 +64,23 @@ func TestSyncedRecordRoundTrip(t *testing.T) {
 	if _, ok := loadSynced(); ok {
 		t.Fatal("loadSynced found a record in an empty state dir")
 	}
-	s := newSyncedStore("0x5ea1", "0xC1")
+	block := uint64(7)
+	s := newSyncedStore("0x5ea1", "0xC1", func() uint64 { return block })
 	s.setAll(map[string]string{"framework": "f1", "APPEND_SYSTEM.md": "p1"})
+	block = 9
 	s.set("APPEND_SYSTEM.md", "p2")
 
 	rec, ok := loadSynced()
 	if !ok {
 		t.Fatal("loadSynced found no record after a write")
 	}
-	if rec.SealID != "0x5ea1" || rec.Owner != "0xC1" {
-		t.Fatalf("record names %q / %q", rec.SealID, rec.Owner)
+	if rec.SealID != "0x5ea1" || rec.Owner != "0xC1" || rec.Block != 9 {
+		t.Fatalf("record names %q / %q, block %d", rec.SealID, rec.Owner, rec.Block)
+	}
+	for seal, want := range map[string]uint64{"0x5EA1": 9, "0x0bad": 0} {
+		if got := lastSeenBlock(seal); got != want {
+			t.Fatalf("lastSeenBlock(%s) = %d, want %d", seal, got, want)
+		}
 	}
 	if rec.Roles["framework"] != "f1" || rec.Roles["APPEND_SYSTEM.md"] != "p2" {
 		t.Fatalf("record roles %v, want framework=f1 APPEND_SYSTEM.md=p2", rec.Roles)
@@ -81,25 +92,48 @@ func TestSyncedRecordRemembersWhatWasHandedIn(t *testing.T) {
 	framework.StateDir = t.TempDir()
 	defer func() { framework.StateDir = old }()
 
-	s := newSyncedStore("0x5ea1", "0xC1")
+	s := newSyncedStore("0x5ea1", "0xC1", nil)
 	s.setAll(map[string]string{"a": "a1", "b": "b1"})
+	want := func(what string, roles map[string]string, handed map[string][]string) {
+		t.Helper()
+		if rec, _ := loadSynced(); !reflect.DeepEqual(rec.Roles, roles) || len(rec.Handed)+len(handed) > 0 && !reflect.DeepEqual(rec.Handed, handed) {
+			t.Fatalf("%s: record %+v", what, rec)
+		}
+	}
 	s.handIn(map[string]string{"a": "a2", "b": "b2"})
-	rec, _ := loadSynced()
-	if rec.Roles["a"] != "a1" || rec.Handed["a"] != "a2" || rec.Handed["b"] != "b2" {
-		t.Fatalf("record %+v", rec)
-	}
-	s.set("a", "a2")
-	if rec, _ = loadSynced(); rec.Roles["a"] != "a2" || len(rec.Handed) != 1 {
-		t.Fatalf("record after its confirmation %+v", rec)
-	}
+	want("handed in", map[string]string{"a": "a1", "b": "b1"}, map[string][]string{"a": {"a2"}, "b": {"b2"}})
 	s.handIn(map[string]string{"a": "a3"})
-	rec, _ = loadSynced()
-	if rec.Handed["a"] != "a3" || len(rec.Handed) != 1 {
-		t.Fatalf("record %+v", rec)
+	undo := s.handIn(map[string]string{"a": "a1"})
+	want("three open", map[string]string{"a": "a1", "b": "b1"}, map[string][]string{"a": {"a2", "a3", "a1"}, "b": {"b2"}})
+	undo()
+	want("the third refused", map[string]string{"a": "a1", "b": "b1"}, map[string][]string{"a": {"a2", "a3"}, "b": {"b2"}})
+	undo = s.handIn(map[string]string{"a": "a3"})
+	undo()
+	want("the second again, refused, and still open from before", map[string]string{"a": "a1", "b": "b1"}, map[string][]string{"a": {"a2", "a3"}, "b": {"b2"}})
+	s.set("a", "a2")
+	want("the first is on chain, the second may still come", map[string]string{"a": "a2", "b": "b1"}, map[string][]string{"a": {"a3"}, "b": {"b2"}})
+	s.set("a", "a9")
+	want("another one is on chain", map[string]string{"a": "a9", "b": "b1"}, map[string][]string{"a": {"a3"}, "b": {"b2"}})
+	s.set("a", "a3")
+	want("the second too", map[string]string{"a": "a3", "b": "b1"}, map[string][]string{"b": {"b2"}})
+
+	rec, _ := loadSynced()
+	next := newSyncedStore("0x5ea1", "0xC1", nil)
+	next.stillHanded(rec, []string{"b"})
+	next.setAll(map[string]string{"a": "a3", "b": "b1"})
+	want("the next boot kept b", map[string]string{"a": "a3", "b": "b1"}, map[string][]string{"b": {"b2"}})
+	next = newSyncedStore("0x5ea1", "0xC1", nil)
+	next.stillHanded(rec, []string{"a"})
+	next.setAll(map[string]string{"a": "a3", "b": "b2"})
+	want("the next boot restored b", map[string]string{"a": "a3", "b": "b2"}, nil)
+
+	forgetSynced(rec, []string{"b"})
+	want("before a restore", map[string]string{"a": "a3"}, nil)
+	for i := range 3 * mostHanded {
+		s.handIn(map[string]string{"a": fmt.Sprint(i)})
 	}
-	forgetSynced(rec, []string{"a"})
-	if rec, _ = loadSynced(); len(rec.Handed) != 0 || len(rec.Roles) != 1 {
-		t.Fatalf("after a restore %+v", rec)
+	if rec, _ = loadSynced(); len(rec.Handed["a"]) != mostHanded || rec.Handed["a"][mostHanded-1] != fmt.Sprint(3*mostHanded-1) {
+		t.Fatalf("%d versions kept", len(rec.Handed["a"]))
 	}
 }
 
@@ -125,7 +159,7 @@ func TestSyncedRecordFollowsCommits(t *testing.T) {
 
 	agent := state.New()
 	agent.SeedChainSnapshot("APPEND_SYSTEM.md", "p1", "0xroot1")
-	s := newSyncedStore("0x5ea1", "0xC1")
+	s := newSyncedStore("0x5ea1", "0xC1", nil)
 	s.setAll(map[string]string{"APPEND_SYSTEM.md": agent.ChainEntry("APPEND_SYSTEM.md").ContentHash})
 	agent.SetChainUploadHook(s.set)
 
@@ -161,7 +195,7 @@ func TestForgetSyncedDropsTheRolesRestored(t *testing.T) {
 	framework.StateDir = t.TempDir()
 	defer func() { framework.StateDir = old }()
 
-	s := newSyncedStore("0xseal", "0xowner")
+	s := newSyncedStore("0xseal", "0xowner", nil)
 	s.setAll(map[string]string{"APPEND_SYSTEM.md": "aaaa", "skills/": "bbbb"})
 	rec, ok := loadSynced()
 	if !ok {

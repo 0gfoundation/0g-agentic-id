@@ -6,9 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"slices"
+	"strings"
 	"time"
 
 	"seal-verify/internal/chain"
+	"seal-verify/internal/dataplane"
+	"seal-verify/internal/logger"
 )
 
 type File struct {
@@ -23,16 +27,29 @@ type Commit struct {
 	Entries    []chain.IntelligentData
 	SealedKeys [][]byte
 	Files      []File
+	Loose      []File
 	Last       bool
 }
 
+type Standing struct {
+	Room Room
+	Wait time.Duration
+}
+
 type Committer interface {
+	Ask(ctx context.Context, agentID *big.Int, last bool) (Standing, error)
 	Commit(ctx context.Context, c Commit) (Room, error)
 }
 
-var ErrUnsettled = errors.New("the attestor may still send this commit")
+var (
+	ErrUnsettled = errors.New("the attestor may still send this commit")
+	ErrStale     = errors.New("stale_commit: the chain moved on since it was read")
+)
 
-const commitFailed = "uploader.Apply: commit: "
+const (
+	commitFailed = "uploader.Apply: commit: "
+	mostLoose    = 2000
+)
 
 type Later struct {
 	After time.Duration
@@ -41,20 +58,93 @@ type Later struct {
 
 func (l *Later) Error() string { return fmt.Sprintf("%s; again in %s", l.Why, l.After) }
 
+type Closed struct{ Code, Text string }
+
+func (c *Closed) Error() string { return c.Text }
+
+type Answered struct {
+	Err  error
+	Over bool
+}
+
+func (a *Answered) Error() string { return a.Err.Error() }
+
+func (a *Answered) Unwrap() error { return a.Err }
+
 func (u *Uploader) SetCommitter(c Committer) { u.committer = c }
 
-func (u *Uploader) commit(ctx context.Context, base, entries []chain.IntelligentData, sealedKeys [][]byte, last bool) error {
+func (u *Uploader) ThroughAttestor() bool { return u.committer != nil }
+
+func (u *Uploader) Unsettled() bool { return u.unsettled.Load() }
+
+func (u *Uploader) Doubts() int {
+	if u.home == nil {
+		return 0
+	}
+	return u.home.Doubts()
+}
+
+type handedIn struct {
+	commit   Commit
+	outcomes []outcome
+	doubts   int
+	undo     func()
+}
+
+func (u *Uploader) mayHandIn(ctx context.Context, last bool) error {
+	s, err := u.committer.Ask(ctx, u.tokenID, last)
+	if s.Room.Max > 0 {
+		u.room = s.Room
+	}
+	if err == nil && s.Wait > 0 {
+		err = &Later{After: s.Wait, Why: "commit_pace"}
+	}
+	if err != nil {
+		return fmt.Errorf("%s%w", commitFailed, err)
+	}
+	return nil
+}
+
+func (u *Uploader) handIn(ctx context.Context, h *handedIn) error {
+	c := &h.commit
+	if u.committer != nil {
+		var err error
+		if c.Files, c.Loose, err = u.filesOf(ctx, c.Entries, c.SealedKeys); err != nil {
+			return fmt.Errorf("uploader.Apply: the files of the commit: %w", err)
+		}
+	}
+	h.undo = func() {}
+	if u.handingIn != nil {
+		hashes := make(map[string]string, len(h.outcomes))
+		for _, o := range h.outcomes {
+			hashes[o.role] = o.onChain
+		}
+		h.undo = u.handingIn(hashes)
+	}
 	if u.committer == nil {
-		if _, err := u.chain.Update(ctx, u.tokenID, entries, sealedKeys, u.agentSealPriv); err != nil {
+		if _, err := u.chain.Update(ctx, u.tokenID, c.Entries, c.SealedKeys, u.agentSealPriv); err != nil {
+			if !errors.Is(err, chain.ErrMayLand) {
+				h.undo()
+			}
 			return fmt.Errorf("uploader.Apply: chain.Update: %w", err)
 		}
+		u.landed(h)
 		return nil
 	}
-	files, err := u.filesOf(ctx, entries, sealedKeys)
-	if err != nil {
-		return fmt.Errorf("uploader.Apply: the files of the commit: %w", err)
+	err := u.send(ctx, h.commit)
+	switch {
+	case err == nil:
+		u.landed(h)
+	case errors.Is(err, ErrUnsettled):
+		u.setOpen(h)
+	default:
+		h.undo()
 	}
-	room, err := u.committer.Commit(ctx, Commit{AgentID: u.tokenID, Base: base, Entries: entries, SealedKeys: sealedKeys, Files: files, Last: last})
+	return err
+}
+
+func (u *Uploader) send(ctx context.Context, c Commit) error {
+	room, err := u.committer.Commit(ctx, c)
 	if room.Max > 0 {
 		u.room = room
 	}
@@ -64,7 +154,52 @@ func (u *Uploader) commit(ctx context.Context, base, entries []chain.Intelligent
 	return nil
 }
 
-func (u *Uploader) filesOf(ctx context.Context, entries []chain.IntelligentData, sealedKeys [][]byte) ([]File, error) {
+func (u *Uploader) setOpen(h *handedIn) {
+	u.open = h
+	u.unsettled.Store(h != nil)
+}
+
+func (u *Uploader) settle(ctx context.Context) error {
+	h := u.open
+	err := u.send(ctx, h.commit)
+	if err == nil {
+		logger.Logf("uploader.Apply: the commit handed in before went through")
+		u.landed(h)
+		return nil
+	}
+	var answered *Answered
+	if !errors.As(err, &answered) || !answered.Over {
+		return err
+	}
+	logger.Logf("uploader.Apply: the commit handed in before did not go through: %v", err)
+	u.setOpen(nil)
+	h.undo()
+	var refused *dataplane.Refused
+	if errors.Is(err, ErrStale) || errors.As(err, &refused) {
+		return nil
+	}
+	return err
+}
+
+func (u *Uploader) landed(h *handedIn) {
+	u.setOpen(nil)
+	u.untold = false
+	for _, f := range slices.Concat(h.commit.Files, h.commit.Loose) {
+		if hash, err := hashOf(f.Hash); err == nil {
+			delete(u.loose, hash)
+		}
+	}
+	if u.Doubts() == h.doubts {
+		u.sure = h.doubts
+	}
+	u.keepManifestsOf(h.commit.Entries)
+	u.pending.reset()
+	for _, o := range h.outcomes {
+		u.record(o)
+	}
+}
+
+func (u *Uploader) filesOf(ctx context.Context, entries []chain.IntelligentData, sealedKeys [][]byte) (files, loose []File, err error) {
 	files, seen := []File{}, map[string]bool{}
 	add := func(account, hash string, size int) {
 		if id := account + "\x00" + hash; !seen[id] {
@@ -81,18 +216,24 @@ func (u *Uploader) filesOf(ctx context.Context, entries []chain.IntelligentData,
 		role := roleOf(e.DataDescription)
 		account, err := u.accountOf(ctx, e.DataHash)
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", role, err)
+			return nil, nil, fmt.Errorf("%s: %w", role, err)
 		}
 		add(account, "0x"+hex.EncodeToString(e.DataHash[:]), p.Size)
 		children, err := u.childrenOf(ctx, e, sealedKeys[i])
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for _, c := range children {
 			add(account, c.RootHash, c.Size)
 		}
 	}
-	return files, nil
+	for hash, size := range u.loose {
+		if name := "0x" + hex.EncodeToString(hash[:]); !seen[u.home.Account()+"\x00"+name] {
+			loose = append(loose, File{Account: u.home.Account(), Hash: name, Size: int(size)})
+		}
+	}
+	slices.SortFunc(loose, func(a, b File) int { return strings.Compare(a.Hash, b.Hash) })
+	return files, loose[:min(len(loose), mostLoose)], nil
 }
 
 func (u *Uploader) accountOf(ctx context.Context, hash [32]byte) (string, error) {

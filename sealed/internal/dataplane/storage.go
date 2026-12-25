@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"github.com/0gfoundation/0g-storage-v2-sdk/0g-storage-client/relayclient"
+	"github.com/0gfoundation/0g-storage-v2-sdk/0g-storage-client/transfer"
 	"github.com/0gfoundation/0g-storage-v2-sdk/0g-storage-common/relayauth"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -112,14 +113,15 @@ func parseV2(raw []byte, writes bool) (*V2, error) {
 
 var active struct {
 	sync.RWMutex
-	v2    *V2
-	where map[[32]byte]string
+	v2     *V2
+	where  map[[32]byte]string
+	doubts int
 }
 
 func UseV2(v *V2) {
 	active.Lock()
 	defer active.Unlock()
-	active.where = map[[32]byte]string{}
+	active.where, active.doubts = map[[32]byte]string{}, 0
 	if v == nil {
 		active.v2 = nil
 		return
@@ -154,19 +156,52 @@ func remember(hash [32]byte, account string) {
 	active.where[hash] = account
 }
 
+func Doubts() int {
+	active.RLock()
+	defer active.RUnlock()
+	return active.doubts
+}
+
+func ForgetOwn() {
+	active.Lock()
+	defer active.Unlock()
+	if active.v2 == nil {
+		return
+	}
+	active.doubts++
+	for hash, account := range active.where {
+		if account == active.v2.Write.Account {
+			delete(active.where, hash)
+		}
+	}
+}
+
 type Refused struct {
 	Reason string
+	Source bool
 	err    error
 }
 
-func (r *Refused) Error() string { return "storage refused: " + r.Reason }
+func (r *Refused) Error() string {
+	if r.Source {
+		return "storage refused: " + r.Reason + " (the source's account)"
+	}
+	return "storage refused: " + r.Reason
+}
 
 func (r *Refused) Unwrap() error { return r.err }
 
-func refusal(err error) error {
+func NotThere(err error) bool { return errors.Is(err, transfer.ErrNoSuchFile) }
+
+func refusal(err error, account string) error {
 	var e *relayclient.Error
-	if errors.As(err, &e) && e.AccountReason != "" {
-		return &Refused{Reason: e.AccountReason, err: err}
+	if !errors.As(err, &e) || e.AccountReason == "" {
+		return err
 	}
-	return err
+	own := ActiveV2()
+	source := own == nil || own.Write.Account != account
+	if !source {
+		ForgetOwn()
+	}
+	return &Refused{Reason: e.AccountReason, Source: source, err: err}
 }
