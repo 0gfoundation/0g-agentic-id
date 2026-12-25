@@ -36,6 +36,8 @@ mod settings;
 mod start;
 mod status;
 mod stop;
+#[cfg(test)]
+mod storage_tests;
 mod ways;
 #[cfg(test)]
 mod ways_tests;
