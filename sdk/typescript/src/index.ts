@@ -36,6 +36,8 @@ export {
   offerStorageCard,
 } from './AgentStorage';
 export type { GiveCardOpts, OfferStorageCardOpts, GiverWallet, StorageAccountService } from './AgentStorage';
+export { storageReasonWords, storageCardMissingWords, storageWarningWords } from './StorageWords';
+export type { StorageWords } from './StorageWords';
 export type { AgentStorageStatus, StorageConfig, StorageOffer, CardState, StorageRowOfDeployment } from './AgentStorage';
 export { AccountServiceError, walletSigninMessage } from './AccountService';
 export type { AccountRow, Sponsorship, ProductBalance } from './AccountService';

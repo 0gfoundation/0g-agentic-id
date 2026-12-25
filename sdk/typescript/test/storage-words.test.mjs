@@ -14,7 +14,7 @@ test('every reason of the table has its words and its help', async () => {
   const { storageReasonWords } = await mod();
   const cap = storageReasonWords('sponsor_cap', { id: '812', resetsAt: 1798761600 });
   assert.equal(cap.lead, 'this agent has used up what its card allows for this month');
-  assert.deepEqual(cap.helps, ['storage 812 card <a higher amount>', 'or wait until 2026-12-31']);
+  assert.deepEqual(cap.helps, ['storage 812 card <a higher amount>', 'or wait until 2027-01-01']);
   assert.deepEqual(storageReasonWords('principal_budget', { id: '812', resetsAt: null }).helps, ['storage 812 card <a higher amount>']);
 
   const empty = storageReasonWords('runway', { id: '812' });
