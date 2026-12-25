@@ -1,0 +1,269 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createServer } from 'node:http';
+
+import { privateKeyToAccount } from 'viem/accounts';
+import { recoverMessageAddress } from 'viem';
+
+process.env.XDG_CONFIG_HOME ??= mkdtempSync(join(tmpdir(), 'agent-storage-xdg'));
+
+const mod = () => import('../dist/AgentStorage.js').catch((e) => {
+  throw new Error(`dist/AgentStorage.js is missing — red until S1 lands (${e.message})`);
+});
+
+const KEY = `0x${'42'.repeat(32)}`;
+const ACCOUNT = privateKeyToAccount(KEY);
+const SEAL = `0x${'7d'.repeat(32)}`;
+const LOWER_SEAL = SEAL.toLowerCase();
+
+const STORAGE_CONFIG = {
+  relayer: 'https://relayer.example', chain_id: 16602,
+  account_url: 'https://galileo-account-server.0g.ai', signin_domain: 'galileo-account.0g.ai',
+  card_micros: 1000000, confirm_url: null,
+};
+
+const FULL_ANSWER = {
+  account: '01a2aca3-507e-7766-93af-0bffe322d384',
+  state: 'active',
+  cap_micros: 1000000, used_micros: 120000,
+  held_bytes: 5000000, max_bytes: 21474836480,
+  paid_until: 1798761600, kept_until: null,
+  offers: [{ id: 'off-1', sponsor_id: 'sp-1', cap_micros: 1000000, expires_at: 1798797513 }],
+  needed: true,
+};
+
+function mockAttestor(handlers) {
+  const seen = [];
+  const server = createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const url = new URL(req.url, 'http://x');
+      const raw = Buffer.concat(chunks).toString('utf8');
+      seen.push({ method: req.method, path: url.pathname, query: url.searchParams, headers: req.headers, raw });
+      const json = (code, o) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(o)); };
+      if (req.method === 'GET' && url.pathname === '/config') return json(200, {});
+      const h = handlers?.[req.method + ' ' + url.pathname];
+      if (h) return h(json, { query: url.searchParams, raw });
+      res.writeHead(404).end('not found');
+    });
+  });
+  server.unref();
+  return new Promise((resolve) =>
+    server.listen(0, '127.0.0.1', () => resolve({
+      server, port: server.address().port, seen: () => seen,
+    })));
+}
+
+const okAnswer = (json) => json(200, FULL_ANSWER);
+
+let cached = null;
+const loadOnce = async () => { cached ??= await mod(); return cached; };
+const agAt = async (port) => {
+  const { AgentStorage } = await loadOnce();
+  return new AgentStorage(
+    { attestorUrl: `http://127.0.0.1:${port}`, account: ACCOUNT, walletClient: { signMessage: ({ message }) => ACCOUNT.signMessage({ message }) }, chain: { id: 16602 } },
+    `http://127.0.0.1:${port}`,
+  );
+};
+
+test('status: one request, the wire form comes back as AgentStorage', async () => {
+  const a = await mockAttestor({ 'GET /storage/account': okAnswer });
+  const ag = await agAt(a.port);
+  const s = await ag.status(SEAL);
+  assert.equal(s.account, FULL_ANSWER.account);
+  assert.equal(s.state, 'active');
+  assert.equal(s.capMicros, 1000000);
+  assert.equal(s.usedMicros, 120000);
+  assert.equal(s.heldBytes, 5000000);
+  assert.equal(s.maxBytes, 21474836480);
+  assert.equal(s.paidUntil, 1798761600);
+  assert.equal(s.keptUntil, null);
+  assert.equal(s.offers[0].sponsorId, 'sp-1');
+  assert.equal(s.offers[0].expiresAt, 1798797513);
+  assert.equal(s.needed, true);
+  assert.equal(a.seen().length, 1, 'one request only (no /config)');
+  a.server.close();
+});
+
+test('status: signed as /settings is, over AgenticID.Storage.v1:…:read', async () => {
+  const a = await mockAttestor({ 'GET /storage/account': okAnswer });
+  const ag = await agAt(a.port);
+  await ag.status(SEAL);
+  const req = a.seen().find((r) => r.path === '/storage/account');
+  const message = req.headers['x-auth-message'];
+  const m = /^AgenticID\.Storage\.v1:(0x[0-9a-f]{64}):(\d{10}):read$/.exec(message);
+  assert.ok(m, `the message is the contract's shape: ${message}`);
+  assert.equal(m[1], LOWER_SEAL);
+  assert.ok(Math.abs(Number(m[2]) - Math.floor(Date.now() / 1000)) <= 300);
+  assert.equal(await recoverMessageAddress({ message, signature: req.headers['x-auth-signature'] }), ACCOUNT.address);
+  a.server.close();
+});
+
+test('open and accept: the seal id in the body, accept-<offer id> signed', async () => {
+  const a = await mockAttestor({ 'POST /storage/account': okAnswer, 'POST /storage/account/accept': okAnswer });
+  const ag = await agAt(a.port);
+  await ag.open(SEAL);
+  let req = a.seen().find((r) => r.method === 'POST' && r.path === '/storage/account');
+  assert.deepEqual(JSON.parse(req.raw), { seal_id: LOWER_SEAL });
+  assert.match(req.headers['x-auth-message'], /:open$/);
+  await ag.accept(SEAL, 'off-1');
+  req = a.seen().find((r) => r.path === '/storage/account/accept');
+  assert.deepEqual(JSON.parse(req.raw), { seal_id: LOWER_SEAL, sponsorship: 'off-1' });
+  assert.match(req.headers['x-auth-message'], /:accept-off-1$/);
+  a.server.close();
+});
+
+test('a state the SDK does not know stays the word it is', async () => {
+  const a = await mockAttestor({ 'GET /storage/account': (json) => json(200, { ...FULL_ANSWER, state: 'pausing' }) });
+  const ag = await agAt(a.port);
+  assert.equal((await ag.status(SEAL)).state, 'pausing');
+  a.server.close();
+});
+
+test('each refusal: the class, the fields, the attestor\'s sentence', async () => {
+  const { StorageCardMissingError, StorageRefusedError, AgentStorageError, StorageCardRefusedError } = await loadOnce();
+  const refuse = (code, fields = {}) => (json) => json(
+    { storage_card_missing: 402, storage_refused: 402, wallet_signature_needed: 403, no_such_offer: 404, storage_busy: 409, storage_not_ready: 503, storage_unavailable: 503, storage_off: 404, card_refused: 409 }[code],
+    { error: { code, message: `the ${code} sentence` }, ...fields },
+  );
+  const a = await mockAttestor({ 'GET /storage/account': refuse('storage_card_missing', { state: 'other' }) });
+  const ag = await agAt(a.port);
+  const missing = await ag.status(SEAL).then(() => null, (e) => e);
+  assert.ok(missing instanceof StorageCardMissingError);
+  assert.equal(missing.state, 'other');
+  assert.equal(missing.message, 'the storage_card_missing sentence');
+  a.server.close();
+
+  const b = await mockAttestor({ 'GET /storage/account': refuse('storage_refused', { reason: 'sponsor_cap', resets_at: 1798761600, whose: 'own' }) });
+  const agB = await agAt(b.port);
+  const refused = await agB.status(SEAL).then(() => null, (e) => e);
+  assert.ok(refused instanceof StorageRefusedError);
+  assert.equal(refused.reason, 'sponsor_cap');
+  assert.equal(refused.resetsAt, 1798761600);
+  assert.equal(refused.whose, 'own');
+  assert.equal(refused.message, 'the storage_refused sentence');
+  b.server.close();
+
+  const c = await mockAttestor({ 'GET /storage/account': refuse('storage_refused', { reason: 'runway', resets_at: null, whose: SEAL }) });
+  const agC = await agAt(c.port);
+  const cloned = await agC.status(SEAL).then(() => null, (e) => e);
+  assert.equal(cloned.whose, SEAL);
+  c.server.close();
+
+  for (const code of ['wallet_signature_needed', 'no_such_offer', 'storage_busy', 'storage_not_ready', 'storage_unavailable', 'storage_off']) {
+    const s = await mockAttestor({ 'GET /storage/account': refuse(code) });
+    const e = await (await agAt(s.port)).status(SEAL).then(() => null, (err) => err);
+    assert.ok(e instanceof AgentStorageError, `${code} is an AgentStorageError`);
+    assert.equal(e.code, code);
+    s.server.close();
+  }
+
+  const d = await mockAttestor({ 'POST /storage/account/accept': refuse('card_refused', { reason: 'sponsor_unfunded', storage: FULL_ANSWER }) });
+  const card = await (await agAt(d.port)).accept(SEAL, 'off-1').then(() => null, (e) => e);
+  assert.ok(card instanceof StorageCardRefusedError);
+  assert.equal(card.reason, 'sponsor_unfunded');
+  assert.equal(card.storage.account, FULL_ANSWER.account);
+  assert.equal(card.storage.state, 'active');
+  d.server.close();
+});
+
+test('an older attestor (404 without a code) reads as storage_off', async () => {
+  const { AgentStorageError } = await loadOnce();
+  const a = await mockAttestor({ 'GET /storage/account': (json) => json(404, { error: { message: 'not found here' } }) });
+  const e = await (await agAt(a.port)).status(SEAL).then(() => null, (err) => err);
+  assert.ok(e instanceof AgentStorageError);
+  assert.equal(e.code, 'storage_off');
+  a.server.close();
+});
+
+test('a 503 is tried again as other calls are; a 409 is final', async () => {
+  let flaky = 2;
+  let hits = 0;
+  const server = createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      hits++;
+      const url = new URL(req.url, 'http://x');
+      const json = (code, o) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(o)); };
+      if (req.method === 'GET' && url.pathname === '/config') return json(200, {});
+      if (req.method === 'GET' && url.pathname === '/storage/account') {
+        if (flaky-- > 0) return json(503, { error: { code: 'storage_unavailable', message: 'retry me' } });
+        return json(200, FULL_ANSWER);
+      }
+      res.writeHead(404).end();
+    });
+  });
+  server.unref();
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const ok = await (await agAt(server.address().port)).status(SEAL);
+  assert.equal(ok.state, 'active');
+  assert.equal(hits, 3, 'two 503 answers, then the good one');
+  server.close();
+
+  let busyHits = 0;
+  const busy = createServer((req, res) => {
+    req.on('end', () => {
+      busyHits++;
+      res.writeHead(409, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: { code: 'storage_busy', message: 'busy' } }));
+    });
+    req.resume();
+  });
+  busy.unref();
+  await new Promise((r) => busy.listen(0, '127.0.0.1', r));
+  const agBusy = await agAt(busy.address().port);
+  await assert.rejects(() => agBusy.status(SEAL));
+  assert.equal(busyHits, 1, 'a 409 is not retried');
+  busy.close();
+});
+
+test('a login with the settings permission may read; its holder signs and its record rides', async () => {
+  const holder = privateKeyToAccount(`0x${'43'.repeat(32)}`);
+  const a = await mockAttestor({ 'GET /storage/account': okAnswer });
+  const { AgentStorage } = await loadOnce();
+  const ctx = {
+    attestorUrl: `http://127.0.0.1:${a.port}`,
+    delegation: {
+      record: {
+        owner: ACCOUNT.address, holder: holder.address, id: `0x${'01'.repeat(32)}`, kind: 'session',
+        permissions: ['settings'], agents: [], issued_at: 1, expires_at: 99,
+      },
+      signature: `0x${'02'.repeat(65)}`,
+      account: holder,
+    },
+  };
+  const ag = new AgentStorage(ctx, `http://127.0.0.1:${a.port}`);
+  const s = await ag.status(SEAL);
+  assert.equal(s.state, 'active');
+  const req = a.seen().find((r) => r.path === '/storage/account');
+  assert.ok(req.headers['x-delegation-record'], 'the login record rides along');
+  assert.equal(await recoverMessageAddress({ message: req.headers['x-auth-message'], signature: req.headers['x-auth-signature'] }), holder.address);
+  a.server.close();
+});
+
+test('a login without the settings permission refuses before anything is sent', async () => {
+  const holder = privateKeyToAccount(`0x${'43'.repeat(32)}`);
+  const { AgentStorage, MissingPermissionError } = await Promise.all([loadOnce(), import('../dist/index.js')]).then(([m, i]) => ({ ...m, MissingPermissionError: i.MissingPermissionError }));
+  const a = await mockAttestor({ 'GET /storage/account': okAnswer });
+  const ctx = {
+    attestorUrl: `http://127.0.0.1:${a.port}`,
+    delegation: {
+      record: {
+        owner: ACCOUNT.address, holder: holder.address, id: `0x${'01'.repeat(32)}`, kind: 'session',
+        permissions: ['stop'], agents: [], issued_at: 1, expires_at: 99,
+      },
+      signature: `0x${'02'.repeat(65)}`,
+      account: holder,
+    },
+  };
+  const ag = new AgentStorage(ctx, `http://127.0.0.1:${a.port}`);
+  const e = await ag.status(SEAL).then(() => null, (err) => err);
+  assert.ok(e instanceof MissingPermissionError);
+  assert.equal(a.seen().filter((r) => r.path === '/storage/account').length, 0);
+  a.server.close();
+});
