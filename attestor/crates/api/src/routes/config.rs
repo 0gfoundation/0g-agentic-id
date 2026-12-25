@@ -19,8 +19,9 @@ use serde::Serialize;
 pub struct SandboxBrokerInfo {
     pub app_id: String,
     pub url: String,
-    /// null while this attestor cannot authenticate the broker: there is
-    /// nobody to sign for then.
+    /// null while this attestor cannot say who the broker is: there is nobody
+    /// to sign for then. While it cannot be verified, the last known one; a
+    /// stop signed for it goes through, a create or a start does not.
     pub signer: Option<String>,
 }
 

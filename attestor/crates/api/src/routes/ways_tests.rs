@@ -534,6 +534,30 @@ async fn a_broker_that_is_down_stops_only_what_goes_to_it() {
 }
 
 #[tokio::test]
+async fn while_nobody_can_verify_the_broker_an_owner_still_stops_an_agent() {
+    for route in Route::ALL {
+        let w = world();
+        w.allow(wallet(&OWNER));
+        w.bought_by(wallet(&OWNER)).await;
+        w.broker.unverified.store(true, Ordering::SeqCst);
+        let (_, config) = w.get("/config").await;
+        let named = config["sandbox_broker"]["signer"].as_str().unwrap();
+        assert_eq!(named, format!("{BROKER_SIGNER:#x}"));
+
+        let envelope = envelope(&OWNER, route.action(), Some(BROKER_SIGNER));
+        let (status, answer) = w.post(route.path(), route.body(&OWNER, &envelope)).await;
+        if let Route::Stop = route {
+            assert_eq!(status, route.done(), "{answer}");
+            assert_eq!(w.jobs(), 1);
+        } else {
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{route:?}: {answer}");
+            assert_eq!(answer["error"]["code"], "sandbox_broker_unavailable");
+            assert_eq!(w.jobs(), 0, "{route:?}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn without_a_broker_every_request_goes_on_as_before() {
     for route in Route::ALL {
         for (named, seller) in SELLERS {

@@ -389,6 +389,30 @@ async fn a_reset_while_the_broker_cannot_be_had_stops_nothing() {
 }
 
 #[tokio::test]
+async fn while_nobody_can_verify_the_broker_a_stop_ends_the_agent_and_nothing_is_ordered() {
+    let w = stop_world();
+    w.agent_runs_on("placed-1").await;
+    w.broker.unverified.store(true, std::sync::atomic::Ordering::SeqCst);
+    w.reset(&w.reset_envelope(180, "reset-unverified"))
+        .await
+        .unwrap_err();
+    assert_eq!(w.calls(), [], "the agent runs on");
+    let d = w.deployments.get(AGENT).await.unwrap().unwrap();
+    assert_eq!(d.sandbox_id.as_deref(), Some("placed-1"));
+    assert!(matches!(d.container_stage, StageStatus::Confirmed { .. }));
+
+    w.stop("stop-unverified").await.unwrap();
+    assert_eq!(w.calls(), [BrokerCall::Stop("placed-1".into())]);
+    let d = w.deployments.get(AGENT).await.unwrap().unwrap();
+    assert!(
+        matches!(&d.container_stage, StageStatus::Stopped { reason, .. } if reason == "user_stop"),
+        "{:?} {:?}",
+        d.container_stage,
+        d.last_provision_error
+    );
+}
+
+#[tokio::test]
 async fn a_refused_reset_leaves_a_start_working() {
     let w = stop_world();
     w.agent_runs_on("sb-old").await;

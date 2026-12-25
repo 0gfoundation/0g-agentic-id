@@ -33,6 +33,9 @@ impl Default for BrokerLimits {
     }
 }
 
+/// The calls that go by the broker's last identity while it cannot be verified.
+const ENDS_OR_READS: [&str; 4] = ["stop", "delete", "get", "ordered_for"];
+
 pub struct HttpBroker {
     auth: Arc<BrokerAuthenticator>,
     signer: AdminSigner,
@@ -126,7 +129,12 @@ impl HttpBroker {
     ) -> anyhow::Result<(reqwest::StatusCode, Vec<u8>)> {
         let unsent = |error| never_left(away(error));
         self.auth.gate().check().map_err(unsent)?;
-        let cached = self.auth.authenticated().await.map_err(unsent)?;
+        let cached = if ENDS_OR_READS.contains(&op) {
+            self.auth.known().await
+        } else {
+            self.auth.authenticated().await
+        }
+        .map_err(unsent)?;
         let url = format!(
             "{}{}",
             cached.identity.base_url.trim_end_matches('/'),
@@ -216,6 +224,10 @@ impl HttpBroker {
 impl BrokerApi for HttpBroker {
     async fn identity(&self) -> anyhow::Result<BrokerIdentity> {
         self.auth.identity().await
+    }
+
+    async fn known_identity(&self) -> anyhow::Result<BrokerIdentity> {
+        Ok(self.auth.known().await?.identity)
     }
 
     async fn create(
@@ -1449,6 +1461,89 @@ mod broker_call_tests {
             started.elapsed() < Duration::from_millis(200),
             "{started:?}"
         );
+        server.stop();
+    }
+
+    #[tokio::test]
+    async fn while_nobody_can_verify_the_broker_it_gets_only_what_ends_or_reads_something() {
+        use crate::identity::{NowFn, ResolvePeerFn, ResolvedPeer};
+        use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+        let clock = Arc::new(AtomicI64::new(chrono::Utc::now().timestamp()));
+        let now: NowFn = {
+            let clock = clock.clone();
+            Arc::new(move || clock.load(Ordering::SeqCst))
+        };
+        let unverified = Arc::new(AtomicBool::new(false));
+        let resolve: ResolvePeerFn = {
+            let (clock, unverified) = (clock.clone(), unverified.clone());
+            Arc::new(move |_| {
+                let now = clock.load(Ordering::SeqCst);
+                let unverified = unverified.load(Ordering::SeqCst);
+                Box::pin(async move {
+                    anyhow::ensure!(!unverified, "the scan is away");
+                    Ok(ResolvedPeer {
+                        signer: BROKER_SIGNER,
+                        client: reqwest::Client::builder().no_proxy().build()?,
+                        expires_at: now + 240,
+                    })
+                })
+            })
+        };
+        let anything = info_handler(Arc::new(|_: &Recorded| answer(200, serde_json::json!({}))));
+        let server = Standin::start(anything).await;
+        let auth = BrokerAuthenticator::new(
+            BROKER_APP.into(),
+            server.url.clone(),
+            Some(resolve),
+            BrokerGate::production(now.clone()),
+            now,
+            BrokerAuthSettings::default(),
+        );
+        let broker = HttpBroker::new(Arc::new(auth), admin(), fast_limits(), true);
+        assert_eq!(broker.identity().await.unwrap().signer, BROKER_SIGNER);
+        unverified.store(true, Ordering::SeqCst);
+        clock.fetch_add(300, Ordering::SeqCst);
+        server.requests.lock().unwrap().clear();
+
+        let _ = broker.stop("sbx-1").await;
+        let _ = broker.delete("sbx-1").await;
+        let _ = broker.get("sbx-1").await;
+        let _ = broker.ordered_for(payer()).await;
+        let asked: Vec<_> = server.requests.lock().unwrap().drain(..).collect();
+        let for_payer = format!("/api/sandbox?on_behalf_of={:#x}", payer());
+        assert_eq!(
+            asked
+                .iter()
+                .map(|asked| (asked.method.as_str(), asked.path.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("POST", "/api/sandbox/sbx-1/stop"),
+                ("DELETE", "/api/sandbox/sbx-1"),
+                ("GET", "/api/sandbox/sbx-1"),
+                ("GET", for_payer.as_str()),
+            ]
+        );
+        assert_eq!(broker.known_identity().await.unwrap().signer, BROKER_SIGNER);
+
+        let order = serde_json::json!({});
+        let grant = owner_envelope("POST:/api/grants");
+        for (call, refused) in [
+            ("identity", broker.identity().await.err()),
+            ("create", broker.create(RECORDED_SEAL, payer(), &order).await.err()),
+            ("start", broker.start("sbx-1").await.err()),
+            ("payer_account", broker.payer_account(payer()).await.err()),
+            ("grant", broker.grant(payer()).await.err()),
+            ("relay_grant", broker.relay_grant(&grant, Some("{}"), false).await.err()),
+            ("offers", broker.offers().await.err()),
+        ] {
+            let error = refused.unwrap_or_else(|| panic!("{call} needs a verified broker"));
+            assert!(
+                matches!(call, "identity" | "relay_grant")
+                    || error.downcast_ref::<crate::broker::NeverLeft>().is_some(),
+                "{call}: {error:?}"
+            );
+        }
+        assert_eq!(server.requests.lock().unwrap().len(), 0);
         server.stop();
     }
 
