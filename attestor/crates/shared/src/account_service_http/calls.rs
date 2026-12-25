@@ -1070,12 +1070,36 @@ impl Inner {
 
 
     pub(crate) async fn send_notices_code(&self, address: &str) -> Result<(), AccountError> {
-        let _ = address;
-        Err(unavailable("send_notices_code", "the client does not do this yet"))
+        const OP: &str = "send_notices_code";
+        self.send(
+            AccountUser::Notices,
+            OP,
+            "POST",
+            "/v1/me/logins/email/start",
+            None,
+            Some(serde_json::json!({"address": address})),
+            202,
+            true,
+        )
+        .await?;
+        Ok(())
     }
 
     pub(crate) async fn bind_notices(&self, address: &str, code: &str) -> Result<(), AccountError> {
-        let _ = (address, code);
-        Err(unavailable("bind_notices", "the client does not do this yet"))
+        const OP: &str = "bind_notices";
+        self.send(
+            AccountUser::Notices,
+            OP,
+            "POST",
+            "/v1/me/logins",
+            None,
+            Some(serde_json::json!({"kind": "email", "address": address, "code": code})),
+            204,
+            true,
+        )
+        .await?;
+        self.notices_bound
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
     }
 }

@@ -1704,6 +1704,112 @@ async fn anything_else_from_the_relayer_is_unavailable() {
     }
 }
 
+
+const MAIL: &str = "storage-notices-1798192713@agentdna.example.com";
+
+#[tokio::test]
+async fn send_notices_code_mails_the_address() {
+    let rig = rig(&[
+        (("POST", "/v1/me/logins/email/start"), vec![(202, String::new())]),
+    ]);
+    let service = service(&rig);
+    service.inner.send_notices_code(MAIL).await.unwrap();
+    let requests = rig.server.requests.lock().unwrap();
+    let start = requests
+        .iter()
+        .find(|r| r.path == "/v1/me/logins/email/start")
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&start.body).unwrap();
+    assert_eq!(body["address"], MAIL);
+}
+
+#[tokio::test]
+async fn bind_notices_binds_and_from_then_on_the_e_mail_is_known() {
+    let rig = rig(&[
+        (("POST", "/v1/me/logins"), vec![(204, String::new())]),
+    ]);
+    let service = service(&rig);
+    service.inner.bind_notices(MAIL, "790856").await.unwrap();
+    let requests = rig.server.requests.lock().unwrap();
+    let bind = requests.iter().find(|r| r.path == "/v1/me/logins").unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bind.body).unwrap();
+    assert_eq!(body["kind"], "email");
+    assert_eq!(body["address"], MAIL);
+    assert_eq!(body["code"], "790856");
+    assert!(
+        service
+            .inner
+            .notices_bound
+            .load(std::sync::atomic::Ordering::Relaxed),
+        "the process knows the binding now"
+    );
+}
+
+#[tokio::test]
+async fn a_wrong_code_is_an_answer_not_a_lost_session() {
+    let rig = rig(&[
+        (("POST", "/v1/me/logins"), vec![(
+            401,
+            r#"{"error":{"code":"bad_code","message":"the code is wrong or has expired"}}"#.into(),
+        )]),
+    ]);
+    let service = service(&rig);
+    match service.inner.bind_notices(MAIL, "000000").await {
+        Err(AccountError::Refused { op, code }) => {
+            assert_eq!((op, code.as_str()), ("bind_notices", "bad_code"));
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    assert_eq!(
+        count(&rig, "POST", "/v1/me/logins"),
+        1,
+        "no sign-in was made and nothing was sent again"
+    );
+    assert_eq!(count(&rig, "POST", "/v1/auth/wallet/verify"), 1);
+}
+
+#[tokio::test]
+async fn a_rate_limited_e_mail_is_refused_with_its_code() {
+    let rig = rig(&[
+        (("POST", "/v1/me/logins/email/start"), vec![(
+            429,
+            r#"{"error":{"code":"rate_limited","message":"too soon"}}"#.into(),
+        )]),
+        (("POST", "/v1/me/logins"), vec![(
+            429,
+            r#"{"error":{"code":"rate_limited","message":"too soon"}}"#.into(),
+        )]),
+    ]);
+    let service = service(&rig);
+    match service.inner.send_notices_code(MAIL).await {
+        Err(AccountError::Refused { code, .. }) => assert_eq!(code, "rate_limited"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    match service.inner.bind_notices(MAIL, "000000").await {
+        Err(AccountError::Refused { code, .. }) => assert_eq!(code, "rate_limited"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn the_address_is_in_no_error_text() {
+    let rig = rig(&[
+        (("POST", "/v1/me/logins/email/start"), vec![(500, String::new())]),
+        (("POST", "/v1/me/logins"), vec![(500, String::new())]),
+    ]);
+    let service = service(&rig);
+    for result in [
+        service.inner.send_notices_code(MAIL).await,
+        service.inner.bind_notices(MAIL, "790856").await,
+    ] {
+        if let Err(error) = result {
+            let text = format!("{error} {error:?}");
+            assert!(!text.contains("storage-notices"), "{text}");
+            assert!(!text.contains("agentdna.example.com"), "{text}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn from_config_is_none_without_the_settings() {
     let vars = [
