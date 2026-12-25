@@ -47,7 +47,7 @@ function mockAttestor(handlers) {
       const json = (code, o) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(o)); };
       if (req.method === 'GET' && url.pathname === '/config') return json(200, {});
       const h = handlers?.[req.method + ' ' + url.pathname];
-      if (h) return h(json, { query: url.searchParams, raw });
+      if (h) return h(json, res, { query: url.searchParams, raw });
       res.writeHead(404).end('not found');
     });
   });
@@ -348,4 +348,68 @@ test('listMyDeployments rows carry storage when the attestor sends it, null when
   const ag2 = new AgenticID({ attestorUrl: `http://127.0.0.1:${s2.address().port}`, account: ACCOUNT, addresses: { agenticID: `0x${'11'.repeat(20)}` } });
   assert.equal((await ag2.agent.listMyDeployments())[0].storage, null, 'a row without storage reads as null');
   s2.close();
+});
+
+test('a refusal the SDK does not know stays a plain error with the attestor\'s sentence', async () => {
+  const { AgentStorageError } = await loadOnce();
+  const a = await mockAttestor({ 'GET /storage/account': (json) => json(401, { error: { code: 'unauthorized', message: 'not the current owner' } }) });
+  const ag = await agAt(a.port);
+  const e401 = await ag.status(SEAL).then(() => null, (err) => err);
+  assert.ok(!(e401 instanceof AgentStorageError), 'a wrong owner is not "storage is off"');
+  assert.match(e401.message, /HTTP 401/);
+  assert.match(e401.message, /not the current owner/);
+  a.server.close();
+
+  const b = await mockAttestor({ 'GET /storage/account': (json) => json(404, { error: { code: 'not_found', message: 'no such agent' } }) });
+  const e404 = await (await agAt(b.port)).status(SEAL).then(() => null, (err) => err);
+  assert.ok(!(e404 instanceof AgentStorageError));
+  assert.match(e404.message, /HTTP 404/);
+  b.server.close();
+
+  const c = await mockAttestor({ 'GET /storage/account': (json, res) => { res.writeHead(502, { 'content-type': 'text/html' }); res.end('<html><body>Bad Gateway from the proxy</body></html>'); } });
+  const e502 = await (await agAt(c.port)).status(SEAL).then(() => null, (err) => err);
+  assert.ok(!(e502 instanceof AgentStorageError));
+  assert.match(e502.message, /HTTP 502/);
+  assert.match(e502.message, /Bad Gateway/);
+  c.server.close();
+});
+
+test('a route is given the time the attestor may take: read 15 s, open and accept 40 s', async () => {
+  const seen = [];
+  const original = AbortSignal.timeout;
+  AbortSignal.timeout = (ms) => { seen.push(ms); return original(ms); };
+  try {
+    const a = await mockAttestor({ 'GET /storage/account': okAnswer, 'POST /storage/account': okAnswer, 'POST /storage/account/accept': okAnswer });
+    const ag = await agAt(a.port);
+    await ag.status(SEAL);
+    await ag.open(SEAL);
+    await ag.accept(SEAL, 'off-1');
+    assert.deepEqual(seen, [15_000, 40_000, 40_000]);
+    a.server.close();
+  } finally {
+    AbortSignal.timeout = original;
+  }
+});
+
+test('storageOfRow: cap_micros and ends_at stay null when the row cannot say', async () => {
+  const { storageOfRow } = await loadOnce();
+  assert.deepEqual(storageOfRow({ state: 'waiting', cap_micros: null, ends_at: null }), { state: 'waiting', capMicros: null, endsAt: null });
+  assert.deepEqual(storageOfRow({ state: 'ending' }), { state: 'ending', capMicros: null, endsAt: null });
+  assert.deepEqual(storageOfRow({ state: 'active', cap_micros: 1000000, ends_at: 1798761600 }), { state: 'active', capMicros: 1000000, endsAt: 1798761600 });
+});
+
+test('a 200 whose body has no state word is an error, and card_refused may carry no storage', async () => {
+  const { AgentStorageError, StorageCardRefusedError } = await loadOnce();
+  for (const bad of ['', '[]', 'null', '{"account":null}', '"text"']) {
+    const a = await mockAttestor({ 'GET /storage/account': (json, res) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(bad); } });
+    const e = await (await agAt(a.port)).status(SEAL).then(() => null, (err) => err);
+    assert.ok(e instanceof AgentStorageError, `${bad} is an error`);
+    assert.equal(e.code, 'bad_answer');
+    a.server.close();
+  }
+  const b = await mockAttestor({ 'POST /storage/account/accept': (json) => json(409, { error: { code: 'card_refused', message: 'no money now', reason: 'sponsor_unfunded' } }) });
+  const card = await (await agAt(b.port)).accept(SEAL, 'off-1').then(() => null, (err) => err);
+  assert.ok(card instanceof StorageCardRefusedError);
+  assert.equal(card.storage, null);
+  b.server.close();
 });
