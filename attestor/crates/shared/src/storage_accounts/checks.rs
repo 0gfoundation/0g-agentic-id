@@ -235,12 +235,31 @@ impl AgentStorage for AccountStorage {
 
     async fn accept(
         &self,
-        _agent: SealId,
-        _owner: Address,
-        _offer: &str,
-        _wallet_signed: bool,
+        agent: SealId,
+        owner: Address,
+        offer: &str,
+        wallet_signed: bool,
     ) -> Result<StorageView, StorageError> {
-        Err(StorageError::Off)
+        let Some(service) = self.service.as_deref() else {
+            return Err(StorageError::Off);
+        };
+        let turn = match self
+            .store
+            .take_turn(agent, self.limits.turn.as_secs() as i64)
+            .await
+        {
+            Ok(Some(turn)) => turn,
+            Ok(None) => return Err(StorageError::Busy),
+            Err(_) => return Err(StorageError::Unavailable(AWAY.into())),
+        };
+        let said = self
+            .accept_under(agent, owner, offer, wallet_signed, service, &turn.id)
+            .await;
+        self.store
+            .end_turn(agent, &turn.id)
+            .await
+            .map_err(|_| StorageError::Unavailable(AWAY.into()))?;
+        said
     }
 
     async fn ready(&self, _agent: SealId, _owner: Address) -> Result<(), StorageError> {
@@ -280,5 +299,106 @@ impl AgentStorage for AccountStorage {
 
     async fn tend(&self) -> Result<Tended, StorageError> {
         Ok(Tended::default())
+    }
+}
+
+impl AccountStorage {
+    /// One accept under a held turn: the wish, the settle, and the look that
+    /// answers it.
+    async fn accept_under(
+        &self,
+        agent: SealId,
+        owner: Address,
+        offer: &str,
+        wallet_signed: bool,
+        service: &dyn AccountService,
+        turn: &str,
+    ) -> Result<StorageView, StorageError> {
+        let row = self
+            .store
+            .get(agent)
+            .await
+            .map_err(|_| StorageError::Unavailable(AWAY.into()))?;
+        let Some(row) = row else {
+            return Err(StorageError::NoSuchOffer);
+        };
+        let Some(account) = row.account_id.clone() else {
+            return Err(StorageError::NoSuchOffer);
+        };
+        let cards = asked(service.cards(&account), self.limits.page)
+            .await
+            .ok_or_else(|| StorageError::Unavailable(AWAY.into()))?;
+        let wanted = cards.iter().find(|card| card.id == offer);
+        let acceptable = match wanted.map(|card| card.state) {
+            Some(CardState::Offered) => true,
+            Some(CardState::Active) => {
+                (row.card_id.as_deref() == Some(offer) && row.card_owner == Some(owner))
+                    || (row.wanted_card.as_deref() == Some(offer)
+                        && row.wanted_owner == Some(owner))
+            }
+            _ => false,
+        };
+        if !acceptable {
+            return Err(StorageError::NoSuchOffer);
+        }
+        if !wallet_signed && row.card_id.as_deref() != Some(offer) {
+            let seen = sight(&row, &cards, None);
+            if seen.state == SeenState::Active
+                && seen.live.as_deref() == row.card_id.as_deref()
+                && row.card_owner == Some(owner)
+            {
+                return Err(StorageError::WalletNeeded);
+            }
+        }
+        if !self
+            .store
+            .write(
+                agent,
+                turn,
+                &RowWrite::Wanted {
+                    card: offer.to_string(),
+                    owner,
+                },
+            )
+            .await
+            .map_err(|_| StorageError::Unavailable(AWAY.into()))?
+        {
+            return Err(StorageError::Busy);
+        }
+        let mut row = row;
+        row.wanted_card = Some(offer.to_string());
+        row.wanted_owner = Some(owner);
+        let keys = settle::KeySource {
+            chain_id: self.chain_id,
+            contract: self.contract,
+        };
+        match settle::settle(
+            self.store.as_ref(),
+            service,
+            self.kms.as_ref(),
+            &keys,
+            &row,
+            turn,
+            &cards,
+            None,
+            (self.now)(),
+        )
+        .await
+        {
+            Ok(()) => {}
+            Err(settle::SettleError::Refused(_, code)) => {
+                let now = self.look(agent, owner).await?;
+                return Err(StorageError::CardRefused {
+                    reason: code,
+                    now: Box::new(now),
+                });
+            }
+            Err(settle::SettleError::Unavailable(op, why)) => {
+                tracing::warn!(op, why = %why, "storage: no answer while settling");
+                return Err(StorageError::Unavailable(AWAY.into()));
+            }
+            Err(settle::SettleError::Busy) => return Err(StorageError::Busy),
+        }
+        self.look(agent, owner).await
     }
 }

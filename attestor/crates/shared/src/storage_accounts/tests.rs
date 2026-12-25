@@ -734,12 +734,17 @@ async fn a_wanted_offer_is_taken_once_the_live_card_is_left() {
     assert_eq!(row.card_owner, Some(LI));
     let calls = service.calls();
     assert_eq!(
-        calls[calls.len() - 2],
-        AccountCall::LeaveCard(account.clone(), wang.clone())
+        &calls[calls.len() - 4..calls.len() - 2],
+        &[
+            AccountCall::LeaveCard(account.clone(), wang.clone()),
+            AccountCall::TakeCard(account.clone(), li.clone()),
+        ],
+        "the live card is left before the offer is taken"
     );
-    assert_eq!(
-        calls[calls.len() - 1],
-        AccountCall::TakeCard(account.clone(), li.clone())
+    assert!(
+        matches!(calls[calls.len() - 2], AccountCall::RevokeKey(_))
+            && matches!(calls[calls.len() - 1], AccountCall::AddKey { .. }),
+        "then the old key is revoked and the new one made: {calls:?}"
     );
 }
 
@@ -1296,7 +1301,11 @@ async fn an_accept_takes_the_first_card_and_answers_with_the_look() {
     assert_eq!(row.wanted_card, None);
 
     let again = storage.accept(agent, WANG, &offer, true).await.unwrap();
-    assert_eq!(again.state, CardStanding::Active, "the same request again answers the same");
+    assert_eq!(
+        again.state,
+        CardStanding::Active,
+        "the same request again answers the same"
+    );
     let row = storage_row_of(&storage, agent).await;
     assert_eq!(row.key_number, 1, "no second key for the same owner");
 }
@@ -1356,7 +1365,10 @@ async fn a_live_card_of_the_owner_is_replaced_with_their_wallet_only() {
     let storage = world(store, service.clone(), files);
 
     assert_eq!(
-        storage.accept(agent, WANG, &second, false).await.unwrap_err(),
+        storage
+            .accept(agent, WANG, &second, false)
+            .await
+            .unwrap_err(),
         StorageError::WalletNeeded,
         "a login may not replace a live card the owner brought"
     );
@@ -1368,14 +1380,19 @@ async fn a_live_card_of_the_owner_is_replaced_with_their_wallet_only() {
     assert_eq!(told.cap_micros, Some(2_000_000));
     let row = storage_row_of(&storage, agent).await;
     assert_eq!(row.card_id.as_deref(), Some(second.as_str()));
-    assert_eq!(row.key_number, 2);
-    assert!(service
-        .cards(&account)
-        .await
-        .unwrap()
-        .iter()
-        .any(|card| card.id == first && card.state == CardState::Over),
-        "the old card is left");
+    assert_eq!(
+        row.key_number, 1,
+        "the key was made for Wang already; a new card of his needs no new key"
+    );
+    assert!(
+        service
+            .cards(&account)
+            .await
+            .unwrap()
+            .iter()
+            .any(|card| card.id == first && card.state == CardState::Over),
+        "the old card is left"
+    );
 }
 
 #[tokio::test]
@@ -1413,13 +1430,15 @@ async fn a_giver_without_money_leaves_the_old_card_gone_and_says_so() {
     assert_eq!(now.account, Some(account.clone()));
     let row = storage_row_of(&storage, agent).await;
     assert_eq!(row.wanted_card, None);
-    assert!(service
-        .cards(&account)
-        .await
-        .unwrap()
-        .iter()
-        .any(|card| card.id == first && card.state == CardState::Over),
-        "the old card was left before the new one was asked for");
+    assert!(
+        service
+            .cards(&account)
+            .await
+            .unwrap()
+            .iter()
+            .any(|card| card.id == first && card.state == CardState::Over),
+        "the old card was left before the new one was asked for"
+    );
 }
 
 #[tokio::test]
@@ -1483,7 +1502,11 @@ async fn two_owners_do_not_accept_at_the_same_time() {
     let done = storage.accept(agent, WANG, &wang, true).await.unwrap();
     assert_eq!(done.state, CardStanding::Active);
     let row = storage_row_of(&storage, agent).await;
-    assert_eq!(row.card_owner, Some(WANG), "the one who held the turn takes it");
+    assert_eq!(
+        row.card_owner,
+        Some(WANG),
+        "the one who held the turn takes it"
+    );
 }
 
 async fn storage_row_of(storage: &AccountStorage, agent: SealId) -> StorageRow {
