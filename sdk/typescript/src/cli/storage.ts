@@ -1,0 +1,280 @@
+import {
+  StorageCardMissingError,
+  StorageCardRefusedError,
+  StorageRefusedError,
+  AgentStorageError,
+  type AgentStorageStatus,
+  offerStorageCard,
+  type GiverWallet,
+} from '../AgentStorage';
+import { storageCardMissingWords, storageReasonWords } from '../StorageWords';
+import { CliError } from './errors';
+
+const NO_CARDS_LINE = 'this attestor does not take cards for storage';
+
+export interface StorageIo {
+  ag: {
+    attestorConfig(): Promise<{ storage?: { card_micros?: number; account_url?: string } } | null>;
+    agent: { listMyDeployments(): Promise<Array<{ agentId: bigint | null; sealId: string; name: string | null; phase: string; storage: { state: string; capMicros: number | null; endsAt: number | null } | null }>> };
+    storage: {
+      status(sealId: string): Promise<AgentStorageStatus>;
+      giveCard(sealId: string, opts?: Record<string, unknown>): Promise<AgentStorageStatus>;
+      accept(sealId: string, offerId: string): Promise<AgentStorageStatus>;
+    };
+  };
+  ask: (q: string) => Promise<string>;
+  say: (text: string) => void;
+  findRow: (ref: string) => Promise<{ sealId: string; agentId: bigint | null; name: string | null } | null>;
+  wallet?: GiverWallet;
+  accountServiceFromEnv?: () => { url: string; signinDomain: string } | null;
+  offerStorageCard?: typeof offerStorageCard;
+}
+
+export function parseCardDollars(input: string): number {
+  const t = input.trim();
+  if (!/^\d+(?:\.\d{1,2})?$/.test(t)) {
+    throw new CliError('BAD_FLAG', `${t ? `"${t}"` : 'nothing'} is not a monthly limit — type dollars with at most two decimals, e.g. 1.00`);
+  }
+  const micros = Math.round(parseFloat(t) * 1_000_000);
+  if (micros <= 0) throw new CliError('BAD_FLAG', 'the monthly limit must be above $0.00');
+  return micros;
+}
+
+export function dollarsOf(micros: number | null | undefined): string {
+  return micros == null ? '—' : (micros / 1_000_000).toFixed(2);
+}
+
+const STATE_WORDS: Record<string, string> = {
+  none: 'no card',
+  waiting: 'offer waiting',
+  active: 'card active',
+  other: "a former owner's card",
+  ending: 'card ending',
+  unpaid: 'unpaid',
+};
+
+export function stateInWords(state: string): string {
+  return STATE_WORDS[state] ?? state;
+}
+
+function dateOf(unixSeconds: number | null | undefined): string {
+  return unixSeconds == null || unixSeconds === 0 ? '—' : new Date(unixSeconds * 1000).toISOString().slice(0, 10);
+}
+
+function gbOf(bytes: number | null | undefined): string {
+  if (bytes == null) return '—';
+  const gb = bytes / 1024 ** 3;
+  if (gb < 1) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
+  return `${gb.toFixed(1)} GB`;
+}
+
+function wordsOf(e: unknown, id: string): { text: string; helps: string[] } | null {
+  if (e instanceof StorageCardMissingError) {
+    const words = storageCardMissingWords(e.state, { id });
+    return { text: words.lead, helps: words.helps };
+  }
+  if (e instanceof StorageRefusedError) {
+    const words = storageReasonWords(e.reason, { id, resetsAt: e.resetsAt, whose: e.whose });
+    return { text: words.lead, helps: words.helps };
+  }
+  if (e instanceof StorageCardRefusedError) {
+    const words = storageReasonWords(e.reason, { id });
+    return { text: words.lead, helps: words.helps };
+  }
+  return null;
+}
+
+function refuseLine(io: StorageIo, e: unknown, id: string): void {
+  if (e instanceof AgentStorageError && e.code === 'storage_off') {
+    io.say(`${NO_CARDS_LINE}\n`);
+    return;
+  }
+  const words = wordsOf(e, id);
+  if (words) {
+    io.say(`${words.text}${words.helps.length ? ` — ${words.helps.join(', ')}` : ''}\n`);
+    return;
+  }
+  io.say(`${(e as Error).message}\n`);
+}
+
+const STEP_WORDS: Record<string, string> = {
+  read: 'reading the storage account…',
+  signin: 'signing in at the 0G account service…',
+  change: 'changing the amount…',
+  offer: 'making the offer…',
+  accept: 'taking the card…',
+};
+
+async function storageConfigOf(io: StorageIo): Promise<{ card_micros?: number } | null> {
+  const cfg = await io.ag.attestorConfig().catch(() => null);
+  return cfg?.storage ?? null;
+}
+
+export async function storageOp(io: StorageIo, args: string[]): Promise<void> {
+  const json = args.includes('--json');
+  const words = args.filter((a) => a !== '--json');
+  const cfg = await storageConfigOf(io);
+
+  if (!words.length) {
+    if (!cfg) { io.say(`${NO_CARDS_LINE}\n`); return; }
+    const rows = await io.ag.agent.listMyDeployments();
+    const withCards = rows.filter((r) => r.storage !== null);
+    if (json) {
+      io.say(`${JSON.stringify(withCards.map((r) => ({ agentId: r.agentId != null ? String(r.agentId) : null, sealId: r.sealId, name: r.name, storage: r.storage })))}\n`);
+      return;
+    }
+    if (!withCards.length) { io.say('none of your agents keep data on 0G Storage\n'); return; }
+    for (const r of withCards) {
+      io.say(`${r.agentId != null ? String(r.agentId) : r.sealId.slice(0, 10)}  ${r.name ?? '(no name)'}  ${stateInWords(r.storage!.state)}  $${dollarsOf(r.storage!.capMicros)} a month  ends ${dateOf(r.storage!.endsAt)}\n`);
+    }
+    return;
+  }
+
+  if (words[0] === 'offer') {
+    if (!cfg) { io.say(`${NO_CARDS_LINE}\n`); return; }
+    if (!words[1] || words.length > 4) { io.say('usage: storage offer <storage account id> [dollars] [from=<0G account id>]\n'); return; }
+    const account = words[1];
+    let capMicros = cfg.card_micros ?? 1_000_000;
+    try {
+      if (words[2] && !words[2].startsWith('from=')) capMicros = parseCardDollars(words[2]);
+    } catch (e) {
+      io.say(`${(e as Error).message}\n`);
+      return;
+    }
+    const fromArg = words.find((w) => w.startsWith('from='));
+    const question = `your 0G account offers the storage account ${account} a card of at most $${dollarsOf(capMicros)} a month — sign in and offer it? [y/N]: `;
+    const answer = (await io.ask(question)).trim().toLowerCase();
+    if (answer !== 'y' && answer !== 'yes') { io.say('no offer made\n'); return; }
+    if (!io.wallet) { io.say('a wallet is needed to offer a card — run `login` first\n'); return; }
+    const service = io.accountServiceFromEnv?.() ?? undefined;
+    try {
+      const { offerId } = await (io.offerStorageCard ?? offerStorageCard)({
+        account, capMicros, giver: io.wallet, ...(fromArg ? { from: fromArg.slice(5) } : {}), chainId: 16602, ...(service ? { accountService: service } : {}),
+      });
+      io.say(`offer ${offerId} — the agent's owner takes it with: storage <their agent id> accept ${offerId}\n`);
+    } catch (e) {
+      io.say(`${(e as Error).message}\n`);
+    }
+    return;
+  }
+
+  const row = words[0];
+  const resolved = await io.findRow(row);
+  if (!resolved) { io.say(`no agent ${row} — \`list\` shows your agents\n`); return; }
+  const id = resolved.agentId != null ? String(resolved.agentId) : row;
+  const sealId = resolved.sealId;
+
+  if (words.length === 1) {
+    if (!cfg) { io.say(`${NO_CARDS_LINE}\n`); return; }
+    let s: AgentStorageStatus;
+    try {
+      s = await io.ag.storage.status(sealId);
+    } catch (e) {
+      refuseLine(io, e, id);
+      return;
+    }
+    if (json) { io.say(`${JSON.stringify(s)}\n`); return; }
+    if (!s.account) { io.say(`this agent keeps its data without a card — give it one with: storage ${id} card\n`); return; }
+    io.say(`storage  ${s.account}\n`);
+    io.say(`card     a card of at most $${dollarsOf(s.capMicros)} a month; $${dollarsOf(s.usedMicros)} used this month\n`);
+    io.say(`stored   ${gbOf(s.heldBytes)} of ${gbOf(s.maxBytes)}\n`);
+    io.say(`until    ${dateOf(s.paidUntil)}${s.keptUntil ? `; kept until ${dateOf(s.keptUntil)}` : ''}\n`);
+    io.say(`offers   ${(s.offers ?? []).map((o) => o.id).join(', ') || '(none)'}\n`);
+    return;
+  }
+
+  const sub = words[1];
+  if (sub === 'card') {
+    if (!cfg) { io.say(`${NO_CARDS_LINE}\n`); return; }
+    if (words.length > 4) { io.say(`usage: storage ${id} card [dollars] [from=<0G account id>]\n`); return; }
+    let capMicros = cfg.card_micros ?? 1_000_000;
+    try {
+      if (words[2] && !words[2].startsWith('from=')) capMicros = parseCardDollars(words[2]);
+    } catch (e) {
+      io.say(`${(e as Error).message}\n`);
+      return;
+    }
+    const fromArg = words.find((w) => w.startsWith('from='));
+    const question = `your 0G account pays at most $${dollarsOf(capMicros)} a month for the storage of agent ${id} — sign in and give it the card? [y/N]: `;
+    const answer = (await io.ask(question)).trim().toLowerCase();
+    if (answer !== 'y' && answer !== 'yes') { io.say('no card given\n'); return; }
+    try {
+      const result = await io.ag.storage.giveCard(sealId, {
+        capMicros,
+        ...(fromArg ? { from: fromArg.slice(5) } : {}),
+        ...(io.accountServiceFromEnv?.() ? { accountService: io.accountServiceFromEnv()! } : {}),
+        onStep: (step: string, detail?: { fromMicros: number; toMicros: number }) => {
+          if (step === 'change' && detail) {
+            io.say(`changes the amount from $${dollarsOf(detail.fromMicros)} to $${dollarsOf(detail.toMicros)}\n`);
+            return;
+          }
+          const line = STEP_WORDS[step];
+          if (line) io.say(`${line}\n`);
+        },
+      });
+      io.say(`card given — agent ${id} stores its data on 0G Storage, paid by your 0G account (at most $${dollarsOf(result.capMicros ?? capMicros)} a month)\n`);
+    } catch (e) {
+      refuseLine(io, e, id);
+    }
+    return;
+  }
+
+  if (sub === 'accept') {
+    if (!cfg) { io.say(`${NO_CARDS_LINE}\n`); return; }
+    if (!words[2] || words.length > 3) { io.say(`usage: storage ${id} accept <offer id>\n`); return; }
+    const answer = (await io.ask(`take the card offered to this agent (offer ${words[2]})? [y/N]: `)).trim().toLowerCase();
+    if (answer !== 'y' && answer !== 'yes') { io.say('nothing taken\n'); return; }
+    try {
+      const result = await io.ag.storage.accept(sealId, words[2]);
+      io.say(`card taken — agent ${id} is paid by a card of at most $${dollarsOf(result.capMicros)} a month\n`);
+    } catch (e) {
+      refuseLine(io, e, id);
+    }
+    return;
+  }
+
+  io.say(`usage: storage [id] [card [dollars] [from=<0G account id>] | accept <offer id>] | offer <storage account id> [dollars] [from=<0G account id>]\n`);
+}
+
+export async function askStorageCardAtDeploy(io: { ask: (q: string) => Promise<string>; attestorConfig(): Promise<{ storage?: unknown } | null> }): Promise<number | null> {
+  const cfg = await io.attestorConfig().catch(() => null);
+  if (!cfg?.storage) return null;
+  for (;;) {
+    const answer = (await io.ask('keep its data on 0G Storage, paid by a card from your 0G account? It then needs no OG of its own to save. A monthly limit in dollars, or Enter for no: ')).trim();
+    if (!answer) return null;
+    try {
+      return parseCardDollars(answer);
+    } catch { continue; }
+  }
+}
+
+export async function deployCardEnd(
+  io: { say: (t: string) => void },
+  outcome: Promise<AgentStorageStatus>,
+  p: { agentId: string; sealId: string; capMicros: number | null },
+): Promise<void> {
+  try {
+    const s = await outcome;
+    io.say(`storage card given${s.needed === false ? ' — the data moves there at the agent\'s next start' : ''} (agent ${p.agentId})\n`);
+  } catch (e) {
+    const words = wordsOf(e, p.agentId);
+    if (words) {
+      io.say(`no storage card — ${words.text}${words.helps.length ? ` (${words.helps.join(', ')})` : ''}${words.helps.includes('its owner has to help') ? '' : ` — give one later with: storage ${p.agentId} card`}\n`);
+      return;
+    }
+    if (e instanceof AgentStorageError && e.code === 'storage_off') {
+      io.say(`${NO_CARDS_LINE}\n`);
+      return;
+    }
+    io.say(`no storage card — ${(e as Error).message}; give one later with: storage ${p.agentId} card\n`);
+  }
+}
+
+export function accountServiceFromEnv(env: NodeJS.ProcessEnv = process.env): { url: string; signinDomain: string } | null {
+  const url = env.AGENTDNA_ACCOUNT_URL?.trim();
+  const domain = env.AGENTDNA_ACCOUNT_DOMAIN?.trim();
+  if (!url && !domain) return null;
+  if (!url) throw new CliError('BAD_FLAG', 'AGENTDNA_ACCOUNT_DOMAIN is set without AGENTDNA_ACCOUNT_URL — set both or neither');
+  if (!domain) throw new CliError('BAD_FLAG', 'AGENTDNA_ACCOUNT_URL is set without AGENTDNA_ACCOUNT_DOMAIN — set both or neither');
+  return { url, signinDomain: domain };
+}

@@ -11,6 +11,8 @@
 import { formatEther, parseEther } from 'viem';
 import { findViemError } from '../viemErrors';
 import { AccountRefusedError, SandboxSellerError } from '../SandboxSeller';
+import { StorageCardMissingError, StorageRefusedError, StorageCardRefusedError } from '../AgentStorage';
+import { storageCardMissingWords, storageReasonWords } from '../StorageWords';
 import { SandboxGrantSupersededError } from '../SandboxGrant';
 import { SandboxGrantMissingError } from '../SandboxGrant';
 import { CliError, cmdStep, lifecycleTo, shellStep, shellTo, type ErrorCode } from './errors';
@@ -178,6 +180,18 @@ function httpFields(e: unknown): { status: number; what: string; body: string } 
  * answer becomes what the server said, in one line.
  */
 export function explainError(e: unknown): Plain {
+  if (e instanceof StorageCardMissingError) {
+    const words = storageCardMissingWords(e.state, { id: '<id>' });
+    return { code: 'STORAGE_CARD_MISSING', message: words.lead, remedy: words.helps.map((h) => h.replace('<id>', '<id>')).join(' ') };
+  }
+  if (e instanceof StorageRefusedError) {
+    const words = storageReasonWords(e.reason, { id: '<id>', resetsAt: e.resetsAt, whose: e.whose });
+    return { code: 'STORAGE_REFUSED', message: words.lead, remedy: words.helps.join(' · ') || undefined };
+  }
+  if (e instanceof StorageCardRefusedError) {
+    const words = storageReasonWords(e.reason, { id: '<id>' });
+    return { code: 'STORAGE_CARD_REFUSED', message: words.lead, remedy: words.helps.join(' · ') || undefined };
+  }
   if (e instanceof AccountRefusedError) {
     return { code: 'ACCOUNT_REFUSED', message: `${e.message}${e.reason ? ` (reason: ${e.reason})` : ''}`, remedy: 'check the 0G account — its service said what it can and cannot pay for' };
   }

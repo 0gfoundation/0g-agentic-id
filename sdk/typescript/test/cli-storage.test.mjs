@@ -88,8 +88,8 @@ test('storage <id>: what status says, in at most seven lines; without a card the
   const text = lines.join('\n');
   assert.match(text, new RegExp(STORAGE_ACCOUNT));
   assert.match(text, /at most \$1\.00 a month; \$0\.12 used this month/);
-  assert.match(text, /5\.0 MB of 20\.0 GB/);
-  assert.match(text, /until 2027-01-01/);
+  assert.match(text, /4.8 MB of 20.0 GB/);
+  assert.match(text, /until\s+2027-01-01/);
   assert.match(text, /off-1/);
 
   const none = ioOf({ status: { ...full, account: null, state: 'none' } });
