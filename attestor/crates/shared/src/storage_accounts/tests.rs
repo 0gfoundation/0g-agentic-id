@@ -2,9 +2,15 @@ use super::rows::{
     GuestRow, MemoryStorageStore, PostgresStorageStore, RowWrite, Seen, SeenState, StorageRow,
     StorageStore,
 };
+use super::settle;
 use super::settle::{max_bytes, month_window, sight, standing_for, Sight};
-use crate::account_service::{Card, CardState, StorageMoney};
+use crate::account_service::mocks::{address_of, AccountCall, MockAccountService};
+use crate::account_service::{
+    storage_key_material, AccountError, AccountService as _, Card, CardState, KeyRole, NewKey,
+    StorageMoney,
+};
 use crate::agent_storage::CardStanding;
+use crate::kms::{KmsClient, MockKmsClient};
 use crate::types::SealId;
 use alloy::primitives::Address;
 use chrono::TimeZone as _;
@@ -493,4 +499,496 @@ fn the_month_and_its_midnights() {
     assert_eq!(to, midnight(2026, 12, 26));
     let (from, to) = month_window(midnight(2026, 1, 1));
     assert_eq!((from, to), (midnight(2026, 1, 1), midnight(2026, 1, 2)));
+}
+
+const KEYS: settle::KeySource = settle::KeySource {
+    chain_id: 16602,
+    contract: Address::repeat_byte(0x5b),
+};
+
+const WANG: Address = Address::repeat_byte(0x21);
+const LI: Address = Address::repeat_byte(0x22);
+
+async fn put_row(
+    store: &dyn StorageStore,
+    agent: SealId,
+    account: Option<&str>,
+    card: Option<(&str, Address, i64)>,
+    key: Option<(u32, &str, Address, &str, Address)>,
+    wanted: Option<(&str, Address)>,
+) {
+    store.make(agent).await.unwrap();
+    let turn = store.take_turn(agent, 60).await.unwrap().unwrap();
+    if let Some(account) = account {
+        store
+            .write(agent, &turn.id, &RowWrite::Account(account.into()))
+            .await
+            .unwrap();
+    }
+    if let Some((id, owner, cap_micros)) = card {
+        store
+            .write(
+                agent,
+                &turn.id,
+                &RowWrite::Card {
+                    id: id.into(),
+                    owner,
+                    cap_micros,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    if let Some((number, id, address, principal, owner)) = key {
+        store
+            .write(
+                agent,
+                &turn.id,
+                &RowWrite::Key {
+                    number,
+                    id: id.into(),
+                    address,
+                    principal: principal.into(),
+                    owner,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    if let Some((card, owner)) = wanted {
+        store
+            .write(
+                agent,
+                &turn.id,
+                &RowWrite::Wanted {
+                    card: card.into(),
+                    owner,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    store.end_turn(agent, &turn.id).await.unwrap();
+}
+
+async fn settle_it(
+    store: &dyn StorageStore,
+    service: &MockAccountService,
+    kms: &dyn KmsClient,
+    agent: SealId,
+    account: &str,
+    money: Option<StorageMoney>,
+    now: i64,
+) -> Result<(), settle::SettleError> {
+    let turn = store.take_turn(agent, 60).await.unwrap().expect("the turn");
+    let row = store.get(agent).await.unwrap().unwrap();
+    let cards = service.cards(account).await.unwrap();
+    settle::settle(
+        store, service, kms, &KEYS, &row, &turn.id, &cards, money, now,
+    )
+    .await
+}
+
+/// Wang's card and key, Li's offer just taken at the service, the row as a
+/// process that died right after the take left it.
+async fn sold_to_li(store: &dyn StorageStore, service: &MockAccountService) -> String {
+    let account = service.open(SealId::repeat_byte(0x11)).await.unwrap();
+    let wang = service.offer(&account, "wang", 1_000_000);
+    service.take_card(&account, &wang).await.unwrap();
+    let wang_key = service
+        .add_key(&NewKey {
+            account_id: account.clone(),
+            holder: SealId::repeat_byte(0x11),
+            role: KeyRole::Own,
+            private_key: [1; 32],
+        })
+        .await
+        .unwrap();
+    let li = service.offer(&account, "li", 2_000_000);
+    service.leave_card(&account, &wang).await.unwrap();
+    service.take_card(&account, &li).await.unwrap();
+    put_row(
+        store,
+        SealId::repeat_byte(0x11),
+        Some(&account),
+        Some((&wang, WANG, 1_000_000)),
+        Some((
+            1,
+            &wang_key.key_id,
+            wang_key.address,
+            &wang_key.principal_id,
+            WANG,
+        )),
+        Some((&li, LI)),
+    )
+    .await;
+    account
+}
+
+#[tokio::test]
+async fn a_settle_of_a_sold_agent_takes_the_new_owners_card_and_key() {
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::new();
+    let kms = Arc::new(MockKmsClient::dev());
+    let account = sold_to_li(store.as_ref(), &service).await;
+    let li = service.cards(&account).await.unwrap()[0].id.clone();
+
+    settle_it(
+        store.as_ref(),
+        &service,
+        kms.as_ref(),
+        SealId::repeat_byte(0x11),
+        &account,
+        None,
+        1_000,
+    )
+    .await
+    .unwrap();
+
+    let row = store.get(SealId::repeat_byte(0x11)).await.unwrap().unwrap();
+    assert_eq!(row.card_id.as_deref(), Some(li.as_str()));
+    assert_eq!(row.card_owner, Some(LI));
+    assert_eq!(row.cap_micros, Some(2_000_000));
+    assert_eq!(row.wanted_card, None, "nothing is wanted any more");
+    assert_eq!(row.key_number, 2, "the first key was made for Wang");
+    assert_eq!(row.key_owner, Some(LI));
+    assert_eq!((row.state, row.read_at), (SeenState::Active, 1_000));
+    let number_two = kms
+        .derive(&storage_key_material(
+            16602,
+            KEYS.contract,
+            &account,
+            SealId::repeat_byte(0x11),
+            2,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(row.key_address, Some(address_of(&number_two)));
+    let keys = service.keys();
+    assert!(
+        keys.iter().any(|key| key.principal_id.contains("11")
+            && !key.revoked
+            && key.address == address_of(&number_two)),
+        "Li's key is the live one: {keys:?}"
+    );
+    assert!(
+        keys.iter()
+            .any(|key| key.address == address_of(&[1; 32]) && key.revoked),
+        "Wang's key is dead"
+    );
+}
+
+#[tokio::test]
+async fn a_wanted_offer_is_taken_once_the_live_card_is_left() {
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::new();
+    let kms = Arc::new(MockKmsClient::dev());
+    let agent = SealId::repeat_byte(0x11);
+    let account = service.open(agent).await.unwrap();
+    let wang = service.offer(&account, "wang", 1_000_000);
+    service.take_card(&account, &wang).await.unwrap();
+    let wang_key = service
+        .add_key(&NewKey {
+            account_id: account.clone(),
+            holder: agent,
+            role: KeyRole::Own,
+            private_key: [2; 32],
+        })
+        .await
+        .unwrap();
+    let li = service.offer(&account, "li", 2_000_000);
+    put_row(
+        store.as_ref(),
+        agent,
+        Some(&account),
+        Some((&wang, WANG, 1_000_000)),
+        Some((
+            1,
+            &wang_key.key_id,
+            wang_key.address,
+            &wang_key.principal_id,
+            WANG,
+        )),
+        Some((&li, LI)),
+    )
+    .await;
+
+    settle_it(
+        store.as_ref(),
+        &service,
+        kms.as_ref(),
+        agent,
+        &account,
+        None,
+        1_000,
+    )
+    .await
+    .unwrap();
+
+    let row = store.get(agent).await.unwrap().unwrap();
+    assert_eq!(row.card_id.as_deref(), Some(li.as_str()));
+    assert_eq!(row.card_owner, Some(LI));
+    let calls = service.calls();
+    let said = |what: &str| {
+        calls
+            .iter()
+            .filter(|call| format!("{call:?}").contains(what))
+            .count()
+    };
+    assert_eq!(said("LeaveCard"), 1, "{calls:?}");
+    assert_eq!(said("TakeCard"), 1, "{calls:?}");
+}
+
+#[tokio::test]
+async fn a_refused_take_ends_the_wish_and_the_old_card_is_gone() {
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::new();
+    let kms = Arc::new(MockKmsClient::dev());
+    let agent = SealId::repeat_byte(0x11);
+    let account = service.open(agent).await.unwrap();
+    let wang = service.offer(&account, "wang", 1_000_000);
+    service.take_card(&account, &wang).await.unwrap();
+    let wang_key = service
+        .add_key(&NewKey {
+            account_id: account.clone(),
+            holder: agent,
+            role: KeyRole::Own,
+            private_key: [3; 32],
+        })
+        .await
+        .unwrap();
+    let li = service.offer(&account, "li", 2_000_000);
+    service.has_money("li", false);
+    put_row(
+        store.as_ref(),
+        agent,
+        Some(&account),
+        Some((&wang, WANG, 1_000_000)),
+        Some((
+            1,
+            &wang_key.key_id,
+            wang_key.address,
+            &wang_key.principal_id,
+            WANG,
+        )),
+        Some((&li, LI)),
+    )
+    .await;
+
+    let refused = settle_it(
+        store.as_ref(),
+        &service,
+        kms.as_ref(),
+        agent,
+        &account,
+        None,
+        1_000,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        refused,
+        settle::SettleError::Refused("take_card", "sponsor_unfunded".into())
+    );
+
+    let row = store.get(agent).await.unwrap().unwrap();
+    assert_eq!(row.wanted_card, None, "nothing is wanted any more");
+    assert_eq!(
+        row.state,
+        SeenState::None,
+        "the giver without money does not pay, and the old card was left"
+    );
+    assert_eq!(row.card_id.as_deref(), Some(wang.as_str()));
+}
+
+#[tokio::test]
+async fn a_take_without_an_answer_keeps_the_wish() {
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::new();
+    let kms = Arc::new(MockKmsClient::dev());
+    let agent = SealId::repeat_byte(0x11);
+    let account = service.open(agent).await.unwrap();
+    let wang = service.offer(&account, "wang", 1_000_000);
+    service.take_card(&account, &wang).await.unwrap();
+    let wang_key = service
+        .add_key(&NewKey {
+            account_id: account.clone(),
+            holder: agent,
+            role: KeyRole::Own,
+            private_key: [4; 32],
+        })
+        .await
+        .unwrap();
+    let li = service.offer(&account, "li", 2_000_000);
+    put_row(
+        store.as_ref(),
+        agent,
+        Some(&account),
+        Some((&wang, WANG, 1_000_000)),
+        Some((
+            1,
+            &wang_key.key_id,
+            wang_key.address,
+            &wang_key.principal_id,
+            WANG,
+        )),
+        Some((&li, LI)),
+    )
+    .await;
+    service.refuse(
+        "take_card",
+        AccountError::Unavailable {
+            op: "take_card",
+            why: "no answer".into(),
+        },
+    );
+
+    let error = settle_it(
+        store.as_ref(),
+        &service,
+        kms.as_ref(),
+        agent,
+        &account,
+        None,
+        1_000,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, settle::SettleError::Unavailable(_, _)));
+
+    let row = store.get(agent).await.unwrap().unwrap();
+    assert_eq!(
+        row.wanted_card.as_deref(),
+        Some(li.as_str()),
+        "it stays wanted"
+    );
+    service.accept("take_card");
+    settle_it(
+        store.as_ref(),
+        &service,
+        kms.as_ref(),
+        agent,
+        &account,
+        None,
+        2_000,
+    )
+    .await
+    .unwrap();
+    let row = store.get(agent).await.unwrap().unwrap();
+    assert_eq!(
+        row.card_owner,
+        Some(LI),
+        "the next settle goes on from there"
+    );
+}
+
+#[tokio::test]
+async fn the_old_key_is_dead_before_the_new_one_exists() {
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::new();
+    let kms = Arc::new(MockKmsClient::dev());
+    let account = sold_to_li(store.as_ref(), &service).await;
+    service.refuse(
+        "revoke_key",
+        AccountError::Unavailable {
+            op: "revoke_key",
+            why: "no answer".into(),
+        },
+    );
+
+    let error = settle_it(
+        store.as_ref(),
+        &service,
+        kms.as_ref(),
+        SealId::repeat_byte(0x11),
+        &account,
+        None,
+        1_000,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, settle::SettleError::Unavailable(_, _)));
+    assert!(
+        !service
+            .calls()
+            .iter()
+            .any(|call| matches!(call, AccountCall::AddKey { .. })),
+        "no new key while the old one may still live"
+    );
+    let row = store.get(SealId::repeat_byte(0x11)).await.unwrap().unwrap();
+    assert_eq!(
+        row.key_owner,
+        Some(WANG),
+        "the row says whose key it still is"
+    );
+
+    service.accept("revoke_key");
+    settle_it(
+        store.as_ref(),
+        &service,
+        kms.as_ref(),
+        SealId::repeat_byte(0x11),
+        &account,
+        None,
+        2_000,
+    )
+    .await
+    .unwrap();
+    let row = store.get(SealId::repeat_byte(0x11)).await.unwrap().unwrap();
+    assert_eq!((row.key_number, row.key_owner), (2, Some(LI)));
+}
+
+#[tokio::test]
+async fn a_number_that_is_taken_already_goes_up() {
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::new();
+    let kms = Arc::new(MockKmsClient::dev());
+    let agent = SealId::repeat_byte(0x11);
+    let account = sold_to_li(store.as_ref(), &service).await;
+    let elsewhere = service.open(SealId::repeat_byte(0x22)).await.unwrap();
+    let taken = kms
+        .derive(&storage_key_material(
+            16602,
+            KEYS.contract,
+            &account,
+            agent,
+            2,
+        ))
+        .await
+        .unwrap();
+    service
+        .add_key(&NewKey {
+            account_id: elsewhere,
+            holder: agent,
+            role: KeyRole::Own,
+            private_key: taken,
+        })
+        .await
+        .unwrap();
+
+    settle_it(
+        store.as_ref(),
+        &service,
+        kms.as_ref(),
+        agent,
+        &account,
+        None,
+        1_000,
+    )
+    .await
+    .unwrap();
+
+    let row = store.get(agent).await.unwrap().unwrap();
+    assert_eq!(row.key_number, 3, "the second number was taken already");
+    let number_three = kms
+        .derive(&storage_key_material(
+            16602,
+            KEYS.contract,
+            &account,
+            agent,
+            3,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(row.key_address, Some(address_of(&number_three)));
 }
