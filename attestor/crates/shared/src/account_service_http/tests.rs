@@ -38,6 +38,33 @@ fn quick_limits() -> Limits {
 
 type Override = Box<dyn Fn(&Recorded) -> Option<(u16, String)> + Send + Sync>;
 
+
+fn pattern_matches(pattern: &str, key: &str) -> bool {
+    let parts: Vec<&str> = pattern.split('*').collect();
+    let mut rest = key;
+    for (i, part) in parts.iter().enumerate() {
+        if i == 0 {
+            if part.is_empty() || rest.starts_with(part) {
+                rest = &rest[part.len()..];
+            } else {
+                return false;
+            }
+        } else if i + 1 == parts.len() {
+            if !rest.ends_with(part) {
+                return false;
+            }
+        } else if part.is_empty() {
+            continue;
+        } else {
+            match rest.find(part) {
+                Some(at) => rest = &rest[at + part.len()..],
+                None => return false,
+            }
+        }
+    }
+    true
+}
+
 struct Fake {
     routes: Mutex<HashMap<String, std::collections::VecDeque<(u16, String)>>>,
     over: Option<Override>,
@@ -65,7 +92,8 @@ impl Fake {
             } else {
                 routes
                     .keys()
-                    .find(|k| k.ends_with('*') && key.starts_with(k.trim_end_matches('*')))
+                    .filter(|k| k.contains('*') && pattern_matches(k, &key))
+                    .max_by_key(|k| k.chars().filter(|c| *c != '*').count())
                     .cloned()
             }
         };
@@ -818,6 +846,301 @@ async fn a_big_answer_is_read_within_the_limit() {
         )
         .await;
     assert!(result.is_ok());
+}
+
+
+const SERVICE_ID: &str = "01a2aca3-50e3-7864-981e-640e4dded01f";
+const KEY_ID: &str = "01a2aca3-50f6-77c8-8649-656c56ed561d";
+const KEY_ADDRESS: &str = "0x85710013e979e630e9218ef7ae1aee0ae088be57";
+
+fn services_answer(names: &[&str]) -> String {
+    let entries: Vec<String> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            format!(
+                r#"{{"id":"01a2aca3-50e3-7864-981e-640e4dded0{}","name":"{name}","created_at":0}}"#,
+                i + 10
+            )
+        })
+        .collect();
+    format!(r#"{{"services":[{}]}}"#, entries.join(","))
+}
+
+fn registered_key() -> crate::account_service::NewKey {
+    crate::account_service::NewKey {
+        account_id: ORG_ID.into(),
+        holder: AGENT,
+        role: crate::account_service::KeyRole::Own,
+        private_key: [0x42; 32],
+    }
+}
+
+fn guest_key() -> crate::account_service::NewKey {
+    crate::account_service::NewKey {
+        account_id: ORG_ID.into(),
+        holder: AGENT,
+        role: crate::account_service::KeyRole::Guest {
+            expires_at: 1800784714,
+            month_micros: 50000,
+        },
+        private_key: [0x42; 32],
+    }
+}
+
+fn key_answer(address: &str, principal: &str, expires_at: i64) -> String {
+    format!(r#"{{"id":"{KEY_ID}","type":"signed","address":"{address}","account_id":"{ORG_ID}","principal_id":"{principal}","kind":"key","purpose":"product","name":"n","products":["storage"],"scopes":[],"created_at":0,"expires_at":{expires_at},"last_used_at":0}}"#)
+}
+
+fn add_key_routes() -> Vec<((&'static str, &'static str), Vec<(u16, String)>)> {
+    vec![
+        (("GET", "/v1/accounts/*/services"), vec![(200, services_answer(&[]))]),
+        (("POST", "/v1/accounts/*/services"), vec![(201, format!(r#"{{"id":"{SERVICE_ID}","name":"n","created_at":0}}"#))]),
+        (("PUT", "/v1/principals/*/limits/storage/publish"), vec![(204, String::new())]),
+        (("PUT", "/v1/principals/*/limits/storage/delete"), vec![(204, String::new())]),
+        (("PUT", "/v1/principals/*/limits/storage/upload"), vec![(204, String::new())]),
+        (("PUT", "/v1/principals/*/budgets/*"), vec![(204, String::new())]),
+        (("POST", "/v1/keys/nonce"), vec![(200, r#"{"nonce":"96b7b15c3db13ec3ecc17a02a2c922d9"}"#.into())]),
+        (("POST", "/v1/accounts/*/keys"), vec![(201, key_answer(&format!("{:#x}", session::address_of(&[0x42; 32])), SERVICE_ID, 0))]),
+        (("GET", "/v1/accounts/*/keys"), vec![(200, format!(r#"{{"keys":[]}}"#))]),
+    ]
+}
+
+fn paths_of(rig: &Rig, method: &str) -> Vec<String> {
+    rig.server
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.method == method)
+        .map(|r| r.path.clone())
+        .filter(|p| !p.starts_with("/v1/auth"))
+        .collect()
+}
+
+#[tokio::test]
+async fn add_key_registers_an_own_key_in_the_order() {
+    let rig = rig(&add_key_routes());
+    let service = service(&rig);
+    let added = service.inner.add_key(&registered_key()).await.unwrap();
+    assert_eq!(added.key_id, KEY_ID);
+    assert_eq!(added.principal_id, SERVICE_ID);
+    assert_eq!(added.address, session::address_of(&[0x42; 32]));
+    assert_eq!(added.expires_at, None);
+    assert_eq!(
+        paths_of(&rig, "PUT"),
+        vec![
+            "/v1/principals/01a2aca3-50e3-7864-981e-640e4dded01f/limits/storage/publish".to_string(),
+            "/v1/principals/01a2aca3-50e3-7864-981e-640e4dded01f/limits/storage/delete".to_string(),
+        ]
+    );
+    assert_eq!(
+        paths_of(&rig, "POST"),
+        vec![
+            format!("/v1/accounts/{ORG_ID}/services"),
+            "/v1/keys/nonce".to_string(),
+            format!("/v1/accounts/{ORG_ID}/keys"),
+        ]
+    );
+    let requests = rig.server.requests.lock().unwrap();
+    let create = requests
+        .iter()
+        .find(|r| r.path.ends_with("/services") && r.method == "POST")
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&create.body).unwrap();
+    assert_eq!(body["name"], format!("agent {AGENT:#x}"));
+    assert_eq!(
+        create.headers["idempotency-key"],
+        format!("agentdna-svc-{ORG_ID}-{AGENT:#x}")
+    );
+    let register = requests
+        .iter()
+        .find(|r| r.path.ends_with("/keys") && r.method == "POST")
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&register.body).unwrap();
+    assert_eq!(body["address"], format!("{:#x}", session::address_of(&[0x42; 32])));
+    assert_eq!(body["name"], format!("agent {AGENT:#x}"));
+    assert_eq!(body["nonce"], "96b7b15c3db13ec3ecc17a02a2c922d9");
+    assert_eq!(body["principal_id"], SERVICE_ID);
+    assert_eq!(body["products"], serde_json::json!(["storage"]));
+    assert_eq!(body["type"], "signed");
+    assert!(body.get("expires_at").is_none());
+    let keys: Vec<&str> = body.as_object().unwrap().keys().map(|k| k.as_str()).collect();
+    assert_eq!(
+        keys,
+        vec!["address", "name", "nonce", "principal_id", "products", "signature", "type"]
+    );
+}
+
+#[tokio::test]
+async fn add_key_registers_a_guest_key_with_upload_off_and_a_budget() {
+    let mut routes = add_key_routes();
+    routes.push((
+        ("POST", "/v1/accounts/*/keys"),
+        vec![(
+            201,
+            key_answer(
+                &format!("{:#x}", session::address_of(&[0x42; 32])),
+                SERVICE_ID,
+                1800784714,
+            ),
+        )],
+    ));
+    let rig = rig(&routes);
+    let service = service(&rig);
+    let added = service.inner.add_key(&guest_key()).await.unwrap();
+    assert_eq!(added.expires_at, Some(1800784714));
+    assert_eq!(
+        paths_of(&rig, "PUT"),
+        vec![
+            "/v1/principals/01a2aca3-50e3-7864-981e-640e4dded01f/limits/storage/publish".to_string(),
+            "/v1/principals/01a2aca3-50e3-7864-981e-640e4dded01f/limits/storage/delete".to_string(),
+            "/v1/principals/01a2aca3-50e3-7864-981e-640e4dded01f/limits/storage/upload".to_string(),
+            "/v1/principals/01a2aca3-50e3-7864-981e-640e4dded01f/budgets/month?product=storage".to_string(),
+        ]
+    );
+    let requests = rig.server.requests.lock().unwrap();
+    let budget = requests
+        .iter()
+        .find(|r| r.path.starts_with("/v1/principals/") && r.path.contains("budgets"))
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&budget.body).unwrap();
+    assert_eq!(body["amount_micros"], 50000);
+    let register = requests
+        .iter()
+        .find(|r| r.path.ends_with("/keys") && r.method == "POST")
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&register.body).unwrap();
+    assert_eq!(body["expires_at"], 1800784714);
+}
+
+#[tokio::test]
+async fn a_failing_limit_registers_no_key() {
+    let mut routes = add_key_routes();
+    routes.push((
+        ("PUT", "/v1/principals/*/limits/storage/delete"),
+        vec![(500, String::new())],
+    ));
+    let rig = rig(&routes);
+    let service = service(&rig);
+    assert!(service.inner.add_key(&registered_key()).await.is_err());
+    assert_eq!(count(&rig, "POST", "/v1/keys/nonce"), 0);
+    assert_eq!(count(&rig, "POST", &format!("/v1/accounts/{ORG_ID}/keys")), 0);
+}
+
+#[tokio::test]
+async fn an_existing_principal_is_used_again() {
+    let mut routes = add_key_routes();
+    routes.push((
+        ("GET", "/v1/accounts/*/services"),
+        vec![(
+            200,
+            services_answer(&[&format!("agent {AGENT:#x}")]),
+        )],
+    ));
+    let rig = rig(&routes);
+    let service = service(&rig);
+    let added = service.inner.add_key(&registered_key()).await.unwrap();
+    assert_eq!(added.principal_id, "01a2aca3-50e3-7864-981e-640e4dded010");
+    assert_eq!(count_prefix(&rig, "POST", "/v1/accounts/"), 1);
+    assert_eq!(count(&rig, "POST", "/v1/keys/nonce"), 1);
+}
+
+#[test]
+fn the_recorded_key_signature_belongs_to_the_recorded_address() {
+    let recorded = calls::key_message(ORG_ID, "01a2aca3-50e3-7864-981e-640e4dded01f", "96b7b15c3db13ec3ecc17a02a2c922d9");
+    assert_eq!(
+        recorded,
+        "0G account key\naccount: 01a2aca3-507e-7766-93af-0bffe322d384\nprincipal: 01a2aca3-50e3-7864-981e-640e4dded01f\nnonce: 96b7b15c3db13ec3ecc17a02a2c922d9"
+    );
+    let recorded_signature = "2522b968b863e9429954a3129499303a44cbc943aca078ee32737d1fbf4d6c270d8feef4193f98d2e7ddf37141136b1909dae20b578a0915a9e82e22370425581c";
+    let bytes: Vec<u8> = (0..recorded_signature.len() / 2)
+        .map(|i| u8::from_str_radix(&recorded_signature[2 * i..2 * i + 2], 16).unwrap())
+        .collect();
+    let prefixed = format!("\x19Ethereum Signed Message:\n{}{}", recorded.len(), recorded);
+    let digest = keccak256(prefixed.as_bytes()).0;
+    let recovered = crate::crypto::recover_prehash_signer(&digest, &bytes).unwrap();
+    assert_eq!(
+        recovered,
+        KEY_ADDRESS.parse::<alloy::primitives::Address>().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn a_taken_key_in_the_list_is_the_answer() {
+    let mut routes = add_key_routes();
+    routes.push((
+        ("POST", "/v1/accounts/*/keys"),
+        vec![(
+            409,
+            r#"{"error":{"code":"key_taken","message":"that key is registered already"}}"#.into(),
+        )],
+    ));
+    routes.push((
+        ("GET", "/v1/accounts/*/keys"),
+        vec![(
+            200,
+            format!(r#"{{"keys":[{}]}}"#, key_answer(&session::address_of(&[0x42; 32]).to_string(), SERVICE_ID, 0)),
+        )],
+    ));
+    let rig = rig(&routes);
+    let service = service(&rig);
+    let added = service.inner.add_key(&registered_key()).await.unwrap();
+    assert_eq!(added.key_id, KEY_ID);
+    assert_eq!(added.principal_id, SERVICE_ID);
+    assert_eq!(added.expires_at, None);
+    assert!(paths_of(&rig, "PUT").len() == 2);
+}
+
+#[tokio::test]
+async fn a_taken_key_under_another_principal_or_absent_is_key_taken() {
+    for list in [
+        key_answer(&session::address_of(&[0x42; 32]).to_string(), "01a2aca3-5286-7c58-9d8c-65eb877c4df4", 0),
+        key_answer("0x1111111111111111111111111111111111111111", SERVICE_ID, 0),
+    ] {
+        let mut routes = add_key_routes();
+        routes.push((
+            ("POST", "/v1/accounts/*/keys"),
+            vec![(
+                409,
+                r#"{"error":{"code":"key_taken","message":"taken"}}"#.into(),
+            )],
+        ));
+        routes.push((
+            ("GET", "/v1/accounts/*/keys"),
+            vec![(200, format!(r#"{{"keys":[{list}]}}"#))],
+        ));
+        let rig = rig(&routes);
+        let service = service(&rig);
+        let result = service.inner.add_key(&registered_key()).await;
+        assert!(matches!(result, Err(AccountError::KeyTaken)));
+    }
+    let mut routes = add_key_routes();
+    routes.push((
+        ("POST", "/v1/accounts/*/keys"),
+        vec![(
+            409,
+            r#"{"error":{"code":"key_taken","message":"taken"}}"#.into(),
+        )],
+    ));
+    let rig = rig(&routes);
+    let service = service(&rig);
+    let result = service.inner.add_key(&registered_key()).await;
+    assert!(matches!(result, Err(AccountError::KeyTaken)));
+}
+
+#[tokio::test]
+async fn add_key_refuses_a_bad_account_id_without_a_call() {
+    let rig = rig(&add_key_routes());
+    let service = service(&rig);
+    let mut key = registered_key();
+    key.account_id = "../x".into();
+    let result = service.inner.add_key(&key).await;
+    assert!(matches!(
+        result,
+        Err(AccountError::Refused { code, .. }) if code == "not_found"
+    ));
+    assert_eq!(rig.server.requests.lock().unwrap().len(), 0);
 }
 
 #[tokio::test]

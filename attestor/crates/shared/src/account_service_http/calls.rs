@@ -132,6 +132,26 @@ pub(crate) struct BalanceEntry {
     pub(crate) reclaim_at: i64,
 }
 
+pub(crate) fn key_message(account_id: &str, principal_id: &str, nonce: &str) -> String {
+    format!(
+        "0G account key\naccount: {account_id}\nprincipal: {principal_id}\nnonce: {nonce}"
+    )
+}
+
+#[derive(serde::Serialize)]
+struct RegisterKey {
+    address: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expires_at: Option<i64>,
+    name: String,
+    nonce: String,
+    principal_id: String,
+    products: Vec<String>,
+    signature: String,
+    #[serde(rename = "type")]
+    kind: String,
+}
+
 pub(crate) enum Mapped {
     Ok(Vec<u8>),
     InProgress,
@@ -567,8 +587,195 @@ impl Inner {
         &self,
         key: &crate::account_service::NewKey,
     ) -> Result<crate::account_service::AddedKey, AccountError> {
-        let _ = key;
-        Err(unavailable("add_key", "the client does not do this yet"))
+        const OP: &str = "add_key";
+        tokio::time::timeout(self.limits.step, self.add_key_steps(key))
+            .await
+            .map_err(|_| unavailable(OP, "no answer in time"))?
+    }
+
+    async fn add_key_steps(
+        &self,
+        key: &crate::account_service::NewKey,
+    ) -> Result<crate::account_service::AddedKey, AccountError> {
+        const OP: &str = "add_key";
+        if !id_is_uuid(&key.account_id) {
+            return Err(refused(OP, "not_found"));
+        }
+        let name = format!("agent {:#x}", key.holder);
+        let address = super::session::address_of(&key.private_key);
+        let principal_id = self
+            .principal_of(&key.account_id, &name, format!("{:#x}", key.holder))
+            .await?;
+        let (limits, budget) = match key.role {
+            crate::account_service::KeyRole::Own => (vec!["publish", "delete"], None),
+            crate::account_service::KeyRole::Guest { month_micros, .. } => (
+                vec!["publish", "delete", "upload"],
+                Some(month_micros),
+            ),
+        };
+        for what in limits {
+            self.send(
+                AccountUser::Owner,
+                OP,
+                "PUT",
+                &format!("/v1/principals/{principal_id}/limits/storage/{what}"),
+                None,
+                Some(serde_json::json!({"value": 0})),
+                204,
+                false,
+            )
+            .await?;
+        }
+        if let Some(month_micros) = budget {
+            self.send(
+                AccountUser::Owner,
+                OP,
+                "PUT",
+                &format!("/v1/principals/{principal_id}/budgets/month?product=storage"),
+                None,
+                Some(serde_json::json!({"amount_micros": month_micros})),
+                204,
+                false,
+            )
+            .await?;
+        }
+        let nonce_answer = self
+            .send(
+                AccountUser::Owner,
+                OP,
+                "POST",
+                "/v1/keys/nonce",
+                None,
+                None,
+                200,
+                false,
+            )
+            .await?;
+        let nonce: NonceAnswer = serde_json::from_slice(&nonce_answer)
+            .map_err(|_| unavailable(OP, "the answer cannot be read"))?;
+        let message = key_message(&key.account_id, &principal_id, &nonce.nonce);
+        let signature = eip191(&key.private_key, &message);
+        let register = RegisterKey {
+            address: format!("{address:#x}"),
+            expires_at: match key.role {
+                crate::account_service::KeyRole::Guest { expires_at, .. } => Some(expires_at),
+                crate::account_service::KeyRole::Own => None,
+            },
+            name: name.clone(),
+            nonce: nonce.nonce,
+            principal_id: principal_id.clone(),
+            products: vec!["storage".into()],
+            signature,
+            kind: "signed".into(),
+        };
+        let body = serde_json::to_value(&register)
+            .map_err(|_| unavailable(OP, "the answer cannot be read"))?;
+        match self
+            .send(
+                AccountUser::Owner,
+                OP,
+                "POST",
+                &format!("/v1/accounts/{}/keys", key.account_id),
+                None,
+                Some(body),
+                201,
+                false,
+            )
+            .await
+        {
+            Ok(answer) => {
+                let entry: KeyEntry = serde_json::from_slice(&answer)
+                    .map_err(|_| unavailable(OP, "the answer cannot be read"))?;
+                Ok(crate::account_service::AddedKey {
+                    key_id: entry.id,
+                    principal_id,
+                    address,
+                    expires_at: (entry.expires_at != 0).then_some(entry.expires_at),
+                })
+            }
+            Err(AccountError::KeyTaken) => {
+                let list = self
+                    .send(
+                        AccountUser::Owner,
+                        OP,
+                        "GET",
+                        &format!("/v1/accounts/{}/keys", key.account_id),
+                        None,
+                        None,
+                        200,
+                        false,
+                    )
+                    .await?;
+                let list: KeysAnswer = serde_json::from_slice(&list)
+                    .map_err(|_| unavailable(OP, "the answer cannot be read"))?;
+                let want = format!("{address:#x}");
+                list.keys
+                    .iter()
+                    .find(|entry| {
+                        entry.address.to_ascii_lowercase() == want
+                            && entry.principal_id == principal_id
+                    })
+                    .map(|entry| crate::account_service::AddedKey {
+                        key_id: entry.id.clone(),
+                        principal_id: entry.principal_id.clone(),
+                        address,
+                        expires_at: (entry.expires_at != 0).then_some(entry.expires_at),
+                    })
+                    .ok_or(AccountError::KeyTaken)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn principal_of(
+        &self,
+        account_id: &str,
+        name: &str,
+        idem_tail: String,
+    ) -> Result<String, AccountError> {
+        const OP: &str = "add_key";
+        let list = self
+            .send(
+                AccountUser::Owner,
+                OP,
+                "GET",
+                &format!("/v1/accounts/{account_id}/services"),
+                None,
+                None,
+                200,
+                false,
+            )
+            .await?;
+        let services: ServicesAnswer = serde_json::from_slice(&list)
+            .map_err(|_| unavailable(OP, "the answer cannot be read"))?;
+        if let Some(found) = services
+            .services
+            .iter()
+            .find(|entry| entry.name == name)
+        {
+            if !id_is_uuid(&found.id) {
+                return Err(unavailable(OP, "the answer cannot be read"));
+            }
+            return Ok(found.id.clone());
+        }
+        let created = self
+            .send(
+                AccountUser::Owner,
+                OP,
+                "POST",
+                &format!("/v1/accounts/{account_id}/services"),
+                Some(format!("agentdna-svc-{account_id}-{idem_tail}")),
+                Some(serde_json::json!({"name": name})),
+                201,
+                false,
+            )
+            .await?;
+        let service: IdAnswer = serde_json::from_slice(&created)
+            .map_err(|_| unavailable(OP, "the answer cannot be read"))?;
+        if !id_is_uuid(&service.id) {
+            return Err(unavailable(OP, "the answer cannot be read"));
+        }
+        Ok(service.id)
     }
 
     pub(crate) async fn extend_key(
