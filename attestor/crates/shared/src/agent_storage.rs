@@ -199,6 +199,13 @@ pub struct OwnAccount {
     pub max_bytes: u64,
 }
 
+/// What one pass of [`AgentStorage::tend`] did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tended {
+    pub agents: usize,
+    pub failed: usize,
+}
+
 /// `owner` is always who owns the agent now, read from the chain.
 #[async_trait]
 pub trait AgentStorage: Send + Sync {
@@ -253,6 +260,11 @@ pub trait AgentStorage: Send + Sync {
     /// without which the storage service takes no upload.
     async fn send_notices_code(&self, address: &str) -> Result<(), StorageError>;
     async fn bind_notices(&self, address: &str, code: &str) -> Result<(), StorageError>;
+
+    /// Once an hour, by one process at a time: finishes what an accept left
+    /// open, reads the cards anew, and looks whether the storage service can
+    /// still take uploads.
+    async fn tend(&self) -> Result<Tended, StorageError>;
 }
 
 /// A file on the new storage that belongs to an agent's data.
@@ -345,6 +357,10 @@ impl AgentStorage for NoStorage {
 
     async fn bind_notices(&self, _: &str, _: &str) -> Result<(), StorageError> {
         Err(StorageError::Off)
+    }
+
+    async fn tend(&self) -> Result<Tended, StorageError> {
+        Ok(Tended::default())
     }
 }
 

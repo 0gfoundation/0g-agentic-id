@@ -37,6 +37,7 @@ pub mod runtime_creates;
 pub mod sandbox;
 pub mod placements;
 pub mod sandbox_ways;
+pub mod storage_accounts;
 pub mod storage_zg;
 pub mod tapp_grpc;
 pub mod tee;

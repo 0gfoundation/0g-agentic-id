@@ -9,6 +9,7 @@ mod jobs;
 mod lineage;
 mod lost_creates;
 mod provision_deadline;
+mod storage_pass;
 mod sweep;
 
 use attestor_shared::{
@@ -270,6 +271,17 @@ async fn main() -> anyhow::Result<()> {
             }
         });
     }
+
+    storage_pass::spawn(
+        attestor_shared::storage_accounts::from_config(
+            &cfg,
+            kms.clone(),
+            &pool,
+            Arc::new(attestor_shared::agent_storage::NoFiles),
+        )
+        .await?,
+        pool.clone(),
+    );
 
     // background sweep task — four responsibilities, same 60s tick:
     //  (a) job-queue retention (delete done/failed older than threshold)

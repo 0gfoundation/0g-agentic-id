@@ -25,6 +25,7 @@ pub enum StorageCall {
     Listed(Vec<(SealId, Address)>),
     SendNoticesCode(String),
     BindNotices(String, String),
+    Tend,
 }
 
 pub struct MockAgentStorage {
@@ -169,6 +170,11 @@ impl AgentStorage for MockAgentStorage {
     async fn bind_notices(&self, address: &str, code: &str) -> Result<(), StorageError> {
         let call = StorageCall::BindNotices(address.into(), code.into());
         self.take("bind_notices", call).await
+    }
+
+    async fn tend(&self) -> Result<Tended, StorageError> {
+        self.take("tend", StorageCall::Tend).await?;
+        Ok(Tended::default())
     }
 }
 

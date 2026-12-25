@@ -151,6 +151,14 @@ async fn main() -> anyhow::Result<()> {
         stores.notes.clone(),
     );
     let sandbox: Arc<dyn SandboxClient> = ways.clone();
+    let storage = attestor_shared::storage_accounts::from_config(
+        &cfg,
+        kms.clone(),
+        &pool,
+        Arc::new(attestor_shared::agent_storage::NoFiles),
+    )
+    .await?;
+
     let state = AppState {
         providers,
         cfg: cfg.clone(),
@@ -166,7 +174,7 @@ async fn main() -> anyhow::Result<()> {
             pool.clone(),
         ),
         sandbox_grantee,
-        storage: Arc::new(attestor_shared::agent_storage::NoStorage),
+        storage,
         jobs,
         events,
     };
