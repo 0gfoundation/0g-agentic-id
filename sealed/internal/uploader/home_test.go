@@ -277,6 +277,14 @@ func TestMove_FromAnotherAccountCopiesAndLeavesTheChainAlone(t *testing.T) {
 	}
 }
 
+func TestBehind_AFileElsewhereIsSaidToBe(t *testing.T) {
+	h, _, _ := ofAnotherAccount(t)
+	h.up.untold = false
+	if why, err := h.up.Behind(context.Background()); err != nil || why != "APPEND_SYSTEM.md is not in the agent's own storage account" {
+		t.Fatalf("Behind = %q, %v", why, err)
+	}
+}
+
 func TestMove_ACopyCutOffIsFinishedByTheNext(t *testing.T) {
 	for at := 1; at <= 4; at++ {
 		h, hs, c := ofAnotherAccount(t)
