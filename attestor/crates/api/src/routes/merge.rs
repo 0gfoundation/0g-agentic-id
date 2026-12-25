@@ -127,10 +127,40 @@ pub async fn handle_keys(
         entries = entries.len(),
         "merge keys: source keys re-sealed to the clone"
     );
+    // What the clone needs to read the source's files. The keys above prove
+    // the clone may merge; this is read access to what it merged from. An
+    // error keeps the whole answer — no key of the source is handed out on
+    // the way to a refusal — and a field that cannot be sealed is never left
+    // out in silence: a reader would then look for the files on the old
+    // storage.
+    let read = match state
+        .storage
+        .for_merge(source.seal_id, req.seal_id)
+        .await
+    {
+        Ok(access) => match access {
+            None => None,
+            Some(access) => {
+                let told = serde_json::to_vec(&access)
+                    .map_err(|e| ApiError::internal(format!("serialize the read access: {e}")))?;
+                Some(Bytes::from(
+                    state
+                        .crypto
+                        .ecies_encrypt(&told, &clone_kp.pub_key)
+                        .map_err(|e| {
+                            ApiError::internal(format!("seal the read access: {e}"))
+                        })?,
+                ))
+            }
+        },
+        Err(error) => {
+            return Err(super::storage::refused(error));
+        }
+    };
     Ok(Json(MergeKeysResponse {
         source_agent_id,
         entries,
-        encrypted_read: None,
+        encrypted_read: read,
     }))
 }
 
