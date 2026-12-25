@@ -342,3 +342,62 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod storage_accounts_tests {
+    use super::*;
+    use axum::body::Body;
+    use attestor_shared::config::StorageAccounts;
+    use tower::util::ServiceExt;
+
+    fn accounts() -> StorageAccounts {
+        StorageAccounts {
+            account_url: "https://account.test".into(),
+            signin_domain: "account.test".into(),
+            relayer: "https://storage.test".into(),
+            payouts: "0xcc1C3838D7E0DD987780fff7f28EAC7c70C5489b"
+                .parse()
+                .unwrap(),
+            card_micros: StorageAccounts::CARD_MICROS,
+        }
+    }
+
+    async fn config_of(accounts: Option<StorageAccounts>) -> serde_json::Value {
+        let mut state = crate::state::state_for_tests();
+        state.cfg.storage_accounts = accounts;
+        let response = crate::routes::router(state)
+            .oneshot(
+                axum::http::Request::get("/config").body(Body::empty()).unwrap(),
+            )
+            .await
+            .unwrap();
+        serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_config_names_the_storage_accounts_or_says_nothing() {
+        let set = config_of(Some(accounts())).await;
+        let storage = &set["storage"];
+        assert_eq!(storage["relayer"], "https://storage.test", "{set}");
+        assert_eq!(storage["chain_id"], 1, "{set}");
+        assert_eq!(storage["account_url"], "https://account.test", "{set}");
+        assert_eq!(storage["signin_domain"], "account.test", "{set}");
+        assert_eq!(storage["card_micros"], 1_000_000, "{set}");
+        assert_eq!(storage["confirm_url"], serde_json::Value::Null, "{set}");
+        assert!(
+            storage.get("payouts").is_none(),
+            "payouts are not a client's business: {storage}"
+        );
+
+        let unset = config_of(None).await;
+        assert!(
+            unset.get("storage").is_none(),
+            "absent without the settings: {unset}"
+        );
+    }
+}
