@@ -166,6 +166,7 @@ async fn main() -> anyhow::Result<()> {
             pool.clone(),
         ),
         sandbox_grantee,
+        storage: Arc::new(attestor_shared::agent_storage::NoStorage),
         jobs,
         events,
     };

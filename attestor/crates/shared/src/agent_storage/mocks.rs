@@ -8,18 +8,28 @@ use std::time::Duration;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StorageCall {
     Look(SealId, Address),
-    Open(SealId, String, Address),
-    Accept(SealId, Address, String),
+    Open(SealId, Address),
+    Accept {
+        agent: SealId,
+        owner: Address,
+        offer: String,
+        wallet_signed: bool,
+    },
     Ready(SealId, Address),
-    BootKeys(SealId),
-    ReadKeys { source: SealId, reader: SealId },
+    ForBoot(SealId, Address),
+    ForMerge {
+        source: SealId,
+        reader: SealId,
+    },
     Listed(Vec<(SealId, Address)>),
+    SendNoticesCode(String),
+    BindNotices(String, String),
 }
 
 pub struct MockAgentStorage {
     pub view: Mutex<StorageView>,
-    pub boot: Mutex<Option<StorageKeys>>,
-    pub read: Mutex<Vec<AccountKey>>,
+    pub boot: Mutex<Option<StorageAccess>>,
+    pub merge: Mutex<Option<StorageAccess>>,
     pub list: Mutex<HashMap<SealId, ListedStorage>>,
     refusals: Mutex<HashMap<&'static str, StorageError>>,
     takes: Mutex<HashMap<&'static str, Duration>>,
@@ -35,14 +45,15 @@ impl MockAgentStorage {
                 state: CardStanding::None,
                 cap_micros: None,
                 used_micros: None,
-                bytes: None,
+                held_bytes: None,
+                max_bytes: None,
                 paid_until: None,
                 kept_until: None,
                 offers: Some(Vec::new()),
-                needed: false,
+                needed: Some(false),
             }),
             boot: Default::default(),
-            read: Default::default(),
+            merge: Default::default(),
             list: Default::default(),
             refusals: Default::default(),
             takes: Default::default(),
@@ -50,8 +61,7 @@ impl MockAgentStorage {
         })
     }
 
-    /// Answers every `op` (`look`, `open`, `accept`, `ready`, `boot_keys`,
-    /// `read_keys`, `listed`) with this.
+    /// Answers every `op` with this. An op is called like the method.
     pub fn refuse(&self, op: &'static str, error: StorageError) {
         self.refusals.lock().unwrap().insert(op, error);
     }
@@ -84,14 +94,8 @@ impl AgentStorage for MockAgentStorage {
         Ok(self.view.lock().unwrap().clone())
     }
 
-    async fn open(
-        &self,
-        agent: SealId,
-        name: &str,
-        owner: Address,
-    ) -> Result<StorageView, StorageError> {
-        self.take("open", StorageCall::Open(agent, name.into(), owner))
-            .await?;
+    async fn open(&self, agent: SealId, owner: Address) -> Result<StorageView, StorageError> {
+        self.take("open", StorageCall::Open(agent, owner)).await?;
         Ok(self.view.lock().unwrap().clone())
     }
 
@@ -100,9 +104,15 @@ impl AgentStorage for MockAgentStorage {
         agent: SealId,
         owner: Address,
         offer: &str,
+        wallet_signed: bool,
     ) -> Result<StorageView, StorageError> {
-        self.take("accept", StorageCall::Accept(agent, owner, offer.into()))
-            .await?;
+        let call = StorageCall::Accept {
+            agent,
+            owner,
+            offer: offer.into(),
+            wallet_signed,
+        };
+        self.take("accept", call).await?;
         Ok(self.view.lock().unwrap().clone())
     }
 
@@ -110,19 +120,24 @@ impl AgentStorage for MockAgentStorage {
         self.take("ready", StorageCall::Ready(agent, owner)).await
     }
 
-    async fn boot_keys(&self, agent: SealId) -> Result<Option<StorageKeys>, StorageError> {
-        self.take("boot_keys", StorageCall::BootKeys(agent)).await?;
+    async fn for_boot(
+        &self,
+        agent: SealId,
+        owner: Address,
+    ) -> Result<Option<StorageAccess>, StorageError> {
+        self.take("for_boot", StorageCall::ForBoot(agent, owner))
+            .await?;
         Ok(self.boot.lock().unwrap().clone())
     }
 
-    async fn read_keys(
+    async fn for_merge(
         &self,
         source: SealId,
         reader: SealId,
-    ) -> Result<Vec<AccountKey>, StorageError> {
-        self.take("read_keys", StorageCall::ReadKeys { source, reader })
+    ) -> Result<Option<StorageAccess>, StorageError> {
+        self.take("for_merge", StorageCall::ForMerge { source, reader })
             .await?;
-        Ok(self.read.lock().unwrap().clone())
+        Ok(self.merge.lock().unwrap().clone())
     }
 
     async fn listed(
@@ -132,5 +147,72 @@ impl AgentStorage for MockAgentStorage {
         self.take("listed", StorageCall::Listed(agents.to_vec()))
             .await?;
         Ok(self.list.lock().unwrap().clone())
+    }
+
+    async fn send_notices_code(&self, address: &str) -> Result<(), StorageError> {
+        self.take(
+            "send_notices_code",
+            StorageCall::SendNoticesCode(address.into()),
+        )
+        .await
+    }
+
+    async fn bind_notices(&self, address: &str, code: &str) -> Result<(), StorageError> {
+        let call = StorageCall::BindNotices(address.into(), code.into());
+        self.take("bind_notices", call).await
+    }
+}
+
+/// What the commits say, as a test puts it.
+#[derive(Default)]
+pub struct MockAgentFiles {
+    pub files: Mutex<HashMap<SealId, Vec<AgentFile>>>,
+    pub held: Mutex<HashMap<String, u64>>,
+    /// It cannot say.
+    pub broken: Mutex<bool>,
+}
+
+impl MockAgentFiles {
+    pub fn new() -> Arc<Self> {
+        Arc::default()
+    }
+
+    /// The agent's newest commit names one file in each of these accounts.
+    pub fn stores_in(&self, agent: SealId, accounts: &[&str]) {
+        let files = accounts
+            .iter()
+            .enumerate()
+            .map(|(i, account)| AgentFile {
+                account: account.to_string(),
+                hash: B256::with_last_byte(i as u8 + 1),
+                size: 5_000_000,
+            })
+            .collect();
+        self.files.lock().unwrap().insert(agent, files);
+    }
+
+    fn say(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(!*self.broken.lock().unwrap(), "the list is not the chain's");
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl AgentFiles for MockAgentFiles {
+    async fn current_files(&self, agent: SealId) -> anyhow::Result<Vec<AgentFile>> {
+        self.say()?;
+        let files = self.files.lock().unwrap();
+        Ok(files.get(&agent).cloned().unwrap_or_default())
+    }
+
+    async fn held_bytes(&self, account: &str) -> anyhow::Result<u64> {
+        self.say()?;
+        Ok(self
+            .held
+            .lock()
+            .unwrap()
+            .get(account)
+            .copied()
+            .unwrap_or_default())
     }
 }

@@ -22,8 +22,8 @@ pub enum KeyRole {
     /// The agent whose storage account it is. It stores and reads.
     Own,
     /// Another agent that has to read what lies there. It stores nothing, its
-    /// key ends by itself, and it may cost its host five cents in all.
-    Guest { expires_at: i64 },
+    /// key ends by itself, and it may cost its host this much a month.
+    Guest { expires_at: i64, month_micros: i64 },
 }
 
 /// A key to be registered. Whoever asks for it derived it and keeps nothing
@@ -140,15 +140,16 @@ impl std::error::Error for AccountError {}
 /// [`AccountService::add_key`] within thirty.
 #[async_trait]
 pub trait AccountService: Send + Sync {
-    /// The storage account of an agent: an organisation with this name, and
-    /// the notices user in it as billing manager. Asked for again within a day
-    /// it is the same one. Refused with `storage_not_ready` until the notices
-    /// user has an e-mail address: the storage service would take no upload.
-    async fn open(&self, agent: SealId, name: &str) -> Result<String, AccountError>;
+    /// The storage account of an agent: an organisation named after it, with
+    /// the notices user in it as billing manager. Asked for again it is the
+    /// same one, however much later. Refused with `storage_not_ready` until
+    /// the notices user has an e-mail address: the storage service would take
+    /// no upload.
+    async fn open(&self, agent: SealId) -> Result<String, AccountError>;
 
     /// Registers a key, its principal and what it may not do first. A key that
     /// is there already in this account, live and with this address, is the
-    /// answer too.
+    /// answer too; what it may cost is then set anew.
     async fn add_key(&self, key: &NewKey) -> Result<AddedKey, AccountError>;
 
     async fn extend_key(&self, key_id: &str, expires_at: i64) -> Result<(), AccountError>;
@@ -179,27 +180,19 @@ pub trait AccountService: Send + Sync {
     /// Asks the storage service with the key itself.
     async fn standing(&self, private_key: &[u8; 32]) -> Result<Standing, AccountError>;
 
+    /// Whether the notices user has its e-mail address now. Without one no
+    /// agent can store anything.
+    async fn notices_ready(&self) -> Result<bool, AccountError>;
+
     /// Has a code mailed to the address the notices user shall have.
     async fn send_notices_code(&self, address: &str) -> Result<(), AccountError>;
     async fn bind_notices(&self, address: &str, code: &str) -> Result<(), AccountError>;
 }
 
-/// What the giver of a card reads in their own 0G account. The account service
-/// takes 1 to 100 printable characters.
-pub fn storage_account_name(agent: SealId, name: &str) -> String {
-    let id = format!("{agent:#x}");
-    let short = format!("{}\u{2026}{}", &id[..6], &id[62..]);
-    let readable: String = name
-        .chars()
-        .map(|c| if c.is_whitespace() { ' ' } else { c })
-        .filter(|c| c.is_alphanumeric() || c.is_ascii_graphic() || *c == ' ')
-        .collect();
-    let words = readable.split_whitespace().collect::<Vec<_>>().join(" ");
-    let cut: String = words.chars().take(60).collect();
-    match cut.trim_end() {
-        "" => format!("AgentDNA {short}"),
-        cut => format!("AgentDNA {cut} {short}"),
-    }
+/// What a storage account is found by. The account service takes 1 to 100
+/// printable characters; the name is shown to AgentDNA's own two users only.
+pub fn storage_account_name(agent: SealId) -> String {
+    format!("AgentDNA {agent:#x}")
 }
 
 /// What a storage key is derived from: `kms(material)`. Longer than a seal's
@@ -251,20 +244,9 @@ mod tests {
 
     #[test]
     fn a_storage_account_is_named_after_its_agent() {
-        let agent: SealId = "0x12ab000000000000000000000000000000000000000000000000000000cdef01"
-            .parse()
-            .unwrap();
-        let named = |name: &str| storage_account_name(agent, name);
-        assert_eq!(named("Helper"), "AgentDNA Helper 0x12ab\u{2026}ef01");
-        assert_eq!(
-            named("\u{5c0f}\u{738b} \u{7684}\n helper"),
-            "AgentDNA \u{5c0f}\u{738b} \u{7684} helper 0x12ab\u{2026}ef01"
-        );
-        for nothing in ["", "  ", "\u{200d}\u{202e}\u{7}", "\u{1f916}"] {
-            assert_eq!(named(nothing), "AgentDNA 0x12ab\u{2026}ef01", "{nothing:?}");
-        }
-        assert_eq!(named(&"\u{738b}".repeat(500)).chars().count(), 81);
-        assert_eq!(named(&"a ".repeat(500)).chars().count(), 80);
+        let name = storage_account_name(SealId::repeat_byte(0xab));
+        assert_eq!(name, format!("AgentDNA 0x{}", "ab".repeat(32)));
+        assert!(name.len() <= 100);
     }
 
     #[test]

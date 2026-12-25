@@ -728,6 +728,7 @@ pub(crate) mod tests {
             delegations: attestor_shared::auth::delegation_store::in_memory(),
             ways: attestor_shared::mocks::deposit_only(),
             sandbox_grantee: None,
+            storage: Arc::new(attestor_shared::agent_storage::NoStorage),
             jobs: Arc::new(InMemoryJobQueue::new()),
             events: Arc::new(InMemoryEventBus::new()),
         };

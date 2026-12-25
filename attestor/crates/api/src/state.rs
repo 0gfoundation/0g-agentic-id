@@ -31,6 +31,8 @@ pub struct AppState {
     pub events: Arc<dyn EventBus>,
     pub delegations: Arc<dyn DelegationRepo>,
     pub sandbox_grantee: Option<String>,
+    /// Agents whose storage a 0G account pays.
+    pub storage: Arc<dyn attestor_shared::agent_storage::AgentStorage>,
 }
 
 #[cfg(test)]
@@ -114,5 +116,6 @@ pub(crate) fn state_for_tests() -> AppState {
         delegations: delegation_store::in_memory(),
         ways: attestor_shared::mocks::deposit_only(),
         sandbox_grantee: None,
+        storage: Arc::new(attestor_shared::agent_storage::NoStorage),
     }
 }

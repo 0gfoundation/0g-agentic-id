@@ -2,11 +2,12 @@
 //! routes, a boot and a merge ask for.
 //!
 //! An agent has a storage account of its own ([`crate::account_service`]).
-//! With its first card it moves there and never back. From then on every start
-//! needs a live card that its present owner brought. An agent that never had
-//! one, and whose data is not on the new storage, is asked for nothing.
+//! Its data decides where it stands: once its entries on chain name a file on
+//! the new storage it is there for good, and from then on every start needs a
+//! live card that its present owner brought. A card alone only
+//! invites the agent to move at its next boot. Whoever has neither is asked
+//! for nothing.
 
-use crate::config::StorageAccounts;
 use crate::types::SealId;
 use alloy::primitives::{Address, B256};
 use async_trait::async_trait;
@@ -24,8 +25,9 @@ pub enum CardStanding {
     Active,
     /// A card pays, but a former owner brought it. It starts nothing.
     Other,
-    /// Its giver ended it. It pays for what is stored until `paid_until` and
-    /// for nothing else: nothing can be read or written.
+    /// Its giver ended it, or has run out of money. It pays for what is stored
+    /// until `paid_until` and for nothing else: nothing can be read or
+    /// written.
     Ending,
     /// Nobody pays. What is stored is kept until `kept_until`.
     Unpaid,
@@ -46,16 +48,20 @@ pub struct Offer {
 pub struct StorageView {
     pub account: Option<String>,
     pub state: CardStanding,
-    /// What the card pays at most in a month.
+    /// After this much in a month the card pays for nothing new.
     pub cap_micros: Option<i64>,
     /// This month (UTC), whoever paid.
     pub used_micros: Option<i64>,
-    pub bytes: Option<u64>,
+    /// What lies in the agent's storage account, former versions included.
+    pub held_bytes: Option<u64>,
+    /// The most that may lie there: what the card pays for a whole month.
+    pub max_bytes: Option<u64>,
     pub paid_until: Option<i64>,
     pub kept_until: Option<i64>,
     pub offers: Option<Vec<Offer>>,
-    /// Without a card of its present owner this agent cannot start.
-    pub needed: bool,
+    /// The agent's data is on the new storage: without a card of its present
+    /// owner it cannot start.
+    pub needed: Option<bool>,
 }
 
 /// What the list of an owner's agents says of each.
@@ -66,41 +72,49 @@ pub struct ListedStorage {
     pub ends_at: Option<i64>,
 }
 
-/// A private key and the storage account it works in.
+/// The agent's own storage account and the key it works with there.
 #[derive(Clone, PartialEq, Eq, Serialize)]
-pub struct AccountKey {
+pub struct OwnStorage {
+    pub account: String,
+    pub key: B256,
+    pub max_bytes: u64,
+    pub held_bytes: u64,
+}
+
+/// A key to read with in another agent's storage account.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub struct ReadKey {
     pub account: String,
     pub key: B256,
 }
 
-impl std::fmt::Debug for AccountKey {
+/// What a container works with. A boot gets it as `encrypted_storage`, a merge
+/// without `write` as `encrypted_read`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct StorageAccess {
+    pub version: u8,
+    pub relayer: String,
+    pub chain_id: u64,
+    /// In EIP-55 form.
+    pub payouts: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub write: Option<OwnStorage>,
+    pub read: Vec<ReadKey>,
+}
+
+impl std::fmt::Debug for OwnStorage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AccountKey")
+        f.debug_struct("OwnStorage")
             .field("account", &self.account)
             .finish_non_exhaustive()
     }
 }
 
-/// What a container works with.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StorageKeys {
-    pub write: AccountKey,
-    /// Accounts of other agents that hold files of this one: a clone's before
-    /// its first commit, else none.
-    pub read: Vec<AccountKey>,
-}
-
-impl StorageKeys {
-    /// What `/provision` seals to the container as `encrypted_storage`.
-    pub fn boot_document(&self, settings: &StorageAccounts, chain_id: u64) -> serde_json::Value {
-        serde_json::json!({
-            "version": 1,
-            "relayer": settings.relayer,
-            "chain_id": chain_id,
-            "payouts": settings.payouts.to_checksum(None),
-            "write": self.write,
-            "read": self.read,
-        })
+impl std::fmt::Debug for ReadKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadKey")
+            .field("account", &self.account)
+            .finish_non_exhaustive()
     }
 }
 
@@ -125,15 +139,22 @@ pub enum StorageError {
     },
     /// Nobody offers this agent such a card.
     NoSuchOffer,
+    /// A live card of the present owner is replaced with their wallet's own
+    /// signature only.
+    WalletNeeded,
     /// The account service does not take the card; how things stand now.
     CardRefused {
         reason: String,
         now: Box<StorageView>,
     },
+    /// The account service does not take the address or the code for notices.
+    NoticesRefused(String),
     /// Another request about this agent's storage is under way.
     Busy,
     /// The attestor's operator has not set it up yet.
     NotReady,
+    /// This attestor has no storage from 0G accounts.
+    Off,
     /// Not at the moment: a sentence for the owner, without any address.
     Unavailable(String),
 }
@@ -152,14 +173,18 @@ impl std::fmt::Display for StorageError {
                 ),
             },
             Self::NoSuchOffer => f.write_str("nobody offers this agent such a card"),
+            Self::WalletNeeded => f.write_str(
+                "a card of yours pays for this agent already: replacing it takes your wallet's signature, not a login",
+            ),
             Self::CardRefused { reason, .. } => {
-                write!(
-                    f,
-                    "the 0G account service does not take this card: {reason}"
-                )
+                write!(f, "the 0G account service does not take this card: {reason}")
+            }
+            Self::NoticesRefused(reason) => {
+                write!(f, "the 0G account service does not take it: {reason}")
             }
             Self::Busy => f.write_str("another request about this agent's storage is under way"),
             Self::NotReady => f.write_str("storage from 0G accounts is not set up here yet"),
+            Self::Off => f.write_str("this attestor has no storage from 0G accounts"),
             Self::Unavailable(why) => f.write_str(why),
         }
     }
@@ -173,36 +198,39 @@ pub trait AgentStorage: Send + Sync {
     async fn look(&self, agent: SealId, owner: Address) -> Result<StorageView, StorageError>;
 
     /// Makes the agent's storage account when there is none.
-    async fn open(
-        &self,
-        agent: SealId,
-        name: &str,
-        owner: Address,
-    ) -> Result<StorageView, StorageError>;
+    async fn open(&self, agent: SealId, owner: Address) -> Result<StorageView, StorageError>;
 
     /// Takes an offer in the owner's name. It takes the place of a card that
-    /// is live.
+    /// is live. `wallet_signed`: the owner's wallet itself asked for it, not a
+    /// login or somebody the owner lets act.
     async fn accept(
         &self,
         agent: SealId,
         owner: Address,
         offer: &str,
+        wallet_signed: bool,
     ) -> Result<StorageView, StorageError>;
 
-    /// Asked before a sandbox is made or started. Ok for an agent that stores
-    /// as before.
+    /// Asked before a sandbox is made or started. Ok for an agent whose data
+    /// is not on the new storage.
     async fn ready(&self, agent: SealId, owner: Address) -> Result<(), StorageError>;
 
-    /// For a boot. It asks nobody. None: this agent stores as before.
-    async fn boot_keys(&self, agent: SealId) -> Result<Option<StorageKeys>, StorageError>;
+    /// For a boot. It asks neither the account service nor the storage service:
+    /// whether an agent that is not on the new storage yet may move there is
+    /// what [`Self::ready`] last read. None: this agent stores as before.
+    async fn for_boot(
+        &self,
+        agent: SealId,
+        owner: Address,
+    ) -> Result<Option<StorageAccess>, StorageError>;
 
-    /// What `reader` needs to read everything that `source` has stored. Empty
+    /// What `reader` needs to read everything that `source` has stored. None
     /// when nothing of it is on the new storage.
-    async fn read_keys(
+    async fn for_merge(
         &self,
         source: SealId,
         reader: SealId,
-    ) -> Result<Vec<AccountKey>, StorageError>;
+    ) -> Result<Option<StorageAccess>, StorageError>;
 
     /// Agents with their owners, answered from the table with one query. An
     /// agent without a storage account is left out.
@@ -210,6 +238,11 @@ pub trait AgentStorage: Send + Sync {
         &self,
         agents: &[(SealId, Address)],
     ) -> Result<HashMap<SealId, ListedStorage>, StorageError>;
+
+    /// The operator's own two steps, once for a network: the e-mail address
+    /// without which the storage service takes no upload.
+    async fn send_notices_code(&self, address: &str) -> Result<(), StorageError>;
+    async fn bind_notices(&self, address: &str, code: &str) -> Result<(), StorageError>;
 }
 
 /// A file on the new storage that belongs to an agent's data.
@@ -221,12 +254,19 @@ pub struct AgentFile {
     pub size: u64,
 }
 
+/// What is known of the files of an agent. An error means that it cannot be
+/// said.
 #[async_trait]
 pub trait AgentFiles: Send + Sync {
-    /// Every file that the agent's newest confirmed commit names, the children
-    /// of manifests included, each once. A clone's are its source's from the
-    /// moment it is made.
+    /// Every file of the version on chain, the children of manifests included,
+    /// each once. A clone's are its source's until its own first commit.
+    /// Empty: the entries on chain name nothing on the new storage. An error
+    /// when there is no list for exactly that version.
     async fn current_files(&self, agent: SealId) -> anyhow::Result<Vec<AgentFile>>;
+
+    /// The size of all files that any commit has put into this storage account
+    /// and nobody has deleted since, each file once.
+    async fn held_bytes(&self, account: &str) -> anyhow::Result<u64>;
 }
 
 /// Nobody has anything on the new storage.
@@ -237,6 +277,61 @@ impl AgentFiles for NoFiles {
     async fn current_files(&self, _agent: SealId) -> anyhow::Result<Vec<AgentFile>> {
         Ok(Vec::new())
     }
+
+    async fn held_bytes(&self, _account: &str) -> anyhow::Result<u64> {
+        Ok(0)
+    }
+}
+
+/// Every agent stores as before.
+pub struct NoStorage;
+
+#[async_trait]
+impl AgentStorage for NoStorage {
+    async fn look(&self, _: SealId, _: Address) -> Result<StorageView, StorageError> {
+        Err(StorageError::Off)
+    }
+
+    async fn open(&self, _: SealId, _: Address) -> Result<StorageView, StorageError> {
+        Err(StorageError::Off)
+    }
+
+    async fn accept(
+        &self,
+        _: SealId,
+        _: Address,
+        _: &str,
+        _: bool,
+    ) -> Result<StorageView, StorageError> {
+        Err(StorageError::Off)
+    }
+
+    async fn ready(&self, _: SealId, _: Address) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    async fn for_boot(&self, _: SealId, _: Address) -> Result<Option<StorageAccess>, StorageError> {
+        Ok(None)
+    }
+
+    async fn for_merge(&self, _: SealId, _: SealId) -> Result<Option<StorageAccess>, StorageError> {
+        Ok(None)
+    }
+
+    async fn listed(
+        &self,
+        _: &[(SealId, Address)],
+    ) -> Result<HashMap<SealId, ListedStorage>, StorageError> {
+        Ok(HashMap::new())
+    }
+
+    async fn send_notices_code(&self, _: &str) -> Result<(), StorageError> {
+        Err(StorageError::Off)
+    }
+
+    async fn bind_notices(&self, _: &str, _: &str) -> Result<(), StorageError> {
+        Err(StorageError::Off)
+    }
 }
 
 pub mod mocks;
@@ -246,42 +341,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_boot_is_told_where_and_with_what() {
-        let key = |account: &str, byte: u8| AccountKey {
-            account: account.into(),
-            key: B256::repeat_byte(byte),
-        };
-        let keys = StorageKeys {
-            write: key("01a2aca3-507e-7766-93af-0bffe322d384", 1),
-            read: vec![key("01a2aca3-507e-7766-93af-0bffe322d385", 2)],
-        };
-        let settings = StorageAccounts {
-            account_url: "https://account.test".into(),
-            signin_domain: "console.account.test".into(),
+    fn a_container_is_told_where_and_with_what() {
+        let mut access = StorageAccess {
+            version: 1,
             relayer: "https://storage.test".into(),
-            payouts: "0xcc1C3838D7E0DD987780fff7f28EAC7c70C5489b"
-                .parse()
-                .unwrap(),
-            card_micros: 1_000_000,
+            chain_id: 16602,
+            payouts: "0xcc1C3838D7E0DD987780fff7f28EAC7c70C5489b".into(),
+            write: Some(OwnStorage {
+                account: "01a2aca3-507e-7766-93af-0bffe322d384".into(),
+                key: B256::repeat_byte(1),
+                max_bytes: 21_474_836_480,
+                held_bytes: 5_000_000,
+            }),
+            read: vec![ReadKey {
+                account: "01a2aca3-507e-7766-93af-0bffe322d385".into(),
+                key: B256::repeat_byte(2),
+            }],
         };
-        assert_eq!(
-            keys.boot_document(&settings, 16602),
-            serde_json::json!({
-                "version": 1,
-                "relayer": "https://storage.test",
-                "chain_id": 16602,
-                "payouts": "0xcc1C3838D7E0DD987780fff7f28EAC7c70C5489b",
-                "write": {
-                    "account": "01a2aca3-507e-7766-93af-0bffe322d384",
-                    "key": format!("0x{}", "01".repeat(32)),
-                },
-                "read": [{
-                    "account": "01a2aca3-507e-7766-93af-0bffe322d385",
-                    "key": format!("0x{}", "02".repeat(32)),
-                }],
-            })
-        );
-        assert!(!format!("{keys:?}").contains("0101"));
+        assert!(!format!("{access:?}").contains("0101"));
+        assert!(!format!("{access:?}").contains("0202"));
+        let mut told = serde_json::json!({
+            "version": 1,
+            "relayer": "https://storage.test",
+            "chain_id": 16602,
+            "payouts": "0xcc1C3838D7E0DD987780fff7f28EAC7c70C5489b",
+            "write": {
+                "account": "01a2aca3-507e-7766-93af-0bffe322d384",
+                "key": format!("0x{}", "01".repeat(32)),
+                "max_bytes": 21_474_836_480u64,
+                "held_bytes": 5_000_000,
+            },
+            "read": [{
+                "account": "01a2aca3-507e-7766-93af-0bffe322d385",
+                "key": format!("0x{}", "02".repeat(32)),
+            }],
+        });
+        assert_eq!(serde_json::to_value(&access).unwrap(), told);
+        access.write = None;
+        told.as_object_mut().unwrap().remove("write");
+        assert_eq!(serde_json::to_value(&access).unwrap(), told);
     }
 
     #[test]
