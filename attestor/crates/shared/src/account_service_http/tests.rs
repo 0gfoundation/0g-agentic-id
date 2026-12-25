@@ -941,6 +941,18 @@ async fn add_key_registers_an_own_key_in_the_order() {
             "/v1/principals/01a2aca3-50e3-7864-981e-640e4dded01f/limits/storage/delete".to_string(),
         ]
     );
+    let before_key = |rig: &Rig, what: &str| {
+        let requests = rig.server.requests.lock().unwrap();
+        let key_at = requests
+            .iter()
+            .position(|r| r.path.ends_with("/keys") && r.method == "POST")
+            .unwrap_or(usize::MAX);
+        requests
+            .iter()
+            .position(|r| r.method == what)
+            .is_some_and(|at| at < key_at)
+    };
+    assert!(before_key(&rig, "PUT"));
     assert_eq!(
         paths_of(&rig, "POST"),
         vec![
@@ -997,15 +1009,16 @@ async fn add_key_registers_a_guest_key_with_upload_off_and_a_budget() {
     let service = service(&rig);
     let added = service.inner.add_key(&guest_key()).await.unwrap();
     assert_eq!(added.expires_at, Some(1800784714));
-    assert_eq!(
-        paths_of(&rig, "PUT"),
-        vec![
-            "/v1/principals/01a2aca3-50e3-7864-981e-640e4dded01f/limits/storage/publish".to_string(),
-            "/v1/principals/01a2aca3-50e3-7864-981e-640e4dded01f/limits/storage/delete".to_string(),
-            "/v1/principals/01a2aca3-50e3-7864-981e-640e4dded01f/limits/storage/upload".to_string(),
-            "/v1/principals/01a2aca3-50e3-7864-981e-640e4dded01f/budgets/month?product=storage".to_string(),
-        ]
-    );
+    let mut guest_puts = paths_of(&rig, "PUT");
+    guest_puts.sort();
+    let mut wanted = vec![
+        "/v1/principals/01a2aca3-50e3-7864-981e-640e4dded01f/limits/storage/publish".to_string(),
+        "/v1/principals/01a2aca3-50e3-7864-981e-640e4dded01f/limits/storage/delete".to_string(),
+        "/v1/principals/01a2aca3-50e3-7864-981e-640e4dded01f/limits/storage/upload".to_string(),
+        "/v1/principals/01a2aca3-50e3-7864-981e-640e4dded01f/budgets/month?product=storage".to_string(),
+    ];
+    wanted.sort();
+    assert_eq!(guest_puts, wanted);
     let requests = rig.server.requests.lock().unwrap();
     let budget = requests
         .iter()
@@ -1808,6 +1821,298 @@ async fn the_address_is_in_no_error_text() {
             assert!(!text.contains("agentdna.example.com"), "{text}");
         }
     }
+}
+
+
+const INVITED_ACCOUNT: &str = "01a2ad1e-ce13-7da0-8559-903d6374c9c9";
+const OTHERS_INVITATION: &str = "01a2ad1e-ce23-7134-a3cc-74bcfacf17ee";
+const OURS_INVITATION: &str = "01a2ad1e-ce33-7134-a3cc-74bcfacf17f0";
+
+fn invitations_list(entries: &[(&str, &str)]) -> String {
+    let all: Vec<String> = entries
+        .iter()
+        .map(|(id, account)| {
+            format!(
+                r#"{{"id":"{id}","account_id":"{account}","account_name":"AgentDNA 0x14b58828cb","role":"billing","invitee_kind":"wallet","invitee":"0x5f3a700d239c5f76dd82134e3b99271680915503","inviter_id":"01a2ad1e-cdf0-75b4-90f3-ef47684d3d26","status":"pending","created_at":1798200806,"expires_at":1798805606}}"#
+            )
+        })
+        .collect();
+    format!(r#"{{"invitations":[{}]}}"#, all.join(","))
+}
+
+fn already_invited_routes(invitations: String) -> Vec<((&'static str, &'static str), Vec<(u16, String)>)> {
+    vec![
+        (("GET", "/v1/accounts"), vec![(200, format!(r#"{{"accounts":[{{"id":"{INVITED_ACCOUNT}","kind":"org","name":"{}","status":"active","role":"owner","principal_id":"{PRINCIPAL}"}}]}}"#, crate::account_service::storage_account_name(AGENT)))]),
+        (("POST", "/v1/accounts/*/invitations"), vec![(
+            409,
+            r#"{"error":{"code":"already_invited","message":"already invited"}}"#.into(),
+        )]),
+        (("GET", "/v1/me/invitations"), vec![(200, invitations)]),
+        (("POST", "/v1/me/invitations/*/accept"), vec![(200, format!(r#"{{"id":"{INVITED_ACCOUNT}","kind":"org","name":"n","status":"active","role":"billing","principal_id":"{PRINCIPAL}"}}"#))]),
+    ]
+}
+
+#[tokio::test]
+async fn an_invitation_that_waited_is_found_in_the_list_and_accepted() {
+    let routes = already_invited_routes(invitations_list(&[
+        (OTHERS_INVITATION, "01a2ad1e-ce13-7da0-8559-903d6374c8c8"),
+        (OURS_INVITATION, INVITED_ACCOUNT),
+    ]));
+    let rig = rig(&routes);
+    let service = service(&rig);
+    let id = service.inner.open(AGENT).await.unwrap();
+    assert_eq!(id, INVITED_ACCOUNT);
+    assert_eq!(
+        count(
+            &rig,
+            "POST",
+            &format!("/v1/me/invitations/{OURS_INVITATION}/accept")
+        ),
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_lost_invitation_is_asked_for_once_more_with_a_new_key() {
+    let mut routes = already_invited_routes(invitations_list(&[(OTHERS_INVITATION, "01a2ad1e-ce13-7da0-8559-903d6374c8c8")]));
+    routes.pop();
+    routes.push((
+        ("POST", "/v1/accounts/*/invitations"),
+        vec![
+            (409, r#"{"error":{"code":"already_invited","message":"already invited"}}"#.into()),
+            (201, invitations_answer(OURS_INVITATION)),
+        ],
+    ));
+    routes.push((
+        ("POST", "/v1/me/invitations/*/accept"),
+        vec![(200, format!(r#"{{"id":"{INVITED_ACCOUNT}","kind":"org","name":"n","status":"active","role":"billing","principal_id":"{PRINCIPAL}"}}"#))],
+    ));
+    let rig = rig(&routes);
+    let service = service(&rig);
+    let id = service.inner.open(AGENT).await.unwrap();
+    assert_eq!(id, INVITED_ACCOUNT);
+    let requests = rig.server.requests.lock().unwrap();
+    let invites: Vec<&Recorded> = requests
+        .iter()
+        .filter(|r| r.method == "POST" && r.path.contains("/invitations") && !r.path.contains("accept"))
+        .filter(|r| r.path.starts_with("/v1/accounts/"))
+        .collect();
+    assert_eq!(invites.len(), 2);
+    assert_eq!(
+        invites[1].headers["idempotency-key"],
+        format!("agentdna-inv-{AGENT:#x}-{INVITED_ACCOUNT}-2")
+    );
+    drop(requests);
+}
+
+#[tokio::test]
+async fn an_invitation_asked_for_twice_is_refused() {
+    let mut routes = already_invited_routes(invitations_list(&[(OTHERS_INVITATION, "01a2ad1e-ce13-7da0-8559-903d6374c8c8")]));
+    routes.pop();
+    routes.push((
+        ("POST", "/v1/accounts/*/invitations"),
+        vec![
+            (409, r#"{"error":{"code":"already_invited","message":"already invited"}}"#.into()),
+            (409, r#"{"error":{"code":"already_invited","message":"already invited"}}"#.into()),
+        ],
+    ));
+    let rig = rig(&routes);
+    let service = service(&rig);
+    match service.inner.open(AGENT).await {
+        Err(AccountError::Refused { op, code }) => {
+            assert_eq!((op, code.as_str()), ("open", "already_invited"));
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn an_unreadable_invitation_list_is_unavailable() {
+    let mut routes = already_invited_routes(invitations_list(&[]));
+    routes.pop();
+    routes.push((
+        ("GET", "/v1/me/invitations"),
+        vec![(500, String::new())],
+    ));
+    let rig = rig(&routes);
+    let service = service(&rig);
+    assert!(matches!(
+        service.inner.open(AGENT).await,
+        Err(AccountError::Unavailable { .. })
+    ));
+}
+
+#[tokio::test]
+async fn an_answer_without_its_list_counts_as_none() {
+    let empty = "{}";
+    let making = rig(&[
+        (("GET", "/v1/accounts"), vec![(200, empty.to_string())]),
+        (("POST", "/v1/orgs"), vec![(201, org_answer(ORG_ID))]),
+        (("POST", "/v1/accounts/*/invitations"), vec![(201, invitations_answer(INVITE_ID))]),
+        (("POST", "/v1/me/invitations/*/accept"), vec![(200, org_answer(ORG_ID))]),
+    ]);
+    let making_service = service(&making);
+    let id = making_service.inner.open(AGENT).await.unwrap();
+    assert_eq!(id, ORG_ID);
+    assert_eq!(count(&making, "POST", "/v1/orgs"), 1);
+
+    let principal_routes: Vec<((&str, &str), Vec<(u16, String)>)> = vec![
+        (("GET", "/v1/accounts/*/services"), vec![(200, empty.to_string())]),
+        (("POST", "/v1/accounts/*/services"), vec![(201, format!(r#"{{"id":"{SERVICE_ID}","name":"n","created_at":0}}"#))]),
+        (("PUT", "/v1/principals/*/limits/storage/publish"), vec![(204, String::new())]),
+        (("PUT", "/v1/principals/*/limits/storage/delete"), vec![(204, String::new())]),
+        (("POST", "/v1/keys/nonce"), vec![(200, r#"{"nonce":"96b7b15c3db13ec3ecc17a02a2c922d9"}"#.into())]),
+        (("POST", "/v1/accounts/*/keys"), vec![(201, key_answer(&format!("{:#x}", session::address_of(&[0x42; 32])), SERVICE_ID, 0))]),
+    ];
+    let principals = rig(&principal_routes);
+    let principals_service = service(&principals);
+    let added = principals_service.inner.add_key(&registered_key()).await.unwrap();
+    assert_eq!(added.principal_id, SERVICE_ID);
+
+    let mut taken = principal_routes.clone();
+    taken.push((
+        ("GET", "/v1/accounts/*/keys"),
+        vec![(200, empty.to_string())],
+    ));
+    taken.push((
+        ("POST", "/v1/accounts/*/keys"),
+        vec![(409, r#"{"error":{"code":"key_taken","message":"taken"}}"#.into())],
+    ));
+    let taken_rig = rig(&taken);
+    let taken_service = service(&taken_rig);
+    assert!(matches!(
+        taken_service.inner.add_key(&registered_key()).await,
+        Err(AccountError::KeyTaken)
+    ));
+
+    let listing = rig(&[
+        (("GET", "/v1/accounts/*/sponsorships"), vec![(200, empty.to_string())]),
+    ]);
+    let listing_service = service(&listing);
+    assert_eq!(listing_service.inner.cards(ORG_ID).await.unwrap().len(), 0);
+
+    let money = rig(&[
+        (("GET", "/v1/accounts/*/spend"), vec![(200, empty.to_string())]),
+        (("GET", "/v1/accounts/*/balance"), vec![(200, empty.to_string())]),
+    ]);
+    let money_service = service(&money);
+    let sums = money_service.inner.money(ORG_ID, 0, 0).await.unwrap();
+    assert_eq!(sums.used_micros, 0);
+    assert_eq!(sums.unpaid_since, None);
+    assert_eq!(sums.kept_until, None);
+}
+
+#[tokio::test]
+async fn an_extra_field_beside_the_sponsorship_is_ignored() {
+    let list = format!(
+        r#"{{"sponsorships":[{}]}}"#,
+        sponsorship(CARD_ID, ORG_ID, r#"["storage"]"#, "offered", 0, unix_now() + 3600)
+    );
+    let rig = rig(&[
+        (("GET", "/v1/accounts/*/sponsorships"), vec![(200, list)]),
+        (("POST", "/v1/sponsorships/*/accept"), vec![(
+            200,
+            format!(
+                r#"{{"sponsorship":{},"cursor":"7"}}"#,
+                sponsorship(CARD_ID, ORG_ID, r#"["storage"]"#, "active", 0, 0)
+            ),
+        )]),
+    ]);
+    let service = service(&rig);
+    let card = service.inner.take_card(ORG_ID, CARD_ID).await.unwrap();
+    assert_eq!(card.state, CardState::Active);
+}
+
+#[tokio::test]
+async fn the_limits_and_the_budget_go_out_together() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let arrived = Arc::new(AtomicUsize::new(0));
+    let begun = Arc::new(tokio::sync::Barrier::new(1));
+    {
+        let arrived = arrived.clone();
+        let begun = Arc::new(tokio::sync::Barrier::new(1));
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { return };
+                let arrived = arrived.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 2048];
+                    let head_end = loop {
+                        match socket.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                buf.extend_from_slice(&chunk[..n]);
+                                if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    break p + 4;
+                                }
+                            }
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                    let length: usize = head
+                        .lines()
+                        .find_map(|l| l.to_ascii_lowercase().starts_with("content-length:").then(|| l[15..].trim().parse().unwrap_or(0)))
+                        .unwrap_or(0);
+                    while buf.len() < head_end + length {
+                        match socket.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let first = head.lines().next().unwrap_or_default().to_string();
+                    let answer = if first.contains("/v1/auth/wallet/nonce") {
+                        (200, r#"{"nonce":"96b7b15c3db13ec3ecc17a02a2c922d9"}"#.to_string())
+                    } else if first.contains("/v1/auth/wallet/verify") {
+                        (200, format!(r#"{{"session":"session-r","expires_at":{},"user_id":"u","created":true,"email_bound":false}}"#, unix_now() + 7 * 86400))
+                    } else if first.contains("/services") && first.starts_with("GET /") {
+                        (200, "{}".to_string())
+                    } else if first.contains("/keys/nonce") {
+                        (200, r#"{"nonce":"96b7b15c3db13ec3ecc17a02a2c922d9"}"#.to_string())
+                    } else if first.contains("/keys") && first.starts_with("POST /") {
+                        (201, key_answer(&format!("{:#x}", session::address_of(&[0x42; 32])), SERVICE_ID, 1800784714))
+                    } else if first.contains("/services") {
+                        (201, format!(r#"{{"id":"{SERVICE_ID}","name":"n","created_at":0}}"#))
+                    } else if first.starts_with("PUT /") {
+                        arrived.fetch_add(1, Ordering::SeqCst);
+                        let mut waited = 0;
+                        while arrived.load(Ordering::SeqCst) < 4 && waited < 2000 {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            waited += 10;
+                        }
+                        if arrived.load(Ordering::SeqCst) < 4 {
+                            return;
+                        }
+                        (204, String::new())
+                    } else {
+                        (404, r#"{"error":{"code":"not_found","message":""}}"#.to_string())
+                    };
+                    let out = format!(
+                        "HTTP/1.1 {} answered\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        answer.0,
+                        answer.1.len(),
+                        answer.1
+                    );
+                    let _ = socket.write_all(out.as_bytes()).await;
+                });
+            }
+        });
+        drop(begun);
+    }
+    drop(begun);
+    let mut set = settings(&url);
+    set.relayer = url.clone();
+    let service = HttpAccountService::new(&set, 16602, OWNER_KEY, NOTICES_KEY)
+        .unwrap()
+        .with_limits(Limits {
+            call: Duration::from_secs(2),
+            ..quick_limits()
+        })
+        .unwrap();
+    let added = service.inner.add_key(&guest_key()).await.unwrap();
+    assert_eq!(added.principal_id, SERVICE_ID);
 }
 
 #[tokio::test]
