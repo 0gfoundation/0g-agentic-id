@@ -2021,13 +2021,11 @@ fn a_guest_pays_little_and_only_by_what_there_is_to_read() {
 #[tokio::test]
 async fn a_guest_key_lasts_a_month_and_grows_with_the_list() {
     let reader = SealId::repeat_byte(0x22);
-    let service = MockAccountService::new();
-    let store = MemoryStorageStore::new();
-    let files = MockAgentFiles::new();
     let agent = SealId::repeat_byte(0x11);
     let world = a_world_where_li_buys(agent).await;
     let account = world.account.clone();
-    drop(world);
+    let service = world.service.clone();
+    let store = world.store.clone();
 
     let at = Arc::new(AtomicI64::new(0));
     let now = at.load(Ordering::SeqCst);
@@ -2045,7 +2043,7 @@ async fn a_guest_key_lasts_a_month_and_grows_with_the_list() {
     .unwrap();
     assert_eq!(guest.row.key_number, 1);
     assert_eq!(guest.row.expires_at, now + 30 * 86_400);
-    assert_eq!(guest.row.month_micros, 10_000);
+    assert_eq!(guest.row.month_micros, 10_000 + 5 * 233);
 
     store.put_guest(&guest.row).await.unwrap();
 
@@ -2090,13 +2088,12 @@ fn kms_for_tests() -> Arc<MockKmsClient> {
 #[tokio::test]
 async fn a_guest_key_that_ends_its_number_starts_the_next_one() {
     let reader = SealId::repeat_byte(0x22);
-    let service = MockAccountService::new();
     let mut now = 1_798_190_000;
     let agent = SealId::repeat_byte(0x11);
     let world = a_world_where_li_buys(agent).await;
     let account = world.account.clone();
+    let service = world.service.clone();
     let store = world.store.clone();
-    drop(world);
 
     let first = settle::guest_key(
         store.as_ref(),
@@ -2132,13 +2129,12 @@ async fn a_guest_key_that_ends_its_number_starts_the_next_one() {
 #[tokio::test]
 async fn a_guest_key_with_less_than_a_week_is_made_to_last_a_month_again() {
     let reader = SealId::repeat_byte(0x22);
-    let service = MockAccountService::new();
     let mut now = 1_798_190_000;
     let agent = SealId::repeat_byte(0x11);
     let world = a_world_where_li_buys(agent).await;
     let account = world.account.clone();
+    let service = world.service.clone();
     let store = world.store.clone();
-    drop(world);
 
     let first = settle::guest_key(
         store.as_ref(),
@@ -2175,13 +2171,12 @@ async fn a_guest_key_with_less_than_a_week_is_made_to_last_a_month_again() {
 #[tokio::test]
 async fn two_guest_keys_at_once_are_one_and_the_same() {
     let reader = SealId::repeat_byte(0x22);
-    let service = MockAccountService::new();
     let now = 1_798_190_000;
     let agent = SealId::repeat_byte(0x11);
     let world = a_world_where_li_buys(agent).await;
     let account = world.account.clone();
+    let service = world.service.clone();
     let store = world.store.clone();
-    drop(world);
 
     let kms = kms_for_tests();
     let (one, two) = tokio::join!(
@@ -2220,13 +2215,12 @@ async fn two_guest_keys_at_once_are_one_and_the_same() {
 #[tokio::test]
 async fn a_guest_key_whose_answer_was_lost_is_made_the_same_again() {
     let reader = SealId::repeat_byte(0x22);
-    let service = MockAccountService::new();
     let now = 1_798_190_000;
     let agent = SealId::repeat_byte(0x11);
     let world = a_world_where_li_buys(agent).await;
     let account = world.account.clone();
+    let service = world.service.clone();
     let store = world.store.clone();
-    drop(world);
 
     let lost = Losing::wrap(service.clone(), 1);
     let error = settle::guest_key(

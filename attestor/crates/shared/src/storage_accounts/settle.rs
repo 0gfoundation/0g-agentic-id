@@ -435,10 +435,14 @@ pub(crate) async fn settle(
     Ok(())
 }
 
+const GUEST_LIFE: i64 = 30 * 86_400;
+const GUEST_LEFT: i64 = 7 * 86_400;
+
 /// What a guest may cost its host a month: a little, and five times what one
 /// download of everything the list names costs.
-pub(crate) fn guest_month_micros(_bytes: u64) -> i64 {
-    0
+pub(crate) fn guest_month_micros(bytes: u64) -> i64 {
+    let cost = ((bytes as u128) * 50_000).div_ceil(1 << 30);
+    10_000 + 5 * cost.min(i64::MAX as u128) as i64
 }
 
 /// A guest key that was made, or found there already.
@@ -452,17 +456,132 @@ pub(crate) struct Guest {
 /// one, a new one when there is not. It lasts thirty days; with seven of them
 /// left nothing is asked.
 pub(crate) async fn guest_key(
-    _store: &dyn StorageStore,
-    _service: &dyn AccountService,
-    _kms: &dyn KmsClient,
-    _keys: &KeySource,
-    _reader: SealId,
-    _account_id: &str,
-    _bytes: u64,
-    _now: i64,
+    store: &dyn StorageStore,
+    service: &dyn AccountService,
+    kms: &dyn KmsClient,
+    keys: &KeySource,
+    reader: SealId,
+    account_id: &str,
+    bytes: u64,
+    now: i64,
 ) -> Result<Guest, SettleError> {
+    let budget = guest_month_micros(bytes);
+    let old = store
+        .guest(account_id, reader)
+        .await
+        .map_err(|error| SettleError::Unavailable("store", format!("{error}")))?;
+    let left = old.as_ref().map_or(0, |row| row.expires_at - now);
+    let kept = left >= GUEST_LEFT && old.as_ref().is_some_and(|row| row.month_micros >= budget);
+    if let Some(old) = old.as_ref() {
+        if left > 0 && kept {
+            let secret = derive_guest(kms, keys, account_id, reader, old.key_number).await?;
+            return Ok(Guest {
+                row: old.clone(),
+                secret,
+            });
+        }
+        if left > 0 && left < GUEST_LEFT {
+            match service.extend_key(&old.key_id, now + GUEST_LIFE).await {
+                Ok(()) => {
+                    let row = GuestRow {
+                        expires_at: now + GUEST_LIFE,
+                        ..old.clone()
+                    };
+                    store
+                        .put_guest(&row)
+                        .await
+                        .map_err(|error| SettleError::Unavailable("store", format!("{error}")))?;
+                    let secret =
+                        derive_guest(kms, keys, account_id, reader, old.key_number).await?;
+                    return Ok(Guest { row, secret });
+                }
+                Err(AccountError::Unavailable { op, why }) => {
+                    return Err(SettleError::Unavailable(op, why))
+                }
+                Err(AccountError::Refused { op, code }) => {
+                    tracing::error!(op, code = %code, "storage: a guest key could not be extended");
+                    return Err(SettleError::Refused(op, code));
+                }
+                Err(_) => {
+                    return Err(SettleError::Unavailable(
+                        "extend_key",
+                        "the account service said neither yes nor no".into(),
+                    ))
+                }
+            }
+        }
+    }
+
+    let expires_at = now + GUEST_LIFE;
+    let first = match (left > 0, old.as_ref()) {
+        (false, Some(old)) => old.key_number + 1,
+        (true, Some(old)) => old.key_number,
+        (_, None) => 1,
+    };
+    let mut number = first;
+    for _ in 0..KEY_TRIES {
+        let secret = derive_guest(kms, keys, account_id, reader, number).await?;
+        let asked = NewKey {
+            account_id: account_id.to_string(),
+            holder: reader,
+            role: KeyRole::Guest {
+                expires_at,
+                month_micros: budget,
+            },
+            private_key: secret,
+        };
+        match service.add_key(&asked).await {
+            Ok(added) => {
+                let row = GuestRow {
+                    account_id: account_id.to_string(),
+                    guest: reader,
+                    key_number: number,
+                    key_id: added.key_id,
+                    key_address: added.address,
+                    key_principal: added.principal_id,
+                    expires_at: added.expires_at.unwrap_or(expires_at),
+                    month_micros: budget,
+                };
+                store
+                    .put_guest(&row)
+                    .await
+                    .map_err(|error| SettleError::Unavailable("store", format!("{error}")))?;
+                return Ok(Guest { row, secret });
+            }
+            Err(AccountError::KeyTaken) => {
+                number += 1;
+                continue;
+            }
+            Err(AccountError::Unavailable { op, why }) => {
+                return Err(SettleError::Unavailable(op, why))
+            }
+            Err(AccountError::Refused { op, code }) => {
+                tracing::error!(op, code = %code, "storage: a guest key could not be made");
+                return Err(SettleError::Refused(op, code));
+            }
+            Err(_) => {
+                return Err(SettleError::Unavailable(
+                    "add_key",
+                    "the account service said neither yes nor no".into(),
+                ))
+            }
+        }
+    }
     Err(SettleError::Unavailable(
-        "guest_key",
-        "not written yet".into(),
+        "add_key",
+        "every number is a guest key already".into(),
     ))
+}
+
+async fn derive_guest(
+    kms: &dyn KmsClient,
+    keys: &KeySource,
+    account_id: &str,
+    reader: SealId,
+    number: u32,
+) -> Result<[u8; 32], SettleError> {
+    let material = storage_key_material(keys.chain_id, keys.contract, account_id, reader, number);
+    kms.derive(&material).await.map_err(|error| {
+        SettleError::Unavailable("kms", format!("the key maker cannot be reached: {error}"))
+    })
 }
