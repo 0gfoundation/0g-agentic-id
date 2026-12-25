@@ -14,7 +14,6 @@ github.com/0gfoundation/0g-storage-client/transfer/dir
 github.com/0gfoundation/0g-storage-client/transfer/download
 github.com/0gfoundation/0g-storage-v2-sdk/0g-storage-client/relayclient
 github.com/0gfoundation/0g-storage-v2-sdk/0g-storage-client/transfer
-github.com/0gfoundation/0g-storage-v2-sdk/0g-storage-common/account
 github.com/0gfoundation/0g-storage-v2-sdk/0g-storage-common/authtls
 github.com/0gfoundation/0g-storage-v2-sdk/0g-storage-common/bindings
 github.com/0gfoundation/0g-storage-v2-sdk/0g-storage-common/datahash

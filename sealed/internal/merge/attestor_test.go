@@ -15,6 +15,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 
 	"seal-verify/internal/attestorhttp"
+	"seal-verify/internal/dataplane"
 )
 
 func TestParseU256(t *testing.T) {
@@ -36,7 +37,7 @@ func TestParseU256(t *testing.T) {
 func TestParseKeysAnswer(t *testing.T) {
 	raw := `{"source_agent_id":"0x5","entries":[{"data_description":"{\"role\":\"skills/\"}","data_hash":"` +
 		hashHex(h32(3)) + `","sealed_key":"0x0102"}]}`
-	a, err := parseKeysAnswer([]byte(raw))
+	a, err := parseKeysAnswer([]byte(raw), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,8 +51,46 @@ func TestParseKeysAnswer(t *testing.T) {
 		`{"source_agent_id":"0x5","entries":[{"data_hash":"` + hashHex(h32(3)) + `","sealed_key":"0102"}]}`,
 		`{"source_agent_id":"0x5","entries":[{"data_hash":"` + hashHex(h32(3)) + `","sealed_key":"0x"}]}`,
 	} {
-		if _, err := parseKeysAnswer([]byte(bad)); err == nil {
+		if _, err := parseKeysAnswer([]byte(bad), nil); err == nil {
 			t.Errorf("accepted %s", bad)
+		}
+	}
+}
+
+func TestParseKeysAnswer_TheReadKeysAreSealedToTheClone(t *testing.T) {
+	key, _ := crypto.GenerateKey()
+	read, _ := crypto.GenerateKey()
+	priv := crypto.FromECDSA(key)
+	seal := func(plain string) string {
+		ct, err := dataplane.SealDataKey([]byte(plain), crypto.CompressPubkey(&key.PublicKey))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return "0x" + hex.EncodeToString(ct)
+	}
+	answer := func(field string) []byte {
+		return []byte(`{"source_agent_id":"0x5","entries":[]` + field + `}`)
+	}
+	good := `[{"account":"acc","key":"0x` + hex.EncodeToString(crypto.FromECDSA(read)) + `"}]`
+	a, err := parseKeysAnswer(answer(`,"encrypted_read":"`+seal(good)+`"`), priv)
+	if err != nil || len(a.Read) != 1 || a.Read[0].Account != "acc" || !a.Read[0].Key.Equal(read) {
+		t.Fatalf("%+v, %v", a, err)
+	}
+	if a, err = parseKeysAnswer(answer(""), priv); err != nil || len(a.Read) != 0 {
+		t.Fatalf("%+v, %v", a, err)
+	}
+	other, _ := crypto.GenerateKey()
+	for name, c := range map[string]struct {
+		field string
+		priv  []byte
+	}{
+		"another key": {seal(good), crypto.FromECDSA(other)},
+		"not hex":     {"0xzz", priv},
+		"not a list":  {seal(`{"account":"acc"}`), priv},
+		"a bad key":   {seal(`[{"account":"acc","key":"0x12"}]`), priv},
+	} {
+		if _, err := parseKeysAnswer(answer(`,"encrypted_read":"`+c.field+`"`), c.priv); err == nil || !strings.Contains(err.Error(), "read") {
+			t.Errorf("%s: err = %v", name, err)
 		}
 	}
 }

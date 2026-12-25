@@ -19,6 +19,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/0gfoundation/0g-storage-v2-sdk/0g-storage-common/relayauth"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -46,6 +47,7 @@ var reservedMessagePrefixes = []string{
 	"AgenticID.",
 	"ProvisionBoot",
 	"AgentDNA.",
+	"0G account key",
 }
 
 const reservedMessageReason = "this message form is reserved for request authentication"
@@ -72,7 +74,11 @@ func reservedPersonalMessage(req evmsign.PersonalSignRequest) bool {
 }
 
 func reservedTypedData(td apitypes.TypedData) bool {
-	return strings.HasPrefix(td.Domain.Name, "AgenticID.") || td.Domain.Name == "AgentDNA Credentials"
+	switch td.Domain.Name {
+	case "AgentDNA Credentials", relayauth.Name:
+		return true
+	}
+	return strings.HasPrefix(td.Domain.Name, "AgenticID.")
 }
 
 // SetAgenticID names the AgenticID contract (the chain-configured address)

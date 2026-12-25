@@ -309,6 +309,30 @@ func TestFirstProvisionForwardsCertificateVerbatim(t *testing.T) {
 	}
 }
 
+func TestProvisionHandsOutTheStorageKeys(t *testing.T) {
+	vector := loadCertificateVector(t)
+	provisioned := func(change func(m *mockAttestor)) Result {
+		f := useFakeClock(t)
+		m, server := newMockAttestor(t, vector.containerKey(t), []answer{gen(1, true)}, []answer{{200, nil}})
+		change(m)
+		return FromAttestor(testBoot(t, server.URL, f.now))
+	}
+	result := provisioned(func(m *mockAttestor) {
+		m.payload["encrypted_storage"], m.payload["commits"] = m.encrypt([]byte(`{"version":1}`)), "attestor"
+	})
+	if string(result.Storage) != `{"version":1}` || result.Commits != "attestor" || result.AgentSealPriv == nil {
+		t.Fatalf("provisioned %+v", result)
+	}
+	result = provisioned(func(*mockAttestor) {})
+	if result.Storage != nil || result.Commits != "" || result.AgentSealPriv == nil {
+		t.Fatalf("without the fields: %+v", result)
+	}
+	result = provisioned(func(m *mockAttestor) { m.payload["encrypted_storage"] = "0x0102" })
+	if result.AgentSealPriv != nil {
+		t.Fatal("a boot goes on without the storage keys it was given")
+	}
+}
+
 // Under the layered runtime the claim names the sealed program's hash and
 // signs it (ProvisionBoot.v2), and the result says the flow ran.
 func TestLayeredClaimReportsSealedHash(t *testing.T) {

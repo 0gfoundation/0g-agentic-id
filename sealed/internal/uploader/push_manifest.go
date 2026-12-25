@@ -37,6 +37,7 @@ func (u *Uploader) pushManifest(
 	dataKey []byte,
 	oldEntry *chain.IntelligentData,
 	basis string,
+	away bool,
 ) (chain.IntelligentData, error) {
 	newManifest, err := manifest.Unmarshal(plaintext)
 	if err != nil {
@@ -53,13 +54,13 @@ func (u *Uploader) pushManifest(
 		}
 	}
 
-	resolveHeld(role, newManifest, oldManifest)
+	held := resolveHeld(role, newManifest, oldManifest)
 
 	// What the committed manifest references is encrypted with this key
 	// too: an entry whose content moved to another path, or a later commit
 	// that comes back to this one, reuses it (uploaded.go).
 	kid := keyID(dataKey)
-	if oldManifest != nil {
+	if oldManifest != nil && !away {
 		for _, e := range oldManifest.Entries {
 			if !e.IsHeld() {
 				u.uploaded.keepEntry(role, kid, e.ContentHash, e.StoragePtr)
@@ -73,7 +74,19 @@ func (u *Uploader) pushManifest(
 	reused, fresh := 0, 0
 	for i := range newManifest.Entries {
 		e := &newManifest.Entries[i]
-		if oldManifest != nil {
+		if away && held[e.Path] {
+			ptr, ok := u.pending.blob(role, e.Path, basis, e.ContentHash)
+			if !ok {
+				if ptr, err = u.carryBlob(ctx, e.StoragePtr, u.locationOf(oldEntry)); err != nil {
+					return chain.IntelligentData{}, fmt.Errorf("move %s entry %s: %w", role, e.Path, err)
+				}
+				u.pending.keepBlob(role, e.Path, basis, e.ContentHash, ptr)
+			}
+			e.StoragePtr = ptr
+			fresh++
+			continue
+		}
+		if oldManifest != nil && !away {
 			if oldE := oldManifest.EntryByPath(e.Path); oldE != nil && oldE.ContentHash == e.ContentHash {
 				e.StoragePtr = oldE.StoragePtr
 				reused++
@@ -123,7 +136,7 @@ func (u *Uploader) pushManifest(
 	// Nothing changed on chain's side (the drift was only a held entry
 	// standing for its committed version): keep the committed manifest blob
 	// rather than upload an identical one and send a transaction for it.
-	if oldManifest != nil && fresh == 0 {
+	if oldManifest != nil && fresh == 0 && !away {
 		if prior, err := oldManifest.Marshal(); err == nil && bytes.Equal(prior, filled) {
 			return *oldEntry, nil
 		}
@@ -133,6 +146,7 @@ func (u *Uploader) pushManifest(
 	filledSum := sha256Hex(filled)
 	if fresh == 0 {
 		if prior, ok := u.uploaded.whole(role, kid, filledSum); ok {
+			u.keepChildren(prior.DataHash, newManifest)
 			logger.Logf("uploader.Apply: %s reuses the manifest uploaded earlier for this content (%s)", role, rootHexOf(prior))
 			return prior, nil
 		}
@@ -172,6 +186,7 @@ func (u *Uploader) pushManifest(
 		DataHash:        mRoot,
 	}
 	u.uploaded.keepWhole(role, kid, filledSum, entry)
+	u.keepChildren(mRoot, newManifest)
 	return entry, nil
 }
 
@@ -187,8 +202,8 @@ func rootHexOf(e chain.IntelligentData) string { return "0x" + hex.EncodeToStrin
 // the same path in old, the manifest committed on chain. A held entry with
 // no committed version is left out — there is nothing on chain to keep, and
 // it is committed once it is back under the limit — and logged once.
-func resolveHeld(role string, m, old *manifest.Manifest) {
-	kept := m.Entries[:0]
+func resolveHeld(role string, m, old *manifest.Manifest) map[string]bool {
+	kept, held := m.Entries[:0], map[string]bool{}
 	for _, e := range m.Entries {
 		if !e.IsHeld() {
 			kept = append(kept, e)
@@ -197,12 +212,14 @@ func resolveHeld(role string, m, old *manifest.Manifest) {
 		if old != nil {
 			if prior := old.EntryByPath(e.Path); prior != nil && !prior.IsHeld() {
 				kept = append(kept, *prior)
+				held[e.Path] = true
 				continue
 			}
 		}
 		logger.Once("uploader.held-new:"+role+e.Path, "uploader: %s entry %q is over its size limit and was never committed; it is left out until it is back under the limit", role, e.Path)
 	}
 	m.Entries = kept
+	return held
 }
 
 // fetchOldManifest downloads the prior manifest blob referenced by
@@ -217,7 +234,7 @@ func (u *Uploader) fetchOldManifest(
 	if err != nil {
 		return nil, err
 	}
-	ciphertext, err := u.storage.Download(ctx, root)
+	ciphertext, err := u.storage.Download(ctx, root, u.locationOf(oldEntry))
 	if err != nil {
 		return nil, fmt.Errorf("download manifest blob: %w", err)
 	}

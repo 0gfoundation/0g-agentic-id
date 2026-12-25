@@ -112,21 +112,23 @@ func NewDataKey() ([]byte, error) {
 	return k, nil
 }
 
-// Download fetches a blob from 0g-storage by its hash and returns its bytes.
-// Every root-side download (bootstrap, merges and the uploader) goes through
-// here. Without a v2 relayer (none advertised, and at names none) it is the
-// v1 CLI download below; with one, each attempt asks v2, then v1, then the
-// attestor's map (v2.go).
 func Download(ctx context.Context, root string, at Location) ([]byte, error) {
-	v2 := ActiveV2()
-	relayer := at.Relayer
-	if v2 != nil {
-		relayer = v2.Relayer
-	}
-	if relayer == "" {
+	if !at.V2 {
 		return downloadV1(ctx, root, at.Indexer, downloadAttempts)
 	}
-	return readsFor(v2).download(ctx, root, relayer, at.Indexer)
+	v2 := ActiveV2()
+	if v2 == nil {
+		return nil, fmt.Errorf("%s is on 0G Storage v2, and the attestor gave this boot no storage key", root)
+	}
+	hash, err := parseRoot(root)
+	if err != nil {
+		return nil, err
+	}
+	keys := at.Keys
+	if len(keys) == 0 {
+		keys = v2.keys()
+	}
+	return downloadV2(ctx, *v2, keys, hash, backoff)
 }
 
 // downloadV1 runs the CLI download. The CLI writes to a path (and a

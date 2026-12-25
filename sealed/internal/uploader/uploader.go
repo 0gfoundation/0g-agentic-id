@@ -33,7 +33,6 @@
 package uploader
 
 import (
-	"context"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -45,6 +44,7 @@ import (
 	"seal-verify/internal/chain"
 	"seal-verify/internal/dataplane"
 	"seal-verify/internal/framework"
+	"seal-verify/internal/manifest"
 	"seal-verify/internal/state"
 )
 
@@ -121,7 +121,11 @@ type Uploader struct {
 	indexerURL string // recorded into dataDescription.storage_ptr.indexer
 	storageTag string
 
-	storageSource func(context.Context) *dataplane.V2
+	fallbackIndexer string
+	home            Home
+	committer       Committer
+	children        map[[32]byte][]manifest.StoragePtr
+	stuck           map[[32]byte]bool
 
 	// roleLocks serializes Apply's per-role work in case any future code
 	// path invokes Apply outside the single watcher goroutine (today only
@@ -183,26 +187,15 @@ func New(
 	return u, nil
 }
 
-func (u *Uploader) SetStorageSource(f func(context.Context) *dataplane.V2) { u.storageSource = f }
-
 func (u *Uploader) useV2(v dataplane.V2) {
 	u.indexerURL = v.Relayer
 	u.storageTag = dataplane.StorageV2
-	if s, ok := u.storage.(interface{ useV2(dataplane.V2) }); ok {
-		s.useV2(v)
-	}
-}
-
-func (u *Uploader) refreshStorage(ctx context.Context) {
-	if !u.uploadsPayGas() || u.storageSource == nil {
-		return
-	}
-	if v2 := u.storageSource(ctx); v2 != nil {
-		u.useV2(*v2)
-	}
+	u.home = v2Home{v2: v}
 }
 
 func (u *Uploader) uploadsPayGas() bool { return u.storageTag == "" }
+
+func (u *Uploader) paysUpdate() bool { return u.committer == nil }
 
 // newWith builds an Uploader from already-validated dependencies. Used by
 // New (production path) and by tests that inject mock chain / storage.
@@ -227,6 +220,10 @@ func newWith(
 		agentSealPub:  agentSealPub,
 		indexerURL:    indexerURL,
 		roleLocks:     make(map[string]*sync.Mutex),
+
+		fallbackIndexer: indexerURL,
+		children:        map[[32]byte][]manifest.StoragePtr{},
+		stuck:           map[[32]byte]bool{},
 	}
 }
 

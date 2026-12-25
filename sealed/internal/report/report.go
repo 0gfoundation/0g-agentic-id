@@ -48,6 +48,11 @@ func (b *Binding) AdoptSettings(raw []byte) {
 		b.digest = hex.EncodeToString(sum[:])
 	}
 }
+func (b *Binding) Token() string {
+	token, _ := b.snapshot()
+	return token
+}
+
 func (b *Binding) snapshot() (string, string) {
 	if b == nil {
 		return "", ""

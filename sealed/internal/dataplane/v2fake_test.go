@@ -12,7 +12,6 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/0gfoundation/0g-storage-v2-sdk/0g-storage-common/account"
 	"github.com/0gfoundation/0g-storage-v2-sdk/0g-storage-common/datahash"
 	"github.com/0gfoundation/0g-storage-v2-sdk/0g-storage-common/relayauth"
 	"github.com/0gfoundation/0g-storage-v2-sdk/0g-storage-common/relaywire"
@@ -24,6 +23,7 @@ const fakeChunk = 256
 type fakeUpload struct {
 	hash   common.Hash
 	size   int64
+	user   common.Address
 	leaves []datahash.Hash
 	chunks map[int][]byte
 }
@@ -32,26 +32,28 @@ type fakeRelayer struct {
 	srv    *httptest.Server
 	domain relayauth.Domain
 
-	mu             sync.Mutex
-	registered     map[common.Address]bool
-	staleStanding  bool
-	standingRefuse *relaywire.Error
-	files          map[common.Hash][]byte
-	uploads        map[uint64]*fakeUpload
-	calls          []string
+	mu          sync.Mutex
+	accounts    map[common.Address]string
+	beginRefuse *relaywire.Error
+	files       map[common.Hash][]byte
+	owners      map[common.Hash]string
+	hotRefuse   *relaywire.Error
+	hotStatus   int
+	tickets     []common.Address
+	uploads     map[uint64]*fakeUpload
+	calls       []string
 }
 
 func newFakeRelayer(t *testing.T, d relayauth.Domain) *fakeRelayer {
 	t.Helper()
-	f := &fakeRelayer{domain: d, registered: map[common.Address]bool{}, files: map[common.Hash][]byte{}, uploads: map[uint64]*fakeUpload{}}
+	f := &fakeRelayer{domain: d, accounts: map[common.Address]string{}, files: map[common.Hash][]byte{}, owners: map[common.Hash]string{}, uploads: map[uint64]*fakeUpload{}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/info", f.info)
-	mux.HandleFunc("GET /v1/standing", f.standing)
 	mux.HandleFunc("POST /v1/uploads", f.begin)
 	mux.HandleFunc("PUT /v1/uploads/{id}/chunks/{from}", f.part)
 	mux.HandleFunc("POST /v1/uploads/{id}/complete", f.complete)
-	mux.HandleFunc("GET /v1/files/{hash}/info", f.fileInfo)
-	mux.HandleFunc("GET /v1/files/{hash}", f.download)
+	mux.HandleFunc("POST /v1/hot/{hash}", f.ticket)
+	mux.HandleFunc("GET /node/v1/files/{hash}", f.download)
 	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
@@ -73,14 +75,14 @@ func (f *fakeRelayer) called(what string) int {
 	return n
 }
 
-func (f *fakeRelayer) put(data []byte) common.Hash {
+func (f *fakeRelayer) put(account string, data []byte) common.Hash {
 	sum, err := datahash.Compute(bytes.NewReader(data), int64(len(data)), fakeChunk)
 	if err != nil {
 		panic(err)
 	}
 	h := common.Hash(sum.DataHash)
 	f.mu.Lock()
-	f.files[h] = bytes.Clone(data)
+	f.files[h], f.owners[h] = bytes.Clone(data), account
 	f.mu.Unlock()
 	return h
 }
@@ -115,24 +117,6 @@ func (f *fakeRelayer) info(w http.ResponseWriter, _ *http.Request) {
 		MaxPartBytes: 4 * fakeChunk, Replicas: 1, Domain: relaywire.DomainOf(f.domain)})
 }
 
-func (f *fakeRelayer) standing(w http.ResponseWriter, r *http.Request) {
-	f.calls = append(f.calls, "standing")
-	addr, ok := f.user(w, r, func(at uint64) relayauth.Statement {
-		return relayauth.Statement{Kind: relayauth.Standing, SignedAt: at}
-	})
-	if !ok {
-		return
-	}
-	switch {
-	case f.standingRefuse != nil:
-		refuse(w, 403, *f.standingRefuse)
-	case !f.registered[addr] || f.staleStanding:
-		refuse(w, 401, keyUnknownRefusal)
-	default:
-		answer(w, 200, relaywire.Standing{AccountID: "acct-1", PrincipalID: "sp-1", KeyID: "key-1", Verdict: "serve"})
-	}
-}
-
 func (f *fakeRelayer) begin(w http.ResponseWriter, r *http.Request) {
 	f.calls = append(f.calls, "begin")
 	var b relaywire.BeginRequest
@@ -147,17 +131,21 @@ func (f *fakeRelayer) begin(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !f.registered[addr] {
+	if f.accounts[addr] == "" {
 		refuse(w, 401, keyUnknownRefusal)
 		return
 	}
+	if f.beginRefuse != nil {
+		refuse(w, 402, *f.beginRefuse)
+		return
+	}
 	leaves, _ := datahash.Unpack(b.ChunkHashes)
-	if _, ok := f.files[hash]; ok {
+	if _, ok := f.files[hash]; ok && f.owners[hash] == f.accounts[addr] {
 		answer(w, 200, relaywire.Begun{FileID: 1, ChunkSize: fakeChunk, Chunks: len(leaves), Dedup: true})
 		return
 	}
 	id := uint64(len(f.uploads) + 1)
-	f.uploads[id] = &fakeUpload{hash: hash, size: *b.FileSize, leaves: leaves, chunks: map[int][]byte{}}
+	f.uploads[id] = &fakeUpload{hash: hash, size: *b.FileSize, user: addr, leaves: leaves, chunks: map[int][]byte{}}
 	answer(w, 200, relaywire.Begun{FileID: relaywire.Decimal(id), ChunkSize: fakeChunk, Chunks: len(leaves),
 		Capability: []byte("cap"), Missing: relaywire.ChunkRanges{{From: 0, To: len(leaves)}}})
 }
@@ -209,129 +197,53 @@ func (f *fakeRelayer) complete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f.files[u.hash] = data
+	f.owners[u.hash] = f.accounts[u.user]
 	answer(w, 200, relaywire.Completed{DataHash: relaywire.Hash(u.hash)})
 }
 
-func (f *fakeRelayer) stored(w http.ResponseWriter, r *http.Request) []byte {
+func (f *fakeRelayer) ticket(w http.ResponseWriter, r *http.Request) {
+	f.calls = append(f.calls, "ticket")
 	h, err := relaywire.ParseHash(r.PathValue("hash"))
-	data, ok := f.files[h]
-	if err != nil || !ok {
-		refuse(w, 404, relaywire.Error{Code: "NotFound", Message: "no such file"})
-		return nil
+	if err != nil {
+		refuse(w, 400, relaywire.Error{Code: "InvalidArgument", Message: "bad hash"})
+		return
 	}
-	return data
-}
-
-func (f *fakeRelayer) fileInfo(w http.ResponseWriter, r *http.Request) {
-	f.calls = append(f.calls, "file info")
-	if data := f.stored(w, r); data != nil {
-		answer(w, 200, relaywire.FileInfo{FileSize: int64(len(data)), ChunkSize: fakeChunk, Chunks: int(datahash.NumChunks(int64(len(data)), fakeChunk))})
+	var addr common.Address
+	if r.Header.Get("X-0G-Signature") != "" {
+		var ok bool
+		if addr, ok = f.user(w, r, func(at uint64) relayauth.Statement {
+			return relayauth.Statement{Kind: relayauth.HotDownload, DataHash: h, SignedAt: at}
+		}); !ok {
+			return
+		}
+		if f.accounts[addr] == "" {
+			refuse(w, 401, keyUnknownRefusal)
+			return
+		}
+	}
+	f.tickets = append(f.tickets, addr)
+	data, ok := f.files[h]
+	switch {
+	case f.hotRefuse != nil:
+		refuse(w, f.hotStatus, *f.hotRefuse)
+	case !ok || f.owners[h] != f.accounts[addr]:
+		refuse(w, 404, relaywire.Error{Code: "NotFound", Message: "no such file"})
+	default:
+		answer(w, 200, relaywire.HotTicket{URL: f.srv.URL + "/node/v1/files/" + hex.EncodeToString(h[:]) + "?ticket=t", Ticket: "t",
+			ProviderID: 7, FileSize: int64(len(data)), MaxBytes: 4 * int64(len(data)), ChunkSize: fakeChunk, ExpiresAt: 1 << 40})
 	}
 }
 
 func (f *fakeRelayer) download(w http.ResponseWriter, r *http.Request) {
 	f.calls = append(f.calls, "download")
-	if data := f.stored(w, r); data != nil {
-		w.Header().Set("ETag", `"`+r.PathValue("hash")+`"`)
-		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
-		w.WriteHeader(200)
-		_, _ = w.Write(data)
-	}
-}
-
-const (
-	fakeAccount   = "acct-1"
-	fakePrincipal = "sp-1"
-	fakeNonce     = "00112233445566778899aabbccddeeff"
-)
-
-type fakeAttestor struct {
-	srv     *httptest.Server
-	relayer *fakeRelayer
-
-	mu          sync.Mutex
-	config      string
-	keyTaken    bool
-	nonceStatus int
-	nonceBody   string
-	mapping     map[string]map[string]any
-	calls       []string
-	bodies      []map[string]string
-}
-
-func newFakeAttestor(t *testing.T, relayer *fakeRelayer) *fakeAttestor {
-	t.Helper()
-	a := &fakeAttestor{relayer: relayer, mapping: map[string]map[string]any{}}
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /config", func(w http.ResponseWriter, _ *http.Request) {
-		a.calls = append(a.calls, "config")
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, a.config)
-	})
-	mux.HandleFunc("POST /storage/v2/nonce", a.nonce)
-	mux.HandleFunc("POST /storage/v2/key", a.key)
-	mux.HandleFunc("GET /storage/v2/map/{root}", func(w http.ResponseWriter, r *http.Request) {
-		a.calls = append(a.calls, "map "+r.PathValue("root"))
-		e, ok := a.mapping[r.PathValue("root")]
-		if !ok {
-			answer(w, 404, map[string]string{"error": "no such v1 root"})
-			return
-		}
-		answer(w, 200, e)
-	})
-	a.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		a.mu.Lock()
-		defer a.mu.Unlock()
-		mux.ServeHTTP(w, r)
-	}))
-	t.Cleanup(a.srv.Close)
-	prev := attestorClient
-	attestorClient = func(string) (*http.Client, error) { return a.srv.Client(), nil }
-	t.Cleanup(func() { attestorClient = prev })
-	return a
-}
-
-func (a *fakeAttestor) called(prefix string) int {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	n := 0
-	for _, c := range a.calls {
-		if strings.HasPrefix(c, prefix) {
-			n++
-		}
-	}
-	return n
-}
-
-func (a *fakeAttestor) nonce(w http.ResponseWriter, r *http.Request) {
-	a.calls = append(a.calls, "nonce")
-	var b map[string]string
-	_ = json.NewDecoder(r.Body).Decode(&b)
-	a.bodies = append(a.bodies, b)
-	if a.nonceStatus != 0 {
-		w.WriteHeader(a.nonceStatus)
-		_, _ = io.WriteString(w, a.nonceBody)
+	h, err := relaywire.ParseHash(r.PathValue("hash"))
+	data, ok := f.files[h]
+	if err != nil || !ok || r.URL.Query().Get("ticket") != "t" {
+		refuse(w, 401, relaywire.Error{Code: "PermissionDenied", Reason: "TICKET_INVALID"})
 		return
 	}
-	answer(w, 200, map[string]string{"nonce": fakeNonce, "account": fakeAccount, "principal": fakePrincipal})
-}
-
-func (a *fakeAttestor) key(w http.ResponseWriter, r *http.Request) {
-	a.calls = append(a.calls, "key")
-	var b map[string]string
-	_ = json.NewDecoder(r.Body).Decode(&b)
-	a.bodies = append(a.bodies, b)
-	signer, err := account.Signer(account.RegistrationMessage(fakeAccount, fakePrincipal, b["nonce"]), b["signature"])
-	if err != nil || b["nonce"] != fakeNonce || "0x"+hex.EncodeToString(signer.Bytes()) != b["agent_seal"] {
-		answer(w, 400, map[string]any{"error": map[string]string{"code": "bad_proof"}})
-		return
-	}
-	if a.keyTaken {
-		answer(w, 409, map[string]any{"error": map[string]string{"code": "key_taken", "message": "the address is registered"}})
-		return
-	}
-	a.relayer.mu.Lock()
-	a.relayer.registered[signer] = true
-	a.relayer.mu.Unlock()
-	answer(w, 201, map[string]string{"key_id": "key-1"})
+	w.Header().Set("ETag", `"`+r.PathValue("hash")+`"`)
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	w.WriteHeader(200)
+	_, _ = w.Write(data)
 }

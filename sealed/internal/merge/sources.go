@@ -39,6 +39,7 @@ type theirsVersion struct {
 	hashes [][32]byte          // the tracked roles' dataHashes, in order (Digest)
 	refs   map[string]*roleRef // tracked roles
 	block  uint64
+	read   []dataplane.StorageKey
 }
 
 // baseVersion is the version the three-way compares against.
@@ -89,6 +90,25 @@ func descriptionOf(desc, fallbackIndexer string) (role string, at dataplane.Loca
 	return d.Role, d.StoragePtr.Location(fallbackIndexer)
 }
 
+func storageOf(at dataplane.Location) string {
+	if at.V2 {
+		return dataplane.StorageV2
+	}
+	return ""
+}
+
+func (s *Service) olderBlob(storage string, tv *theirsVersion, near ...*roleRef) dataplane.Location {
+	if storage == dataplane.StorageV2 {
+		return dataplane.Location{V2: true, Keys: tv.read}
+	}
+	for _, r := range near {
+		if r != nil && !r.At.V2 {
+			return r.At
+		}
+	}
+	return dataplane.Location{Indexer: s.deps.FallbackIndexer}
+}
+
 // fetchTheirs reads the source's current iData: the entries and keys the
 // attestor re-sealed to this clone, checked against the source's iData on
 // chain at a block (which the record names). A source that commits between
@@ -127,14 +147,17 @@ func (s *Service) fetchTheirs(ctx context.Context, source *big.Int) (*theirsVers
 			}
 			continue
 		}
-		tv := &theirsVersion{refs: map[string]*roleRef{}, block: block}
+		tv := &theirsVersion{refs: map[string]*roleRef{}, block: block, read: ans.Read}
 		for i, e := range live {
 			role, at := descriptionOf(e.DataDescription, d.FallbackIndexer)
-			tv.items = append(tv.items, MergedItem{Role: role, DataHash: hashHex(e.DataHash)})
+			tv.items = append(tv.items, MergedItem{Role: role, DataHash: hashHex(e.DataHash), Storage: storageOf(at)})
 			if !isTracked(role) {
 				continue
 			}
 			tv.hashes = append(tv.hashes, e.DataHash)
+			if at.V2 {
+				at.Keys = ans.Read
+			}
 			key, err := dataplane.UnsealDataKey(sealedKeys[i], d.SealPriv)
 			if err != nil {
 				return nil, fmt.Errorf("open the source's %s key: %w", role, err)
@@ -240,7 +263,6 @@ func (s *Service) readRecord(ctx context.Context) (rec *Record, at [32]byte, not
 // whose keys are sealed to the clone. Historical reads that fail leave no
 // base, which note says.
 func (s *Service) baseOf(ctx context.Context, rec *Record, tv *theirsVersion, mint func() (*mintIData, error)) baseVersion {
-	d := s.deps
 	if rec != nil {
 		b := baseVersion{known: true, refs: map[string]*roleRef{}, again: map[string][]DeferredUnit{}}
 		for _, du := range rec.Deferred {
@@ -251,9 +273,10 @@ func (s *Service) baseOf(ctx context.Context, rec *Record, tv *theirsVersion, mi
 				continue
 			}
 			h, _ := parseHash(m.DataHash) // validated by DecodeRecord
-			ref := &roleRef{Role: m.Role, DataHash: h, At: dataplane.Location{Indexer: d.FallbackIndexer}}
-			if t := tv.refs[m.Role]; t != nil {
-				ref.Key, ref.At = t.Key, t.At
+			t := tv.refs[m.Role]
+			ref := &roleRef{Role: m.Role, DataHash: h, At: s.olderBlob(m.Storage, tv, t)}
+			if t != nil {
+				ref.Key = t.Key
 			}
 			b.refs[m.Role] = ref
 		}
@@ -263,7 +286,7 @@ func (s *Service) baseOf(ctx context.Context, rec *Record, tv *theirsVersion, mi
 	if err != nil {
 		return baseVersion{note: fmt.Sprintf("The clone's data at its mint could not be read (%v), so there is no base: every unit where the clone and the upstream differ is for the agent.", err)}
 	}
-	return s.mintBase(m)
+	return s.mintBase(m, tv)
 }
 
 // mintIData is the clone's iData at its mint block, with the sealed keys.
@@ -317,7 +340,7 @@ func (s *Service) readMint(ctx context.Context) (*mintIData, error) {
 // base there: its 0g-harness files did not exist at its mint, and an empty
 // base would make the upstream's every file a take and every deletion of
 // the clone's own a restore.
-func (s *Service) mintBase(m *mintIData) baseVersion {
+func (s *Service) mintBase(m *mintIData, tv *theirsVersion) baseVersion {
 	d := s.deps
 	names := make([]string, 0, len(m.datas))
 	for _, e := range m.datas {
@@ -337,6 +360,9 @@ func (s *Service) mintBase(m *mintIData) baseVersion {
 		role, at := descriptionOf(e.DataDescription, d.FallbackIndexer)
 		if !isTracked(role) {
 			continue
+		}
+		if at.V2 {
+			at.Keys = tv.read
 		}
 		ref := &roleRef{Role: role, DataHash: e.DataHash, At: at}
 		if key, err := dataplane.UnsealDataKey(keys[i], d.SealPriv); err == nil {

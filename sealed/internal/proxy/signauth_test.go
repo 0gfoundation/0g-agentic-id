@@ -84,6 +84,22 @@ func typedDataWithDomain(t *testing.T, name string) apitypes.TypedData {
 	}
 }
 
+func TestSignSocketSignsNothingForTheStorageAccount(t *testing.T) {
+	s, _ := signServer(t)
+	for _, msg := range []string{"0G account key\naccount: a\nprincipal: p\nnonce: n", "0G account key"} {
+		rec := postSock(t, s, "/sign/personal_sign", map[string]string{"message": msg})
+		signRefusal(t, rec.Code, msg+": "+rec.Body.String())
+	}
+	rec := postSock(t, s, "/sign/typed_data", typedDataWithDomain(t, "0G Storage"))
+	signRefusal(t, rec.Code, "0G Storage: "+rec.Body.String())
+	if rec = postSock(t, s, "/sign/typed_data", typedDataWithDomain(t, "0G Storage Guide")); rec.Code != http.StatusOK {
+		t.Fatalf("another domain: status %d: %s", rec.Code, rec.Body)
+	}
+	if rec = postSock(t, s, "/sign/personal_sign", map[string]string{"message": "My 0G account key fell into the sea"}); rec.Code != http.StatusOK {
+		t.Fatalf("another message: status %d: %s", rec.Code, rec.Body)
+	}
+}
+
 func TestSignSocketRefusesJSONEnvelopeMessages(t *testing.T) {
 	s, _ := signServer(t)
 	for name, msg := range map[string]string{

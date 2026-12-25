@@ -41,6 +41,7 @@ import (
 	"seal-verify/internal/agentdata"
 	"seal-verify/internal/attestorhttp"
 	"seal-verify/internal/chain"
+	"seal-verify/internal/commit"
 	"seal-verify/internal/config"
 	"seal-verify/internal/credentials"
 	"seal-verify/internal/credproxy"
@@ -271,7 +272,12 @@ func runMainPipeline(cfg *config.Bootstrap, adapter manager.Adapter, agent *stat
 	cfg.StatusBinding = report.NewBinding(prov.StatusToken)
 	// SANDBOX_SEAL_KEY is consumed; scrub before any agent process spawns.
 	config.ScrubProvisioningSecrets(cfg.SealKeyBytes)
-	storage := configureStorage(cfg.AttestorURL)
+	if err := useStorage(prov.Storage); err != nil {
+		logger.Logf("FAIL %v", err)
+		report.Status(cfg.AttestorURL, agentSealPriv, cfg.Attestation.SealID, "error", err.Error(), cfg.StatusBinding)
+		failTrial(cfg, "storage", err)
+		return
+	}
 
 	logger.Logf("")
 	logger.Logf("--- Bootstrap from AgenticID %s (rpc %s, fallback indexer %s) ---",
@@ -292,7 +298,7 @@ func runMainPipeline(cfg *config.Bootstrap, adapter manager.Adapter, agent *stat
 	res, err := chainBootstrap(cfg.ChainRPC, cfg.ContractAddr, cfg.Attestation.SealID, agentSealPriv, cfg.FallbackIndexer, onDial)
 	if err != nil {
 		logger.Logf("FAIL bootstrap: %v", err)
-		report.Status(cfg.AttestorURL, agentSealPriv, cfg.Attestation.SealID, "error", "bootstrap: "+err.Error(), cfg.StatusBinding)
+		report.Status(cfg.AttestorURL, agentSealPriv, cfg.Attestation.SealID, "error", storageOr(err, "bootstrap: "+err.Error()), cfg.StatusBinding)
 		// The chain and storage reads are outside this sealed version.
 		failTrial(cfg, "chain bootstrap", transient(err))
 		return
@@ -389,11 +395,11 @@ func runMainPipeline(cfg *config.Bootstrap, adapter manager.Adapter, agent *stat
 		currentStatus.SupervisorFailed("supervisor exhausted retries: " + err.Error())
 		statusReports.Soon()
 	}
-	if err := startAgent(cfg, adapter, agent, res, agentSealPriv, prov.Settings, credRT, credValues, credStore, sealedProxy, onFailed, statusReports, lr, storage); err != nil {
+	if err := startAgent(cfg, adapter, agent, res, agentSealPriv, prov.Settings, credRT, credValues, credStore, sealedProxy, onFailed, statusReports, lr, prov.Commits); err != nil {
 		logger.Logf("FAIL agent: %v", err)
 		// Recorded, so a later report (a recovery, a model key retry) does
 		// not read "running" past it.
-		currentStatus.SupervisorFailed(err.Error())
+		currentStatus.SupervisorFailed(storageOr(err, err.Error()))
 		// Sent before failTrial or exitForRetry can end the process, so the
 		// owner sees why the agent did not start.
 		statusReports.Flush(statusFlushTimeout)
@@ -569,6 +575,7 @@ func chainBootstrap(rpcURL, contractHex, sealIDHex string, agentSealPriv []byte,
 
 	entries := make([]decryptedEntry, 0, len(iDatas))
 	allOK := true
+	var refused *dataplane.Refused
 	for i, d := range iDatas {
 		// A clone's upstream record is sealed's own (uploader.UpstreamRole):
 		// no adapter restores it, and an upstream merge reads it from chain
@@ -583,12 +590,18 @@ func chainBootstrap(rpcURL, contractHex, sealIDHex string, agentSealPriv []byte,
 			allOK = false
 			continue
 		}
-		entry, ok := decryptEntry(ctx, i, d, sealed, agentSealPriv, fallbackIndexer)
-		if !ok {
+		entry, err := decryptEntry(ctx, i, d, sealed, agentSealPriv, fallbackIndexer)
+		if err != nil {
+			logger.Logf("FAIL bootstrap[%d] %v", i, err)
+			errors.As(err, &refused)
 			allOK = false
 			continue
 		}
 		entries = append(entries, entry)
+	}
+	if refused != nil {
+		c.Close()
+		return nil, refused
 	}
 	if !allOK {
 		return nil, fmt.Errorf("one or more iData entries failed to decrypt")
@@ -615,41 +628,36 @@ func chainBootstrap(rpcURL, contractHex, sealIDHex string, agentSealPriv []byte,
 // decryptEntry resolves dataDescription -> indexer + role, downloads the
 // ciphertext (dataplane.Download stages it in a root-only scratch directory
 // and removes it), ECIES-unseals the data_key and AES-GCM decrypts the body.
-func decryptEntry(ctx context.Context, idx int, d chain.IntelligentData, sealedKey, agentSealPriv []byte, fallbackIndexer string) (decryptedEntry, bool) {
+func decryptEntry(ctx context.Context, idx int, d chain.IntelligentData, sealedKey, agentSealPriv []byte, fallbackIndexer string) (decryptedEntry, error) {
 	tag := fmt.Sprintf("[%d]", idx)
 	dataHashHex := "0x" + hex.EncodeToString(d.DataHash[:])
 
 	var desc storageDescription
 	if err := json.Unmarshal([]byte(d.DataDescription), &desc); err != nil {
-		logger.Logf("FAIL bootstrap%s parse dataDescription: %v", tag, err)
-		return decryptedEntry{}, false
+		return decryptedEntry{}, fmt.Errorf("parse dataDescription: %w", err)
 	}
 	at := desc.StoragePtr.Location(fallbackIndexer)
-	if at.Indexer == "" && at.Relayer == "" {
-		logger.Logf("FAIL bootstrap%s no indexer (description.storage_ptr.indexer empty and no fallback)", tag)
-		return decryptedEntry{}, false
+	if at.Indexer == "" && !at.V2 {
+		return decryptedEntry{}, errors.New("no indexer (description.storage_ptr.indexer empty and no fallback)")
 	}
-	if at.Relayer == "" {
+	if !at.V2 {
 		logger.Logf("bootstrap%s data=%s role=%q indexer=%s", tag, dataHashHex, desc.Role, at.Indexer)
 	} else {
-		logger.Logf("bootstrap%s data=%s role=%q storage=%s relayer=%s indexer=%s", tag, dataHashHex, desc.Role, desc.StoragePtr.Storage, at.Relayer, at.Indexer)
+		logger.Logf("bootstrap%s data=%s role=%q storage=%s", tag, dataHashHex, desc.Role, desc.StoragePtr.Storage)
 	}
 
 	blob, err := dataplane.Download(ctx, dataHashHex, at)
 	if err != nil {
-		logger.Logf("FAIL bootstrap%s download: %v", tag, err)
-		return decryptedEntry{}, false
+		return decryptedEntry{}, fmt.Errorf("download: %w", err)
 	}
 
 	dataKey, err := dataplane.UnsealDataKey(sealedKey, agentSealPriv)
 	if err != nil {
-		logger.Logf("FAIL bootstrap%s ECIES decrypt sealedKey: %v", tag, err)
-		return decryptedEntry{}, false
+		return decryptedEntry{}, fmt.Errorf("ECIES decrypt sealedKey: %w", err)
 	}
 	plaintext, err := dataplane.Decrypt(blob, dataKey)
 	if err != nil {
-		logger.Logf("FAIL bootstrap%s AES-GCM decrypt: %v", tag, err)
-		return decryptedEntry{}, false
+		return decryptedEntry{}, fmt.Errorf("AES-GCM decrypt: %w", err)
 	}
 
 	logger.Logf("OK   bootstrap%s decrypted (%d bytes, role=%q)", tag, len(plaintext), desc.Role)
@@ -660,7 +668,7 @@ func decryptEntry(ctx context.Context, idx int, d chain.IntelligentData, sealedK
 		DataKey:     dataKey,
 		At:          at,
 		ContentHash: sha256Hex(plaintext),
-	}, true
+	}, nil
 }
 
 // startAgent dispatches each decrypted entry to the framework adapter, seeds
@@ -688,7 +696,7 @@ func startAgent(
 	onFailed func(err error),
 	statusReports *statusReporter,
 	lr *layeredRuntime,
-	storage *storageChoice,
+	commits string,
 ) error {
 	apiKey := cfg.APIKey // LEGACY(model-key): the key handed over at create/reset
 	publicURL := cfg.PublicURL
@@ -999,7 +1007,10 @@ func startAgent(
 	if err != nil {
 		return fmt.Errorf("init uploader: %w", err)
 	}
-	upload.SetStorageSource(storage.current)
+	if commits == commitsByAttestor {
+		upload.SetCommitter(&commit.Attestor{URL: cfg.AttestorURL, SealID: cfg.Attestation.SealID, Priv: agentSealPriv,
+			Token: cfg.StatusBinding.Token, Chain: res.client})
+	}
 	if pc, ok := any(adapter).(framework.PlaintextCommitter); ok && pc.CommitsPlaintext() {
 		upload.SetPlaintextCommitments(true)
 	}
@@ -1458,6 +1469,11 @@ func startAgent(
 		startMerges(cfg, adapter, idata, res, agentSealPriv, upload, w, sealedProxy, restartHarness)
 	}()
 	go w.Run(watchCtx)
+	go keepChain(watchCtx, w, upload.Behind, func(ctx context.Context, plaintexts map[string][]byte) {
+		if !sealedProxy.OwnerLocked() {
+			handleDrift(ctx, plaintexts, upload, cfg.AttestorURL, agentSealPriv, cfg.Attestation.SealID, cfg.StatusBinding)
+		}
+	})
 	// A stop (shutdown.go) stops the agent before sealed exits. What the
 	// agent changed since its last commit stays on disk for the next boot
 	// (synced.go).
@@ -1528,7 +1544,6 @@ func heartbeat(ctx context.Context, attestorURL string, agentSealPriv []byte, se
 	}
 }
 
-
 // handleDrift is the watcher's per-tick callback. Fires only on ticks
 // where at least one role's disk hash differs from chainSnapshot.
 //
@@ -1581,6 +1596,12 @@ func handleDrift(
 		return
 	}
 	if err := upload.Apply(ctx, plaintexts); err != nil {
+		var later *uploader.Later
+		if errors.As(err, &later) {
+			commitRetry.Hold(time.Now().Add(later.After))
+			logger.Logf("drift: the attestor takes the next commit later: %v", later)
+			return
+		}
 		consecutiveApplyFailures++
 		next := commitRetry.Failed(time.Now(), key)
 		level, msg := commitFailureStatus(err, consecutiveApplyFailures, fundsShortfall(ctx, upload.FundsFor, err))

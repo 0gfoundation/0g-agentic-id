@@ -41,7 +41,6 @@ func UpdateGasFor(entries int) int64 {
 // may mint the data key of a role new on chain, which ApplyWith would mint
 // the same way (resolveKey).
 func (u *Uploader) PlanCommit(ctx context.Context, plaintexts map[string][]byte, up *UpstreamCommit) (CommitPlan, error) {
-	u.refreshStorage(ctx)
 	chainEntries, err := u.chain.IntelligentDatasOf(ctx, u.tokenID)
 	if err != nil {
 		return CommitPlan{}, fmt.Errorf("uploader.PlanCommit: read chain entries: %w", err)
@@ -64,12 +63,16 @@ func (u *Uploader) PlanCommit(ctx context.Context, plaintexts map[string][]byte,
 		contentHashHex := hex.EncodeToString(contentSum[:])
 		defaultSum := sha256.Sum256(u.adapter.Defaults(r.Name))
 		isDefault := contentSum == defaultSum
+		away, err := u.away(ctx, chainEntry)
+		if err != nil && !isDefault {
+			return CommitPlan{}, fmt.Errorf("uploader.PlanCommit: %w", err)
+		}
 		switch {
 		case isDefault:
 			if chainEntry != nil {
 				p.Send = true
 			}
-		case chainEntry != nil && u.agent.ChainEntry(r.Name).ContentHash == contentHashHex:
+		case u.known(r.Name, chainEntry) && u.agent.ChainEntry(r.Name).ContentHash == contentHashHex && !away:
 			p.Entries++
 		default:
 			p.Entries++
@@ -91,7 +94,7 @@ func (u *Uploader) PlanCommit(ctx context.Context, plaintexts map[string][]byte,
 				}
 				continue
 			}
-			n, same, err := u.planManifest(ctx, r.Name, plaintext, dataKey, chainEntry, basis)
+			n, same, err := u.planManifest(ctx, r.Name, plaintext, dataKey, chainEntry, basis, away)
 			if err != nil {
 				return CommitPlan{}, err
 			}
@@ -112,6 +115,14 @@ func (u *Uploader) PlanCommit(ctx context.Context, plaintexts map[string][]byte,
 		}
 	case onChain != nil:
 		p.Entries++
+		away, err := u.away(ctx, onChain)
+		if err != nil {
+			return CommitPlan{}, fmt.Errorf("uploader.PlanCommit: %w", err)
+		}
+		if away {
+			p.Send = true
+			p.Uploads++
+		}
 	}
 	return p, nil
 }
@@ -126,6 +137,7 @@ func (u *Uploader) planManifest(
 	dataKey []byte,
 	oldEntry *chain.IntelligentData,
 	basis string,
+	away bool,
 ) (uploads int, same bool, err error) {
 	newManifest, err := manifest.Unmarshal(plaintext)
 	if err != nil {
@@ -137,10 +149,10 @@ func (u *Uploader) planManifest(
 			return 0, false, fmt.Errorf("fetch prior manifest for %s: %w", role, err)
 		}
 	}
-	resolveHeld(role, newManifest, oldManifest)
+	held := resolveHeld(role, newManifest, oldManifest)
 	kid := keyID(dataKey)
 	committed := map[string]manifest.StoragePtr{}
-	if oldManifest != nil {
+	if oldManifest != nil && !away {
 		for _, e := range oldManifest.Entries {
 			if !e.IsHeld() {
 				committed[e.ContentHash] = e.StoragePtr
@@ -150,7 +162,13 @@ func (u *Uploader) planManifest(
 	fresh := 0
 	for i := range newManifest.Entries {
 		e := &newManifest.Entries[i]
-		if oldManifest != nil {
+		if away && held[e.Path] {
+			if _, ok := u.pending.blob(role, e.Path, basis, e.ContentHash); !ok {
+				fresh++
+			}
+			continue
+		}
+		if oldManifest != nil && !away {
 			if oldE := oldManifest.EntryByPath(e.Path); oldE != nil && oldE.ContentHash == e.ContentHash {
 				e.StoragePtr = oldE.StoragePtr
 				continue
@@ -177,7 +195,7 @@ func (u *Uploader) planManifest(
 	if err != nil {
 		return 0, false, fmt.Errorf("marshal filled manifest for %s: %w", role, err)
 	}
-	if oldManifest != nil {
+	if oldManifest != nil && !away {
 		if prior, err := oldManifest.Marshal(); err == nil && bytes.Equal(prior, filled) {
 			return 0, true, nil
 		}
@@ -209,7 +227,7 @@ func (u *Uploader) CommitFunds(ctx context.Context, p CommitPlan) (WalletFunds, 
 	if u.uploadsPayGas() {
 		gas = int64(p.Uploads) * StorageSubmitGas
 	}
-	if p.Send {
+	if p.Send && u.paysUpdate() {
 		gas += UpdateGasFor(p.Entries)
 	}
 	return WalletFunds{Address: addr, Balance: balance, Need: new(big.Int).Mul(price, big.NewInt(gas))}, nil

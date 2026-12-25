@@ -10,10 +10,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/0gfoundation/0g-storage-client/core"
 	"github.com/0gfoundation/0g-storage-v2-sdk/0g-storage-client/relayclient"
 	"github.com/0gfoundation/0g-storage-v2-sdk/0g-storage-client/transfer"
-	"github.com/0gfoundation/0g-storage-v2-sdk/0g-storage-common/relayauth"
 	"github.com/0gfoundation/0g-storage-v2-sdk/0g-storage-common/relaywire"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -21,53 +19,32 @@ import (
 	"seal-verify/internal/logger"
 )
 
-var active struct {
-	sync.RWMutex
-	v2 *V2
-}
-
-func UseV2(v *V2) {
-	active.Lock()
-	defer active.Unlock()
-	if v == nil {
-		active.v2 = nil
-		return
-	}
-	c := *v
-	active.v2 = &c
-}
-
-func ActiveV2() *V2 {
-	active.RLock()
-	defer active.RUnlock()
-	if active.v2 == nil {
-		return nil
-	}
-	c := *active.v2
-	return &c
-}
-
-var (
-	readOptions   = relayclient.Options{Timeout: time.Minute, Wait: 10 * time.Second}
-	uploadOptions = relayclient.Options{}
+const (
+	maxV2File      = 1 << 30
+	refusedReads   = 2
+	readPurpose    = "read"
+	uploadPurpose  = "upload"
+	maxReadBackoff = 60 * time.Second
 )
+
+var purposes = map[string]relayclient.Options{
+	readPurpose:   {Timeout: time.Minute, Wait: 10 * time.Second, HotWait: 20 * time.Second},
+	uploadPurpose: {},
+}
 
 var relayers = struct {
 	sync.Mutex
 	clients map[string]*relayclient.Client
 }{clients: map[string]*relayclient.Client{}}
 
-func relayerFor(url string, key *ecdsa.PrivateKey, d relayauth.Domain, opts relayclient.Options) (*relayclient.Client, error) {
-	id := url + "\x00" + d.VerifyingContract.Hex() + "\x00" + fmt.Sprint(d.ChainID)
-	if key != nil {
-		id += "\x00" + crypto.PubkeyToAddress(key.PublicKey).Hex()
-	}
+func (v V2) client(key *ecdsa.PrivateKey, purpose string) (*relayclient.Client, error) {
+	id := fmt.Sprintf("%s\x00%s\x00%d\x00%s\x00%s", v.Relayer, v.Payouts.Hex(), v.ChainID, crypto.PubkeyToAddress(key.PublicKey).Hex(), purpose)
 	relayers.Lock()
 	defer relayers.Unlock()
 	if c := relayers.clients[id]; c != nil {
 		return c, nil
 	}
-	c, err := relayclient.New(url, key, d, opts)
+	c, err := relayclient.New(v.Relayer, key, v.domain(), purposes[purpose])
 	if err != nil {
 		return nil, err
 	}
@@ -75,62 +52,97 @@ func relayerFor(url string, key *ecdsa.PrivateKey, d relayauth.Domain, opts rela
 	return c, nil
 }
 
-func readV2(ctx context.Context, relayer string, hash [32]byte) ([]byte, error) {
-	c, err := relayerFor(relayer, nil, relayauth.Domain{}, readOptions)
+func (v V2) open(ctx context.Context, key *ecdsa.PrivateKey, hash [32]byte) (transfer.File, error) {
+	c, err := v.client(key, readPurpose)
 	if err != nil {
 		return nil, err
 	}
+	return c.Hot().Open(ctx, hash[:])
+}
+
+func (v V2) readAs(ctx context.Context, key *ecdsa.PrivateKey, hash [32]byte) ([]byte, error) {
+	f, err := v.open(ctx, key, hash)
+	if err != nil {
+		return nil, err
+	}
+	if f.Size() > maxV2File {
+		return nil, fmt.Errorf("the file holds %d bytes, more than the %d taken", f.Size(), int64(maxV2File))
+	}
 	var buf bytes.Buffer
-	if err := c.Download(ctx, hash[:], &buf); err != nil {
+	if err := f.ReadRange(ctx, 0, f.Size(), &buf); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil
 }
 
-func v1Root(data []byte) ([32]byte, error) {
-	d, err := core.NewDataInMemory(data)
-	if err != nil {
-		return [32]byte{}, err
+func (v V2) read(ctx context.Context, keys []StorageKey, hash [32]byte) ([]byte, error) {
+	err := errors.New("no storage key to read with")
+	for _, k := range keys {
+		var body []byte
+		if body, err = v.readAs(ctx, k.Key, hash); err == nil {
+			remember(hash, k.Account)
+			return body, nil
+		}
+		if !errors.Is(err, transfer.ErrNoSuchFile) {
+			return nil, refusal(err)
+		}
 	}
-	tree, err := core.MerkleTree(d)
-	if err != nil {
-		return [32]byte{}, err
-	}
-	return tree.Root(), nil
+	return nil, err
 }
 
-type reads struct {
-	v2     func(ctx context.Context, relayer string, hash [32]byte) ([]byte, error)
-	v1     func(ctx context.Context, root, indexer string) ([]byte, error)
-	mapped func(ctx context.Context, root [32]byte) (mapEntry, error)
-	pause  func(ctx context.Context, attempt int) error
-}
+func (v V2) keys() []StorageKey { return append([]StorageKey{v.Write}, v.Read...) }
 
-func readsFor(v *V2) reads {
-	r := reads{
-		v2: readV2,
-		v1: func(ctx context.Context, root, indexer string) ([]byte, error) {
-			return downloadV1(ctx, root, indexer, 1)
-		},
-		pause: backoff,
+func (v V2) Holds(ctx context.Context, hash [32]byte) (bool, error) {
+	if account, ok := AccountOf(hash); ok {
+		return account == v.Write.Account, nil
 	}
-	if v != nil {
-		r.mapped = v.mapped
+	switch _, err := v.open(ctx, v.Write.Key, hash); {
+	case err == nil:
+		remember(hash, v.Write.Account)
+		return true, nil
+	case errors.Is(err, transfer.ErrNoSuchFile):
+		return false, nil
+	default:
+		return false, refusal(err)
 	}
-	return r
 }
 
 func backoff(ctx context.Context, attempt int) error {
-	delay := 1 << uint(attempt)
-	if delay > 60 {
-		delay = 60
-	}
+	delay := time.Duration(1<<uint(min(attempt, 6))) * time.Second
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
-	case <-time.After(time.Duration(delay) * time.Second):
+	case <-time.After(min(delay, maxReadBackoff)):
 		return nil
 	}
+}
+
+func downloadV2(ctx context.Context, v V2, keys []StorageKey, hash [32]byte, pause func(context.Context, int) error) ([]byte, error) {
+	var lastErr error
+	refused := 0
+	for i := 0; i < downloadAttempts; i++ {
+		if i > 0 {
+			if err := pause(ctx, i); err != nil {
+				return nil, err
+			}
+		}
+		body, err := v.read(ctx, keys, hash)
+		if err == nil {
+			return body, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		lastErr = fmt.Errorf("attempt %d: %w", i+1, flatError{err})
+		logger.Logf("download attempt %d of %s (v2) failed: %s", i+1, common.Hash(hash).Hex(), oneLine(err))
+		var r *Refused
+		if errors.As(err, &r) {
+			if refused++; refused == refusedReads {
+				return nil, err
+			}
+		}
+	}
+	return nil, lastErr
 }
 
 func parseRoot(root string) ([32]byte, error) {
@@ -141,104 +153,24 @@ func parseRoot(root string) ([32]byte, error) {
 	return [32]byte(h), nil
 }
 
-func (r reads) download(ctx context.Context, root, relayer, indexer string) ([]byte, error) {
-	hash, err := parseRoot(root)
-	if err != nil {
-		return nil, err
-	}
-	var lastErr error
-	for i := 0; i < downloadAttempts; i++ {
-		if i > 0 {
-			if err := r.pause(ctx, i); err != nil {
-				return nil, err
-			}
-		}
-		body, err := r.round(ctx, root, hash, relayer, indexer)
-		if err == nil {
-			return body, nil
-		}
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		lastErr = fmt.Errorf("attempt %d: %w", i+1, err)
-		logger.Logf("download attempt %d (v2, v1, map) failed: %v", i+1, err)
-	}
-	return nil, lastErr
-}
-
-func (r reads) round(ctx context.Context, root string, hash [32]byte, relayer, indexer string) ([]byte, error) {
-	var failed []string
-	body, err := r.v2(ctx, relayer, hash)
-	if err == nil {
-		return body, nil
-	}
-	if errors.Is(err, transfer.ErrNoSuchFile) {
-		failed = append(failed, "v2: not stored")
-	} else {
-		failed = append(failed, "v2: "+oneLine(err))
-	}
-	if indexer == "" {
-		failed = append(failed, "v1: no indexer")
-	} else if body, err := r.v1(ctx, root, indexer); err == nil {
-		return body, nil
-	} else {
-		failed = append(failed, "v1: "+oneLine(err))
-	}
-	if r.mapped != nil {
-		body, err := r.fromMap(ctx, relayer, hash)
-		if err == nil {
-			return body, nil
-		}
-		failed = append(failed, "map: "+oneLine(err))
-	}
-	return nil, errors.New(strings.Join(failed, "; "))
-}
-
-func (r reads) fromMap(ctx context.Context, relayer string, root [32]byte) ([]byte, error) {
-	e, err := r.mapped(ctx, root)
-	if err != nil {
-		return nil, err
-	}
-	body, err := r.v2(ctx, relayer, e.DataHash)
-	if err != nil {
-		return nil, fmt.Errorf("v2 file 0x%x: %w", e.DataHash, err)
-	}
-	if int64(len(body)) != e.Size {
-		return nil, fmt.Errorf("v2 file 0x%x holds %d bytes, the map says %d", e.DataHash, len(body), e.Size)
-	}
-	got, err := v1Root(body)
-	if err != nil {
-		return nil, fmt.Errorf("v2 file 0x%x: v1 root: %w", e.DataHash, err)
-	}
-	if got != root {
-		return nil, fmt.Errorf("refused: v2 file 0x%x has v1 root 0x%x, not 0x%x", e.DataHash, got, root)
-	}
-	return body, nil
-}
-
 func oneLine(err error) string { return strings.Join(strings.Fields(err.Error()), " ") }
 
-func UploadV2(ctx context.Context, ciphertext []byte, v V2, signer *ecdsa.PrivateKey) ([32]byte, error) {
-	if signer == nil {
-		return [32]byte{}, errors.New("0g-storage upload: no signing key")
-	}
-	c, err := relayerFor(v.Relayer, signer, v.domain(), uploadOptions)
+func UploadV2(ctx context.Context, ciphertext []byte, v V2) ([32]byte, error) {
+	c, err := v.client(v.Write.Key, uploadPurpose)
 	if err != nil {
 		return [32]byte{}, fmt.Errorf("0g-storage upload: %w", flatError{err})
-	}
-	if err := ensureKey(ctx, c, v, signer); err != nil {
-		return [32]byte{}, fmt.Errorf("0g-storage upload: storage key: %w", flatError{err})
 	}
 	uctx, cancel := context.WithTimeout(ctx, perUploadTimeout)
 	defer cancel()
 	_, m, err := c.UploadFile(uctx, bytes.NewReader(ciphertext), int64(len(ciphertext)))
 	if err != nil {
-		return [32]byte{}, fmt.Errorf("0g-storage upload: %w", flatError{err})
+		return [32]byte{}, fmt.Errorf("0g-storage upload: %w", flatError{refusal(err)})
 	}
-	h, err := relaywire.ParseHash(m.DataHash)
+	h, err := parseRoot(m.DataHash)
 	if err != nil {
 		return [32]byte{}, fmt.Errorf("0g-storage upload: the relayer's manifest: %w", flatError{err})
 	}
+	remember(h, v.Write.Account)
 	logger.Logf("0g-storage upload OK: data_hash=%s size=%dB (v2)", common.Hash(h).Hex(), len(ciphertext))
-	return [32]byte(h), nil
+	return h, nil
 }

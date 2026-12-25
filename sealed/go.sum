@@ -1,9 +1,9 @@
 github.com/0gfoundation/0g-storage-client v1.4.4-testnet.0.20260825201704-bb5675461a96 h1:X3ITKLGtT9FkyCCm0h1XlCpV8el7YRV6xtepSk5s8k0=
 github.com/0gfoundation/0g-storage-client v1.4.4-testnet.0.20260825201704-bb5675461a96/go.mod h1:DF792yhj4XBcQ1WMD9ANzR+yzeWBtyQn1Gfz1jN+zMI=
-github.com/0gfoundation/0g-storage-v2-sdk/0g-storage-client v0.3.1 h1:MzWL57raTv6VxHqJxI8RUbVRMmopBG+GA7STu0+3aLY=
-github.com/0gfoundation/0g-storage-v2-sdk/0g-storage-client v0.3.1/go.mod h1:o25RzdKZBtou7mJH4b20UyfqM4lB84xmJInDtn8Cnwo=
-github.com/0gfoundation/0g-storage-v2-sdk/0g-storage-common v0.3.1 h1:joV62Dpb1b+Pv2blMR4ILXkZRcansv4IIP9XmiIjc48=
-github.com/0gfoundation/0g-storage-v2-sdk/0g-storage-common v0.3.1/go.mod h1:RE8Tbw/G/pBqa8M2LQerfS5bbpl04bV+eq6/IT68Ys8=
+github.com/0gfoundation/0g-storage-v2-sdk/0g-storage-client v0.5.0 h1:WIE24PWlJbz4SI0JzlB+jrHxWGnGH1Pcg5mRJfznBfg=
+github.com/0gfoundation/0g-storage-v2-sdk/0g-storage-client v0.5.0/go.mod h1:C/ysKc69ZgT4j8pctETdSifrJRHmsQfLkuhKsbHn0tg=
+github.com/0gfoundation/0g-storage-v2-sdk/0g-storage-common v0.5.0 h1:EJM3vHSgVb/WC0jDi3jMADXK1fmI29ysBUIvbPu1W1s=
+github.com/0gfoundation/0g-storage-v2-sdk/0g-storage-common v0.5.0/go.mod h1:KD/hiSO+rSS+zdhp5rNTN24+4J2jly3GXeN8W4JJwyE=
 github.com/DataDog/zstd v1.4.5 h1:EndNeuB0l9syBZhut0wns3gV1hL8zX8LIu6ZiVHWLIQ=
 github.com/DataDog/zstd v1.4.5/go.mod h1:1jcaCB/ufaK+sKp1NBhlGmpz41jOoPQ35bpF36t7BBo=
 github.com/Microsoft/go-winio v0.6.2 h1:F2VQgta7ecxGYO8k3ZZz3RS8fVIXVxONVUPlNERoyfY=

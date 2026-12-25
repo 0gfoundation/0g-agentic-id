@@ -11,7 +11,8 @@ type Pointer struct {
 
 type Location struct {
 	Indexer string
-	Relayer string
+	V2      bool
+	Keys    []StorageKey
 }
 
 func (p Pointer) V2() bool { return p.Storage == StorageV2 }
@@ -19,7 +20,7 @@ func (p Pointer) V2() bool { return p.Storage == StorageV2 }
 func (p Pointer) Location(fallbackIndexer string) Location {
 	switch {
 	case p.V2():
-		return Location{Indexer: fallbackIndexer, Relayer: p.Indexer}
+		return Location{V2: true}
 	case p.Indexer == "":
 		return Location{Indexer: fallbackIndexer}
 	default:

@@ -54,6 +54,7 @@ func (u *Uploader) FundsFor(ctx context.Context, applyErr error) (WalletFunds, e
 	switch {
 	case applyErr != nil && strings.Contains(applyErr.Error(), "chain.Update"):
 		gas = UpdateGas
+	case applyErr != nil && strings.Contains(applyErr.Error(), commitFailed):
 	case u.uploadsPayGas():
 		gas = StorageSubmitGas
 	}

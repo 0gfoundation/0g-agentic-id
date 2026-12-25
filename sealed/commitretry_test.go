@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/big"
 	"strings"
 	"testing"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 
+	"seal-verify/internal/dataplane"
 	"seal-verify/internal/uploader"
 )
 
@@ -98,6 +100,38 @@ func TestCommitFailureIsAWarningNeverAnError(t *testing.T) {
 		if n >= failureEscalateAt && (level != "warning" || !strings.Contains(msg, "execution reverted")) {
 			t.Errorf("failure %d: %q %q", n, level, msg)
 		}
+	}
+}
+
+func TestARefusalOfTheStorageAccountShowsAtOnce(t *testing.T) {
+	err := fmt.Errorf("uploader.Apply: upload APPEND_SYSTEM.md: 0g-storage upload: %w", &dataplane.Refused{Reason: "sponsor_cap"})
+	if level, msg := commitFailureStatus(err, 1, ""); level != "warning" || msg != "storage refused: sponsor_cap" {
+		t.Fatalf("%q %q", level, msg)
+	}
+	if got := storageOr(fmt.Errorf("restore: %w", transient(err)), "x"); got != "storage refused: sponsor_cap" {
+		t.Fatalf("a start says %q", got)
+	}
+	if got := storageOr(errors.New("rpc down"), "bootstrap: rpc down"); got != "bootstrap: rpc down" {
+		t.Fatalf("a start says %q", got)
+	}
+}
+
+func TestCommitBackoffHoldsEveryContent(t *testing.T) {
+	var b commitBackoff
+	t0 := time.Unix(1000, 0)
+	b.Hold(t0.Add(7 * time.Minute))
+	for _, content := range []string{"a", "b"} {
+		if wait, told := b.Wait(t0.Add(time.Minute), content); wait != 6*time.Minute || told {
+			t.Fatalf("%s: wait %s, told %v", content, wait, told)
+		}
+	}
+	if wait, _ := b.Wait(t0.Add(7*time.Minute), "a"); wait != 0 {
+		t.Fatalf("still waits %s", wait)
+	}
+	b.Hold(t0.Add(time.Hour))
+	b.Succeeded()
+	if wait, _ := b.Wait(t0, "a"); wait != 0 {
+		t.Fatalf("waits %s after a commit went through", wait)
 	}
 }
 

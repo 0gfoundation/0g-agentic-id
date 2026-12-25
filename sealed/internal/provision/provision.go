@@ -122,6 +122,8 @@ type Result struct {
 	LayeredRequired bool
 	OwnerSince      int64
 	OwnerSinceKnown bool
+	Storage         []byte
+	Commits         string
 }
 
 // authorization is the GET /provision answer.
@@ -149,6 +151,8 @@ type provisionResponse struct {
 	EncryptedStatusBinding string          `json:"encrypted_status_binding"`
 	EncryptedCredentials   string          `json:"encrypted_credentials,omitempty"`
 	OwnerSince             json.RawMessage `json:"owner_since,omitempty"`
+	EncryptedStorage       string          `json:"encrypted_storage,omitempty"`
+	Commits                string          `json:"commits,omitempty"`
 }
 
 // action is what the retry loop does after an attestor answer.
@@ -479,6 +483,14 @@ func (c *claim) open(body []byte) (Result, action) {
 			logger.Logf("OK   provisioned owner credentials (%d bytes)", len(pt))
 		}
 	}
+	var storageBlob []byte
+	if out.EncryptedStorage != "" {
+		if storageBlob, err = decrypt(priv, out.EncryptedStorage); err != nil {
+			logger.Logf("FAIL provision: encrypted_storage does not decrypt")
+			return Result{}, stop
+		}
+		logger.Logf("OK   provisioned the storage account's keys")
+	}
 	// Confirm size + derived address only — never log the priv bytes.
 	if pk, err := crypto.ToECDSA(agentKey); err == nil {
 		logger.Logf("OK   provisioned agent_seal_priv (%d bytes), addr=%s",
@@ -492,7 +504,7 @@ func (c *claim) open(body []byte) (Result, action) {
 	}
 	return Result{AgentSealPriv: agentKey, Settings: settingsBlob, StatusToken: binding.Token,
 		BootID: "0x" + hex.EncodeToString(c.bootID[:]), Credentials: credentialsBlob,
-		OwnerSince: ownerSince, OwnerSinceKnown: ownerSinceKnown}, proceed
+		OwnerSince: ownerSince, OwnerSinceKnown: ownerSinceKnown, Storage: storageBlob, Commits: out.Commits}, proceed
 }
 
 func ownerSinceOf(raw json.RawMessage) (int64, bool) {

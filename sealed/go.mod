@@ -13,8 +13,8 @@ require (
 	// `go install`s the CLI at its STORAGE_CLIENT_VERSION, which
 	// TestDockerfile_StorageClientMatchesGoMod keeps equal to this require.
 	github.com/0gfoundation/0g-storage-client v1.4.4-testnet.0.20260825201704-bb5675461a96
-	github.com/0gfoundation/0g-storage-v2-sdk/0g-storage-client v0.3.1
-	github.com/0gfoundation/0g-storage-v2-sdk/0g-storage-common v0.3.1
+	github.com/0gfoundation/0g-storage-v2-sdk/0g-storage-client v0.5.0
+	github.com/0gfoundation/0g-storage-v2-sdk/0g-storage-common v0.5.0
 	github.com/ecies/go/v2 v2.0.11
 	github.com/ethereum/go-ethereum v1.17.2
 	github.com/openweb3/go-rpc-provider v0.3.6

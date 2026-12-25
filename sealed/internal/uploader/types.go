@@ -44,11 +44,10 @@ type ChainClient interface {
 
 // StorageClient abstracts the 0g-storage Upload + Download primitives so
 // tests can substitute in-memory blob storage. Production wrapper delegates
-// to the dataplane package (in-process SDK upload, or the v2 relayer when the
-// attestor advertises 0G Storage v2; dataplane.Download's read order).
+// to the dataplane package.
 type StorageClient interface {
 	Upload(ctx context.Context, ciphertext []byte) (root [32]byte, err error)
-	Download(ctx context.Context, root [32]byte) ([]byte, error)
+	Download(ctx context.Context, root [32]byte, at dataplane.Location) ([]byte, error)
 }
 
 // ── default dataplane-backed StorageClient ──────────────────────────────────
@@ -61,22 +60,19 @@ type dataplaneStorage struct {
 	indexerURL string
 	rpcURL     string
 	signer     *ecdsa.PrivateKey
-	v2         *dataplane.V2
 }
 
-func (d *dataplaneStorage) useV2(v dataplane.V2) { d.v2 = &v }
-
 func (d *dataplaneStorage) Upload(ctx context.Context, ciphertext []byte) ([32]byte, error) {
-	if d.v2 != nil {
-		return dataplane.UploadV2(ctx, ciphertext, *d.v2, d.signer)
+	if v2 := dataplane.ActiveV2(); v2 != nil {
+		return dataplane.UploadV2(ctx, ciphertext, *v2)
 	}
 	return dataplane.Upload(ctx, ciphertext, d.indexerURL, d.rpcURL, d.signer)
 }
 
 // Download fetches a blob from 0g-storage through dataplane.Download.
-func (d *dataplaneStorage) Download(ctx context.Context, root [32]byte) ([]byte, error) {
+func (d *dataplaneStorage) Download(ctx context.Context, root [32]byte, at dataplane.Location) ([]byte, error) {
 	rootHex := "0x" + hexBytes(root[:])
-	body, err := dataplane.Download(ctx, rootHex, dataplane.Location{Indexer: d.indexerURL})
+	body, err := dataplane.Download(ctx, rootHex, at)
 	if err != nil {
 		return nil, fmt.Errorf("dataplaneStorage: download %s: %w", rootHex, err)
 	}

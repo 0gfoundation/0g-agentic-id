@@ -127,90 +127,28 @@ func TestFundsFor_V2UploadNeedsNoGas(t *testing.T) {
 	}
 }
 
-func TestNew_UsesV2WhenAdvertised(t *testing.T) {
+func TestNew_UsesV2WhenTheBootHasItsKeys(t *testing.T) {
 	priv, err := crypto.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
-	v2 := &dataplane.V2{Relayer: testRelayer, ChainID: 16602, Payouts: common.HexToAddress("0x01"), Attestor: "https://attestor.example"}
+	v2 := &dataplane.V2{Relayer: testRelayer, ChainID: 16602, Payouts: common.HexToAddress("0x01"), Write: dataplane.StorageKey{Account: "mine", Key: priv}}
 	dataplane.UseV2(v2)
 	t.Cleanup(func() { dataplane.UseV2(nil) })
 	up, err := New(&mockAdapter{}, state.New(), nil, big.NewInt(1), crypto.FromECDSA(priv), "http://rpc", "http://indexer")
 	if err != nil {
 		t.Fatal(err)
 	}
-	ds := up.storage.(*dataplaneStorage)
-	if ds.v2 == nil || *ds.v2 != *v2 || ds.indexerURL != "http://indexer" || !ds.signer.Equal(priv) {
-		t.Fatalf("storage = %+v; want v2 uploads signed by the agent_seal key, v1 reads through the indexer", ds)
+	if up.indexerURL != testRelayer || up.storageTag != dataplane.StorageV2 || up.uploadsPayGas() || up.home == nil || up.home.Account() != "mine" {
+		t.Fatalf("uploader records indexer %q storage %q home %v", up.indexerURL, up.storageTag, up.home)
 	}
-	if up.indexerURL != testRelayer || up.storageTag != dataplane.StorageV2 || up.uploadsPayGas() {
-		t.Fatalf("uploader records indexer %q storage %q", up.indexerURL, up.storageTag)
+	if up.fallbackIndexer != "http://indexer" {
+		t.Fatalf("a v1 pointer without an indexer is read through %q", up.fallbackIndexer)
 	}
 
 	dataplane.UseV2(nil)
 	up, _ = New(&mockAdapter{}, state.New(), nil, big.NewInt(1), crypto.FromECDSA(priv), "http://rpc", "http://indexer")
-	if up.storage.(*dataplaneStorage).v2 != nil || up.indexerURL != "http://indexer" || up.storageTag != "" || !up.uploadsPayGas() {
-		t.Fatal("without v2 advertised the uploader is not the v1 one")
-	}
-}
-
-func TestApply_SwitchesToV2WhenTheSourceAdvertisesIt(t *testing.T) {
-	h := newHarness(t, []framework.RoleSpec{{Name: "APPEND_SYSTEM.md", Shape: framework.Leaf}})
-	var advertised *dataplane.V2
-	asked := 0
-	h.up.SetStorageSource(func(context.Context) *dataplane.V2 {
-		asked++
-		return advertised
-	})
-	commit := func(content string) string {
-		t.Helper()
-		h.stubLeafRole("APPEND_SYSTEM.md", []byte(content))
-		if err := h.up.Apply(context.Background(), h.plaintexts()); err != nil {
-			t.Fatalf("Apply: %v", err)
-		}
-		return pointersOnChain(t, h)["APPEND_SYSTEM.md"]
-	}
-
-	if p := commit("persona v1"); strings.Contains(p, "storage") || !strings.Contains(p, "https://indexer.example") || asked != 1 {
-		t.Fatalf("v1 commit: pointer %s, source asked %d times", p, asked)
-	}
-	advertised = &dataplane.V2{Relayer: testRelayer}
-	if p := commit("persona v2"); !strings.Contains(p, `"indexer":"`+testRelayer+`"`) || !strings.Contains(p, `"storage":"0g-storage-v2"`) || asked != 2 {
-		t.Fatalf("after v2 appeared: pointer %s, source asked %d times", p, asked)
-	}
-	advertised = nil
-	if p := commit("persona v3"); !strings.Contains(p, `"storage":"0g-storage-v2"`) || asked != 2 {
-		t.Fatalf("v2 went back to v1: pointer %s, source asked %d times", p, asked)
-	}
-}
-
-func TestPlanCommit_SwitchesBeforePricing(t *testing.T) {
-	h := newHarness(t, []framework.RoleSpec{{Name: "framework", Shape: framework.Leaf}})
-	h.up.SetStorageSource(func(context.Context) *dataplane.V2 { return &dataplane.V2{Relayer: testRelayer} })
-	h.stubLeafRole("framework", []byte("x"))
-	if _, err := h.up.PlanCommit(context.Background(), h.plaintexts(), nil); err != nil {
-		t.Fatal(err)
-	}
-	if h.up.uploadsPayGas() {
-		t.Fatal("PlanCommit priced a commit on v1 although the source advertises v2")
-	}
-}
-
-func TestDataplaneStorage_SwitchesItsUploads(t *testing.T) {
-	priv, err := crypto.GenerateKey()
-	if err != nil {
-		t.Fatal(err)
-	}
-	dataplane.UseV2(nil)
-	up, err := New(&mockAdapter{}, state.New(), nil, big.NewInt(1), crypto.FromECDSA(priv), "http://rpc", "http://indexer")
-	if err != nil {
-		t.Fatal(err)
-	}
-	v2 := dataplane.V2{Relayer: testRelayer, ChainID: 16602}
-	up.SetStorageSource(func(context.Context) *dataplane.V2 { return &v2 })
-	up.refreshStorage(context.Background())
-	ds := up.storage.(*dataplaneStorage)
-	if ds.v2 == nil || *ds.v2 != v2 || up.indexerURL != testRelayer || up.storageTag != dataplane.StorageV2 {
-		t.Fatalf("after the switch: storage v2 %+v, indexer %q, storage %q", ds.v2, up.indexerURL, up.storageTag)
+	if up.home != nil || up.indexerURL != "http://indexer" || up.storageTag != "" || !up.uploadsPayGas() {
+		t.Fatal("without the storage keys the uploader is not the v1 one")
 	}
 }

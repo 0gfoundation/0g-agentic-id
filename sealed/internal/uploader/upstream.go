@@ -8,6 +8,7 @@ import (
 	"fmt"
 
 	"seal-verify/internal/chain"
+	"seal-verify/internal/dataplane"
 	"seal-verify/internal/logger"
 )
 
@@ -107,7 +108,22 @@ func (u *Uploader) upstreamEntry(
 		if !ok {
 			return nil, nil, fmt.Errorf("uploader.Apply: role %q has iData but no sealedKey", UpstreamRole)
 		}
-		return onChain, sk, nil
+		away, err := u.away(ctx, onChain)
+		if err != nil {
+			return nil, nil, fmt.Errorf("uploader.Apply: %w", err)
+		}
+		if !away {
+			return onChain, sk, nil
+		}
+		dataKey, err := dataplane.UnsealDataKey(sk, u.agentSealPriv)
+		if err != nil {
+			return nil, nil, fmt.Errorf("uploader.Apply: unseal data_key: %w", err)
+		}
+		moved, err := u.moveUpstream(ctx, onChain, dataKey)
+		if err != nil {
+			return nil, nil, fmt.Errorf("uploader.Apply: move the upstream record: %w", err)
+		}
+		return moved, sk, nil
 	}
 	if len(up.Plaintext) == 0 || up.Source == "" || up.Digest == "" {
 		return nil, nil, fmt.Errorf("uploader.Apply: incomplete upstream record")

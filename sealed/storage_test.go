@@ -2,96 +2,87 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"slices"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"seal-verify/internal/dataplane"
+	"seal-verify/internal/framework"
+	"seal-verify/internal/state"
+	"seal-verify/internal/watcher"
 )
 
-func TestStorageV2Of(t *testing.T) {
-	v2 := &dataplane.V2{Relayer: "https://relayer.example", ChainID: 16602}
-	for _, c := range []struct {
-		name  string
-		fails int
-		v2    *dataplane.V2
-		want  *dataplane.V2
-		calls int
-	}{
-		{"not advertised", 0, nil, nil, 1},
-		{"advertised", 0, v2, v2, 1},
-		{"advertised after a failure", 2, v2, v2, 3},
-		{"never read", storageConfigAttempts, v2, nil, storageConfigAttempts},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			calls := 0
-			fetch := func(_ context.Context, url string) (*dataplane.V2, error) {
-				calls++
-				if url != "https://attestor.example" {
-					t.Errorf("fetched %q", url)
-				}
-				if calls <= c.fails {
-					return nil, errors.New("attestor GET /config: HTTP 502")
-				}
-				return c.v2, nil
-			}
-			got := storageV2Of("https://attestor.example", fetch, 0)
-			if got != c.want || calls != c.calls {
-				t.Fatalf("storageV2Of = %+v after %d fetches; want %+v after %d", got, calls, c.want, c.calls)
-			}
-		})
+func TestUseStorage(t *testing.T) {
+	t.Cleanup(func() { dataplane.UseV2(nil) })
+	key := "0x" + strings.Repeat("11", 32)
+	doc := map[string]any{"version": 1, "relayer": "https://relayer.example", "chain_id": 16602, "payouts": "0xcc1C3838D7E0DD987780fff7f28EAC7c70C5489b",
+		"write": map[string]any{"account": "mine", "key": key}, "read": []any{}}
+	raw, _ := json.Marshal(doc)
+	if err := useStorage(raw); err != nil {
+		t.Fatal(err)
+	}
+	if v := dataplane.ActiveV2(); v == nil || v.Write.Account != "mine" || v.Relayer != "https://relayer.example" {
+		t.Fatalf("active %+v", v)
+	}
+	doc["version"] = 2
+	raw, _ = json.Marshal(doc)
+	if err := useStorage(raw); err == nil || strings.Contains(err.Error(), "1111") {
+		t.Fatalf("err = %v", err)
+	}
+	if err := useStorage(nil); err != nil || dataplane.ActiveV2() != nil {
+		t.Fatalf("without the field: %v, active %+v", err, dataplane.ActiveV2())
 	}
 }
 
-func TestStorageChoice_RereadsWhileOnV1AndNeverGoesBack(t *testing.T) {
-	t.Cleanup(func() { dataplane.UseV2(nil) })
-	clock := time.Unix(1_800_000_000, 0)
-	now := func() time.Time { return clock }
-	var answer *dataplane.V2
-	var fail error
-	calls := 0
-	fetch := func(context.Context, string) (*dataplane.V2, error) {
-		calls++
-		return answer, fail
-	}
-	s := newStorageChoice("https://attestor.example", fetch, now, 0)
-	if calls != 1 || dataplane.ActiveV2() != nil {
-		t.Fatalf("boot: %d fetches, active %+v", calls, dataplane.ActiveV2())
-	}
+type noRoles struct{ framework.Framework }
 
-	step := func(after time.Duration, wantCalls int, wantV2 bool) {
-		t.Helper()
-		clock = clock.Add(after)
-		got := s.current(context.Background())
-		if calls != wantCalls || (got != nil) != wantV2 || (dataplane.ActiveV2() != nil) != wantV2 {
-			t.Fatalf("at +%s: %d fetches (want %d), v2 %+v (want %v)", after, calls, wantCalls, got, wantV2)
+func (noRoles) Roles() []framework.RoleSpec { return nil }
+
+func TestKeepChain_CommitsUntilTheChainIsRightAndLooksAgainLater(t *testing.T) {
+	first, most := checkFirst, checkAtMost
+	checkFirst, checkAtMost = time.Millisecond, 4*time.Millisecond
+	t.Cleanup(func() { checkFirst, checkAtMost = first, most })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var mu sync.Mutex
+	answers := []struct {
+		why string
+		err error
+	}{{"", errors.New("rpc down")}, {"skills/ is not in the agent's storage account", nil}, {"skills/ is not in the agent's storage account", nil}, {"", nil}, {"persona on chain is not what this container wrote or read", nil}, {"", nil}}
+	asked, log := 0, []string{}
+	done := make(chan struct{})
+	behind := func(context.Context) (string, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if asked == len(answers) {
+			cancel()
+			return "", nil
 		}
+		a := answers[asked]
+		asked++
+		log = append(log, "asked")
+		return a.why, a.err
 	}
-	step(9*time.Minute, 1, false)
-	step(time.Minute, 2, false)
-	fail = errors.New("attestor GET /config: HTTP 502")
-	step(5*time.Minute, 2, false)
-	step(5*time.Minute, 3, false)
-	fail = nil
-	answer = &dataplane.V2{Relayer: "https://relayer.example", ChainID: 16602}
-	step(time.Minute, 3, false)
-	step(9*time.Minute, 4, true)
-	answer = nil
-	step(time.Hour, 4, true)
-	if v := dataplane.ActiveV2(); v == nil || v.Relayer != "https://relayer.example" {
-		t.Fatalf("active %+v after v2 was withdrawn; want it kept", v)
+	commit := func(context.Context, map[string][]byte) {
+		mu.Lock()
+		defer mu.Unlock()
+		log = append(log, "committed")
 	}
-}
-
-func TestStorageChoice_V2AtBootIsKept(t *testing.T) {
-	t.Cleanup(func() { dataplane.UseV2(nil) })
-	calls := 0
-	v2 := &dataplane.V2{Relayer: "https://relayer.example", ChainID: 16602}
-	s := newStorageChoice("https://attestor.example", func(context.Context, string) (*dataplane.V2, error) {
-		calls++
-		return v2, nil
-	}, time.Now, 0)
-	if got := s.current(context.Background()); got == nil || *got != *v2 || calls != 1 {
-		t.Fatalf("current = %+v after %d fetches", got, calls)
+	go func() {
+		keepChain(ctx, watcher.New(noRoles{}, state.New(), watcher.Config{}), behind, commit)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("does not end with its context")
+	}
+	want := []string{"asked", "asked", "committed", "asked", "committed", "asked", "asked", "committed", "asked"}
+	if !slices.Equal(log, want) {
+		t.Fatalf("%v, want %v", log, want)
 	}
 }

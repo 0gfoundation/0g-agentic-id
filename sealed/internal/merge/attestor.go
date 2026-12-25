@@ -16,6 +16,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 
 	"seal-verify/internal/attestorhttp"
+	"seal-verify/internal/dataplane"
 	"seal-verify/internal/report"
 )
 
@@ -32,6 +33,7 @@ type Attestor interface {
 type KeysAnswer struct {
 	Source  *big.Int
 	Entries []KeyEntry
+	Read    []dataplane.StorageKey
 }
 
 // KeyEntry is one of the source's current iData entries.
@@ -99,7 +101,7 @@ func (a HTTPAttestor) MergeKeys(ctx context.Context) (*KeysAnswer, error) {
 	if err != nil {
 		return nil, err
 	}
-	return parseKeysAnswer(raw)
+	return parseKeysAnswer(raw, a.Priv)
 }
 
 func (a HTTPAttestor) call(ctx context.Context, method, path string, body []byte) ([]byte, error) {
@@ -140,7 +142,7 @@ func (a HTTPAttestor) call(ctx context.Context, method, path string, body []byte
 // the attestor serializes a U256 (0x-prefixed hex; a decimal string or a
 // JSON number is accepted too), each entry's data_hash and sealed_key as
 // 0x-prefixed hex.
-func parseKeysAnswer(raw []byte) (*KeysAnswer, error) {
+func parseKeysAnswer(raw, priv []byte) (*KeysAnswer, error) {
 	var resp struct {
 		Source  json.RawMessage `json:"source_agent_id"`
 		Entries []struct {
@@ -148,6 +150,7 @@ func parseKeysAnswer(raw []byte) (*KeysAnswer, error) {
 			DataHash    string `json:"data_hash"`
 			SealedKey   string `json:"sealed_key"`
 		} `json:"entries"`
+		Read string `json:"encrypted_read"`
 	}
 	if err := json.Unmarshal(raw, &resp); err != nil {
 		return nil, fmt.Errorf("merge keys answer: %w", err)
@@ -167,6 +170,19 @@ func parseKeysAnswer(raw []byte) (*KeysAnswer, error) {
 			return nil, fmt.Errorf("merge keys answer: entries[%d]: sealed_key is not 0x-prefixed hex", i)
 		}
 		out.Entries = append(out.Entries, KeyEntry{Description: e.Description, DataHash: h, SealedKey: key})
+	}
+	if resp.Read != "" {
+		ct, err := hex.DecodeString(strings.TrimPrefix(resp.Read, "0x"))
+		if err != nil {
+			return nil, errors.New("merge keys answer: encrypted_read is not hex")
+		}
+		opened, err := dataplane.UnsealDataKey(ct, priv)
+		if err != nil {
+			return nil, fmt.Errorf("merge keys answer: encrypted_read: %w", err)
+		}
+		if out.Read, err = dataplane.ParseReadKeys(opened); err != nil {
+			return nil, fmt.Errorf("merge keys answer: encrypted_read: %w", err)
+		}
 	}
 	return out, nil
 }
