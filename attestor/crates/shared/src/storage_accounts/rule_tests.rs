@@ -95,9 +95,9 @@ async fn the_turn_comes_back_when_the_cards_cannot_be_read_again() {
 
         let row = one.store.get(one.agent).await.unwrap().unwrap();
         assert_eq!(
-            row.card_id.as_deref(),
+            row.wanted_card.as_deref(),
             Some(one.offer.as_str()),
-            "{name}: the settle took the wanted card"
+            "{name}: nothing is settled without a reading under the turn"
         );
         assert_eq!(
             one.service
@@ -106,7 +106,7 @@ async fn the_turn_comes_back_when_the_cards_cannot_be_read_again() {
                 .filter(|call| matches!(call, AccountCall::Cards(_)))
                 .count(),
             2,
-            "{name}: the cards were read again after the settle"
+            "{name}: the cards were read once more under the turn"
         );
         assert!(
             one.store.take_turn(one.agent, 300).await.unwrap().is_some(),
@@ -337,6 +337,9 @@ async fn the_key_of_the_owner_before_stops_a_start() {
                 id: card,
                 owner: present,
                 cap_micros: 1_000_000,
+                state: SeenState::Active,
+                ends_at: None,
+                read_at: 0,
             },
         )
         .await
@@ -469,6 +472,9 @@ async fn an_ended_or_a_foreign_card_moves_no_agent_of_the_old_storage() {
                 id: sold_card.clone(),
                 owner: seller,
                 cap_micros: 1_000_000,
+                state: SeenState::Active,
+                ends_at: None,
+                read_at: 0,
             },
         )
         .await
@@ -1020,7 +1026,20 @@ async fn settle_once(
     let turn = store.take_turn(agent, 60).await.unwrap().unwrap();
     let row = store.get(agent).await.unwrap().unwrap();
     let cards = service.cards(account).await.unwrap();
-    let done = settle::settle(store, service, kms, &KEYS, &row, &turn.id, &cards).await;
+    let owner = row.wanted_owner.or(row.card_owner).expect("an owner");
+    let done = settle::settle(
+        store,
+        service,
+        kms,
+        &KEYS,
+        &row,
+        owner,
+        &turn.id,
+        &cards,
+        now,
+        &|| now,
+    )
+    .await;
     store.end_turn(agent, &turn.id).await.unwrap();
     done
 }
@@ -1122,7 +1141,7 @@ async fn a_number_that_turned_out_to_be_taken_is_remembered_for_the_next_settle(
         let counted = counted.clone();
         move |_| {
             let n = counted.fetch_add(1, Ordering::SeqCst) + 1;
-            if n == 4 {
+            if n == 3 {
                 return Err(AccountError::Unavailable {
                     op: "add_key",
                     why: "no answer".into(),
@@ -1204,7 +1223,18 @@ async fn a_wanted_card_that_is_in_force_already_counts_as_a_change() {
         Some((&wanted, buyer)),
     )
     .await;
-    let storage = world(store.clone(), service.clone(), files).with_limits(Limits {
+    let storage = AccountStorage::over(
+        Some(settings()),
+        16602,
+        KEYS.contract,
+        store.clone(),
+        Some(service.clone() as Arc<dyn AccountService>),
+        Arc::new(MockKmsClient::dev()),
+        files,
+        MockAgentOwners::all(buyer),
+    )
+    .with_clock(|| 1_798_190_000)
+    .with_limits(Limits {
         not_active_after: 0,
         seen_after: 0,
         batch: 1,
@@ -1220,7 +1250,10 @@ async fn a_wanted_card_that_is_in_force_already_counts_as_a_change() {
         .iter()
         .filter(|call| matches!(call, AccountCall::Cards(_)))
         .count();
-    assert_eq!(reads, 2, "a settle that changed something is read again");
+    assert_eq!(
+        reads, 2,
+        "the reading before and the reading under the turn"
+    );
     let row = store.get(agent).await.unwrap().unwrap();
     assert_eq!(row.card_id.as_deref(), Some(wanted.as_str()));
     assert_eq!(row.wanted_card, None);

@@ -240,200 +240,229 @@ async fn put_or_busy(
     }
 }
 
-/// Brings whatever is open to its end. Called with the turn held and the list
-/// of cards just read: a card that was wanted is taken (or the wish goes), a
-/// key that no longer fits its owner is made anew. What was seen is noted by
-/// the reading that the caller goes by, not here.
+/// Brings whatever is open to its end, under the turn, by the row and the
+/// cards as they were read under it: a wish of the present owner is finished
+/// (the key first, the live cards left, the offer taken, one write), a wish of
+/// somebody else is dropped, and a key that is not the present owner's is made
+/// anew. Ok says whether a card was left or taken, so the caller knows to read
+/// the cards again. What was seen is noted by the caller's reading, not here.
 pub(crate) async fn settle(
     store: &dyn StorageStore,
     service: &dyn AccountService,
     kms: &dyn KmsClient,
     keys: &KeySource,
     row: &StorageRow,
+    owner: Address,
     turn: &str,
     cards: &[Card],
+    read_at: i64,
+    now: &(dyn Fn() -> i64 + Sync),
 ) -> Result<bool, SettleError> {
     let Some(account) = row.account_id.clone() else {
         return Ok(false);
     };
     let agent = row.agent;
     let mut current = row.clone();
-    let mut taken_now: Option<Address> = None;
     let mut changed = false;
 
-    if let (Some(wanted), Some(by)) = (row.wanted_card.clone(), row.wanted_owner) {
+    if let Some(wanted) = row.wanted_card.clone() {
+        if row.wanted_owner != Some(owner) {
+            put_or_busy(store, agent, turn, RowWrite::NothingWanted).await?;
+            current.wanted_card = None;
+            current.wanted_owner = None;
+            return Ok(false);
+        }
         let found = cards.iter().find(|card| card.id == wanted).cloned();
         match found.as_ref().map(|card| card.state) {
             Some(CardState::Active | CardState::HandingBack) => {
-                let cap_micros = found.as_ref().expect("seen").cap_micros;
-                put_or_busy(
-                    store,
-                    agent,
-                    turn,
-                    RowWrite::Card {
-                        id: wanted.clone(),
-                        owner: by,
-                        cap_micros,
-                    },
-                )
-                .await?;
-                put_or_busy(store, agent, turn, RowWrite::NothingWanted).await?;
-                current.card_id = Some(wanted);
-                current.card_owner = Some(by);
-                current.cap_micros = Some(cap_micros);
+                let found = found.expect("seen");
+                make_the_key(store, service, kms, keys, &mut current, owner, turn).await?;
+                put_card(store, agent, turn, &found, owner, read_at).await?;
+                current.card_id = Some(wanted.clone());
+                current.card_owner = Some(owner);
+                current.cap_micros = Some(found.cap_micros);
                 current.wanted_card = None;
                 current.wanted_owner = None;
-                changed = true;
             }
             Some(CardState::Offered) => {
+                make_the_key(store, service, kms, keys, &mut current, owner, turn).await?;
                 for card in cards {
                     if card.id != wanted
                         && matches!(card.state, CardState::Active | CardState::HandingBack)
                     {
-                        match service.leave_card(&account, &card.id).await {
-                            Ok(()) => {}
-                            Err(one) => return Err(said(one, "leave_card")),
+                        if let Err(one) = service.leave_card(&account, &card.id).await {
+                            return Err(our_trouble(one, "leave_card"));
                         }
+                        changed = true;
                     }
                 }
+                let asked_at = now();
                 match service.take_card(&account, &wanted).await {
                     Ok(card) => {
-                        taken_now = Some(by);
-                        put_or_busy(
-                            store,
-                            agent,
-                            turn,
-                            RowWrite::Card {
-                                id: wanted.clone(),
-                                owner: by,
-                                cap_micros: card.cap_micros,
-                            },
-                        )
-                        .await?;
-                        put_or_busy(store, agent, turn, RowWrite::NothingWanted).await?;
-                        current.card_id = Some(wanted);
-                        current.card_owner = Some(by);
+                        put_card(store, agent, turn, &card, owner, asked_at).await?;
+                        current.card_id = Some(wanted.clone());
+                        current.card_owner = Some(owner);
                         current.cap_micros = Some(card.cap_micros);
                         current.wanted_card = None;
                         current.wanted_owner = None;
                         changed = true;
                     }
-                    Err(one) => match said(one, "take_card") {
-                        refused @ SettleError::Refused(_, _) => {
-                            put_or_busy(store, agent, turn, RowWrite::NothingWanted).await?;
-                            return Err(refused);
-                        }
-                        one => return Err(one),
-                    },
+                    Err(AccountError::Refused { op, code })
+                        if matches!(
+                            code.as_str(),
+                            "sponsorship_state" | "sponsor_unfunded" | "not_found"
+                        ) =>
+                    {
+                        put_or_busy(store, agent, turn, RowWrite::NothingWanted).await?;
+                        return Err(SettleError::Refused(op, code));
+                    }
+                    Err(one) => return Err(our_trouble(one, "take_card")),
                 }
             }
             _ => {
                 put_or_busy(store, agent, turn, RowWrite::NothingWanted).await?;
                 current.wanted_card = None;
                 current.wanted_owner = None;
-                changed = true;
             }
+        }
+    } else if let Some(live) = cards.iter().find(|card| card.state == CardState::Active) {
+        if brought_by(row, Some(&live.id)) == Some(owner)
+            && (row.key_id.is_none() || row.key_owner != Some(owner))
+        {
+            make_the_key(store, service, kms, keys, &mut current, owner, turn).await?;
         }
     }
-
-    let brings = match taken_now {
-        Some(by) => Some(by),
-        None => {
-            let seen = sight(&current, cards, None);
-            if seen.state == SeenState::Active {
-                brought_by(&current, seen.live.as_deref())
-            } else {
-                None
-            }
-        }
-    };
-    if let Some(by) = brings {
-        let stale = row.key_id.is_none() || row.key_owner != Some(by);
-        if stale {
-            if let Some(old) = row.key_id.clone() {
-                match service.revoke_key(&old).await {
-                    Ok(()) => {}
-                    Err(one) => {
-                        let said = said(one, "revoke_key");
-                        if let SettleError::Refused(op, code) = &said {
-                            tracing::error!(op, code = %code, "storage: a key could not be revoked");
-                        }
-                        return Err(said);
-                    }
-                }
-            }
-            let mut number = row.key_number + 1;
-            let mut taken = 0;
-            loop {
-                let material =
-                    storage_key_material(keys.chain_id, keys.contract, &account, agent, by, number);
-                let secret = kms.derive(&material).await.map_err(|error| {
-                    SettleError::Unavailable(
-                        "kms",
-                        format!("the key maker cannot be reached: {error}"),
-                    )
-                })?;
-                let asked = NewKey {
-                    account_id: account.clone(),
-                    holder: agent,
-                    role: KeyRole::Own,
-                    private_key: secret,
-                };
-                match service.add_key(&asked).await {
-                    Ok(added) => {
-                        put_or_busy(
-                            store,
-                            agent,
-                            turn,
-                            RowWrite::Key {
-                                number,
-                                id: added.key_id.clone(),
-                                address: added.address,
-                                principal: added.principal_id.clone(),
-                                owner: by,
-                            },
-                        )
-                        .await?;
-                        current.key_number = number;
-                        current.key_id = Some(added.key_id);
-                        current.key_address = Some(added.address);
-                        current.key_principal = Some(added.principal_id);
-                        current.key_owner = Some(by);
-                        changed = true;
-                        break;
-                    }
-                    Err(AccountError::KeyTaken) => {
-                        taken += 1;
-                        if taken >= KEY_TRIES {
-                            tracing::error!(number, "storage: every number is a key already");
-                            return Err(SettleError::Unavailable(
-                                "add_key",
-                                "every number is a key already".into(),
-                            ));
-                        }
-                        number += 1;
-                        put_or_busy(store, agent, turn, RowWrite::NumberReached(number)).await?;
-                        current.key_number = number;
-                    }
-                    Err(AccountError::Unavailable { op, why }) => {
-                        return Err(SettleError::Unavailable(op, why))
-                    }
-                    Err(AccountError::Refused { op, code }) => {
-                        tracing::error!(op, code = %code, "storage: a key could not be made");
-                        return Err(SettleError::Refused(op, code));
-                    }
-                    Err(_) => {
-                        return Err(SettleError::Unavailable(
-                            "add_key",
-                            "the account service said neither yes nor no".into(),
-                        ))
-                    }
-                }
-            }
-        }
-    }
-
+    let _ = &mut changed;
     Ok(changed)
+}
+
+/// The key of the row, made for `owner`: first the row says that the old one is
+/// nobody's, number and the rest stay, then the next number is registered,
+/// which ends every other key of this agent in its account.
+async fn make_the_key(
+    store: &dyn StorageStore,
+    service: &dyn AccountService,
+    kms: &dyn KmsClient,
+    keys: &KeySource,
+    current: &mut StorageRow,
+    owner: Address,
+    turn: &str,
+) -> Result<(), SettleError> {
+    if current.key_id.is_some() && current.key_owner == Some(owner) {
+        return Ok(());
+    }
+    if current.key_owner.is_some() {
+        put_or_busy(store, current.agent, turn, RowWrite::KeyOfNobody).await?;
+        current.key_owner = None;
+    }
+    let account = current.account_id.clone().expect("the row has an account");
+    let mut number = current.key_number + 1;
+    let mut taken = 0;
+    loop {
+        let material = storage_key_material(
+            keys.chain_id,
+            keys.contract,
+            &account,
+            current.agent,
+            owner,
+            number,
+        );
+        let secret = kms.derive(&material).await.map_err(|error| {
+            SettleError::Unavailable("kms", format!("the key maker cannot be reached: {error}"))
+        })?;
+        let asked = NewKey {
+            account_id: account.clone(),
+            holder: current.agent,
+            role: KeyRole::Own,
+            private_key: secret,
+        };
+        match service.add_key(&asked).await {
+            Ok(added) => {
+                put_or_busy(
+                    store,
+                    current.agent,
+                    turn,
+                    RowWrite::Key {
+                        number,
+                        id: added.key_id.clone(),
+                        address: added.address,
+                        principal: added.principal_id.clone(),
+                        owner,
+                    },
+                )
+                .await?;
+                current.key_number = number;
+                current.key_id = Some(added.key_id);
+                current.key_address = Some(added.address);
+                current.key_principal = Some(added.principal_id);
+                current.key_owner = Some(owner);
+                return Ok(());
+            }
+            Err(AccountError::KeyTaken) => {
+                taken += 1;
+                if taken >= KEY_TRIES {
+                    tracing::error!(number, "storage: every number is a key already");
+                    return Err(SettleError::Unavailable(
+                        "add_key",
+                        "every number is a key already".into(),
+                    ));
+                }
+                number += 1;
+                put_or_busy(store, current.agent, turn, RowWrite::NumberReached(number)).await?;
+                current.key_number = number;
+            }
+            Err(one) => return Err(our_trouble(one, "add_key")),
+        }
+    }
+}
+
+/// The card in force, in one write: card, owner, amount, state, end, the
+/// second it was asked for, and the wish over.
+async fn put_card(
+    store: &dyn StorageStore,
+    agent: SealId,
+    turn: &str,
+    card: &Card,
+    owner: Address,
+    asked_at: i64,
+) -> Result<(), SettleError> {
+    let (state, ends_at) = match card.state {
+        CardState::Active => (SeenState::Active, None),
+        CardState::HandingBack => (SeenState::Ending, card.ends_at),
+        _ => (SeenState::None, None),
+    };
+    put_or_busy(
+        store,
+        agent,
+        turn,
+        RowWrite::Card {
+            id: card.id.clone(),
+            owner,
+            cap_micros: card.cap_micros,
+            state,
+            ends_at,
+            read_at: asked_at,
+        },
+    )
+    .await
+}
+
+/// What is neither the account service's three words about a card nor an
+/// answer: our own trouble. Nothing is concluded from it. A refusal in other
+/// words is an error in the log; no answer is warned of by the caller that
+/// reads the result.
+fn our_trouble(error: AccountError, op: &'static str) -> SettleError {
+    match error {
+        AccountError::Unavailable { op, why } => SettleError::Unavailable(op, why),
+        AccountError::Refused { code, .. } => {
+            tracing::error!(op, code = %code, "storage: the account service refused");
+            SettleError::Unavailable(op, format!("the account service refused: {code}"))
+        }
+        one @ (AccountError::KeyTaken | AccountError::OtherCard) => {
+            tracing::error!(error = %one, "storage: the account service said neither yes nor no");
+            SettleError::Unavailable(op, "the account service said neither yes nor no".into())
+        }
+    }
 }
 
 const GUEST_LIFE: i64 = 30 * 86_400;

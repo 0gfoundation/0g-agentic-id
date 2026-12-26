@@ -556,6 +556,9 @@ pub(super) async fn put_row(
                     id: id.into(),
                     owner,
                     cap_micros,
+                    state: SeenState::Active,
+                    ends_at: None,
+                    read_at: 0,
                 },
             )
             .await
@@ -606,14 +609,27 @@ async fn settle_it(
     let row = store.get(agent).await.unwrap().unwrap();
     let mut cards = service.cards(account).await.unwrap();
     let mut row = row;
-    let done = settle::settle(store, service, kms, &KEYS, &row, &turn.id, &cards).await;
-    if matches!(done, Ok(true)) {
+    let owner = row.wanted_owner.or(row.card_owner).expect("an owner");
+    let done = settle::settle(
+        store,
+        service,
+        kms,
+        &KEYS,
+        &row,
+        owner,
+        &turn.id,
+        &cards,
+        now,
+        &|| now,
+    )
+    .await;
+    if matches!(done, Ok(true)) || matches!(&done, Err(settle::SettleError::Refused(_, _))) {
         cards = service.cards(account).await.unwrap();
         row = store.get(agent).await.unwrap().unwrap();
     }
-    let mut seen = settle::noted(&row, &cards, money);
-    seen.read_at = now;
-    if done.is_ok() {
+    if done.is_ok() || matches!(done, Err(settle::SettleError::Refused(_, _))) {
+        let mut seen = settle::noted(&row, &cards, money);
+        seen.read_at = now;
         store.seen(&seen).await.unwrap();
     }
     store.end_turn(agent, &turn.id).await.unwrap();
@@ -770,16 +786,20 @@ async fn a_wanted_offer_is_taken_once_the_live_card_is_left() {
                 ) || matches!(call,
                     AccountCall::TakeCard(_, card) if what == "taken" && card == &li
                 ) || matches!(call,
-                    AccountCall::RevokeKey(_) if what == "revoked"
-                ) || matches!(call,
                     AccountCall::AddKey { .. } if what == "made"
                 )
             })
             .expect(what)
     };
     assert!(
-        at("left") < at("taken") && at("taken") < at("revoked") && at("revoked") < at("made"),
-        "the live card is left, the offer taken, the old key revoked, the new one made: {calls:?}"
+        at("made") < at("left") && at("left") < at("taken"),
+        "the key is made first, the live card is left, the offer is taken: {calls:?}"
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|call| matches!(call, AccountCall::RevokeKey(_))),
+        "no key is revoked by hand any more: {calls:?}"
     );
 }
 
@@ -839,8 +859,8 @@ async fn a_refused_take_ends_the_wish_and_the_old_card_is_gone() {
     assert_eq!(row.wanted_card, None, "nothing is wanted any more");
     assert_eq!(
         row.state,
-        SeenState::None,
-        "the giver without money does not pay, and the old card was left"
+        SeenState::Waiting,
+        "the giver without money does not pay, the old card was left, the offer still waits"
     );
     assert_eq!(row.card_id.as_deref(), Some(wang.as_str()));
 }
@@ -926,61 +946,517 @@ async fn a_take_without_an_answer_keeps_the_wish() {
     );
 }
 
+/// The world of every refusal in the matrix: Wang's card in force with his
+/// key, Li's wish for an open offer.
+async fn a_wish_to_take(
+    service: &MockAccountService,
+    store: &MemoryStorageStore,
+) -> (SealId, String, String, String) {
+    let agent = SealId::repeat_byte(0x11);
+    let account = service.open(agent).await.unwrap();
+    let wang = service.offer(&account, "wang", 1_000_000);
+    service.take_card(&account, &wang).await.unwrap();
+    let wang_key = service
+        .add_key(&NewKey {
+            account_id: account.clone(),
+            holder: agent,
+            role: KeyRole::Own,
+            private_key: [5; 32],
+        })
+        .await
+        .unwrap();
+    let offer = service.offer(&account, "li", 2_000_000);
+    put_row(
+        store,
+        agent,
+        Some(&account),
+        Some((&wang, WANG, 1_000_000)),
+        Some((
+            1,
+            &wang_key.key_id,
+            wang_key.address,
+            &wang_key.principal_id,
+            WANG,
+        )),
+        Some((&offer, LI)),
+    )
+    .await;
+    (agent, account, offer, wang)
+}
+
+#[tokio::test]
+async fn only_the_three_words_at_the_take_end_the_wish_everything_else_keeps_it() {
+    const WORDS: [&str; 3] = ["sponsorship_state", "sponsor_unfunded", "not_found"];
+    const OTHER: [&str; 3] = ["forbidden", "account_closing", "http_403"];
+    for (step, op) in [(1, "add_key"), (2, "leave_card"), (3, "take_card")] {
+        for code in WORDS.into_iter().chain(OTHER) {
+            let ends_the_wish = step == 3 && WORDS.contains(&code);
+            let service = MockAccountService::new();
+            let store = MemoryStorageStore::new();
+            let kms = Arc::new(MockKmsClient::dev());
+            let (agent, account, offer, wang) = a_wish_to_take(&service, &store).await;
+            service.refuse(
+                op,
+                AccountError::Refused {
+                    op,
+                    code: code.into(),
+                },
+            );
+
+            let said = settle_it(
+                store.as_ref(),
+                &service,
+                kms.as_ref(),
+                agent,
+                &account,
+                None,
+                1_000,
+            )
+            .await;
+
+            let row = store.get(agent).await.unwrap().unwrap();
+            if ends_the_wish {
+                assert_eq!(
+                    said.unwrap_err(),
+                    settle::SettleError::Refused(op, code.into()),
+                    "{code} at step {step}"
+                );
+                assert_eq!(
+                    row.wanted_card, None,
+                    "{code} at step {step}: nothing is wanted"
+                );
+                assert_eq!(row.state, SeenState::Waiting, "{code} at step {step}");
+            } else {
+                assert!(
+                    matches!(said, Err(settle::SettleError::Unavailable(_, _))),
+                    "{code} at step {step}: {said:?}"
+                );
+                assert_eq!(
+                    row.wanted_card.as_deref(),
+                    Some(offer.as_str()),
+                    "{code} at step {step}: the wish stays"
+                );
+                if step == 1 {
+                    assert_eq!(
+                        row.key_owner, None,
+                        "{code} at step {step}: the key is nobody's"
+                    );
+                }
+            }
+            let cards = service.cards(&account).await.unwrap();
+            let wang_live = cards
+                .iter()
+                .any(|card| card.id == wang && card.state == CardState::Active);
+            let offer_open = cards
+                .iter()
+                .any(|card| card.id == offer && card.state == CardState::Offered);
+            assert_eq!(
+                wang_live,
+                step < 3,
+                "{code} at step {step}: Wang's card is left only at the take"
+            );
+            assert!(offer_open, "{code} at step {step}: the offer is still open");
+
+            service.accept(op);
+            settle_it(
+                store.as_ref(),
+                &service,
+                kms.as_ref(),
+                agent,
+                &account,
+                None,
+                2_000,
+            )
+            .await
+            .unwrap();
+            let row = store.get(agent).await.unwrap().unwrap();
+            if ends_the_wish {
+                assert_eq!(
+                    row.card_id.as_deref(),
+                    Some(wang.as_str()),
+                    "{code} at step {step}: nothing was taken after the refusal"
+                );
+            } else {
+                assert_eq!(
+                    row.card_id.as_deref(),
+                    Some(offer.as_str()),
+                    "{code} at step {step}: the next settle takes the offer"
+                );
+                assert_eq!(row.card_owner, Some(LI));
+                assert_eq!((row.key_number, row.key_owner), (2, Some(LI)));
+            }
+        }
+    }
+}
+
+/// The buyer's card in force with the buyer's key, and a wish of the seller
+/// for that very card left in the row: what a pass or a start finds when the
+/// agent has changed hands in between.
+async fn a_former_owners_wish(
+    service: &MockAccountService,
+    store: &MemoryStorageStore,
+) -> (SealId, String, String) {
+    let agent = SealId::repeat_byte(0x11);
+    let account = service.open(agent).await.unwrap();
+    let offer = service.offer(&account, "li", 1_000_000);
+    service.take_card(&account, &offer).await.unwrap();
+    let secret = MockKmsClient::dev()
+        .derive(&storage_key_material(
+            16602,
+            KEYS.contract,
+            &account,
+            agent,
+            LI,
+            1,
+        ))
+        .await
+        .unwrap();
+    let key = service
+        .add_key(&NewKey {
+            account_id: account.clone(),
+            holder: agent,
+            role: KeyRole::Own,
+            private_key: secret,
+        })
+        .await
+        .unwrap();
+    put_row(
+        store,
+        agent,
+        Some(&account),
+        Some((&offer, LI, 1_000_000)),
+        Some((1, &key.key_id, key.address, &key.principal_id, LI)),
+        Some((&offer, WANG)),
+    )
+    .await;
+    (agent, account, offer)
+}
+
+fn storage_with_owners(
+    store: Arc<MemoryStorageStore>,
+    service: Arc<MockAccountService>,
+    files: Arc<MockAgentFiles>,
+    owners: Arc<MockAgentOwners>,
+) -> Arc<AccountStorage> {
+    AccountStorage::over(
+        Some(settings()),
+        16602,
+        KEYS.contract,
+        store,
+        Some(service as Arc<dyn AccountService>),
+        Arc::new(MockKmsClient::dev()),
+        files,
+        owners,
+    )
+    .with_clock(|| 1_798_190_000)
+}
+
+#[tokio::test]
+async fn a_pass_drops_a_wish_of_a_former_owner_and_leaves_the_buyers_card_alone() {
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::new();
+    let files = MockAgentFiles::new();
+    let owners = MockAgentOwners::all(LI);
+    let (agent, account, offer) = a_former_owners_wish(&service, &store).await;
+    let storage = storage_with_owners(
+        store.clone(),
+        service.clone(),
+        files.clone(),
+        owners.clone(),
+    );
+    service.forget_calls();
+
+    storage.tend().await.unwrap();
+
+    let row = store.get(agent).await.unwrap().unwrap();
+    assert_eq!(row.wanted_card, None, "the former owner's wish is dropped");
+    assert_eq!(row.card_id.as_deref(), Some(offer.as_str()));
+    assert_eq!(row.card_owner, Some(LI));
+    assert_eq!(
+        row.state,
+        SeenState::Active,
+        "the buyer's card stays in force"
+    );
+    let calls = service.calls();
+    assert!(
+        calls.iter().all(|call| {
+            matches!(call, AccountCall::Cards(_)) || matches!(call, AccountCall::NoticesReady)
+        }),
+        "nothing is asked for the wish of a former owner: {calls:?}"
+    );
+    assert_eq!(
+        owners.asked.lock().unwrap().len(),
+        1,
+        "the pass asks the chain only for an agent with something open"
+    );
+
+    storage.tend().await.unwrap();
+    assert_eq!(
+        owners.asked.lock().unwrap().len(),
+        1,
+        "with nothing open any more the chain is not asked"
+    );
+    let cards = service.cards(&account).await.unwrap();
+    assert_eq!(
+        cards.iter().find(|card| card.id == offer).unwrap().state,
+        CardState::Active
+    );
+}
+
+#[tokio::test]
+async fn a_start_with_a_wish_of_a_former_owner_drops_it_and_goes_through() {
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::new();
+    let files = MockAgentFiles::new();
+    let owners = MockAgentOwners::all(LI);
+    let (agent, account, offer) = a_former_owners_wish(&service, &store).await;
+    let storage = storage_with_owners(
+        store.clone(),
+        service.clone(),
+        files.clone(),
+        owners.clone(),
+    );
+    service.forget_calls();
+
+    storage.ready(agent, LI).await.unwrap();
+
+    let row = store.get(agent).await.unwrap().unwrap();
+    assert_eq!(row.wanted_card, None, "the former owner's wish is dropped");
+    assert_eq!(row.card_id.as_deref(), Some(offer.as_str()));
+    assert_eq!(row.state, SeenState::Active);
+    let calls = service.calls();
+    assert!(
+        calls
+            .iter()
+            .all(|call| matches!(call, AccountCall::Cards(_))),
+        "nothing is asked for the wish of a former owner: {calls:?}"
+    );
+    assert!(
+        owners.asked.lock().unwrap().is_empty(),
+        "a start goes by the owner it was called with"
+    );
+}
+
+/// Two agents with a wish: the first belongs to nobody the chain can name, the
+/// second to Li. What the pass does with each.
+async fn a_wish_for_the_pass(
+    service: &MockAccountService,
+    store: &MemoryStorageStore,
+    agent: SealId,
+) -> String {
+    let account = service.open(agent).await.unwrap();
+    let wang = service.offer(&account, "wang", 1_000_000);
+    service.take_card(&account, &wang).await.unwrap();
+    let wang_key = service
+        .add_key(&NewKey {
+            account_id: account.clone(),
+            holder: agent,
+            role: KeyRole::Own,
+            private_key: agent.0,
+        })
+        .await
+        .unwrap();
+    let offer = service.offer(&account, "li", 2_000_000);
+    put_row(
+        store,
+        agent,
+        Some(&account),
+        Some((&wang, WANG, 1_000_000)),
+        Some((
+            1,
+            &wang_key.key_id,
+            wang_key.address,
+            &wang_key.principal_id,
+            WANG,
+        )),
+        Some((&offer, LI)),
+    )
+    .await;
+    account
+}
+
+#[tokio::test]
+async fn a_pass_with_no_word_of_the_owner_keeps_everything_and_goes_on() {
+    let stranger = SealId::repeat_byte(0x11);
+    let owned = SealId::repeat_byte(0x22);
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::new();
+    let files = MockAgentFiles::new();
+    let strangers = a_wish_for_the_pass(&service, &store, stranger).await;
+    let owneds = a_wish_for_the_pass(&service, &store, owned).await;
+    let owners = MockAgentOwners::new(vec![(owned, LI)]);
+    let storage =
+        storage_with_owners(store.clone(), service.clone(), files, owners).with_limits(Limits {
+            not_active_after: 0,
+            seen_after: 0,
+            batch: 10,
+            chunk: 1,
+            away_after: 1,
+            ..Limits::default()
+        });
+
+    let pass = storage.tend().await.unwrap();
+
+    assert_eq!(
+        (pass.agents, pass.failed),
+        (2, 1),
+        "the agent without an owner counts as failed, not as the service away"
+    );
+    let strangers_row = store.get(stranger).await.unwrap().unwrap();
+    assert!(
+        strangers_row.wanted_card.is_some(),
+        "everything stays when whom the agent belongs to cannot be said"
+    );
+    let owneds_row = store.get(owned).await.unwrap().unwrap();
+    assert_eq!(owneds_row.wanted_card, None, "the owned one is finished");
+    assert_eq!(owneds_row.card_owner, Some(LI));
+    assert_eq!(owneds_row.key_owner, Some(LI));
+    let cards = service.cards(&strangers).await.unwrap();
+    assert!(
+        cards
+            .iter()
+            .any(|card| card.sponsor_id == "wang" && card.state == CardState::Active),
+        "nothing is asked for the one without an owner"
+    );
+    let cards = service.cards(&owneds).await.unwrap();
+    assert!(cards
+        .iter()
+        .any(|card| card.state == CardState::Active && card.sponsor_id == "li"));
+}
+
+#[tokio::test]
+async fn a_live_card_of_the_owner_with_a_key_that_is_not_theirs_makes_the_key_alone() {
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::new();
+    let files = MockAgentFiles::new();
+    let owners = MockAgentOwners::all(LI);
+    let agent = SealId::repeat_byte(0x11);
+    let account = service.open(agent).await.unwrap();
+    let card = service.offer(&account, "li", 1_000_000);
+    service.take_card(&account, &card).await.unwrap();
+    let wang_key = service
+        .add_key(&NewKey {
+            account_id: account.clone(),
+            holder: agent,
+            role: KeyRole::Own,
+            private_key: [8; 32],
+        })
+        .await
+        .unwrap();
+    put_row(
+        store.as_ref(),
+        agent,
+        Some(&account),
+        Some((&card, LI, 1_000_000)),
+        Some((
+            1,
+            &wang_key.key_id,
+            wang_key.address,
+            &wang_key.principal_id,
+            WANG,
+        )),
+        None,
+    )
+    .await;
+    let storage = storage_with_owners(store.clone(), service.clone(), files, owners);
+    service.forget_calls();
+
+    storage.tend().await.unwrap();
+
+    let row = store.get(agent).await.unwrap().unwrap();
+    assert_eq!(row.wanted_card, None);
+    assert_eq!(row.card_id.as_deref(), Some(card.as_str()));
+    assert_eq!(row.card_owner, Some(LI), "the card in force stays as it is");
+    assert_eq!(row.state, SeenState::Active);
+    assert_eq!(
+        (row.key_number, row.key_owner),
+        (2, Some(LI)),
+        "the key alone is made"
+    );
+    let calls = service.calls();
+    assert!(
+        calls.iter().all(|call| {
+            matches!(call, AccountCall::Cards(_))
+                || matches!(call, AccountCall::AddKey { .. })
+                || matches!(call, AccountCall::NoticesReady)
+        }),
+        "no card is left and none taken: {calls:?}"
+    );
+    let keys = service.keys();
+    assert!(
+        keys.iter()
+            .any(|key| key.address == address_of(&[8; 32]) && key.revoked),
+        "the key of the owner before is dead"
+    );
+    assert_eq!(
+        keys.iter()
+            .filter(|key| key.role == KeyRole::Own && !key.revoked)
+            .count(),
+        1,
+        "one own key lives"
+    );
+}
+
 #[tokio::test]
 async fn the_old_key_is_dead_before_the_new_one_exists() {
     let service = MockAccountService::new();
     let store = MemoryStorageStore::new();
     let kms = Arc::new(MockKmsClient::dev());
+    let agent = SealId::repeat_byte(0x11);
     let account = sold_to_li(store.as_ref(), &service).await;
+    let offer = service.cards(&account).await.unwrap()[0].id.clone();
+    let files = MockAgentFiles::new();
+    let storage = world(store.clone(), service.clone(), files);
     service.forget_calls();
     service.refuse(
-        "revoke_key",
+        "add_key",
         AccountError::Unavailable {
-            op: "revoke_key",
+            op: "add_key",
             why: "no answer".into(),
         },
     );
 
-    let error = settle_it(
-        store.as_ref(),
-        &service,
-        kms.as_ref(),
-        SealId::repeat_byte(0x11),
-        &account,
-        None,
-        1_000,
-    )
-    .await
-    .unwrap_err();
-    assert!(matches!(error, settle::SettleError::Unavailable(_, _)));
-    assert!(
-        !service
-            .calls()
-            .iter()
-            .any(|call| matches!(call, AccountCall::AddKey { .. })),
-        "no new key while the old one may still live"
-    );
-    let row = store.get(SealId::repeat_byte(0x11)).await.unwrap().unwrap();
+    let error = storage.accept(agent, LI, &offer, true).await.unwrap_err();
+    assert!(matches!(error, StorageError::Unavailable(_)));
+    let row = store.get(agent).await.unwrap().unwrap();
     assert_eq!(
-        row.key_owner,
-        Some(WANG),
-        "the row says whose key it still is"
+        row.key_owner, None,
+        "the row says the old key is nobody's before the new one exists"
+    );
+    assert_eq!(
+        row.key_number, 1,
+        "the number stays with the key that is nobody's; the next one is asked when the key is made"
+    );
+    assert!(row.wanted_card.is_some(), "the wish stays for the next one");
+    let wangs = service
+        .keys()
+        .into_iter()
+        .find(|key| key.address == address_of(&[1; 32]))
+        .unwrap();
+    assert!(
+        !wangs.revoked,
+        "Wang's key dies only when the new one is made"
     );
 
-    service.accept("revoke_key");
-    settle_it(
-        store.as_ref(),
-        &service,
-        kms.as_ref(),
-        SealId::repeat_byte(0x11),
-        &account,
-        None,
-        2_000,
-    )
-    .await
-    .unwrap();
-    let row = store.get(SealId::repeat_byte(0x11)).await.unwrap().unwrap();
+    service.accept("add_key");
+    storage.accept(agent, LI, &offer, true).await.unwrap();
+    let row = store.get(agent).await.unwrap().unwrap();
     assert_eq!((row.key_number, row.key_owner), (2, Some(LI)));
+    let wangs = service
+        .keys()
+        .into_iter()
+        .find(|key| key.address == address_of(&[1; 32]))
+        .unwrap();
+    assert!(wangs.revoked, "the key of the owner before is dead");
+    assert_eq!(
+        service
+            .keys()
+            .iter()
+            .filter(|key| key.role == KeyRole::Own && !key.revoked)
+            .count(),
+        1,
+        "one own key lives"
+    );
 }
 
 #[tokio::test]
@@ -1903,6 +2379,10 @@ impl KillWorld {
         assert_eq!(row.key_number, 2);
         assert_eq!(row.key_owner, Some(LI));
         assert_eq!(row.state, SeenState::Active);
+        assert!(
+            self.storage().for_boot(agent, WANG).await.is_err(),
+            "while the buyer's card is live, no key that a boot of the seller got works"
+        );
         let cards = self.service.cards(&self.account).await.unwrap();
         let live: Vec<_> = cards
             .iter()
@@ -2070,6 +2550,19 @@ async fn wherever_it_dies_the_next_accept_start_or_pass_finishes_it_the_same_way
                     let _ = interrupted.accept(agent, who, &world.offer, wallet).await;
                     *world.service.meanwhile.lock().unwrap() = None;
                     let row_after = world.store.get(agent).await.unwrap().unwrap();
+                    let buyers_live = world
+                        .service
+                        .cards(&world.account)
+                        .await
+                        .unwrap()
+                        .iter()
+                        .any(|card| card.id == world.offer && card.state == CardState::Active);
+                    if buyers_live {
+                        assert!(
+                            world.storage().for_boot(agent, WANG).await.is_err(),
+                            "{mode} at {n}, order {order}: while the buyer's card is live, no key that a boot of the seller got works"
+                        );
+                    }
                     let wanted = row_after.wanted_card.clone();
                     let whole = wanted.is_some()
                         || row_after.card_id.as_deref() == Some(world.offer.as_str());
@@ -2469,7 +2962,15 @@ async fn a_wanted_card_that_is_ending_is_told_as_ending() {
     .unwrap();
     let row = store.get(agent).await.unwrap().unwrap();
     assert_eq!(row.state, SeenState::Ending);
-    assert_eq!(row.key_id, None);
+    assert!(row.key_id.is_some(), "the key is made for the wanter");
+    assert_eq!(row.key_owner, Some(WANG));
+    assert_eq!(row.card_id.as_deref(), Some(first.as_str()));
+    assert_eq!(row.card_owner, Some(WANG));
+    assert_eq!(row.wanted_card, None, "the wish is over");
+    assert_eq!(
+        row.read_at, 1_000,
+        "dated by the reading, nothing was taken"
+    );
 }
 
 /// An agent on the new storage: files in its own account, its owner's card
@@ -3176,6 +3677,9 @@ async fn own_account_names_the_account_and_the_most_it_may_hold() {
                 id: "none".into(),
                 owner: LI,
                 cap_micros: 0,
+                state: SeenState::Active,
+                ends_at: None,
+                read_at: 0,
             },
         )
         .await

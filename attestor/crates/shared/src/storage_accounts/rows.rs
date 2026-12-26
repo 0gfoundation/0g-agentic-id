@@ -122,12 +122,20 @@ pub enum RowWrite {
         owner: Address,
     },
     NothingWanted,
-    /// The card that was taken, by whom, and what it pays a month.
+    /// The card in force, in one write: by whom it was brought, what it pays a
+    /// month, its state and end, the second it was taken or read, and the wish
+    /// over.
     Card {
         id: String,
         owner: Address,
         cap_micros: i64,
+        state: SeenState,
+        ends_at: Option<i64>,
+        read_at: i64,
     },
+    /// The key of the row is nobody's: the owner it was made for lost the
+    /// agent. Number, id, address and principal stay.
+    KeyOfNobody,
     /// A key that was made, and the owner it was made for.
     Key {
         number: u32,
@@ -266,10 +274,21 @@ fn apply_write(kept: &mut Kept, what: &RowWrite) -> bool {
             id,
             owner,
             cap_micros,
+            state,
+            ends_at,
+            read_at,
         } => {
             kept.row.card_id = Some(id.clone());
             kept.row.card_owner = Some(*owner);
             kept.row.cap_micros = Some(*cap_micros);
+            kept.row.state = *state;
+            kept.row.ends_at = *ends_at;
+            kept.row.read_at = *read_at;
+            kept.row.wanted_card = None;
+            kept.row.wanted_owner = None;
+        }
+        RowWrite::KeyOfNobody => {
+            kept.row.key_owner = None;
         }
         RowWrite::Key {
             number,
@@ -666,8 +685,8 @@ impl StorageStore for PostgresStorageStore {
                 .await?
                 .rows_affected()
             }
-            RowWrite::Card { id, owner, cap_micros } => sqlx::query(
-                "UPDATE storage_accounts SET card_id=$3, card_owner=$4, cap_micros=$5 \
+            RowWrite::Card { id, owner, cap_micros, state, ends_at, read_at } => sqlx::query(
+                "UPDATE storage_accounts SET card_id=$3, card_owner=$4, cap_micros=$5, state=$6, ends_at=$7, read_at=$8, wanted_card=NULL, wanted_owner=NULL \
                  WHERE seal_id=$1 AND turn=$2",
             )
             .bind(agent.as_slice())
@@ -675,6 +694,17 @@ impl StorageStore for PostgresStorageStore {
             .bind(id)
             .bind(format!("{owner:#x}"))
             .bind(cap_micros)
+            .bind(state.as_str())
+            .bind(ends_at)
+            .bind(read_at)
+            .execute(&self.pool)
+            .await?
+            .rows_affected(),
+            RowWrite::KeyOfNobody => sqlx::query(
+                "UPDATE storage_accounts SET key_owner=NULL WHERE seal_id=$1 AND turn=$2",
+            )
+            .bind(agent.as_slice())
+            .bind(turn)
             .execute(&self.pool)
             .await?
             .rows_affected(),
