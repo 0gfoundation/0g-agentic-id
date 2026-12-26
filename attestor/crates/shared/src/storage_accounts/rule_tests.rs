@@ -446,6 +446,7 @@ async fn an_ended_or_a_foreign_card_moves_no_agent_of_the_old_storage() {
             card_id: Some(ended_card),
             state: SeenState::Ending,
             ends_at: Some(1_800_100_000),
+            cap_micros: None,
             read_at: 1_700_100_000,
         })
         .await
@@ -479,6 +480,7 @@ async fn an_ended_or_a_foreign_card_moves_no_agent_of_the_old_storage() {
             card_id: Some(sold_card),
             state: SeenState::Active,
             ends_at: None,
+            cap_micros: None,
             read_at: 1_700_100_001,
         })
         .await
@@ -886,6 +888,7 @@ async fn the_list_names_only_agents_with_an_account_and_no_amount_of_an_ended_ca
             card_id: Some("card-of-the-owner".into()),
             state: SeenState::Active,
             ends_at: None,
+            cap_micros: None,
             read_at: 1,
         })
         .await
@@ -905,6 +908,7 @@ async fn the_list_names_only_agents_with_an_account_and_no_amount_of_an_ended_ca
             card_id: Some("card-that-has-ended".into()),
             state: SeenState::Unpaid,
             ends_at: Some(1_800_600_000),
+            cap_micros: None,
             read_at: 1,
         })
         .await
@@ -1016,10 +1020,7 @@ async fn settle_once(
     let turn = store.take_turn(agent, 60).await.unwrap().unwrap();
     let row = store.get(agent).await.unwrap().unwrap();
     let cards = service.cards(account).await.unwrap();
-    let done = settle::settle(
-        store, service, kms, &KEYS, &row, &turn.id, &cards, None, now,
-    )
-    .await;
+    let done = settle::settle(store, service, kms, &KEYS, &row, &turn.id, &cards).await;
     store.end_turn(agent, &turn.id).await.unwrap();
     done
 }

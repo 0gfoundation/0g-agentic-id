@@ -3,7 +3,9 @@
 use super::rows::{RowWrite, Seen, SeenState, StorageRow, StorageStore};
 use super::settle::{self, brought_by, max_bytes, month_window, sight, standing_for, standing_of};
 use super::Limits;
-use crate::account_service::{AccountError, AccountService, Card, CardState, Standing};
+use crate::account_service::{
+    AccountError, AccountService, Card, CardState, Standing, StorageMoney,
+};
 use crate::agent_storage::{
     AgentFile, AgentFiles, AgentOwners, AgentStorage, CardStanding, ListedStorage, Offer,
     OwnAccount, OwnStorage, ReadKey, StorageAccess, StorageError, StorageView, Tended, Whose,
@@ -42,6 +44,16 @@ enum Heard<T> {
     Nothing,
 }
 
+impl<T> Heard<T> {
+    fn map<U>(self, f: impl FnOnce(T) -> U) -> Heard<U> {
+        match self {
+            Self::Yes(value) => Heard::Yes(f(value)),
+            Self::Refused => Heard::Refused,
+            Self::Nothing => Heard::Nothing,
+        }
+    }
+}
+
 /// The attestor's own records could not be read: the database's word stays in
 /// the log, the owner reads a sentence without a host in it.
 pub(crate) fn records(error: impl std::fmt::Display) -> StorageError {
@@ -57,6 +69,16 @@ async fn asked<T, E>(
         Ok(Ok(value)) => Some(value),
         _ => None,
     }
+}
+
+/// As [`asked`], with a deadline instead of a duration: whatever is left of it
+/// is the whole call's time.
+async fn asked_until<T, E>(
+    what: impl std::future::Future<Output = std::result::Result<T, E>>,
+    until: tokio::time::Instant,
+) -> Option<T> {
+    let left = until.saturating_duration_since(tokio::time::Instant::now());
+    asked(what, left).await
 }
 
 /// What the account service said, as a word for the owner: its refusal no
@@ -169,12 +191,14 @@ impl AgentStorage for AccountStorage {
                 needed: files.map(|files| !files.is_empty()),
             });
         };
+        let until = tokio::time::Instant::now() + self.limits.page;
         let (from, to) = month_window((self.now)());
-        let (cards, money, held, files) = tokio::join!(
-            asked(service.cards(&account), self.limits.page),
-            asked(service.money(&account, from, to), self.limits.page),
-            asked(self.files.held_bytes(&account), self.limits.page),
-            asked(self.files.current_files(agent), self.limits.page),
+        let row = row.unwrap_or_else(|| StorageRow::fresh(agent));
+        let ((row_after, heard), money, held, files) = tokio::join!(
+            self.read_cards(&row, &account, until),
+            asked_until(service.money(&account, from, to), until),
+            asked_until(self.files.held_bytes(&account), until),
+            asked_until(self.files.current_files(agent), until),
         );
         let mut view = StorageView {
             account: Some(account.clone()),
@@ -188,15 +212,17 @@ impl AgentStorage for AccountStorage {
             offers: None,
             needed: None,
         };
-        match cards {
-            Some(cards) => {
-                let row = row.unwrap_or_else(|| StorageRow::fresh(agent));
-                let seen = sight(&row, &cards, money.clone());
-                view.state = standing_of(seen.state, &row, owner, seen.live.as_deref());
+        match heard {
+            Heard::Yes((cards, read_at)) => {
+                self.note_once(&row_after, &cards, read_at, money.clone())
+                    .await;
+                let seen = sight(&row_after, &cards, money.clone());
+                let noted = settle::noted(&row_after, &cards, money.clone());
+                view.state = standing_of(noted.state, &row_after, owner, seen.live.as_deref());
                 view.cap_micros = seen.cap_micros;
-                match seen.state {
-                    SeenState::Ending => view.paid_until = seen.ends_at,
-                    SeenState::Unpaid => view.kept_until = seen.ends_at,
+                match noted.state {
+                    SeenState::Ending => view.paid_until = noted.ends_at,
+                    SeenState::Unpaid => view.kept_until = noted.ends_at,
                     _ => {}
                 }
                 view.offers = Some(
@@ -212,13 +238,12 @@ impl AgentStorage for AccountStorage {
                         .collect(),
                 );
             }
-            None => {
-                let row = row.unwrap_or_else(|| StorageRow::fresh(agent));
-                view.state = standing_for(&row, owner, None);
-                view.cap_micros = row.cap_micros;
-                match row.state {
-                    SeenState::Ending => view.paid_until = row.ends_at,
-                    SeenState::Unpaid => view.kept_until = row.ends_at,
+            Heard::Refused | Heard::Nothing => {
+                view.state = standing_for(&row_after, owner, None);
+                view.cap_micros = row_after.cap_micros;
+                match row_after.state {
+                    SeenState::Ending => view.paid_until = row_after.ends_at,
+                    SeenState::Unpaid => view.kept_until = row_after.ends_at,
                     _ => {}
                 }
             }
@@ -671,8 +696,6 @@ impl AccountStorage {
             &row,
             turn,
             &cards,
-            None,
-            (self.now)(),
         )
         .await
         {
@@ -876,16 +899,11 @@ impl AccountStorage {
             .iter()
             .map(|other| self.guest_for(agent, owner, other, account_bytes(files, other)))
             .collect();
-        let heard = self.heard_cards(&account).await;
-        let away = matches!(heard, Heard::Nothing);
-        let cards = match heard {
-            Heard::Yes(cards) => Some(cards),
-            Heard::Refused | Heard::Nothing => None,
-        };
-        let (guests, (_, fresh)) = tokio::join!(
+        let (guests, (looked, fresh)) = tokio::join!(
             futures::future::join_all(guest_futures),
-            self.look_after_inner(agent, false, Some(cards)),
+            self.look_after_inner(agent, false),
         );
+        let away = matches!(looked, Looked::Away);
         let row = self.store.get(agent).await.map_err(records)?;
         let Some(row) = row else {
             return Err(StorageError::CardMissing(CardStanding::None));
@@ -902,8 +920,9 @@ impl AccountStorage {
             return match fresh.as_ref() {
                 Some(cards) => {
                     let seen = sight(&row, cards, None);
+                    let state = settle::noted(&row, cards, None).state;
                     Err(StorageError::CardMissing(standing_of(
-                        seen.state,
+                        state,
                         &row,
                         owner,
                         seen.live.as_deref(),
@@ -990,16 +1009,79 @@ impl AccountStorage {
     /// Reads the cards, settles what is open while the turn is free, and
     /// notes what was seen. One agent's trouble stays with that agent.
     async fn look_after(&self, agent: SealId, with_money: bool) -> Looked {
-        self.look_after_inner(agent, with_money, None).await.0
+        self.look_after_inner(agent, with_money).await.0
     }
 
-    /// `cards`: what the caller already read, and whether that failed. Reading
-    /// the cards again only makes sense after something was settled.
+    /// One reading of an agent's cards: the row before it and after it, and
+    /// when the card in the row, the wish or their owners changed in between,
+    /// the cards once more, not a third time. It gives back the last row, the
+    /// cards with the second in which the one it uses was asked for.
+    async fn read_cards(
+        &self,
+        row: &StorageRow,
+        account: &str,
+        until: tokio::time::Instant,
+    ) -> (StorageRow, Heard<(Vec<Card>, i64)>) {
+        let began = (self.now)();
+        let mut read_at = began;
+        let mut heard = self.heard_until(account, until).await;
+        let after = self
+            .store
+            .get(row.agent)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| row.clone());
+        let before = (
+            row.card_id.clone(),
+            row.card_owner,
+            row.wanted_card.clone(),
+            row.wanted_owner,
+        );
+        let now = (
+            after.card_id.clone(),
+            after.card_owner,
+            after.wanted_card.clone(),
+            after.wanted_owner,
+        );
+        if before != now {
+            read_at = (self.now)();
+            heard = self.heard_until(account, until).await;
+            return (
+                self.store
+                    .get(row.agent)
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or(after),
+                heard.map(|cards| (cards, read_at)),
+            );
+        }
+        (after, heard.map(|cards| (cards, read_at)))
+    }
+
+    /// Notes one reading in the row, once, dated by the second in which its
+    /// cards were asked for.
+    async fn note_once(
+        &self,
+        row: &StorageRow,
+        cards: &[Card],
+        read_at: i64,
+        money: Option<StorageMoney>,
+    ) {
+        let mut seen = settle::noted(row, cards, money);
+        seen.read_at = read_at;
+        if let Err(error) = self.store.seen(&seen).await {
+            tracing::warn!(error = %error, "storage: what was seen could not be noted");
+        }
+    }
+
+    /// One reading, the settle of whatever is open while the turn is free, and
+    /// the one note of what was seen.
     async fn look_after_inner(
         &self,
         agent: SealId,
         with_money: bool,
-        cards: Option<Option<Vec<Card>>>,
     ) -> (Looked, Option<Vec<Card>>) {
         let Some(service) = self.service.as_deref() else {
             return (Looked::Skipped, None);
@@ -1013,16 +1095,19 @@ impl AccountStorage {
         if let Err(error) = self.store.tried(agent, (self.now)()).await {
             tracing::warn!(error = %error, "storage: nobody learns that this was tried");
         }
-        let mut cards = match cards {
-            Some(read) => read,
-            None => match self.heard_cards(&account).await {
-                Heard::Yes(cards) => Some(cards),
-                Heard::Refused => {
-                    return (Looked::Answered, None);
-                }
-                Heard::Nothing => return (Looked::Away, None),
-            },
+        let until = tokio::time::Instant::now() + self.limits.page;
+        let (row, heard) = self.read_cards(&row, &account, until).await;
+        let (mut cards, mut read_at) = match heard {
+            Heard::Yes((cards, read_at)) => (cards, read_at),
+            Heard::Refused => return (Looked::Answered, None),
+            Heard::Nothing => return (Looked::Away, None),
         };
+        let mut row = row;
+        let mut money = None;
+        if with_money && !cards.iter().any(|card| card.state == CardState::Active) {
+            let (from, to) = month_window((self.now)());
+            money = asked_until(service.money(&account, from, to), until).await;
+        }
         let mut looked = Looked::Done;
         let turn = self
             .store
@@ -1030,12 +1115,34 @@ impl AccountStorage {
             .await;
         let mut back_at_once = None;
         if let Ok(Some(turn)) = turn {
-            match self
-                .settled_again(service, &account, &row, &turn.id, &mut cards)
-                .await
-            {
-                Ok(after) => looked = after,
-                Err(one) => back_at_once = Some(one),
+            let answer = settle::settle(
+                self.store.as_ref(),
+                service,
+                self.kms.as_ref(),
+                &self.keys(),
+                &row,
+                &turn.id,
+                &cards,
+            )
+            .await;
+            match answer {
+                Ok(true) => {
+                    let began = (self.now)();
+                    match self
+                        .heard_until(&account, tokio::time::Instant::now() + self.limits.page)
+                        .await
+                    {
+                        Heard::Yes(fresh) => {
+                            cards = fresh;
+                            read_at = began;
+                            row = self.store.get(agent).await.ok().flatten().unwrap_or(row);
+                        }
+                        Heard::Refused => back_at_once = Some(Looked::Answered),
+                        Heard::Nothing => back_at_once = Some(Looked::Done),
+                    }
+                }
+                Ok(false) => {}
+                Err(one) => back_at_once = Some(went(&Err(one))),
             }
             if let Err(error) = self.store.end_turn(agent, &turn.id).await {
                 tracing::warn!(error = %error, "storage: the turn stays until it runs out");
@@ -1046,77 +1153,16 @@ impl AccountStorage {
         if let Some(back) = back_at_once {
             return (back, None);
         }
-        let row = self.store.get(agent).await.ok().flatten().unwrap_or(row);
-        let Some(read) = cards.as_ref() else {
-            return (looked, None);
-        };
-        let mut money = None;
-        if with_money
-            && !read
-                .iter()
-                .any(|card| matches!(card.state, CardState::Active))
-        {
-            let (from, to) = month_window((self.now)());
-            money = asked(service.money(&account, from, to), self.limits.page).await;
-        }
-        let seen = sight(&row, read, money);
-        if let Err(error) = self
-            .store
-            .seen(&Seen {
-                agent,
-                card_id: row.card_id.clone(),
-                state: seen.state,
-                ends_at: seen.ends_at,
-                read_at: (self.now)(),
-            })
-            .await
-        {
-            tracing::warn!(error = %error, "storage: what was seen could not be noted");
-        }
-        (looked, cards)
+        self.note_once(&row, &cards, read_at, money).await;
+        (looked, Some(cards))
     }
 
-    async fn settled_again(
-        &self,
-        service: &dyn AccountService,
-        account: &str,
-        row: &StorageRow,
-        turn: &str,
-        cards: &mut Option<Vec<Card>>,
-    ) -> Result<Looked, Looked> {
-        let Some(read) = cards.clone() else {
-            return Ok(Looked::Done);
-        };
-        let answer = settle::settle(
-            self.store.as_ref(),
-            service,
-            self.kms.as_ref(),
-            &self.keys(),
-            row,
-            turn,
-            &read,
-            None,
-            (self.now)(),
-        )
-        .await;
-        match answer {
-            Ok(false) => return Ok(Looked::Done),
-            answer => {
-                match self.heard_cards(account).await {
-                    Heard::Yes(fresh) => *cards = Some(fresh),
-                    Heard::Refused => return Err(Looked::Answered),
-                    Heard::Nothing => return Err(went(&answer)),
-                }
-                Ok(went(&answer))
-            }
-        }
-    }
-
-    async fn heard_cards(&self, account: &str) -> Heard<Vec<Card>> {
+    async fn heard_until(&self, account: &str, until: tokio::time::Instant) -> Heard<Vec<Card>> {
+        let left = until.saturating_duration_since(tokio::time::Instant::now());
         let Some(service) = self.service.as_deref() else {
             return Heard::Nothing;
         };
-        match tokio::time::timeout(self.limits.page, service.cards(account)).await {
+        match tokio::time::timeout(left, service.cards(account)).await {
             Ok(Ok(cards)) => Heard::Yes(cards),
             Ok(Err(one)) => match settle::said(one, "cards") {
                 settle::SettleError::Refused(op, code) => {

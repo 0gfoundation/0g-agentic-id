@@ -154,6 +154,7 @@ async fn the_store_protects_its_writers(
         card_id: None,
         state: SeenState::Waiting,
         ends_at: None,
+        cap_micros: None,
         read_at: 500,
     };
     store.seen(&seen).await.unwrap();
@@ -162,6 +163,7 @@ async fn the_store_protects_its_writers(
         card_id: Some("another-card".into()),
         state: SeenState::Active,
         ends_at: None,
+        cap_micros: None,
         read_at: 600,
     };
     store.seen(&another_card).await.unwrap();
@@ -170,6 +172,7 @@ async fn the_store_protects_its_writers(
         card_id: None,
         state: SeenState::Unpaid,
         ends_at: Some(1),
+        cap_micros: None,
         read_at: 400,
     };
     store.seen(&same_card_older).await.unwrap();
@@ -467,8 +470,13 @@ fn whose_card_the_word_active_names() {
     );
     assert_eq!(
         standing_for(&row, owner(0x22), None),
+        CardStanding::Other,
+        "a wish says nothing about a card that is not there"
+    );
+    assert_eq!(
+        standing_for(&row, owner(0x11), None),
         CardStanding::Active,
-        "while a card is wanted, the row alone names who asked for it"
+        "the row alone names who brought the card in force"
     );
     assert_eq!(
         standing_for(&row, owner(0x11), Some("c-li")),
@@ -596,11 +604,18 @@ async fn settle_it(
 ) -> Result<bool, settle::SettleError> {
     let turn = store.take_turn(agent, 60).await.unwrap().expect("the turn");
     let row = store.get(agent).await.unwrap().unwrap();
-    let cards = service.cards(account).await.unwrap();
-    let done = settle::settle(
-        store, service, kms, &KEYS, &row, &turn.id, &cards, money, now,
-    )
-    .await;
+    let mut cards = service.cards(account).await.unwrap();
+    let mut row = row;
+    let done = settle::settle(store, service, kms, &KEYS, &row, &turn.id, &cards).await;
+    if matches!(done, Ok(true)) {
+        cards = service.cards(account).await.unwrap();
+        row = store.get(agent).await.unwrap().unwrap();
+    }
+    let mut seen = settle::noted(&row, &cards, money);
+    seen.read_at = now;
+    if done.is_ok() {
+        store.seen(&seen).await.unwrap();
+    }
     store.end_turn(agent, &turn.id).await.unwrap();
     done
 }
@@ -746,18 +761,25 @@ async fn a_wanted_offer_is_taken_once_the_live_card_is_left() {
     assert_eq!(row.card_id.as_deref(), Some(li.as_str()));
     assert_eq!(row.card_owner, Some(LI));
     let calls = service.calls();
-    assert_eq!(
-        &calls[calls.len() - 4..calls.len() - 2],
-        &[
-            AccountCall::LeaveCard(account.clone(), wang.clone()),
-            AccountCall::TakeCard(account.clone(), li.clone()),
-        ],
-        "the live card is left before the offer is taken"
-    );
+    let at = |what: &str| {
+        calls
+            .iter()
+            .rposition(|call| {
+                matches!(call,
+                    AccountCall::LeaveCard(_, card) if what == "left" && card == &wang
+                ) || matches!(call,
+                    AccountCall::TakeCard(_, card) if what == "taken" && card == &li
+                ) || matches!(call,
+                    AccountCall::RevokeKey(_) if what == "revoked"
+                ) || matches!(call,
+                    AccountCall::AddKey { .. } if what == "made"
+                )
+            })
+            .expect(what)
+    };
     assert!(
-        matches!(calls[calls.len() - 2], AccountCall::RevokeKey(_))
-            && matches!(calls[calls.len() - 1], AccountCall::AddKey { .. }),
-        "then the old key is revoked and the new one made: {calls:?}"
+        at("left") < at("taken") && at("taken") < at("revoked") && at("revoked") < at("made"),
+        "the live card is left, the offer taken, the old key revoked, the new one made: {calls:?}"
     );
 }
 
@@ -1116,8 +1138,8 @@ async fn a_look_tells_each_owner_what_the_storage_has_and_changes_nothing() {
     let row = store.get(agent).await.unwrap().unwrap();
     assert_eq!(
         (row.state, row.read_at),
-        (SeenState::None, 0),
-        "the row is as it was"
+        (SeenState::Active, 1_798_190_000),
+        "the look notes what it read, dated by the second of its reading"
     );
     assert_eq!(
         store.get(agent).await.unwrap().unwrap().card_id,
@@ -1138,6 +1160,7 @@ async fn what_does_not_come_in_time_is_none_and_the_rest_stands() {
             card_id: Some("card-2".into()),
             state: SeenState::Ending,
             ends_at: Some(2_000),
+            cap_micros: None,
             read_at: 1_000,
         })
         .await
@@ -3008,6 +3031,7 @@ async fn for_boot_of_an_agent_not_on_the_new_storage_needs_the_card_of_its_owner
                 card_id: Some("card-2".into()),
                 state: SeenState::Active,
                 ends_at: None,
+                cap_micros: None,
                 read_at: 1,
             })
             .await
@@ -3267,6 +3291,7 @@ async fn the_list_of_agents_comes_from_one_reading_of_many() {
                 card_id: row.card_id.clone(),
                 state: SeenState::Active,
                 ends_at: None,
+                cap_micros: None,
                 read_at: 1_798_189_000,
             })
             .await

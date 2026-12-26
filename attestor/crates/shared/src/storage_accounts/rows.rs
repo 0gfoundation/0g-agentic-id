@@ -140,8 +140,10 @@ pub enum RowWrite {
     NumberReached(u32),
 }
 
-/// What one reading of the cards says, for the row's `state`, `ends_at` and
-/// `read_at`. It needs no turn: it lands while `card_id` is still the same.
+/// What one reading of the cards says, for the row's `state`, `ends_at`,
+/// `cap_micros` and `read_at`. It needs no turn: it lands while `card_id` is
+/// still the same. `cap_micros`: the amount of the row's own card; `None`
+/// leaves the amount as it is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Seen {
     pub agent: SealId,
@@ -149,6 +151,7 @@ pub struct Seen {
     pub card_id: Option<String>,
     pub state: SeenState,
     pub ends_at: Option<i64>,
+    pub cap_micros: Option<i64>,
     pub read_at: i64,
 }
 
@@ -386,6 +389,9 @@ impl StorageStore for MemoryStorageStore {
             kept.row.state = seen.state;
             kept.row.ends_at = seen.ends_at;
             kept.row.read_at = seen.read_at;
+            if let Some(cap_micros) = seen.cap_micros {
+                kept.row.cap_micros = Some(cap_micros);
+            }
         }
         Ok(())
     }
@@ -707,7 +713,7 @@ impl StorageStore for PostgresStorageStore {
 
     async fn seen(&self, seen: &Seen) -> anyhow::Result<()> {
         sqlx::query(
-            "UPDATE storage_accounts SET state=$2, ends_at=$3, read_at=$4 \
+            "UPDATE storage_accounts SET state=$2, ends_at=$3, read_at=$4, cap_micros=COALESCE($6, cap_micros) \
              WHERE seal_id=$1 AND card_id IS NOT DISTINCT FROM $5 AND read_at < $4",
         )
         .bind(seen.agent.as_slice())
@@ -715,6 +721,7 @@ impl StorageStore for PostgresStorageStore {
         .bind(seen.ends_at)
         .bind(seen.read_at)
         .bind(seen.card_id.as_deref())
+        .bind(seen.cap_micros)
         .execute(&self.pool)
         .await?;
         Ok(())

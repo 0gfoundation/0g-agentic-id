@@ -25,6 +25,36 @@ pub(crate) struct Sight {
     pub cap_micros: Option<i64>,
 }
 
+/// What one reading of the cards notes in the row: state, end, and the amount
+/// when the card that is live or handing back is the row's own. Without such a
+/// card and without an answer about the money, a row that says `unpaid` keeps
+/// `unpaid` and its end. The caller dates it with the second in which the
+/// cards it goes by were asked for.
+pub(crate) fn noted(row: &StorageRow, cards: &[Card], money: Option<StorageMoney>) -> Seen {
+    let seen = sight(row, cards, money.clone());
+    let cap_micros = if seen.live.as_deref() == row.card_id.as_deref() {
+        seen.cap_micros
+    } else {
+        None
+    };
+    let (state, ends_at) = if !matches!(seen.state, SeenState::Active | SeenState::Ending)
+        && money.is_none()
+        && row.state == SeenState::Unpaid
+    {
+        (SeenState::Unpaid, row.ends_at)
+    } else {
+        (seen.state, seen.ends_at)
+    };
+    Seen {
+        agent: row.agent,
+        card_id: row.card_id.clone(),
+        state,
+        ends_at,
+        cap_micros,
+        read_at: 0,
+    }
+}
+
 /// What the cards as the account service lists them say, with `money` when it
 /// was asked for.
 pub(crate) fn sight(_row: &StorageRow, cards: &[Card], money: Option<StorageMoney>) -> Sight {
@@ -77,23 +107,19 @@ pub(crate) fn sight(_row: &StorageRow, cards: &[Card], money: Option<StorageMone
 }
 
 /// Who brought the card that pays now: `card_owner` when it is `card_id`,
-/// `wanted_owner` when it is `wanted_card` and was found live, else nobody we
-/// know.
+/// `wanted_owner` when it is `wanted_card` and was found live. Without a live
+/// card the row names the card in force: a wish says nothing about a card that
+/// is not there.
 pub(crate) fn brought_by(row: &StorageRow, live: Option<&str>) -> Option<Address> {
-    match live.map(str::to_string) {
-        Some(live) => {
-            if row.wanted_card.as_deref() == Some(live.as_str()) {
-                row.wanted_owner
-            } else if row.card_id.as_deref() == Some(live.as_str()) {
-                row.card_owner
-            } else {
-                None
-            }
-        }
-        None => match (&row.wanted_card, &row.wanted_owner) {
-            (Some(_), wanted_owner) => *wanted_owner,
-            (None, _) => row.card_owner,
-        },
+    let Some(live) = live else {
+        return row.card_owner;
+    };
+    if row.wanted_card.as_deref() == Some(live) {
+        row.wanted_owner
+    } else if row.card_id.as_deref() == Some(live) {
+        row.card_owner
+    } else {
+        None
     }
 }
 
@@ -216,8 +242,8 @@ async fn put_or_busy(
 
 /// Brings whatever is open to its end. Called with the turn held and the list
 /// of cards just read: a card that was wanted is taken (or the wish goes), a
-/// key that no longer fits its owner is made anew, and what was seen is
-/// written.
+/// key that no longer fits its owner is made anew. What was seen is noted by
+/// the reading that the caller goes by, not here.
 pub(crate) async fn settle(
     store: &dyn StorageStore,
     service: &dyn AccountService,
@@ -226,8 +252,6 @@ pub(crate) async fn settle(
     row: &StorageRow,
     turn: &str,
     cards: &[Card],
-    money: Option<StorageMoney>,
-    now: i64,
 ) -> Result<bool, SettleError> {
     let Some(account) = row.account_id.clone() else {
         return Ok(false);
@@ -315,7 +339,7 @@ pub(crate) async fn settle(
     let brings = match taken_now {
         Some(by) => Some(by),
         None => {
-            let seen = sight(&current, cards, money.clone());
+            let seen = sight(&current, cards, None);
             if seen.state == SeenState::Active {
                 brought_by(&current, seen.live.as_deref())
             } else {
@@ -409,26 +433,6 @@ pub(crate) async fn settle(
         }
     }
 
-    let seen = if taken_now.is_some() {
-        Sight {
-            state: SeenState::Active,
-            ends_at: None,
-            live: current.card_id.clone(),
-            cap_micros: current.cap_micros,
-        }
-    } else {
-        sight(&current, cards, money.clone())
-    };
-    store
-        .seen(&Seen {
-            agent,
-            card_id: current.card_id.clone(),
-            state: seen.state,
-            ends_at: seen.ends_at,
-            read_at: now,
-        })
-        .await
-        .map_err(|error| SettleError::Unavailable("store", format!("{error}")))?;
     Ok(changed)
 }
 

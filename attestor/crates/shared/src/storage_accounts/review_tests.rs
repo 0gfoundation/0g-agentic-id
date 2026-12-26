@@ -8,7 +8,7 @@ use crate::account_service::{
     StorageMoney,
 };
 use crate::agent_storage::mocks::{MockAgentFiles, MockAgentOwners};
-use crate::agent_storage::{AgentStorage as _, CardStanding, ListedStorage};
+use crate::agent_storage::{AgentStorage as _, CardStanding, ListedStorage, StorageError};
 use crate::kms::MockKmsClient;
 use crate::types::SealId;
 use alloy::primitives::Address;
@@ -207,7 +207,11 @@ async fn nobody_paying_is_noted_once_and_a_start_does_not_wipe_it() {
     assert_eq!(list.ends_at, kept);
 
     service.pass_time(3_600);
-    storage.ready(AGENT, WANG).await.unwrap();
+    assert_eq!(
+        storage.ready(AGENT, WANG).await.unwrap_err(),
+        StorageError::CardMissing(CardStanding::Unpaid),
+        "a start of an agent whose data is kept for nobody's money says so"
+    );
     let row = store.get(AGENT).await.unwrap().unwrap();
     assert_eq!(
         (row.state, row.ends_at),
@@ -295,6 +299,7 @@ async fn a_page_without_an_answer_names_the_card_in_force_not_the_wish() {
             card_id: Some(card),
             state: SeenState::Active,
             ends_at: None,
+            cap_micros: None,
             read_at: 1,
         })
         .await
