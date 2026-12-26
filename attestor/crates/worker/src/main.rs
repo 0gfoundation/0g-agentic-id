@@ -211,6 +211,8 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(commits::run(
         ctx.chain.clone(),
         saved.clone(),
+        ctx.deployments.clone(),
+        ctx.events.clone(),
         worker_id.clone(),
     ));
     match lost_creates::elsewhere(&ctx).await {

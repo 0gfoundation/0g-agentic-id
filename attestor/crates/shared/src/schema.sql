@@ -313,17 +313,25 @@ CREATE TABLE IF NOT EXISTS operator_teardowns (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (seal_id, sandbox_id)
 );
+ALTER TABLE operator_teardowns ADD COLUMN IF NOT EXISTS stop_first BOOLEAN NOT NULL DEFAULT FALSE;
 -- The settings document the current boot was served. A running/warning
 -- report confirms the version only when its applied digest equals this one.
 ALTER TABLE container_status_bindings ADD COLUMN IF NOT EXISTS served_settings_version BIGINT;
 ALTER TABLE container_status_bindings ADD COLUMN IF NOT EXISTS served_settings_digest BYTEA;
 -- The boot a stop or a reset has just ended: its container may still hand in
 -- one last save (crates/shared/src/commits.rs). over_hash: the boot that said
--- it saves nothing more.
+-- it saves nothing more. ran_hash: the last boot whose agent ran while the
+-- attestor saved for it; ran_over_at: when it said that it saves nothing more;
+-- left_words: what it said about why it could not save.
 ALTER TABLE container_status_bindings ADD COLUMN IF NOT EXISTS closed_hash BYTEA;
 ALTER TABLE container_status_bindings ADD COLUMN IF NOT EXISTS closed_at TIMESTAMPTZ;
 ALTER TABLE container_status_bindings ADD COLUMN IF NOT EXISTS closed_ticket BYTEA;
 ALTER TABLE container_status_bindings ADD COLUMN IF NOT EXISTS over_hash BYTEA;
+ALTER TABLE container_status_bindings ADD COLUMN IF NOT EXISTS saving_hash BYTEA;
+ALTER TABLE container_status_bindings ADD COLUMN IF NOT EXISTS ran_hash BYTEA;
+ALTER TABLE container_status_bindings ADD COLUMN IF NOT EXISTS ran_ticket BYTEA;
+ALTER TABLE container_status_bindings ADD COLUMN IF NOT EXISTS ran_over_at TIMESTAMPTZ;
+ALTER TABLE container_status_bindings ADD COLUMN IF NOT EXISTS left_words TEXT;
 
 CREATE TABLE IF NOT EXISTS inference_provider_registry (
     chain_id BIGINT NOT NULL,
@@ -567,9 +575,11 @@ CREATE TABLE IF NOT EXISTS agent_commits (
     payload_hash BYTEA NOT NULL,
     payload      TEXT,
     version      BYTEA NOT NULL,
+    bases        BYTEA[] NOT NULL,
     owner        BYTEA NOT NULL,
     ticket       BYTEA,
     tx_hash      BYTEA,
+    gas          BIGINT,
     block        BIGINT,
     reason       TEXT,
     worker       TEXT,
@@ -584,11 +594,11 @@ CREATE TABLE IF NOT EXISTS agent_commits (
     settled_at   TIMESTAMPTZ,
     PRIMARY KEY (seal_id, number)
 );
-CREATE UNIQUE INDEX IF NOT EXISTS agent_commits_one_open ON agent_commits (seal_id) WHERE state IN ('queued', 'sending');
-CREATE INDEX IF NOT EXISTS agent_commits_open ON agent_commits (created_at) WHERE state IN ('queued', 'sending');
+ALTER TABLE agent_commits ADD COLUMN IF NOT EXISTS reverts INT NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS agent_commits_open ON agent_commits (seal_id, number) WHERE state IN ('queued', 'sending');
 CREATE INDEX IF NOT EXISTS agent_commits_version ON agent_commits (seal_id, version);
 CREATE INDEX IF NOT EXISTS agent_commits_undone ON agent_commits (settled_at) WHERE state IN ('stale', 'failed');
-CREATE INDEX IF NOT EXISTS agent_commits_sent ON agent_commits (sent_at) INCLUDE (saves) WHERE sent_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS agent_commits_paid ON agent_commits (settled_at) INCLUDE (saves) WHERE saves > 0;
 
 CREATE TABLE IF NOT EXISTS agent_files (
     seal_id BYTEA NOT NULL REFERENCES deployments(seal_id) ON DELETE CASCADE,
@@ -601,3 +611,20 @@ CREATE TABLE IF NOT EXISTS agent_files (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS agent_files_named ON agent_files (seal_id, account, hash) WHERE until IS NULL;
 CREATE INDEX IF NOT EXISTS agent_files_held ON agent_files (account, hash) INCLUDE (size);
+
+CREATE TABLE IF NOT EXISTS wallet_transactions (
+    sender     BYTEA NOT NULL,
+    nonce      BIGINT NOT NULL,
+    what       TEXT NOT NULL,
+    raw        BYTEA NOT NULL,
+    hashes     BYTEA[] NOT NULL,
+    void       BOOLEAN NOT NULL,
+    tip        NUMERIC NOT NULL,
+    most       NUMERIC NOT NULL,
+    priced_at  TIMESTAMPTZ NOT NULL,
+    settled_at TIMESTAMPTZ,
+    PRIMARY KEY (sender, nonce)
+);
+ALTER TABLE wallet_transactions ADD COLUMN IF NOT EXISTS settled_block BIGINT;
+CREATE INDEX IF NOT EXISTS wallet_transactions_hashes ON wallet_transactions USING GIN (hashes);
+CREATE INDEX IF NOT EXISTS wallet_transactions_settled ON wallet_transactions (sender, settled_at);

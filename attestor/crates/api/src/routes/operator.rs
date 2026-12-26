@@ -242,6 +242,9 @@ pub async fn handle_set(
         retired_sandbox = ?update.retired_sandbox_id,
         "operator authorization updated"
     );
+    if let Some(sandbox_id) = &update.retired_sandbox_id {
+        stop_the_retired(&state, request.seal_id, sandbox_id).await;
+    }
     Ok(Json(OperatorSummary {
         seal_id: request.seal_id,
         owner,
@@ -251,6 +254,29 @@ pub async fn handle_set(
         allow_recreate: directive.allow_recreate,
         checkpoint: directive.checkpoint,
     }))
+}
+
+async fn stop_the_retired(state: &AppState, seal_id: SealId, sandbox_id: &str) {
+    let (sandbox, id) = (state.sandbox.clone(), sandbox_id.to_string());
+    let stop = async move { sandbox.stop_as_app(seal_id, &id).await };
+    let stopped = match super::ways::answered(
+        &state.ways,
+        sandbox_id,
+        super::ways::goes_on(stop),
+    )
+    .await
+    {
+        Ok(()) => {
+            state
+                .deployments
+                .teardown_was_told_to_stop(seal_id, sandbox_id)
+                .await
+        }
+        Err(e) => Err(e),
+    };
+    if let Err(error) = stopped {
+        tracing::warn!(?seal_id, %sandbox_id, %error, "the retired sandbox could not be told to stop; the cleanup does it");
+    }
 }
 
 #[cfg(test)]
@@ -715,6 +741,35 @@ mod tests {
         .0;
         assert_eq!(summary.operator, None);
         assert_eq!(summary.version, 2);
+    }
+
+    #[tokio::test]
+    async fn the_container_that_is_retired_is_told_to_stop_before_it_is_deleted() {
+        use attestor_shared::mocks::ConfigurableSandbox;
+        for stop_fails in [false, true] {
+            let mut s = setup();
+            let sandbox = Arc::new(ConfigurableSandbox::new());
+            sandbox.app_stop_fails.store(stop_fails, Ordering::SeqCst);
+            s.state.sandbox = sandbox.clone();
+            appoint(&s, 0, false).await;
+            assert_eq!(sandbox.app_stop_calls.load(Ordering::SeqCst), 0, "there was none");
+            s.deployments.by_seal.lock().unwrap().get_mut(&s.seal_id).unwrap().sandbox_id = Some("sb-1".into());
+            appoint(&s, 1, false).await;
+            let stopped: Vec<_> = sandbox
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| c.method == "stop_as_app")
+                .map(|c| c.sandbox_id.clone())
+                .collect();
+            assert_eq!(stopped, [Some("sb-1".to_string())]);
+            assert_eq!(
+                s.deployments.teardown_is_to_stop_first(s.seal_id, "sb-1").await.unwrap(),
+                stop_fails,
+                "the cleanup tells it when this could not"
+            );
+        }
     }
 
     #[tokio::test]

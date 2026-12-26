@@ -978,9 +978,11 @@ async fn a_reverted_mint_whose_receipt_was_never_read_is_called_failed() {
     w.chain.receipts_unread.store(true, Ordering::SeqCst);
     jobs::run(&w.ctx, deploy()).await.expect_err("no receipt");
     w.chain.seal_to_agent.lock().unwrap().clear();
+    let sent_again_dearer = B256::repeat_byte(0x5e);
     for receipt in w.chain.receipts.lock().unwrap().values_mut() {
         receipt.success = false;
         receipt.agent_id = None;
+        receipt.tx_hash = sent_again_dearer;
     }
     is_older(&w, 11);
     minute(&w).await;

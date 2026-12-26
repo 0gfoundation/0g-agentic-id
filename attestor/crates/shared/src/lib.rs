@@ -11,6 +11,7 @@ pub mod broker;
 pub mod broker_http;
 pub mod broker_mocks;
 pub mod chain;
+pub mod clock;
 pub mod commits;
 pub mod config;
 pub mod credentials_repo;
@@ -38,6 +39,7 @@ pub mod retired_frameworks;
 pub mod retry;
 pub mod runtime_creates;
 pub mod sandbox;
+pub mod sim_chain;
 pub mod placements;
 pub mod sandbox_ways;
 pub mod storage_accounts;
@@ -46,6 +48,7 @@ pub mod tapp_grpc;
 pub mod tee;
 pub mod traits;
 pub mod types;
+pub mod wallet;
 pub mod words;
 
 #[cfg(test)]
@@ -57,7 +60,7 @@ pub use events::WsEvent;
 pub use words::without_addresses;
 pub use traits::{
     ChainClient, CryptoModule, DeploymentRepo, EventBus, EventSubscription, IdempotencyStore,
-    JobQueue, Lane, Nonces, SandboxClient, SentUpdate, StaleRunner, StorageClient, Update,
+    JobQueue, Lane, SandboxClient, SentUpdate, StaleRunner, StorageClient, Stuck, Tended, Update,
 };
 pub use types::*;
 

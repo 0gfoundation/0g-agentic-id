@@ -230,6 +230,12 @@ pub async fn handle(
             Json(json!({"ok":true,"ignored":"stale status token"})),
         ));
     }
+    if matches!(
+        report.status,
+        ContainerReportStatus::Running | ContainerReportStatus::Warning
+    ) {
+        state.commits.runs(report.seal_id, token_hash).await?;
+    }
     let event = match report.status {
         ContainerReportStatus::Starting => WsEvent::ContainerStarting {
             seal_id: report.seal_id,
@@ -572,6 +578,57 @@ mod tests {
             "a warning container is up — stage must be Confirmed, got {:?}",
             d.container_stage
         );
+    }
+
+    #[tokio::test]
+    async fn the_boot_whose_agent_runs_is_noted_for_its_saves() {
+        use attestor_shared::commits::{InMemoryCommitStore, KnownBoot};
+        for (status, noted) in [
+            (ContainerReportStatus::Starting, false),
+            (ContainerReportStatus::Running, true),
+            (ContainerReportStatus::Warning, true),
+            (ContainerReportStatus::Stopping, false),
+        ] {
+            let submitted = StageStatus::Submitted {
+                tx_hash: None,
+                at: Utc::now(),
+            };
+            let mut s = make_setup(None, None, 0, 0, submitted);
+            let commits = InMemoryCommitStore::new();
+            let boot = binding_hash(&s.token);
+            commits.know(
+                s.seal_id,
+                KnownBoot {
+                    current: Some(boot),
+                    saving: Some(boot),
+                    ..KnownBoot::default()
+                },
+            );
+            s.state.commits = commits.clone();
+            let report = signed_report(&s, status, None);
+            handle(State(s.state.clone()), Json(report)).await.unwrap();
+            assert_eq!(commits.known(s.seal_id).unwrap().ran.is_some(), noted, "{status:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_start_that_ends_for_a_reason_outside_it_does_not_count_against_the_settings() {
+        let (old, new) = (serde_json::json!({"model": "a"}), serde_json::json!({"model": "b"}));
+        for (status, attempts) in [
+            (ContainerReportStatus::Starting, 0),
+            (ContainerReportStatus::Warning, 2),
+        ] {
+            let submitted = StageStatus::Submitted {
+                tx_hash: None,
+                at: Utc::now(),
+            };
+            let s = make_setup(Some(new.clone()), Some(old.clone()), 0, 2, submitted);
+            let report = signed_report(&s, status, Some("the chain does not answer".into()));
+            handle(State(s.state.clone()), Json(report)).await.unwrap();
+            let d = s.repo.get(s.seal_id).await.unwrap().unwrap();
+            assert_eq!(d.settings_attempts, attempts, "{status:?}");
+            assert_eq!(d.settings_fallback_active(), attempts > 1);
+        }
     }
 
     #[tokio::test]

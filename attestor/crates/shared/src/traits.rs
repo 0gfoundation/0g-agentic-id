@@ -5,6 +5,25 @@ use crate::events::WsEvent;
 use crate::types::*;
 use alloy::primitives::{Address, Bytes, TxHash, B256};
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+
+const MOST_BLOCKS_A_SECOND: u64 = 10;
+const BLOCKS_OF_GRACE: u64 = 300;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChainHead {
+    pub block: u64,
+    pub made_at: DateTime<Utc>,
+}
+
+impl ChainHead {
+    pub fn highest_by(&self, now: DateTime<Utc>) -> u64 {
+        let since = u64::try_from((now - self.made_at).num_seconds()).unwrap_or(0);
+        self.block
+            .saturating_add(since.saturating_mul(MOST_BLOCKS_A_SECOND))
+            .saturating_add(BLOCKS_OF_GRACE)
+    }
+}
 
 pub const MAX_OPERATOR_CHECKPOINT_SPAN: u64 = 10_000;
 pub const OPERATOR_TRANSFER_LOG_CHUNK: u64 = 512;
@@ -59,9 +78,18 @@ pub struct Update {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Nonces {
-    pub mined: u64,
-    pub given: u64,
+pub struct Stuck {
+    pub nonce: u64,
+    pub block: u64,
+    pub since: tokio::time::Instant,
+    pub refused: Option<tokio::time::Instant>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tended {
+    pub stuck: Option<Stuck>,
+    pub pending: u64,
+    pub hangs: bool,
 }
 
 #[async_trait]
@@ -78,6 +106,10 @@ pub trait ChainClient: Send + Sync {
     }
 
     async fn owner_of(&self, agent_id: AgentId) -> anyhow::Result<Address>;
+
+    async fn owner_at(&self, agent_id: AgentId, _block: u64) -> anyhow::Result<Address> {
+        self.owner_of(agent_id).await
+    }
     async fn operator_checkpoint(
         &self,
     ) -> anyhow::Result<crate::auth::operator::OperatorCheckpoint> {
@@ -179,6 +211,10 @@ pub trait ChainClient: Send + Sync {
     /// (description, dataHash) list. Used by indexer reconstruction.
     async fn intelligent_datas_of(&self, agent_id: AgentId)
         -> anyhow::Result<Vec<IntelligentData>>;
+
+    async fn head(&self) -> anyhow::Result<ChainHead> {
+        anyhow::bail!("this chain client does not know the newest block")
+    }
 
     async fn entries_since(
         &self,
@@ -298,16 +334,8 @@ pub trait ChainClient: Send + Sync {
         Ok(None)
     }
 
-    async fn nonces(&self) -> anyhow::Result<Nonces> {
-        Ok(Nonces { mined: 0, given: 0 })
-    }
-
-    async fn replace_hanging(&self, _mined: u64) -> anyhow::Result<u64> {
-        Ok(0)
-    }
-
-    async fn tip_below_the_nodes(&self) -> anyhow::Result<Option<(u128, u128)>> {
-        Ok(None)
+    async fn tend_wallet(&self, _before: Option<Stuck>) -> anyhow::Result<Tended> {
+        Ok(Tended::default())
     }
 }
 
@@ -502,6 +530,22 @@ pub trait DeploymentRepo: Send + Sync {
 
     async fn pending_operator_teardowns(&self) -> anyhow::Result<Vec<(SealId, String)>> {
         Ok(Vec::new())
+    }
+
+    async fn teardown_is_to_stop_first(
+        &self,
+        _seal_id: SealId,
+        _sandbox_id: &str,
+    ) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
+    async fn teardown_was_told_to_stop(
+        &self,
+        _seal_id: SealId,
+        _sandbox_id: &str,
+    ) -> anyhow::Result<()> {
+        Ok(())
     }
 
     /// The sandboxes of the rows in the container stage `confirmed`: the

@@ -93,6 +93,7 @@ mod tests {
         assert_eq!(commit.agent_id.to_string(), text("agent_id"));
         assert_eq!(commit.last, v["last"].as_bool().unwrap());
         assert_eq!(commit.base.to_string(), text("base_version"));
+        assert_eq!(commit.block, v["block"].as_u64().unwrap());
         assert_eq!(commit.version().to_string(), text("version"));
         let entries: Vec<_> = commit
             .entries
@@ -131,7 +132,8 @@ mod tests {
                 seal_id: commit.seal_id,
                 agent_id: commit.agent_id,
                 last: true,
-                over: true
+                over: true,
+                left: None
             })
         );
         for signed in [&v, &v["question"]] {

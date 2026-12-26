@@ -1,18 +1,19 @@
 use attestor_shared::commits::CommitStore;
 use attestor_shared::runtime_creates::RuntimeCreateRepo;
 use attestor_shared::traits::ExpiredProvision;
-use attestor_shared::{DeploymentRepo, EventBus, SandboxClient, StageStatus, WsEvent};
+use attestor_shared::{
+    ContainerReportStatus, DeploymentRepo, EventBus, SandboxClient, StageStatus, WsEvent,
+};
 use chrono::{DateTime, Duration, Utc};
 
 use crate::jobs::ProviderView;
 use crate::sweep::SLOW_START_GIVEUP_SECS;
 
 pub const EXTEND_BY_SECS: i64 = 5 * 60;
+const ASKS_AGAIN_WITHIN_SECS: i64 = 6 * 60;
 const NO_SANDBOX: &str = "no sandbox was created for it";
 const NEVER_REPORTED: &str = "the agent never reported that it runs";
 
-/// A start that waits for the agent's last save is not late: the container
-/// gets its keys only when the save is on chain (`/provision`).
 pub async fn wait_for_open_saves(
     deployments: &dyn DeploymentRepo,
     commits: &dyn CommitStore,
@@ -26,13 +27,24 @@ pub async fn wait_for_open_saves(
         }
     };
     for e in expired.iter().filter(|e| e.sandbox_id.as_deref().is_some_and(|s| !s.is_empty())) {
-        match commits.is_open(e.seal_id).await {
+        let waits = async {
+            let Some(boot) = deployments.boot_authorization(e.seal_id).await? else {
+                return Ok(false);
+            };
+            let since = now - Duration::seconds(ASKS_AGAIN_WITHIN_SECS);
+            commits.holds_up_a_start(e.seal_id, boot.ticket_hash, Some(since)).await
+        }
+        .await;
+        match waits {
             Ok(true) => {
                 tracing::warn!(?e.seal_id, "provision deadline: the start waits for the agent's last save, deadline moved 5 minutes ahead");
                 extend(deployments, e, now).await;
             }
             Ok(false) => {}
-            Err(error) => tracing::warn!(?e.seal_id, %error, "provision deadline: whether a save is open could not be read"),
+            Err(error) => {
+                let error: anyhow::Error = error;
+                tracing::warn!(?e.seal_id, %error, "provision deadline: whether a save is open could not be read");
+            }
         }
     }
 }
@@ -105,6 +117,7 @@ fn spent_stage(
     e: &ExpiredProvision,
     now: DateTime<Utc>,
     stopped_for: Option<&attestor_shared::SandboxInfo>,
+    last_words: Option<String>,
 ) -> StageStatus {
     match &e.timeout_reason {
         Some(reason) => StageStatus::Stopped {
@@ -117,12 +130,10 @@ fn spent_stage(
                 .and_then(|reason| attestor_shared::broker::stop_reason_in_words(Some(reason)));
             StageStatus::Failed {
                 at: now,
-                reason: said.unwrap_or_else(|| {
-                    if e.provisioned {
-                        NEVER_REPORTED.to_string()
-                    } else {
-                        "provision timeout".to_string()
-                    }
+                reason: said.unwrap_or_else(|| match last_words {
+                    Some(words) if e.provisioned => format!("{NEVER_REPORTED}; it said last: {words}"),
+                    None if e.provisioned => NEVER_REPORTED.to_string(),
+                    _ => "provision timeout".to_string(),
                 }),
             }
         }
@@ -229,12 +240,12 @@ async fn reconcile_one(
         return;
     };
     let broken_state = provider_state.clone();
-    let refusal = deployments
-        .get(e.seal_id)
-        .await
-        .ok()
-        .flatten()
-        .and_then(|d| d.last_provision_refusal);
+    let row = deployments.get(e.seal_id).await.ok().flatten();
+    let refusal = row.as_ref().and_then(|d| d.last_provision_refusal.clone());
+    let last_words = row
+        .and_then(|d| d.container_status)
+        .filter(|s| s.level == ContainerReportStatus::Starting)
+        .and_then(|s| s.reason);
     let stage = match refusal {
         Some(refusal) => StageStatus::Failed {
             at: now,
@@ -252,7 +263,7 @@ async fn reconcile_one(
                     .map(|state| format!("sandbox {state}"))
                     .unwrap_or_else(|| "the sandbox is broken".to_string()),
             },
-            _ => spent_stage(&e, now, stopped_for.as_ref()),
+            _ => spent_stage(&e, now, stopped_for.as_ref(), last_words),
         },
     };
     if matches!(view, ProviderView::Running | ProviderView::StartStuck) {
@@ -400,7 +411,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_start_that_waits_for_the_last_save_is_not_late() {
-        use attestor_shared::commits::{AgentCommit, InMemoryCommitStore, Outcome};
+        use attestor_shared::auth::status::BootAuthorization;
+        use attestor_shared::commits::{AgentCommit, InMemoryCommitStore, KnownBoot, Outcome};
         let now = Utc::now();
         let save = AgentCommit::parse(
             &serde_json::json!({
@@ -410,21 +422,82 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let commits = InMemoryCommitStore::new();
-        let w = World::new(None, None);
-        w.set_state(Some("started"), None);
-        commits.submit(&save, [1; 32], alloy::primitives::Address::ZERO, now).await.unwrap();
-        wait_for_open_saves(&w.repo, commits.as_ref(), now).await;
-        w.run(now).await;
-        assert!(matches!(w.stage(), StageStatus::Submitted { .. }), "{:?}", w.stage());
-        assert_eq!(w.row().provision_deadline, Some(now + Duration::seconds(EXTEND_BY_SECS)));
+        let (disk, other_disk) = ([1; 32], [2; 32]);
+        for (saved_on, waits) in [(other_disk, true), (disk, false)] {
+            let commits = InMemoryCommitStore::new();
+            let w = World::new(None, None);
+            w.set_state(Some("started"), None);
+            w.repo.boot_authorizations.lock().unwrap().insert(
+                B256::from(SEAL),
+                BootAuthorization {
+                    generation: 1,
+                    ticket_hash: disk,
+                    ticket_issued_at: None,
+                    enabled: true,
+                    started_at: 1,
+                    owner: None,
+                    sandbox_id: Some("sb-1".into()),
+                    container_pubkey: None,
+                    operator: None,
+                    operator_version: None,
+                },
+            );
+            let boot = [7; 32];
+            commits.know(
+                B256::from(SEAL),
+                KnownBoot { current: Some(boot), ticket: Some(saved_on), ..KnownBoot::default() },
+            );
+            commits.submit(&save, boot, alloy::primitives::Address::ZERO, now).await.unwrap();
+            let look = |at: DateTime<Utc>| {
+                let (w, commits) = (&w, commits.as_ref());
+                async move {
+                    wait_for_open_saves(&w.repo, commits, at).await;
+                    w.run(at).await;
+                    matches!(w.stage(), StageStatus::Submitted { .. })
+                }
+            };
+            assert_eq!(look(now).await, waits, "{:?}", w.stage());
+            if !waits {
+                continue;
+            }
+            let until = now + Duration::seconds(EXTEND_BY_SECS);
+            assert_eq!(w.row().provision_deadline, Some(until));
+            let open = commits.claim("w", now).await.unwrap().unwrap();
+            let seal = B256::from(SEAL);
+            commits.settle(seal, 1, &open.claim, &Outcome::Stale, false, now).await.unwrap();
+            let soon = until + Duration::seconds(1);
+            assert!(look(soon).await, "it may not have asked again since: {:?}", w.stage());
+            let late = soon + Duration::seconds(EXTEND_BY_SECS + 1);
+            assert!(!look(late).await);
+            assert!(matches!(w.stage(), StageStatus::Failed { .. }), "{:?}", w.stage());
+        }
+    }
 
-        let open = commits.claim("w", now).await.unwrap().unwrap();
-        commits.settle(B256::from(SEAL), 1, &open.claim, &Outcome::Stale, now).await.unwrap();
-        let later = now + Duration::seconds(EXTEND_BY_SECS + 1);
-        wait_for_open_saves(&w.repo, commits.as_ref(), later).await;
-        w.run(later).await;
-        assert!(matches!(w.stage(), StageStatus::Failed { .. }), "{:?}", w.stage());
+    #[tokio::test]
+    async fn a_start_that_never_ran_ends_with_what_the_agent_said_last() {
+        use attestor_shared::ContainerStatus;
+        let now = Utc::now();
+        for (level, bound, ends) in [
+            (ContainerReportStatus::Starting, true, format!("{NEVER_REPORTED}; it said last: the storage does not answer")),
+            (ContainerReportStatus::Warning, true, NEVER_REPORTED.to_string()),
+            (ContainerReportStatus::Starting, false, "provision timeout".to_string()),
+        ] {
+            let w = World::new(None, None);
+            w.set_state(Some("started"), None);
+            if bound {
+                w.repo.status_bindings.lock().unwrap().insert(B256::from(SEAL), [7; 32]);
+            }
+            w.repo.by_seal.lock().unwrap().get_mut(&B256::from(SEAL)).unwrap().container_status = Some(ContainerStatus {
+                level,
+                reason: Some("the storage does not answer".into()),
+                at: now,
+            });
+            w.run(now).await;
+            match w.stage() {
+                StageStatus::Failed { reason, .. } => assert_eq!(reason, ends),
+                other => panic!("{other:?}"),
+            }
+        }
     }
 
     #[tokio::test]

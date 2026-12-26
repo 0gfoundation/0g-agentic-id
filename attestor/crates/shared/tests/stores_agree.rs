@@ -642,6 +642,7 @@ async fn compare(pool: &PgPool, s: &Seed, op: Op, diffs: &mut Vec<String>) {
 async fn postgres_and_the_mock_agree() {
     let url = std::env::var("AGENTDNA_TEST_DATABASE_URL").expect("isolated DB URL");
     let pool = connect(&url).await.unwrap();
+    sqlx::query("DELETE FROM deployments").execute(&pool).await.unwrap();
     let mut diffs = Vec::new();
     let mut n = 0;
     let tracks = ["not_started", "submitted", "confirmed", "failed"];

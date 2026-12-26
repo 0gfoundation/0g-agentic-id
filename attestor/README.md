@@ -92,58 +92,111 @@ The provider's own answers do not wait.
 `update` that puts an agent's changes on chain, and its wallet pays the gas.
 sealed asks at `POST /agent/commit` whether a commit would be taken, and then
 hands it in there. The table `agent_commits` takes one at a time for each agent,
-and a pace of ten at once, then one more every seven minutes; a commit counts once
-for every 750,000 gas it takes, and takes 12M at most. All agents together make
-`ATTESTOR_SAVES_A_DAY` of them in 24 hours (2,000, counted the same way); above
-that only a container that is told to stop may commit. The container of a boot
-that a stop or a reset has just ended may hand in one last commit, outside both
-limits, for 60 s or until the next boot has begun.
+and a pace of ten at once, then one more every seven minutes; a commit that was
+mined counts once for every 750,000 gas it takes, and takes 12M at most; one that
+cost no transaction counts for 30 s. All agents together make `ATTESTOR_SAVES_A_DAY`
+of them in 24 hours (2,000, counted the same way, open ones included), one agent a
+fifth of that, 20 at least; above the total only a container that is told to stop may
+commit. The container of a boot that a stop, a reset or a change of the operator has
+just ended may hand in one last commit for 60 s, or until the next boot has begun.
+A last commit may run ten ahead of the pace and ten above the agent's share. It does
+not wait for an open one of the same container: it takes its place while nothing was
+sent for it, and goes behind it otherwise. Handed in again, it is told what became of
+the first time; so is any other that is done and would have to wait for its turn. A
+container that starts again with the same disk takes the place of an open one that was
+not sent, too.
 
-The worker (`crates/worker/src/commits.rs`) carries out eight at a time. It reads
-the agent's entries, from a chain node that has seen the agent's last commit, and
-sends when they are the version the commit was made from; it looks at them and at
-the owner once more when it holds the wallet. A commit that was taken is carried
-out whatever becomes of its container. When the chain, the database or the wallet
-cannot serve it, it is put back and tried again after 5 s to 2 min, and its place
-goes to another one. It ends without being carried out only when
+The worker (`crates/worker/src/commits.rs`) carries out eight at a time, those of one
+agent one after the other. It reads the agent's entries, from a chain node that has
+seen the agent's last commit and the block the container has read, and sends when
+they are the version the commit was made from, or that of a commit before it; it
+looks at them and at the owner once more when it holds the wallet. A commit that was
+taken is carried out whatever becomes of its container. When the chain, the database
+or the wallet cannot serve it, or AgenticID is paused or takes nothing from this
+attestor, it is put back and tried again after 5 s to 2 min, and its place goes to
+another one. It ends without being carried out only when
 
-- the chain has moved on (three reads in a row), or the agent has another owner;
-- the contract refuses it, its transaction fails, or it would take more than 12M gas;
-- it has been tried for 30 minutes and its container still runs: that one makes it anew;
-- it was taken 6 hours ago and its container is gone;
-- no transaction could be sent yet and its container starts again with the same
-  disk, which has the changes.
+- the chain has moved on or the agent has another owner, three looks in a row;
+- the contract refuses it three times in a row, its transaction reverts or gets lost
+  for the third time (each is counted), or it would take more than 12M gas;
+- it has been tried for 30 minutes without a transaction and its container still
+  runs, or has started again: that one makes it anew (it only waits while the wallet
+  has too many calls open);
+- it has been tried for 30 minutes and costs more than the wallet holds, while the
+  wallet could pay others;
+- it was taken 6 hours ago, has been tried for 30 minutes, and its container is gone.
+  The agent's row then says that what it saved last was lost, or that its stopped
+  sandbox still has it;
+- a later commit of the same container has taken its place.
 
-A commit whose transaction is out waits for it. When the wallet's first pending
-transaction has not moved for 3 minutes, the worker puts empty ones at a higher
-price in the place of all pending ones, so that the next can go, and the commits
-are sent again. A worker that stops leaves its commits to another one after a minute.
+**The wallet** (`crates/shared/src/wallet.rs`). `wallet_transactions` holds every call
+the attestor sends itself (mints, clones, agent URIs, commits), from before it goes
+out until 7 days after it was mined. The next nonce comes from there, and a call that
+is open is not sent a second time. Every 30 s the worker hands the open ones to the
+chain's nodes again, so a node that forgot them or has no peers loses none. When the
+first open one has not moved for 3 minutes and 60 blocks, all open ones are signed
+anew with the same nonces: a quarter dearer than the dearest of them, at least what the
+node recommends as the tip, at most three times that and never more than three times
+`ATTESTOR_MAX_FEE_GWEI`; from the first one on as many as the wallet can pay. New calls
+go out at that price, too, until an hour after the last raised one was mined. Who asks
+for the hash that was sent first gets the receipt of the one that was mined.
 
-`/provision` answers a new boot of the agent only when no commit is open, and after
-a reset it waits for the old container's last one, until that container has said
-that it saves nothing more, or 20 s after its end.
+At most 12 commits and 16 calls of all kinds are open at once, since nodes take no more
+of one sender from each other. Commits beyond that wait and lose nothing; any other call
+waits up to 5 minutes and then fails like one that could not be sent.
+
+The first open one, once the nodes have refused it for 15 minutes without a break and
+take an empty transaction in its place, gives its nonce to that one. The log names it
+and its agent (`concerns`): a commit is tried again (three times at most), a mint fails
+and can be retried, the address of an agent has to be asked for again by emptying
+`agent_uri` on its row. When the chain has gone back by N blocks, the calls it no longer
+has are sent again N + 100 blocks later.
+
+When the price that the chain wants is above the limit, nothing goes out, and the log
+says so every few minutes: raise `ATTESTOR_MAX_FEE_GWEI` and start the worker anew.
+Should the first call hang for another reason (the nodes keep it and never mine it),
+`SELECT nonce, what, void, tip, priced_at FROM wallet_transactions WHERE settled_at IS
+NULL ORDER BY nonce` shows what is open, and `UPDATE wallet_transactions SET void = TRUE
+WHERE settled_at IS NULL AND nonce = <the first>` gives it up: within a minute an empty
+transaction, a quarter dearer, takes its nonce. Do not delete the row: its price is
+needed for that.
+
+`/provision` answers a new boot of the agent only when no commit from another disk is
+open, and after a reset it waits for the old container's last one, until that
+container has said that it saves nothing more, or 20 s after its end. A container
+that starts again does not wait for what is on its own disk.
+
+When the last container whose agent ran, on another disk and for the same owner, did
+not get everything on chain, `/provision` says so in `lost`, until the new agent runs:
+its last commit was given up, or an ordinary one that was open when it ended; it said
+why it could not save (`left`), or it ended without a word. sealed shows it to the
+owner for 30 minutes.
 
 Each commit also says which files on 0G Storage v2 the version consists of, and
 which others the container has uploaded that no version names (`loose`). The table
 `agent_files` keeps from which commit to which each was named, so the files of any
 past version can be told, and how much an account holds, what was uploaded for
-commits that came to nothing included.
+commits that came to nothing included. These lists are nowhere else: when the
+database is restored to an earlier moment, an agent that has committed since then has
+no list for its version on chain. Restore to the last moment, not to the last nightly
+copy.
 
-Watch the attestor's wallet. Everything it sends (mints and the uploads to storage
-v1 too) goes through one wallet, one transaction at a time; an upload holds it for
-up to 750 s, and commits wait meanwhile. The worker logs an error every minute
+Watch the attestor's wallet. The uploads to storage v1 go through it, too, and hold it
+for up to 750 s each; commits wait meanwhile. The worker logs an error every minute
 while the oldest open commit is more than 5 minutes old and while agents have made
-half of the day's commits, every ten minutes while the wallet cannot pay 100 more
-at `ATTESTOR_MAX_FEE_GWEI`, and a warning every hour while
-`ATTESTOR_PRIORITY_FEE_GWEI` is below what the chain's node recommends. The api logs
-a warning when nothing has become of a commit in 20 s, so that a worker that is down
-shows there.
+half of the day's commits, every ten minutes while the wallet cannot pay 100 more (or a
+day's worth, if that is less) at the price it offers now, and every few minutes while
+transactions hang at the highest price it offers. The api logs a warning when nothing has become of a commit in
+20 s, so that a worker that is down shows there.
 A commit takes 545,000 gas (median of the last 60 on mainnet up to 2026-12-25,
 estimated for the attestor as sender, whose check takes 130,000 of them): 0.0011 0G
 at 2 gwei, and 0.55 0G on the testnet at 1,000 gwei. An agent that commits at all does so
 once on a median day, 20 times at most (14 days up to 2026-12-25, 233 commits of 107
 agents). With `ATTESTOR_PQ_DATA_KEYS_ENABLED` every commit writes the longer sealed
-keys again, about 1.1M gas more with six entries, three times the median.
+keys again, about 1.1M gas more with six entries, three times the median: it counts as
+three commits. The start that moves an agent to such keys takes about 6M gas and counts
+as eight, so raise `ATTESTOR_SAVES_A_DAY` before you switch it on (250 agents use up
+2,000 with the move alone).
 
 Upgrading from a release that encrypted job payloads: drain the queue first.
 Stop the api and indexer services so no new jobs arrive (the indexer resumes
@@ -473,9 +526,9 @@ The NFT owner can appoint one runtime operator over a minted agent with one sign
 |---|---|---|
 | `GET /provision?seal_id=…` | Returns `{"generation", "certificate_required", "layered", "hybrid_kem"}`: the enabled boot generation (never its ticket), whether no container key is recorded yet so the next boot must send its certificate, and whether this attestor runs the layered flow (`sealed/LAYERS.md` §10) and answers a claim that names a one-time ML-KEM key in the hybrid form — both always true. `403 no authorized boot; reset required` without an enabled authorization | public metadata |
 | `GET /attestor-tls?provider=0x…` | Relays, byte-identical, the latest statement in which the sandbox provider signs this attestor's TLS SPKI pins (EIP-712 `AttestorTLS`, fetched from the discovered provider's `/api/attestor-tls`). Before serving, the attestor checks the provider signature, the lease (at most 300 s) and that its own TLS key is pinned; it refreshes 60 s before expiry, serves a statement until 15 s before it expires (sealed needs more than 5 s left), and consults sandbox discovery only for that refresh, so a discovery renewal or outage does not hold or fail a request the cache can answer. Each new statement is logged; the api fetches one at startup and logs the result. Unknown provider → 404; no valid statement → 503 with `Retry-After: 5`. Always `Cache-Control: no-store`. sealed pins every later attestor connection to these pins | public |
-| `POST /provision` | Container receives ECIES-encrypted `agentSeal_priv`, owner settings, the owner's credential set (`encrypted_credentials`: `{document, owner_epoch}`, with the container's writebacks merged in, only for the current ownership), an opaque per-boot status token (`encrypted_status_binding`, plaintext `{"token":"<64 hex>"}`; only its SHA-256 is stored, beside the settings version and digest actually served) an unencrypted `owner_since` (unix seconds the live owner acquired the agent, 0 when never transferred). `"commits":"attestor"` when the attestor sends the agent's commits, and only then, for an agent with a storage account of its own, `encrypted_storage` (the keys of 0G Storage v2, encrypted to the container, `sealed/ARCHITECTURE.md` §5); `commit_block` is the block of the last commit it sent for the agent: a chain node that is behind it shows an older version. While a commit of the agent is open, or after a reset the old container's last one may still come, the request waits up to 10 s before anything of the boot is counted, then answers `503 commit_running`, which sealed retries and the row shows as `container_status`; so what a boot reads from the chain is final. An agent whose data is on 0G Storage v2 gets `503 commits_off` where the attestor may not commit: nobody could save for it. **First boot** sends its v3 certificate (`certificate`: the `SANDBOX_SEAL_ATTESTATION` object, EIP-712 `ImageAttestation` signed by the provider key). The attestor requires the discovered provider instance as signer and scope, an issue time from 300 s before the boot ticket up to now + 300 s, an image in `validFrameworkHashes`, and the key the provider reported for the sandbox this attestor created under the current ticket (`401 certificate is not for the sandbox this attestor created; reset required`), then records container key, image and provider instance. **Later boots** send no certificate: the recorded key must sign the boot claim, the recorded provider instance must still be the discovered one (`403 provider instance no longer trusted; reset required`) and the recorded image still allowed (`401 recorded image_hash not in validFrameworkHashes: the image was retired; reset required`). No record and no certificate → `409 certificate_required`; a certificate for another key → `403 container key differs from record; reset required`. Every request carries the owner-authorized ticket, generation and a container-key boot claim with a strictly newer `boot_started_at`; 409 until create bookkeeping is persisted. Rejected requests never delete containers; a 401/403 for the authorized boot is logged (`provision rejected`) and recorded on the row as its refusal while that generation is current; the container stays `submitted`, and the provision deadline ends it with that refusal as the reason. The next accepted boot or a new container's ticket clears it. Repeated unconfirmed boots fall back to last-known-good (retries by the same boot and the initial handoff to the owner-pinned sealed within the same generation count as one attempt). **Layered flow**: a container whose loader started sealed adds `sealed_hash` (`0x` + 64 hex) and signs it into its claim (`ProvisionBoot.v2:…:<sealed hash>`); the trust registry's sealed list must hold it. One it does not hold is a `403` that is noted as `last_provision_error` but does not take the agent offline: sealed moves to the newest listed version and claims again under the same generation. `sealed_hash` on a chain without a trust registry is a `503`. A claim without one (`ProvisionBoot.v1`) is an image without the loader and is served as before (`crates/shared/src/legacy.rs`) | provider-signed certificate (first boot) or recorded container key + owner-authorized ticket, generation and container-key boot claim |
+| `POST /provision` | Container receives ECIES-encrypted `agentSeal_priv`, owner settings, the owner's credential set (`encrypted_credentials`: `{document, owner_epoch}`, with the container's writebacks merged in, only for the current ownership), an opaque per-boot status token (`encrypted_status_binding`, plaintext `{"token":"<64 hex>"}`; only its SHA-256 is stored, beside the settings version and digest actually served) an unencrypted `owner_since` (unix seconds the live owner acquired the agent, 0 when never transferred). `"commits":"attestor"` when the attestor sends the agent's commits, and only then, for an agent with a storage account of its own, `encrypted_storage` (the keys of 0G Storage v2, encrypted to the container, `sealed/ARCHITECTURE.md` §5); `commit_block` is the block of the last commit it sent for the agent: a chain node that is behind it shows an older version. `lost` says what the container before did not get saved. While a commit of the agent is open, or after a reset the old container's last one may still come, the request waits up to 10 s before anything of the boot is counted, then answers `503 commit_running`, which sealed retries and the row shows as `container_status`; so what a boot reads from the chain is final. An agent whose data is on 0G Storage v2 gets `503 commits_off` where the attestor may not commit: nobody could save for it. **First boot** sends its v3 certificate (`certificate`: the `SANDBOX_SEAL_ATTESTATION` object, EIP-712 `ImageAttestation` signed by the provider key). The attestor requires the discovered provider instance as signer and scope, an issue time from 300 s before the boot ticket up to now + 300 s, an image in `validFrameworkHashes`, and the key the provider reported for the sandbox this attestor created under the current ticket (`401 certificate is not for the sandbox this attestor created; reset required`), then records container key, image and provider instance. **Later boots** send no certificate: the recorded key must sign the boot claim, the recorded provider instance must still be the discovered one (`403 provider instance no longer trusted; reset required`) and the recorded image still allowed (`401 recorded image_hash not in validFrameworkHashes: the image was retired; reset required`). No record and no certificate → `409 certificate_required`; a certificate for another key → `403 container key differs from record; reset required`. Every request carries the owner-authorized ticket, generation and a container-key boot claim with a strictly newer `boot_started_at`; 409 until create bookkeeping is persisted. Rejected requests never delete containers; a 401/403 for the authorized boot is logged (`provision rejected`) and recorded on the row as its refusal while that generation is current; the container stays `submitted`, and the provision deadline ends it with that refusal as the reason. The next accepted boot or a new container's ticket clears it. Repeated unconfirmed boots fall back to last-known-good (retries by the same boot and the initial handoff to the owner-pinned sealed within the same generation count as one attempt). **Layered flow**: a container whose loader started sealed adds `sealed_hash` (`0x` + 64 hex) and signs it into its claim (`ProvisionBoot.v2:…:<sealed hash>`); the trust registry's sealed list must hold it. One it does not hold is a `403` that is noted as `last_provision_error` but does not take the agent offline: sealed moves to the newest listed version and claims again under the same generation. `sealed_hash` on a chain without a trust registry is a `503`. A claim without one (`ProvisionBoot.v1`) is an image without the loader and is served as before (`crates/shared/src/legacy.rs`) | provider-signed certificate (first boot) or recorded container key + owner-authorized ticket, generation and container-key boot claim |
 | `POST /status` | sealed heartbeat/status (`StatusReport.v2` canonical; `StatusReport.v3` appends the count of credential requests waiting for the owner, stored per seal: a rise emails the owner when notifications are configured). Signature covers the status token hash and applied settings digest; one transaction checks the token is the current boot's and updates stage, liveness and exact-version confirmation. Only a `running` / `warning` report whose applied digest equals the digest that boot was served promotes settings. Stale instances are ignored; errors leave settings unchanged. The report's level and reason (`error_detail`) are kept on the row as `container_status` | agentSeal raw-keccak signature + current status token |
-| `POST /agent/commit` | sealed asks whether a save would be taken, and hands one in: `{"payload", "status_binding", "agent_seal_signature"}`, the payload being a JSON text. The question `{"v":1,"seal_id","agent_id","ask":true,"last"}` changes nothing (with `"over":true` it says that this container saves nothing more, so that nobody waits for it); `200 {next_in, block, held_bytes, max_bytes}`: seconds until the next save is taken (0: now), the block of the last one done, and what the agent's storage account holds and its card pays for (only with an account). The save `{"v":1,"seal_id","agent_id","base","entries":[{"description","hash"}],"sealed_keys","files":[{"account","hash","size"}],"loose":[…],"last"}`: `base` is the version it was made from, keccak256 over the dataHashes of all entries on chain, in order. `files` names every file on 0G Storage v2 that the entries consist of, `loose` those the container has uploaded that no version names, all in the agent's own account. `last` marks the save of a container that is told to stop: outside the pace, once per boot, and taken for 60 s after the attestor has ended that boot. Waits up to 20 s for the transaction, not at all for a last one: `200 {commit, tx_hash, block}` (`tx_hash` null: nothing had to change on chain), `202 {commit}` taken and still under way; with `held_bytes` and `max_bytes` when the save is new and names files. The same payload again, while it is open, gets the answer of the first; after that it is a new save, which costs no transaction when the chain has it. `409 stale_commit` (the chain is not at `base`), `commit_running` (another one is open), `commit_failed`, `commits_off` (the contract does not let this attestor); `429 commit_pace`, with `Retry-After`; `413 storage_full` (more than the storage card pays for; never for a save that was taken), `commit_too_large`, or `malformed_commit` for a body above 8 MiB; `400 malformed_commit`, `files_missing`; `403 not_the_current_boot`, for a container of a former owner too | agentSeal raw-keccak signature over `AgentCommit.v1:0x<seal>:<sha256 of the status token>:<sha256 of the payload>` + status token of the boot |
+| `POST /agent/commit` | sealed asks whether a save would be taken, and hands one in: `{"payload", "status_binding", "agent_seal_signature"}`, the payload being a JSON text. The question `{"v":1,"seal_id","agent_id","ask":true,"last"}` changes nothing (with `"over":true` it says that this container saves nothing more, so that nobody waits for it, and with `"left"`, up to 300 characters, why something is left unsaved); `200 {next_in, block, held_bytes, max_bytes, open}`: seconds until the next save is taken (0: now), the block of the last one done, what the agent's storage account holds and its card pays for (only with an account), and `open: true` while an earlier save is still under way that this one would replace or follow. The save `{"v":1,"seal_id","agent_id","base","block","entries":[{"description","hash"}],"sealed_keys","files":[{"account","hash","size"}],"loose":[…],"last"}`: `base` is the version it was made from, keccak256 over the dataHashes of all entries on chain, in order, and `block` a block by which the chain had it, so that no older node is believed. `files` names every file on 0G Storage v2 that the entries consist of, `loose` those the container has uploaded that no version names, all in the agent's own account. `last` marks the save of a container that is told to stop: up to ten ahead of the pace and above the agent's share of the day, outside the total, once per boot, taken while another one of that container is open, and for 60 s after the attestor has ended that boot. Waits up to 20 s for the transaction, not at all for a last one: `200 {commit, tx_hash, block}` (`tx_hash` null: nothing had to change on chain), `202 {commit}` taken and still under way; with `held_bytes` and `max_bytes` when the save is new and names files. The same payload again, while it is open, gets the answer of the first; after that a last one is told how it ended (200 or 409), and any other is a new save, which costs no transaction when the chain has it; while the pace allows no new one, a save that is done is answered 200 again. `503 chain_behind`: the chain cannot have come as far as `block` yet (10 blocks a second since the newest block of this attestor's node, and 300 more). `409 stale_commit` (the chain is not at `base`), `commit_running` (another one is open), `commit_failed`, `commits_off` (the contract does not let this attestor); `429 commit_pace`, with `Retry-After`; `413 storage_full` (more than the storage card pays for; never for a save that was taken), `commit_too_large` (also when more than 100,000 files of the account are on record; the worker logs an error every hour from half of that on), or `malformed_commit` for a body above 8 MiB; `400 malformed_commit`, `files_missing`; `403 not_the_current_boot`, for a container of a former owner too | agentSeal raw-keccak signature over `AgentCommit.v1:0x<seal>:<sha256 of the status token>:<sha256 of the payload>` + status token of the boot |
 | `POST /merge/keys` | A clone's sealed, before an upstream merge ([`docs/clone-merge.md`](../docs/clone-merge.md)): when CloneGate `mergeAllowed(clone)` says yes, returns the source's current iData entries of the tracked roles (`APPEND_SYSTEM.md`, `skills/`, `memory/`, `memory-public/`) with each data key re-sealed to the clone's agentSeal (so a merge can open roles the source added after the clone). With `block`, the entries and keys as of that block, only if the clone could merge then (`LEGACY(ecies-data-key)`: the version last merged, after the source moved to new data keys). `403` when the source's policy says no, or when the request does not come from the clone's current runtime (the `/status` checks: no sandbox on record, a boot authorized by a previous owner, a revoked operator boot); `400` for an agent with no recorded source | agentSeal raw-keccak signature over `MergeKeys.v1:0x<seal>:<unix seconds>`, within 300 s of the attestor clock |
 | `POST /credentials/writeback` | Container stores a value it obtained (a rotated refresh token, an MCP login, the browser's login to a web login's sites), sealed to its agentSeal key, for the next boot. Body `{seal_id, name, writeback}`. Accepted only from the current boot, for an entry with `writeback: true` in the owner's set | agentSeal raw-keccak signature over `CredentialWriteback.v2:0x<sealId>:<name>:<binding>:<boot_id>:<keccak256 of the ciphertext>`, `binding` being `value:0x<64 hex>`, `mcp:0x<64 hex>` or `browser:0x<64 hex>` (`sealed/CREDENTIALS.md`) |
 | `POST /settings/seed` | Container hands back a configuration document recovered from a pre-settings chain role, so it survives a recreate. Seed only, and single-use: it lands only while `settings_version = 0`, and is ignored outright when no sandbox is on record (ghost container — every container this agent ever had holds the agentSeal key) | agentSeal signature over `SettingsSeed:0x<sealId>:<sha256>` |
@@ -523,8 +576,8 @@ load-bearing ones, grouped:
 | `ATTESTOR_VERIFIED_FEEDBACK_ADDR` | VerifiedFeedbackRegistry **proxy** bound to that AgenticID. Served on `GET /config` and injected into every new container as `VERIFIED_FEEDBACK_ADDR`, the ServeProof validator. Blank or the zero address ⇒ `/config` serves none and containers get an empty value, so they emit no `X-Agent-Proof`; a non-address value fails startup, and so does one whose `getIdentityRegistry()` is not `ATTESTOR_AGENTIC_ID_ADDR` (worker and api read it once at startup). Container env is set only at create, so a change needs each agent recreated (owner-signed `/reset`) |
 | `ATTESTOR_CANONICAL_8004_ADDR` | Canonical ERC-8004 IdentityRegistry (optional; auto-derived from chainId — mainnet `0x8004A169…`, testnet `0x8004A818…`) |
 | `ATTESTOR_TAPP_REGISTRY_ADDR` | TappRegistry contract address |
-| `ATTESTOR_PRIORITY_FEE_GWEI` / `ATTESTOR_MAX_FEE_GWEI` | EIP-1559 tip and fee cap, in gwei (defaults 2 / 10; Galileo needs 1000 / 2000, see `QUIRKS.md` "Gas prices") |
-| `ATTESTOR_SAVES_A_DAY` | The most saves of all agents together that this wallet pays for in 24 hours (default 2000); one counts once for every 750,000 gas. Above it only containers that are told to stop may save (*Commits of agents*). Set it to what the wallet can pay in a day |
+| `ATTESTOR_PRIORITY_FEE_GWEI` / `ATTESTOR_MAX_FEE_GWEI` | EIP-1559 tip and fee cap, in gwei (defaults 2 / 10; Galileo needs 1000 / 2000, see `QUIRKS.md` "Gas prices"). When transactions hang, the worker offers up to three times the cap (*The wallet*) |
+| `ATTESTOR_SAVES_A_DAY` | The most saves of all agents together that this wallet pays for in 24 hours (default 2000); one that was mined counts once for every 750,000 gas. Above it only containers that are told to stop may save, and one agent gets a fifth of it, 20 at least (*Commits of agents*). Set it to what the wallet can pay in a day |
 
 ### Tapp identity + KMS
 

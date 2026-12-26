@@ -264,7 +264,7 @@ impl PostgresDeploymentRepo {
             let delegated: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM container_status_bindings WHERE seal_id=$1 AND authorized_owner=$2 AND authorized_operator IS NOT NULL)")
                 .bind(&seal).bind(previous_owner.as_slice()).fetch_one(&mut *tx).await?;
             if delegated {
-                retire_runtime(&mut tx, &seal, &row).await?;
+                retire_runtime(&mut tx, &seal, &row, false).await?;
             }
         }
         tx.commit().await?;
@@ -336,7 +336,7 @@ impl PostgresDeploymentRepo {
         let generation: Option<i64> = if let Some(ticket) = ticket {
             sqlx::query(&format!("UPDATE deployments SET {CLEAR_CONTAINER_RECORD},last_provision_error=NULL,last_provision_error_at=NULL,last_provision_refusal=NULL,updated_at=now() WHERE seal_id=$1"))
                 .bind(seal.as_slice()).execute(&mut *tx).await?;
-            Some(sqlx::query_scalar("INSERT INTO container_status_bindings(seal_id,binding_hash,generation,ticket_hash,ticket_issued_at,enabled,authorized_owner,authorized_operator,operator_version) VALUES($1,NULL,1,$2,EXTRACT(EPOCH FROM now())::BIGINT,TRUE,$3,$4,$5) ON CONFLICT(seal_id) DO UPDATE SET generation=container_status_bindings.generation+1,ticket_hash=EXCLUDED.ticket_hash,ticket_issued_at=EXCLUDED.ticket_issued_at,enabled=TRUE,closed_hash=CASE WHEN container_status_bindings.authorized_owner IS NOT DISTINCT FROM EXCLUDED.authorized_owner THEN COALESCE(container_status_bindings.binding_hash,container_status_bindings.closed_hash) END,closed_at=CASE WHEN container_status_bindings.binding_hash IS NULL THEN container_status_bindings.closed_at ELSE now() END,closed_ticket=CASE WHEN container_status_bindings.binding_hash IS NULL THEN container_status_bindings.closed_ticket ELSE container_status_bindings.ticket_hash END,binding_hash=NULL,boot_started_at=0,boot_id=NULL,authorized_owner=EXCLUDED.authorized_owner,authorized_operator=EXCLUDED.authorized_operator,operator_version=EXCLUDED.operator_version,authorized_sandbox_id=NULL,authorized_container_pubkey=NULL RETURNING generation")
+            Some(sqlx::query_scalar("INSERT INTO container_status_bindings(seal_id,binding_hash,generation,ticket_hash,ticket_issued_at,enabled,authorized_owner,authorized_operator,operator_version) VALUES($1,NULL,1,$2,EXTRACT(EPOCH FROM now())::BIGINT,TRUE,$3,$4,$5) ON CONFLICT(seal_id) DO UPDATE SET generation=container_status_bindings.generation+1,ticket_hash=EXCLUDED.ticket_hash,ticket_issued_at=EXCLUDED.ticket_issued_at,enabled=TRUE,closed_hash=CASE WHEN container_status_bindings.authorized_owner IS NOT DISTINCT FROM EXCLUDED.authorized_owner THEN COALESCE(container_status_bindings.binding_hash,container_status_bindings.closed_hash) END,closed_at=CASE WHEN container_status_bindings.binding_hash IS NULL THEN container_status_bindings.closed_at ELSE now() END,closed_ticket=CASE WHEN container_status_bindings.binding_hash IS NULL THEN container_status_bindings.closed_ticket ELSE container_status_bindings.ticket_hash END,ran_hash=CASE WHEN container_status_bindings.authorized_owner IS NOT DISTINCT FROM EXCLUDED.authorized_owner THEN container_status_bindings.ran_hash END,binding_hash=NULL,boot_started_at=0,boot_id=NULL,authorized_owner=EXCLUDED.authorized_owner,authorized_operator=EXCLUDED.authorized_operator,operator_version=EXCLUDED.operator_version,authorized_sandbox_id=NULL,authorized_container_pubkey=NULL RETURNING generation")
                 .bind(seal.as_slice()).bind(ticket.as_slice()).bind(owner.as_slice()).bind(actor).bind(version).fetch_one(&mut *tx).await?)
         } else {
             let generation = sqlx::query_scalar("UPDATE container_status_bindings SET generation=generation+1,enabled=TRUE,closed_hash=COALESCE(binding_hash,closed_hash),closed_at=CASE WHEN binding_hash IS NULL THEN closed_at ELSE now() END,closed_ticket=CASE WHEN binding_hash IS NULL THEN closed_ticket ELSE ticket_hash END,binding_hash=NULL,boot_started_at=0,boot_id=NULL,authorized_owner=$2,authorized_operator=$3,operator_version=$4 WHERE seal_id=$1 AND ticket_hash IS NOT NULL RETURNING generation")
@@ -438,7 +438,7 @@ async fn settle_identity(
         .bind(seal)
         .fetch_one(&mut **tx)
         .await?;
-        retire_runtime(tx, seal, &row).await?;
+        retire_runtime(tx, seal, &row, false).await?;
     }
     Ok(Identity {
         storage,
@@ -454,20 +454,23 @@ async fn retire_runtime(
     tx: &mut Transaction<'_, Postgres>,
     seal: &[u8],
     row: &sqlx::postgres::PgRow,
+    saves_once_more: bool,
 ) -> anyhow::Result<()> {
     if let Some(sandbox) = row
         .try_get::<Option<String>, _>("sandbox_id")?
         .filter(|s| !s.is_empty())
     {
-        sqlx::query("INSERT INTO operator_teardowns(seal_id,sandbox_id) VALUES($1,$2) ON CONFLICT DO NOTHING")
-            .bind(seal).bind(sandbox).execute(&mut **tx).await?;
+        sqlx::query("INSERT INTO operator_teardowns(seal_id,sandbox_id,stop_first) VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
+            .bind(seal).bind(sandbox).bind(saves_once_more).execute(&mut **tx).await?;
     }
     let storage: StageStatus = serde_json::from_value(row.try_get("storage_stage")?)?;
     let mint: StageStatus = serde_json::from_value(row.try_get("mint_stage")?)?;
     let phase = derive_phase(&storage, &mint, &StageStatus::NotStarted);
     sqlx::query(&format!("UPDATE deployments SET sandbox_id=NULL,{CLEAR_CONTAINER_RECORD},provisioned_at=NULL,provision_deadline=NULL,provision_timeout_reason=NULL,start_seen_at=NULL,last_heartbeat=NULL,container_stage=$2,phase=$3,updated_at=now() WHERE seal_id=$1"))
         .bind(seal).bind(serde_json::to_value(StageStatus::NotStarted)?).bind(phase.serde_tag()).execute(&mut **tx).await?;
-    sqlx::query("UPDATE container_status_bindings SET enabled=FALSE,binding_hash=NULL,closed_hash=NULL,generation=generation+1,authorized_sandbox_id=NULL,authorized_container_pubkey=NULL WHERE seal_id=$1")
+    let boot = if saves_once_more { CLOSE_THE_BOOT } else { END_THE_BOOT };
+    sqlx::query(boot).bind(seal).execute(&mut **tx).await?;
+    sqlx::query("UPDATE container_status_bindings SET authorized_sandbox_id=NULL,authorized_container_pubkey=NULL WHERE seal_id=$1")
         .bind(seal).execute(&mut **tx).await?;
     Ok(())
 }
@@ -698,7 +701,7 @@ impl DeploymentRepo for PostgresDeploymentRepo {
         .bind(seal.as_slice()).bind(version).bind(grant.owner.as_slice())
         .bind(grant.signed_message_b64).bind(grant.signature.as_ref()).bind(grant.checkpoint_acceptance.map(|hash| hash.to_vec()))
         .execute(&mut *tx).await?;
-        retire_runtime(&mut tx, seal.as_slice(), &row).await?;
+        retire_runtime(&mut tx, seal.as_slice(), &row, true).await?;
         tx.commit().await?;
         Ok(Some(crate::auth::operator::OperatorUpdate {
             version,
@@ -718,6 +721,29 @@ impl DeploymentRepo for PostgresDeploymentRepo {
                 Ok((B256::from_slice(&seal), row.try_get("sandbox_id")?))
             })
             .collect()
+    }
+
+    async fn teardown_is_to_stop_first(
+        &self,
+        seal: SealId,
+        sandbox: &str,
+    ) -> anyhow::Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM operator_teardowns WHERE seal_id=$1 AND sandbox_id=$2 AND stop_first)",
+        )
+        .bind(seal.as_slice())
+        .bind(sandbox)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    async fn teardown_was_told_to_stop(&self, seal: SealId, sandbox: &str) -> anyhow::Result<()> {
+        sqlx::query("UPDATE operator_teardowns SET stop_first=FALSE WHERE seal_id=$1 AND sandbox_id=$2")
+            .bind(seal.as_slice())
+            .bind(sandbox)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     async fn complete_operator_teardown(&self, seal: SealId, sandbox: &str) -> anyhow::Result<()> {
@@ -1440,7 +1466,7 @@ impl DeploymentRepo for PostgresDeploymentRepo {
                 return Ok(if holds_theirs { None } else { sandbox });
             }
         }
-        retire_runtime(&mut tx, &seal, &row).await?;
+        retire_runtime(&mut tx, &seal, &row, false).await?;
         tx.commit().await?;
         Ok(sandbox)
     }
@@ -2183,7 +2209,7 @@ impl DeploymentRepo for PostgresDeploymentRepo {
         let phase = derive_phase(&d.storage_stage, &d.mint_stage, &stage);
         let runs = matches!(stage, StageStatus::Confirmed { .. });
         let starts = matches!(stage, StageStatus::Submitted { .. });
-        sqlx::query("UPDATE deployments SET container_stage=$2,phase=$3,last_heartbeat=CASE WHEN $6 THEN now() ELSE last_heartbeat END,updated_at=now(),provision_deadline=CASE WHEN $7 THEN provision_deadline END,provision_timeout_reason=CASE WHEN $7 THEN provision_timeout_reason END, settings_last_good=CASE WHEN $4 THEN settings ELSE settings_last_good END,settings_confirmed_version=CASE WHEN $4 THEN settings_version ELSE settings_confirmed_version END,settings_attempts=CASE WHEN $4 THEN 0 ELSE settings_attempts END,container_status=$5 WHERE seal_id=$1")
+        sqlx::query("UPDATE deployments SET container_stage=$2,phase=$3,last_heartbeat=CASE WHEN $6 THEN now() ELSE last_heartbeat END,updated_at=now(),provision_deadline=CASE WHEN $7 THEN provision_deadline END,provision_timeout_reason=CASE WHEN $7 THEN provision_timeout_reason END, settings_last_good=CASE WHEN $4 THEN settings ELSE settings_last_good END,settings_confirmed_version=CASE WHEN $4 THEN settings_version ELSE settings_confirmed_version END,settings_attempts=CASE WHEN $4 OR $7 THEN 0 ELSE settings_attempts END,container_status=$5 WHERE seal_id=$1")
             .bind(seal_id.as_slice()).bind(serde_json::to_value(stage)?).bind(phase.serde_tag()).bind(confirm).bind(serde_json::to_value(status)?).bind(runs).bind(starts).execute(&mut *tx).await?;
         if runs {
             settle_identity(&mut tx, seal_id.as_slice()).await?;
@@ -3039,6 +3065,23 @@ mod settings_retry_tests {
             repo.get(seal).await.unwrap().unwrap().settings_last_good,
             Some(previous)
         );
+        for (stage, attempts) in [
+            (stage.clone(), 1),
+            (
+                StageStatus::Submitted {
+                    tx_hash: None,
+                    at: Utc::now(),
+                },
+                0,
+            ),
+        ] {
+            assert!(repo
+                .apply_status_report(seal, [2; 32], stage, None, &running_report())
+                .await
+                .unwrap());
+            let d = repo.get(seal).await.unwrap().unwrap();
+            assert_eq!(d.settings_attempts, attempts, "a start that ends for a reason outside it");
+        }
 
         // Force a report to wait behind a boot rotation. Its SELECT FOR UPDATE
         // began before commit; the token hash must be read again after the lock.

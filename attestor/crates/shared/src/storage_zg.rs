@@ -64,6 +64,7 @@ async fn upload_with_deadline<T>(
 
 async fn wait_for_pending_transactions(
     client: &Web3Client,
+    book: &sqlx::PgPool,
     wait: std::time::Duration,
 ) -> Result<()> {
     tokio::time::timeout(wait, async {
@@ -75,7 +76,7 @@ async fn wait_for_pending_transactions(
             let pending = client
                 .get_transaction_count(address, Some(BlockId::Number(BlockNumber::Pending)))
                 .await?;
-            if latest == pending {
+            if latest == pending && !has_open_calls(book, address.as_bytes()).await? {
                 return Ok(());
             }
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -83,6 +84,15 @@ async fn wait_for_pending_transactions(
     })
     .await
     .context("timed out waiting for the storage signer to have no pending transactions")?
+}
+
+async fn has_open_calls(book: &sqlx::PgPool, sender: &[u8]) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM wallet_transactions WHERE sender = $1 AND settled_at IS NULL)",
+    )
+    .bind(sender)
+    .fetch_one(book)
+    .await?)
 }
 
 pub struct ZgStorage {
@@ -138,7 +148,8 @@ impl StorageClient for ZgStorage {
             "storage upload",
             LOCKED_UPLOAD_TIMEOUT,
             || async move {
-                wait_for_pending_transactions(&self.w3_client, DRAIN_TIMEOUT).await?;
+                wait_for_pending_transactions(&self.w3_client, &self.submit_pool, DRAIN_TIMEOUT)
+                    .await?;
                 let size = data.len() as u64;
                 let mem = Arc::new(DataInMemory::new(data)?);
                 // Compute root first — cheap, gives us the on-chain data_hash even
@@ -354,6 +365,34 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+    async fn postgres_an_upload_sees_the_wallets_open_calls() {
+        use crate::wallet::{PostgresBook, Sent, WalletBook};
+        let url = std::env::var("AGENTDNA_TEST_DATABASE_URL").expect("isolated DB URL");
+        let pool = crate::repo::connect(&url).await.unwrap();
+        let sender = alloy::primitives::Address::from(rand::random::<[u8; 20]>());
+        let book = PostgresBook::new(pool.clone(), sender);
+        assert!(!has_open_calls(&pool, sender.as_slice()).await.unwrap());
+        let sent = Sent {
+            nonce: 4,
+            what: "update".into(),
+            raw: vec![1],
+            hashes: vec![B256::repeat_byte(1)],
+            void: false,
+            tip: 1,
+            most: 1,
+            priced_at: chrono::Utc::now(),
+            settled_at: None,
+            settled_block: None,
+        };
+        book.write(&sent).await.unwrap();
+        assert!(has_open_calls(&pool, sender.as_slice()).await.unwrap());
+        assert!(!has_open_calls(&pool, &[0; 20]).await.unwrap(), "another wallet's");
+        book.settle(5, 9, chrono::Utc::now()).await.unwrap();
+        assert!(!has_open_calls(&pool, sender.as_slice()).await.unwrap());
+    }
+
+    #[tokio::test]
     async fn pending_drain_deadline_bounds_an_unresponsive_chain_rpc() {
         use std::sync::atomic::Ordering;
         let (rpc, received, server) = stalled_rpc().await;
@@ -366,7 +405,11 @@ mod tests {
             .unwrap();
         let result = tokio::time::timeout(
             Duration::from_millis(500),
-            wait_for_pending_transactions(&storage.w3_client, Duration::from_millis(50)),
+            wait_for_pending_transactions(
+                &storage.w3_client,
+                &storage.submit_pool,
+                Duration::from_millis(50),
+            ),
         )
         .await;
         server.abort();

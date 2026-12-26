@@ -333,8 +333,9 @@ pub struct MockUpdates {
     pub reads: Mutex<Vec<anyhow::Result<Vec<IntelligentData>>>>,
     pub asked: Mutex<Vec<(B256, Address, u64)>>,
     pub head: AtomicU64,
-    pub nonces: Mutex<Vec<crate::traits::Nonces>>,
-    pub replaced: Mutex<Vec<u64>>,
+    pub head_made_at: Mutex<Option<chrono::DateTime<chrono::Utc>>>,
+    pub tends: Mutex<Vec<anyhow::Result<crate::traits::Tended>>>,
+    pub tended: Mutex<Vec<Option<crate::traits::Stuck>>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -936,6 +937,14 @@ impl ChainClient for MockChain {
         Ok(self.updates.allowed.load(Ordering::SeqCst))
     }
 
+    async fn head(&self) -> anyhow::Result<crate::traits::ChainHead> {
+        let made_at = *self.updates.head_made_at.lock().unwrap();
+        Ok(crate::traits::ChainHead {
+            block: self.updates.head.load(Ordering::SeqCst),
+            made_at: made_at.unwrap_or_else(chrono::Utc::now),
+        })
+    }
+
     async fn entries_since(
         &self,
         agent_id: AgentId,
@@ -946,15 +955,17 @@ impl ChainClient for MockChain {
         Ok((self.intelligent_datas_of(agent_id).await?, head))
     }
 
-    async fn nonces(&self) -> anyhow::Result<crate::traits::Nonces> {
-        let mut next = self.updates.nonces.lock().unwrap();
-        anyhow::ensure!(!next.is_empty(), "the chain does not answer");
-        Ok(if next.len() > 1 { next.remove(0) } else { next[0] })
-    }
-
-    async fn replace_hanging(&self, mined: u64) -> anyhow::Result<u64> {
-        self.updates.replaced.lock().unwrap().push(mined);
-        Ok(1)
+    async fn tend_wallet(
+        &self,
+        before: Option<crate::traits::Stuck>,
+    ) -> anyhow::Result<crate::traits::Tended> {
+        self.updates.tended.lock().unwrap().push(before);
+        let mut next = self.updates.tends.lock().unwrap();
+        if next.is_empty() {
+            Ok(crate::traits::Tended::default())
+        } else {
+            next.remove(0)
+        }
     }
 
     async fn update_i_data(&self, update: Update) -> anyhow::Result<SentUpdate> {
@@ -2117,6 +2128,7 @@ pub struct InMemoryDeploymentRepo {
     operator_transfer_blocks: Mutex<HashMap<AgentId, u64>>,
     pub operator_grants: Mutex<HashMap<SealId, crate::auth::operator::OperatorGrant>>,
     pub operator_teardowns: Mutex<HashSet<(SealId, String)>>,
+    pub teardowns_to_stop_first: Mutex<HashSet<(SealId, String)>>,
     operator_transfer_invalidated: Mutex<HashSet<SealId>>,
     pub status_bindings: Mutex<HashMap<SealId, [u8; 32]>>,
     /// Settings served to the boot whose token hash is in `status_bindings`.
@@ -2432,6 +2444,7 @@ impl InMemoryDeploymentRepo {
             operator_transfer_blocks: Mutex::new(HashMap::new()),
             operator_grants: Mutex::new(HashMap::new()),
             operator_teardowns: Mutex::new(HashSet::new()),
+            teardowns_to_stop_first: Mutex::new(HashSet::new()),
             operator_transfer_invalidated: Mutex::new(HashSet::new()),
             status_bindings: Mutex::new(HashMap::new()),
             settings_attempt_boots: Mutex::new(HashMap::new()),
@@ -2589,6 +2602,12 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
             }
         }
         let retired_sandbox_id = d.sandbox_id.clone().filter(|id| !id.is_empty());
+        if let Some(sandbox) = &retired_sandbox_id {
+            self.teardowns_to_stop_first
+                .lock()
+                .unwrap()
+                .insert((seal, sandbox.clone()));
+        }
         grants.insert(seal, grant);
         self.operator_transfer_invalidated
             .lock()
@@ -2611,6 +2630,23 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
             .collect();
         pending.sort();
         Ok(pending)
+    }
+
+    async fn teardown_is_to_stop_first(
+        &self,
+        seal: SealId,
+        sandbox: &str,
+    ) -> anyhow::Result<bool> {
+        let to_stop = self.teardowns_to_stop_first.lock().unwrap();
+        Ok(to_stop.contains(&(seal, sandbox.to_owned())))
+    }
+
+    async fn teardown_was_told_to_stop(&self, seal: SealId, sandbox: &str) -> anyhow::Result<()> {
+        self.teardowns_to_stop_first
+            .lock()
+            .unwrap()
+            .remove(&(seal, sandbox.to_owned()));
+        Ok(())
     }
 
     async fn settle_identities(&self) -> anyhow::Result<Vec<(SealId, IdentitySettled)>> {
@@ -3789,7 +3825,9 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
             return Ok(false);
         }
         let runs = matches!(stage, StageStatus::Confirmed { .. });
-        if !matches!(stage, StageStatus::Submitted { .. }) {
+        if matches!(stage, StageStatus::Submitted { .. }) {
+            d.settings_attempts = 0;
+        } else {
             d.provision_deadline = None;
             d.provision_timeout_reason = None;
         }

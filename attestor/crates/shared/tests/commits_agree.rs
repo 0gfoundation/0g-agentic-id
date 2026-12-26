@@ -2,11 +2,13 @@ use alloy::primitives::{keccak256, Address, B256, U256};
 use async_trait::async_trait;
 use attestor_shared::agent_storage::{AgentFile, AgentFiles};
 use attestor_shared::commits::{
-    is_on_v2, saves_a_day, version_of, AgentCommit, BadCommit, BootSeen, CommitStore, FilesOnChain,
-    Handed, InMemoryCommitStore, KnownBoot, OpenCommit, Outcome, PostgresCommitStore, Question,
-    Standing, Submitted, Waiting, CLAIM_LOST_AFTER_SECS, CLOSED_BOOT_SAVES_SECS, DAY_IS_FULL_SECS,
-    GAS_OF_A_SAVE, KEEP_UNDONE_DAYS, MAX_ENTRIES, MAX_FILES, MAX_SEALED_KEY, SAVES_A_DAY,
-    THEN_EVERY_SECS,
+    did_not_get_on_chain, is_on_v2, saves_a_day, share_of, version_of, AgentCommit, BadCommit, BootSeen,
+    CommitStore, FilesOnChain, Handed, InMemoryCommitStore, KnownBoot, OpenCommit, Outcome,
+    PostgresCommitStore, Question, Standing, Submitted, Waiting, AT_ONCE, CHANGED_BY_ANOTHER,
+    CLAIM_LOST_AFTER_SECS, CLOSED_BOOT_SAVES_SECS, DAY_IS_FULL_SECS, ENDED_WITHOUT_A_WORD,
+    FOR_NOTHING_SECS, GAS_OF_A_SAVE, KEEP_UNDONE_DAYS, KEPT_TEXTS, LAST_ONES_AHEAD,
+    LEARNS_WITHIN_SECS, LONGEST_WORDS, MAX_ENTRIES, MAX_FILE, MAX_FILES, MAX_SEALED_KEY,
+    MOST_BASES, SAVES_A_DAY, THEN_EVERY_SECS,
 };
 use attestor_shared::mocks::{deployment_fixture, InMemoryDeploymentRepo, MockChain};
 use attestor_shared::repo::PostgresDeploymentRepo;
@@ -78,7 +80,15 @@ fn loose(text: String, more: &[(&str, u64)]) -> AgentCommit {
 }
 
 fn farewell(seal: SealId, name: &str) -> AgentCommit {
-    AgentCommit::parse(&payload(seal, B256::ZERO, &[name], &[(name, 1)], true)).unwrap()
+    from_base(seal, B256::ZERO, name, true)
+}
+
+fn from_base(seal: SealId, base: B256, name: &str, last: bool) -> AgentCommit {
+    AgentCommit::parse(&payload(seal, base, &[name], &[(name, 1)], last)).unwrap()
+}
+
+fn version(name: &str) -> B256 {
+    keccak256(hash(name))
 }
 
 #[async_trait]
@@ -91,6 +101,7 @@ trait Boots: Sync {
 }
 
 const FIRST_DISK: [u8; 32] = [0xd1; 32];
+const OTHER_DISK: [u8; 32] = [0xd2; 32];
 
 struct InMemory(Arc<InMemoryCommitStore>);
 
@@ -225,6 +236,12 @@ fn secs(n: i64) -> Duration {
 const ONE: [u8; 32] = [1; 32];
 const TWO: [u8; 32] = [2; 32];
 
+fn nth(n: i64) -> [u8; 32] {
+    let mut boot = [7; 32];
+    boot[..8].copy_from_slice(&n.to_be_bytes());
+    boot
+}
+
 fn nothing_sent(block: u64) -> Outcome {
     Outcome::Done {
         tx_hash: None,
@@ -243,8 +260,23 @@ async fn take(store: &dyn CommitStore, c: &AgentCommit, at: DateTime<Utc>) -> Op
 
 async fn settle(store: &dyn CommitStore, open: &OpenCommit, outcome: &Outcome, at: DateTime<Utc>) {
     let (seal, n) = (open.commit.seal_id, open.number);
-    assert!(store.settle(seal, n, &open.claim, outcome, at).await.unwrap());
-    assert!(!store.settle(seal, n, &open.claim, outcome, at).await.unwrap());
+    assert!(store.settle(seal, n, &open.claim, outcome, false, at).await.unwrap());
+    assert!(!store.settle(seal, n, &open.claim, outcome, false, at).await.unwrap());
+}
+
+async fn mined(store: &dyn CommitStore, open: &OpenCommit, gas: u64, at: DateTime<Utc>) {
+    let (seal, n, claim) = (open.commit.seal_id, open.number, &open.claim);
+    let update = SentUpdate {
+        tx_hash: B256::ZERO,
+        gas,
+    };
+    assert!(store.sent(seal, n, claim, update, at).await.unwrap());
+    assert!(store.settle(seal, n, claim, &nothing_sent(n as u64), true, at).await.unwrap());
+}
+
+async fn start(store: &dyn CommitStore, boots: &dyn Boots, seal: SealId, boot: [u8; 32]) {
+    boots.boot(seal, boot).await;
+    assert!(store.may_save(seal, boot).await.unwrap());
 }
 
 async fn done(store: &dyn CommitStore, c: &AgentCommit, at: DateTime<Utc>) -> i64 {
@@ -255,12 +287,7 @@ async fn done(store: &dyn CommitStore, c: &AgentCommit, at: DateTime<Utc>) -> i6
 
 async fn paid_and_done(store: &dyn CommitStore, c: &AgentCommit, gas: u64, at: DateTime<Utc>) -> i64 {
     let open = take(store, c, at).await;
-    let update = SentUpdate {
-        tx_hash: B256::ZERO,
-        gas,
-    };
-    store.sent(c.seal_id, open.number, &open.claim, update, at).await.unwrap();
-    settle(store, &open, &nothing_sent(open.number as u64), at).await;
+    mined(store, &open, gas, at).await;
     open.number
 }
 
@@ -282,16 +309,17 @@ async fn one_at_a_time(store: &dyn CommitStore, boots: &dyn Boots) {
         store.submit(&other, ONE, OWNER, t).await.unwrap(),
         Submitted::AnotherOpen(1)
     );
-    assert_eq!(
-        store.submit(&farewell(seal, "p3"), ONE, OWNER, t).await.unwrap(),
-        Submitted::AnotherOpen(1)
-    );
     let asked = Standing {
         open: Some(1),
+        under_way: true,
         ..Standing::default()
     };
     assert_eq!(store.standing(seal, ONE, false, t).await.unwrap(), asked);
-    assert_eq!(store.standing(seal, ONE, true, t).await.unwrap(), asked);
+    assert_eq!(
+        store.standing(seal, ONE, true, t).await.unwrap(),
+        Standing { open: None, ..asked },
+        "its last one is taken all the same"
+    );
     assert!(store.is_open(seal).await.unwrap());
     let waiting = store.waiting(t).await.unwrap();
     assert_eq!((waiting.commits, waiting.since), (1, Some(t)));
@@ -312,13 +340,14 @@ async fn one_at_a_time(store: &dyn CommitStore, boots: &dyn Boots) {
     );
     assert_eq!(open.commit, first, "it is carried out for a container that is gone");
     assert_eq!((open.owner, open.of_present_boot, open.not_before), (OWNER, false, 0));
+    assert_eq!((open.disk_is_there, open.bases), (false, vec![B256::ZERO]));
     assert!(store.claim("a", t).await.unwrap().is_none());
     let soon = t + secs(CLAIM_LOST_AFTER_SECS - 1);
     assert!(store.keep(seal, 1, &open.claim, soon).await.unwrap());
     assert!(!store.keep(seal, 1, "a", soon).await.unwrap());
     let tx = B256::repeat_byte(7);
-    store.sent(seal, 1, "a", in_tx(B256::repeat_byte(8)), soon).await.unwrap();
-    store.sent(seal, 1, &open.claim, in_tx(tx), soon).await.unwrap();
+    assert!(!store.sent(seal, 1, "a", in_tx(B256::repeat_byte(8)), soon).await.unwrap());
+    assert!(store.sent(seal, 1, &open.claim, in_tx(tx), soon).await.unwrap());
     assert!(store
         .claim("a", soon + secs(CLAIM_LOST_AFTER_SECS))
         .await
@@ -334,7 +363,8 @@ async fn one_at_a_time(store: &dyn CommitStore, boots: &dyn Boots) {
     assert!(!store.keep(seal, 1, &open.claim, late).await.unwrap());
     assert!(!store.put_back(seal, 1, &open.claim, late).await.unwrap());
     let outcome = nothing_sent(12);
-    assert!(!store.settle(seal, 1, &open.claim, &outcome, late).await.unwrap());
+    assert!(!store.reverted(seal, 1, &open.claim, late).await.unwrap());
+    assert!(!store.settle(seal, 1, &open.claim, &outcome, true, late).await.unwrap());
     assert_eq!(store.last_block(seal).await.unwrap(), 0);
     settle(store, &again, &outcome, late).await;
     assert_eq!(
@@ -363,26 +393,110 @@ async fn the_same_save_again(store: &dyn CommitStore, boots: &dyn Boots) {
         store.submit(&other, ONE, OWNER, t).await.unwrap(),
         Submitted::TooSoon { .. }
     ));
-    let open = take(store, &c, t).await;
+    let same = store.submit(&c, ONE, OWNER, t).await.unwrap();
+    assert_eq!(same, Submitted::Open(1), "it is told what became of it, and is paid once");
+    assert!(store.claim("w", t).await.unwrap().is_none());
+    let rested = t + secs(THEN_EVERY_SECS) * 91;
+    let open = take(store, &c, rested).await;
     assert_eq!(
         (open.number, open.not_before),
         (2, 1),
         "it is looked at anew: the chain may have gone back"
     );
-    settle(store, &open, &nothing_sent(5), t).await;
+    settle(store, &open, &nothing_sent(5), rested).await;
     assert_eq!(store.last_block(seal).await.unwrap(), 5);
-    let retry_at = match store.submit(&other, ONE, OWNER, t).await.unwrap() {
-        Submitted::TooSoon { retry_at } => retry_at,
-        o => panic!("{o:?}"),
-    };
-    assert_eq!(retry_at, t + secs(THEN_EVERY_SECS) * 91, "what costs nothing is not counted");
-    let failed = take(store, &c, t).await;
-    settle(store, &failed, &Outcome::Failed("no".into()), t).await;
+    let later = rested + secs(FOR_NOTHING_SECS);
     assert_eq!(
-        store.submit(&c, ONE, OWNER, t).await.unwrap(),
-        Submitted::TooSoon { retry_at },
+        store.submit(&other, ONE, OWNER, rested).await.unwrap(),
+        Submitted::TooSoon { retry_at: later },
+        "what costs nothing is counted a little"
+    );
+    let failed = take(store, &c, later).await;
+    settle(store, &failed, &Outcome::Failed("no".into()), later).await;
+    assert_eq!(
+        store.submit(&c, ONE, OWNER, later).await.unwrap(),
+        Submitted::TooSoon { retry_at: later + secs(FOR_NOTHING_SECS) },
         "one that never happened is under the pace like every other"
     );
+}
+
+async fn saves_that_cost_nothing_have_an_end_too(store: &dyn CommitStore, boots: &dyn Boots) {
+    for outcome in [nothing_sent(1), Outcome::Stale] {
+        let (seal, t) = (boots.agent().await, now());
+        boots.boot(seal, ONE).await;
+        let mut taken = 0;
+        for n in 0..500 {
+            let at = t + secs(3 * n);
+            let name = format!("free {n}");
+            let c = commit(seal, &[&name], &[(&name, 1)]);
+            match store.submit(&c, ONE, OWNER, at).await.unwrap() {
+                Submitted::Open(_) => {
+                    let open = store.claim("w", at).await.unwrap().unwrap();
+                    settle(store, &open, &outcome, at).await;
+                    taken += 1;
+                }
+                Submitted::TooSoon { .. } => {}
+                other => panic!("{other:?}"),
+            }
+        }
+        let at_once = THEN_EVERY_SECS * i64::from(AT_ONCE - 1) / FOR_NOTHING_SECS;
+        assert!((at_once..at_once + 55).contains(&taken), "{taken}");
+    }
+}
+
+async fn the_texts_of_what_never_happened_do_not_pile_up(store: &dyn CommitStore, boots: &dyn Boots) {
+    let (seal, t) = (boots.agent().await, now());
+    boots.boot(seal, ONE).await;
+    let nth = |n: i64| commit(seal, &[&format!("t{n}")], &[(&format!("t{n}"), 1)]);
+    for n in 1..=15 {
+        let open = take(store, &nth(n), t).await;
+        settle(store, &open, &Outcome::Stale, t).await;
+    }
+    for n in 1..=15 {
+        let kept = store.files_of(seal, nth(n).version()).await.unwrap().is_some();
+        assert_eq!(kept, n > 15 - KEPT_TEXTS, "{n}");
+    }
+}
+
+async fn one_that_reverted_is_paid_and_tried_again(store: &dyn CommitStore, boots: &dyn Boots) {
+    let (seal, t) = (boots.agent().await, now());
+    boots.boot(seal, ONE).await;
+    let today = store.waiting(t).await.unwrap().saves_today;
+    let paid = || async { store.waiting(t).await.unwrap().saves_today - today };
+    let mut open = take(store, &commit(seal, &["r"], &[("r", 1)]), t).await;
+    for n in 1..=2 {
+        assert_eq!(open.reverts, n - 1);
+        let update = SentUpdate { tx_hash: B256::repeat_byte(n as u8), gas: 2 * GAS_OF_A_SAVE };
+        assert!(store.sent(seal, 1, &open.claim, update, t).await.unwrap());
+        assert!(!store.reverted(seal, 1, "nobody", t).await.unwrap());
+        assert!(store.reverted(seal, 1, &open.claim, t).await.unwrap());
+        assert!(store.is_open(seal).await.unwrap());
+        assert_eq!(paid().await, i64::from(2 * n + 1), "two each, and it is still open");
+        assert!(store.put_back(seal, 1, &open.claim, t).await.unwrap());
+        open = store.claim("w", t).await.unwrap().unwrap();
+        assert_eq!((open.tx_hash, open.sent_at), (None, None));
+    }
+    mined(store, &open, GAS_OF_A_SAVE, t).await;
+    assert_eq!(paid().await, 5);
+    for n in 0..5 {
+        let name = format!("s{n}");
+        paid_and_done(store, &commit(seal, &[&name], &[(&name, 1)]), 1, t).await;
+    }
+    assert_eq!(store.standing(seal, ONE, false, t).await.unwrap().retry_at, Some(t + secs(THEN_EVERY_SECS)));
+}
+
+async fn who_hands_in_what_is_open(store: &dyn CommitStore, boots: &dyn Boots) {
+    let (seal, t) = (boots.agent().await, now());
+    boots.boot(seal, ONE).await;
+    let (a, b) = (commit(seal, &["o1"], &[("o1", 1), ("o2", 1)]), commit(seal, &["o2"], &[("o2", 1)]));
+    let before = store.files_held(OWN).await.unwrap();
+    assert!(!store.has_open(&a).await.unwrap());
+    let open = take(store, &a, t).await;
+    assert_eq!((store.has_open(&a).await.unwrap(), store.has_open(&b).await.unwrap()), (true, false));
+    settle(store, &open, &Outcome::Stale, t).await;
+    assert!(!store.has_open(&a).await.unwrap());
+    assert_eq!(store.files_held(OWN).await.unwrap() - before, 2);
+    assert_eq!(store.files_held("nobody's").await.unwrap(), 0);
 }
 
 async fn lists_belong_to_versions(store: &dyn CommitStore, boots: &dyn Boots) {
@@ -527,7 +641,7 @@ async fn the_pace(store: &dyn CommitStore, boots: &dyn Boots) {
     assert_eq!(open.number, 12);
     settle(store, &open, &Outcome::Stale, next).await;
     assert_eq!(
-        done(store, &farewell(seal, "bye"), next).await,
+        done(store, &farewell(seal, "bye, made anew"), next).await,
         13,
         "one that never happened was not the last one"
     );
@@ -609,10 +723,6 @@ async fn put_back_and_taken_again(store: &dyn CommitStore, boots: &dyn Boots) {
     boots.boot(seal, ONE).await;
     let c = commit(seal, &["later"], &[("later", 1)]);
     let open = take(store, &c, t).await;
-    assert!(
-        !store.leave_to_the_disk(seal, FIRST_DISK, t).await.unwrap(),
-        "somebody works on it"
-    );
     assert!(store.put_back(seal, 1, &open.claim, t + secs(9)).await.unwrap());
     assert!(!store.keep(seal, 1, &open.claim, t).await.unwrap());
     assert!(store.is_open(seal).await.unwrap());
@@ -620,39 +730,250 @@ async fn put_back_and_taken_again(store: &dyn CommitStore, boots: &dyn Boots) {
     assert_eq!(store.submit(&c, ONE, OWNER, t).await.unwrap(), Submitted::Open(1));
     let again = store.claim("w", t + secs(9)).await.unwrap().unwrap();
     assert_eq!((again.number, again.tries, again.tried_at), (1, 2, t));
-    assert!(store.put_back(seal, 1, &again.claim, t + secs(60)).await.unwrap());
+    let tx = B256::repeat_byte(3);
+    assert!(store.sent(seal, 1, &again.claim, in_tx(tx), t).await.unwrap());
+    assert!(store.put_back(seal, 1, &again.claim, t + secs(10)).await.unwrap());
+    let followed = store.claim("w", t + secs(10)).await.unwrap().unwrap();
+    assert_eq!((followed.tx_hash, followed.sent_at), (Some(tx), Some(t)));
+    assert!(store.reverted(seal, 1, &followed.claim, t).await.unwrap());
+    assert!(store.put_back(seal, 1, &followed.claim, t + secs(11)).await.unwrap());
+    let anew = store.claim("w", t + secs(11)).await.unwrap().unwrap();
+    assert_eq!((anew.tx_hash, anew.sent_at), (None, None), "the chain has dropped it");
+    settle(store, &anew, &nothing_sent(1), t).await;
+    assert_eq!(store.outcome(seal, 1).await.unwrap(), Some(nothing_sent(1)));
 
-    assert!(
-        !store.leave_to_the_disk(seal, [0xd2; 32], t).await.unwrap(),
-        "a container with another disk does not have it"
+    let (behind, fresh) = (boots.agent().await, boots.agent().await);
+    for seal in [behind, fresh] {
+        boots.boot(seal, ONE).await;
+    }
+    let open = take(store, &commit(behind, &["b"], &[("b", 1)]), t).await;
+    assert!(store.sent(behind, 1, &open.claim, in_tx(tx), t).await.unwrap());
+    assert!(store.put_back(behind, 1, &open.claim, t).await.unwrap());
+    let c = commit(fresh, &["f"], &[("f", 1)]);
+    assert_eq!(store.submit(&c, ONE, OWNER, t + secs(1)).await.unwrap(), Submitted::Open(1));
+    for expected in [fresh, behind] {
+        let open = store.claim("w", t + secs(1)).await.unwrap().unwrap();
+        assert_eq!(open.commit.seal_id, expected, "one that only waits for its transaction goes last");
+        settle(store, &open, &Outcome::Stale, t).await;
+    }
+}
+
+async fn a_start_waits_for_what_another_disk_saves(store: &dyn CommitStore, boots: &dyn Boots) {
+    let (seal, t) = (boots.agent().await, now());
+    boots.boot(seal, ONE).await;
+    let waits = |disk: [u8; 32], since: Option<DateTime<Utc>>| async move {
+        store.holds_up_a_start(seal, disk, since).await.unwrap()
+    };
+    let long_ago = Some(t - secs(1_000_000));
+    assert!(!waits(OTHER_DISK, long_ago).await);
+    let open = take(store, &commit(seal, &["mine"], &[("mine", 1)]), t).await;
+    for since in [None, long_ago, Some(t + secs(60))] {
+        assert!(waits(OTHER_DISK, since).await, "it is not on that disk");
+        assert!(!waits(FIRST_DISK, since).await, "it is on its own disk");
+    }
+    settle(store, &open, &Outcome::Stale, t).await;
+    for (since, still) in [(None, false), (Some(t), false), (Some(t - secs(1)), true)] {
+        assert_eq!(waits(OTHER_DISK, since).await, still, "{since:?}");
+        assert!(!waits(FIRST_DISK, since).await);
+    }
+}
+
+async fn the_last_save_and_the_one_before(store: &dyn CommitStore, boots: &dyn Boots) {
+    let t = now();
+    let sub = |c: AgentCommit, boot: [u8; 32]| async move {
+        store.submit(&c, boot, OWNER, t).await.unwrap()
+    };
+    let set_up = || async {
+        let seal = boots.agent().await;
+        boots.boot(seal, ONE).await;
+        assert_eq!(sub(from_base(seal, version("v0"), "v1", false), ONE).await, Submitted::Open(1));
+        seal
+    };
+    let of_v1 = vec![version("v0"), version("v1")];
+
+    let seal = set_up().await;
+    assert_eq!(sub(from_base(seal, version("v0"), "v2", false), ONE).await, Submitted::AnotherOpen(1));
+    assert_eq!(
+        sub(from_base(seal, version("v0"), "bye", true), ONE).await,
+        Submitted::Open(2),
+        "it holds what the first one has"
     );
-    assert!(store.leave_to_the_disk(seal, FIRST_DISK, t).await.unwrap());
-    assert!(!store.is_open(seal).await.unwrap());
     assert_eq!(store.outcome(seal, 1).await.unwrap(), Some(Outcome::Stale));
-    assert!(store.claim("w", t + secs(99)).await.unwrap().is_none());
+    assert_eq!(sub(from_base(seal, version("v0"), "bye", true), ONE).await, Submitted::Open(2));
+    assert_eq!(sub(from_base(seal, version("v0"), "bye bye", true), ONE).await, Submitted::AnotherOpen(2));
+    let open = store.claim("w", t).await.unwrap().unwrap();
+    assert_eq!((open.number, &open.bases), (2, &of_v1), "the first one may have landed unseen");
+    assert!(open.commit.last);
+    settle(store, &open, &nothing_sent(1), t).await;
+    assert!(store.claim("w", t).await.unwrap().is_none());
 
-    assert_eq!(store.submit(&c, ONE, OWNER, t).await.unwrap(), Submitted::Open(2));
-    assert!(
-        !store.leave_to_the_disk(seal, FIRST_DISK, t).await.unwrap(),
-        "nothing stands in its way, it will be done in a moment"
+    for (noted, waiting) in [(false, false), (true, false), (true, true)] {
+        let seal = set_up().await;
+        let first = store.claim("w", t).await.unwrap().unwrap();
+        if noted {
+            assert!(store.sent(seal, 1, &first.claim, in_tx(B256::repeat_byte(1)), t).await.unwrap());
+        }
+        if waiting {
+            assert!(store.put_back(seal, 1, &first.claim, t + secs(5)).await.unwrap());
+        }
+        assert_eq!(sub(from_base(seal, version("v0"), "bye", true), ONE).await, Submitted::Open(2));
+        assert_eq!(store.outcome(seal, 1).await.unwrap(), None, "it may be under way");
+        assert_eq!(store.waiting(t).await.unwrap().commits, 2);
+        assert_eq!(sub(from_base(seal, version("v0"), "third", true), ONE).await, Submitted::AnotherOpen(2));
+        assert_eq!(store.standing(seal, ONE, true, t).await.unwrap().open, Some(2));
+        assert!(store.claim("w", t).await.unwrap().is_none(), "one after the other");
+        let late = t + secs(CLAIM_LOST_AFTER_SECS + 1);
+        let first = store.claim("w", late).await.unwrap().unwrap();
+        assert_eq!(first.number, 1);
+        assert!(store.claim("w", late).await.unwrap().is_none());
+        mined(store, &first, 100 * GAS_OF_A_SAVE, late).await;
+        let last = store.claim("w", late).await.unwrap().unwrap();
+        assert_eq!((last.number, last.bases.clone(), last.not_before), (2, of_v1.clone(), 1));
+        settle(store, &last, &nothing_sent(2), late).await;
+        assert_eq!(
+            store.standing(seal, ONE, false, late).await.unwrap().retry_at,
+            Some(late + secs(THEN_EVERY_SECS) * 91 + secs(FOR_NOTHING_SECS)),
+            "what the first one cost is not forgotten"
+        );
+    }
+
+    for (disk, takes_its_place) in [(FIRST_DISK, true), (OTHER_DISK, false)] {
+        for last in [false, true] {
+            let seal = set_up().await;
+            boots.reset(seal, disk).await;
+            boots.boot(seal, TWO).await;
+            let next = from_base(seal, version("v0"), "v2", last);
+            if !takes_its_place {
+                assert_eq!(sub(next, TWO).await, Submitted::AnotherOpen(1));
+                let open = store.claim("w", t).await.unwrap().unwrap();
+                settle(store, &open, &Outcome::Stale, t).await;
+                continue;
+            }
+            assert_eq!(sub(next, TWO).await, Submitted::Open(2), "its disk has what the first one held");
+            assert_eq!(store.outcome(seal, 1).await.unwrap(), Some(Outcome::Stale));
+            let open = store.claim("w", t).await.unwrap().unwrap();
+            assert_eq!((open.number, &open.bases, open.of_present_boot), (2, &of_v1, true));
+            settle(store, &open, &Outcome::Stale, t).await;
+        }
+    }
+    for last in [false, true] {
+        let seal = set_up().await;
+        let first = store.claim("w", t).await.unwrap().unwrap();
+        assert!(store.sent(seal, 1, &first.claim, in_tx(B256::repeat_byte(1)), t).await.unwrap());
+        assert_eq!(sub(from_base(seal, version("v0"), "bye", true), ONE).await, Submitted::Open(2));
+        boots.boot(seal, TWO).await;
+        assert_eq!(
+            sub(from_base(seal, version("v0"), "v3", last), TWO).await,
+            Submitted::Open(3),
+            "the last one of the boot before has not been sent"
+        );
+        assert_eq!(store.outcome(seal, 1).await.unwrap(), None);
+        assert_eq!(store.outcome(seal, 2).await.unwrap(), Some(Outcome::Stale));
+        assert!(store.claim("w", t).await.unwrap().is_none(), "never two behind the first");
+        settle(store, &first, &nothing_sent(1), t).await;
+        let next = store.claim("w", t).await.unwrap().unwrap();
+        let all = vec![version("v0"), version("v1"), version("bye")];
+        assert_eq!((next.number, next.bases.clone()), (3, all));
+        settle(store, &next, &Outcome::Stale, t).await;
+    }
+
+    let seal = set_up().await;
+    let first = store.claim("w", t).await.unwrap().unwrap();
+    assert!(first.of_present_boot && first.disk_is_there);
+    boots.stop(seal).await;
+    assert!(store.put_back(seal, 1, &first.claim, t).await.unwrap());
+    let first = store.claim("w", t).await.unwrap().unwrap();
+    assert!(!first.of_present_boot && first.disk_is_there, "it is stopped");
+    boots.boot(seal, TWO).await;
+    assert_eq!(sub(from_base(seal, version("v0"), "v2", false), TWO).await, Submitted::AnotherOpen(1));
+    assert_eq!(sub(from_base(seal, version("v0"), "bye", true), TWO).await, Submitted::Open(2));
+    assert!(store.put_back(seal, 1, &first.claim, t).await.unwrap());
+    let first = store.claim("w", t).await.unwrap().unwrap();
+    assert!(first.of_present_boot, "another boot of the same disk can make it anew");
+    settle(store, &first, &Outcome::Stale, t).await;
+    let last = store.claim("w", t).await.unwrap().unwrap();
+    settle(store, &last, &Outcome::Stale, t).await;
+
+    let seal = boots.agent().await;
+    boots.boot(seal, ONE).await;
+    assert_eq!(paid_and_done(store, &from_base(seal, version("v0"), "v1", false), 15 * GAS_OF_A_SAVE, t).await, 1);
+    assert_eq!(sub(from_base(seal, version("v1"), "bye", true), ONE).await, Submitted::Open(2));
+    boots.boot(seal, TWO).await;
+    assert!(matches!(
+        sub(from_base(seal, version("v1"), "v2", false), TWO).await,
+        Submitted::TooSoon { .. }
+    ));
+    let open = store.claim("w", t).await.unwrap().unwrap();
+    assert_eq!(open.number, 2, "one that is not taken takes nobody's place");
+    settle(store, &open, &nothing_sent(2), t).await;
+}
+
+async fn only_what_was_mined_is_paid(store: &dyn CommitStore, boots: &dyn Boots) {
+    let (seal, t) = (boots.agent().await, now());
+    boots.boot(seal, ONE).await;
+    let make = |n: &str| commit(seal, &[n], &[(n, 1)]);
+    let today = store.waiting(t).await.unwrap().saves_today;
+    let paid = || async { store.waiting(t).await.unwrap().saves_today - today };
+    let open = take(store, &make("e1"), t).await;
+    assert_eq!(paid().await, 1, "one that is open counts already");
+    for n in 1..=20 {
+        assert!(store.sent(seal, 1, &open.claim, in_tx(B256::repeat_byte(n)), t).await.unwrap());
+    }
+    assert_eq!(paid().await, 1);
+    settle(store, &open, &Outcome::Failed("no".into()), t).await;
+    assert_eq!(paid().await, 0);
+    assert_eq!(store.standing(seal, ONE, false, t).await.unwrap().retry_at, None);
+    let open = take(store, &make("e2"), t).await;
+    let dear = SentUpdate {
+        tx_hash: B256::ZERO,
+        gas: 10 * GAS_OF_A_SAVE,
+    };
+    assert!(store.sent(seal, 2, &open.claim, dear, t).await.unwrap());
+    assert!(store
+        .settle(seal, 2, &open.claim, &Outcome::Failed("reverted".into()), true, t)
+        .await
+        .unwrap());
+    assert_eq!(paid().await, 10, "one that reverted has cost its gas");
+    assert_eq!(
+        store.standing(seal, ONE, false, t).await.unwrap().retry_at,
+        Some(t + secs(THEN_EVERY_SECS + FOR_NOTHING_SECS))
     );
-    let sent = store.claim("w", t).await.unwrap().unwrap();
-    store.sent(seal, 2, &sent.claim, in_tx(B256::repeat_byte(3)), t).await.unwrap();
-    assert!(store.put_back(seal, 2, &sent.claim, t + secs(5)).await.unwrap());
-    assert!(
-        !store.leave_to_the_disk(seal, FIRST_DISK, t).await.unwrap(),
-        "its transaction may land"
-    );
-    let followed = store.claim("w", t + secs(5)).await.unwrap().unwrap();
-    assert_eq!((followed.tx_hash, followed.sent_at), (Some(B256::repeat_byte(3)), Some(t)));
-    settle(store, &followed, &nothing_sent(1), t).await;
+}
+
+async fn a_save_says_from_which_block_on_it_was_made(store: &dyn CommitStore, boots: &dyn Boots) {
+    let (seal, t) = (boots.agent().await, now());
+    boots.boot(seal, ONE).await;
+    let from_block = |name: &str, block: u64| {
+        let mut p: serde_json::Value =
+            serde_json::from_str(&payload(seal, B256::ZERO, &[name], &[(name, 1)], false)).unwrap();
+        p["block"] = json!(block);
+        AgentCommit::parse(&p.to_string()).unwrap()
+    };
+    let open = take(store, &from_block("w1", 77), t).await;
+    assert_eq!((open.commit.block, open.not_before), (77, 77));
+    settle(store, &open, &nothing_sent(80), t).await;
+    for (block, not_before) in [(79, 80), (81, 81)] {
+        let open = take(store, &from_block("w2", block), t).await;
+        assert_eq!(open.not_before, not_before);
+        settle(store, &open, &Outcome::Stale, t).await;
+    }
+    assert_eq!(store.standing(seal, ONE, false, t).await.unwrap().block, 80);
 }
 
 async fn the_last_save_of_a_boot_that_was_ended(store: &dyn CommitStore, boots: &dyn Boots) {
     let t = now();
+    let seal = boots.agent().await;
+    boots.boot(seal, ONE).await;
+    assert!(!store.may_save(seal, TWO).await.unwrap());
+    boots.reset(seal, TWO).await;
+    assert!(!store.may_save(seal, ONE).await.unwrap(), "it was ended before its answer");
+    assert!(
+        !store.last_save_expected(seal, secs(20)).await.unwrap(),
+        "nobody waits for one that does not know of saves"
+    );
     for reset in [false, true] {
         let seal = boots.agent().await;
-        boots.boot(seal, ONE).await;
+        start(store, boots, seal, ONE).await;
         assert!(!store.last_save_expected(seal, secs(20)).await.unwrap());
         done(store, &commit(seal, &["before"], &[("before", 1)]), t).await;
         if reset {
@@ -672,7 +993,7 @@ async fn the_last_save_of_a_boot_that_was_ended(store: &dyn CommitStore, boots: 
             reset,
             "after a stop the disk has it"
         );
-        store.no_more(seal, TWO).await.unwrap();
+        store.no_more(seal, TWO, t).await.unwrap();
         assert_eq!(store.last_save_expected(seal, secs(20)).await.unwrap(), reset, "not its word");
         boots.ago(seal, 21).await;
         assert!(!store.last_save_expected(seal, secs(20)).await.unwrap());
@@ -680,7 +1001,15 @@ async fn the_last_save_of_a_boot_that_was_ended(store: &dyn CommitStore, boots: 
         assert!(!open.of_present_boot);
         settle(store, &open, &Outcome::Stale, t).await;
         assert_eq!(store.last_save_expected(seal, secs(60)).await.unwrap(), reset);
-        done(store, &farewell(seal, "bye"), t).await;
+        let again = store.submit(&farewell(seal, "bye"), ONE, OWNER, t).await.unwrap();
+        assert_eq!(again, Submitted::Open(open.number), "it is told what became of it");
+        assert!(store.claim("w", t).await.unwrap().is_none());
+        let n = done(store, &farewell(seal, "bye, made anew"), t).await;
+        for _ in 0..2 {
+            let again = store.submit(&farewell(seal, "bye, made anew"), ONE, OWNER, t).await.unwrap();
+            assert_eq!(again, Submitted::Open(n));
+        }
+        assert_eq!(store.outcome(seal, n).await.unwrap(), Some(nothing_sent(n as u64)));
         assert!(!store.last_save_expected(seal, secs(60)).await.unwrap());
         boots.ago(seal, CLOSED_BOOT_SAVES_SECS - 20).await;
         assert_eq!(store.boot(seal, ONE).await.unwrap(), BootSeen::Other);
@@ -691,16 +1020,16 @@ async fn the_last_save_of_a_boot_that_was_ended(store: &dyn CommitStore, boots: 
     }
     for before in [true, false] {
         let seal = boots.agent().await;
-        boots.boot(seal, ONE).await;
+        start(store, boots, seal, ONE).await;
         if before {
-            store.no_more(seal, ONE).await.unwrap();
+            store.no_more(seal, ONE, t).await.unwrap();
             assert_eq!(store.boot(seal, ONE).await.unwrap(), BootSeen::Current);
         }
         boots.reset(seal, TWO).await;
         assert_eq!(store.last_save_expected(seal, secs(20)).await.unwrap(), !before);
-        store.no_more(seal, ONE).await.unwrap();
+        store.no_more(seal, ONE, t).await.unwrap();
         assert!(!store.last_save_expected(seal, secs(20)).await.unwrap(), "it has said so");
-        boots.boot(seal, TWO).await;
+        start(store, boots, seal, TWO).await;
         boots.reset(seal, [3; 32]).await;
         assert!(store.last_save_expected(seal, secs(20)).await.unwrap(), "the next one has not");
     }
@@ -708,15 +1037,260 @@ async fn the_last_save_of_a_boot_that_was_ended(store: &dyn CommitStore, boots: 
     boots.boot(seal, ONE).await;
     boots.reset(seal, TWO).await;
     let open = take(store, &farewell(seal, "of the old disk"), t).await;
-    assert!(store.put_back(seal, 1, &open.claim, t).await.unwrap());
-    assert!(!store.leave_to_the_disk(seal, TWO, t).await.unwrap(), "the new disk does not have it");
+    assert!(store.holds_up_a_start(seal, TWO, None).await.unwrap());
     boots.boot(seal, TWO).await;
     assert_eq!(
         store.submit(&farewell(seal, "after the next one"), ONE, OWNER, t).await.unwrap(),
         Submitted::NotTheCurrentBoot,
         "the next container has begun with what is on the chain"
     );
-    assert!(store.leave_to_the_disk(seal, FIRST_DISK, t).await.unwrap());
+    settle(store, &open, &Outcome::Stale, t).await;
+}
+
+async fn last_saves_run_ahead_of_the_pace_and_not_for_ever(store: &dyn CommitStore, boots: &dyn Boots) {
+    let (seal, t) = (boots.agent().await, now());
+    let mut taken = 0;
+    for n in 0..40u8 {
+        let boot = [n + 1; 32];
+        boots.boot(seal, boot).await;
+        let last = farewell(seal, &format!("bye {n}"));
+        match store.submit(&last, boot, OWNER, t).await.unwrap() {
+            Submitted::Open(number) => {
+                let open = store.claim("w", t).await.unwrap().unwrap();
+                assert_eq!(open.number, number);
+                mined(store, &open, GAS_OF_A_SAVE, t).await;
+                taken += 1;
+            }
+            Submitted::TooSoon { retry_at } => assert_eq!(retry_at, t + secs(THEN_EVERY_SECS)),
+            other => panic!("{other:?}"),
+        }
+        boots.stop(seal).await;
+    }
+    assert_eq!(taken, AT_ONCE + LAST_ONES_AHEAD);
+}
+
+async fn what_a_container_did_not_get_saved(store: &dyn CommitStore, boots: &dyn Boots) {
+    let t = now();
+    let left = |why: &str| Some(did_not_get_on_chain(why, false));
+    let without_a_word = Some(ENDED_WITHOUT_A_WORD.to_string());
+    let running = || async {
+        let seal = boots.agent().await;
+        start(store, boots, seal, ONE).await;
+        store.runs(seal, ONE).await.unwrap();
+        seal
+    };
+    let lost = |seal: SealId| async move { store.lost_before(seal, TWO).await.unwrap() };
+
+    let seal = running().await;
+    boots.stop(seal).await;
+    assert_eq!(store.lost_before(seal, FIRST_DISK).await.unwrap(), None, "its disk has it");
+    boots.reset(seal, TWO).await;
+    assert_eq!(lost(seal).await, without_a_word);
+    store.leave_word(seal, TWO, Some("not its word")).await.unwrap();
+    assert_eq!(lost(seal).await, without_a_word);
+    store.leave_word(seal, ONE, Some("storage refused: no_funds")).await.unwrap();
+    assert_eq!(lost(seal).await, left("storage refused: no_funds"));
+    store.no_more(seal, ONE, t).await.unwrap();
+    assert_eq!(lost(seal).await, left("storage refused: no_funds"));
+    for last in [false, true] {
+        start(store, boots, seal, TWO).await;
+        assert_eq!(lost(seal).await, left("storage refused: no_funds"), "until the new one runs");
+        if last {
+            store.runs(seal, ONE).await.unwrap();
+            assert_eq!(lost(seal).await, left("storage refused: no_funds"), "not its word");
+            store.runs(seal, TWO).await.unwrap();
+        }
+    }
+    assert_eq!(lost(seal).await, None, "it runs, and has been told");
+    boots.reset(seal, FIRST_DISK).await;
+    assert_eq!(store.lost_before(seal, FIRST_DISK).await.unwrap(), without_a_word);
+    store.no_more(seal, TWO, t).await.unwrap();
+    assert_eq!(store.lost_before(seal, FIRST_DISK).await.unwrap(), None, "all is saved");
+
+    let seal = running().await;
+    store.leave_word(seal, ONE, Some("no_funds")).await.unwrap();
+    store.leave_word(seal, ONE, None).await.unwrap();
+    store.no_more(seal, ONE, t).await.unwrap();
+    boots.reset(seal, TWO).await;
+    assert_eq!(lost(seal).await, None, "it was saved in the end");
+
+    for (left_behind, words) in [(None, None), (Some("no_funds"), left("no_funds"))] {
+        let seal = running().await;
+        store.leave_word(seal, ONE, left_behind).await.unwrap();
+        store.no_more(seal, ONE, t).await.unwrap();
+        boots.reset(seal, OTHER_DISK).await;
+        start(store, boots, seal, [3; 32]).await;
+        let other = left_behind.is_none().then_some("the agent did not start");
+        store.leave_word(seal, [3; 32], other).await.unwrap();
+        store.no_more(seal, [3; 32], t).await.unwrap();
+        boots.reset(seal, TWO).await;
+        assert_eq!(lost(seal).await, words, "one whose agent never ran has nothing to say about it");
+    }
+
+    for (outcome, words) in [
+        (nothing_sent(3), None),
+        (Outcome::Stale, Some(CHANGED_BY_ANOTHER.to_string())),
+        (Outcome::Failed("it reverted".into()), left("it reverted")),
+    ] {
+        for (ended_after, told) in [
+            (-60, true),
+            (LEARNS_WITHIN_SECS - 60, true),
+            (LEARNS_WITHIN_SECS + 60, false),
+        ] {
+            let seal = running().await;
+            let open = take(store, &from_base(seal, B256::ZERO, "b", false), t).await;
+            boots.reset(seal, TWO).await;
+            assert_eq!(lost(seal).await, without_a_word);
+            store.no_more(seal, ONE, t + secs(ended_after)).await.unwrap();
+            assert_eq!(lost(seal).await, None, "it was handed in and is on its way");
+            settle(store, &open, &outcome, t).await;
+            let words = words.clone().filter(|_| told);
+            assert_eq!(lost(seal).await, words, "{ended_after} s after the save its container ended");
+        }
+    }
+    let seal = running().await;
+    let open = take(store, &from_base(seal, B256::ZERO, "b", false), t).await;
+    settle(store, &open, &Outcome::Failed("it reverted".into()), t).await;
+    done(store, &from_base(seal, B256::ZERO, "b", false), t).await;
+    boots.reset(seal, TWO).await;
+    store.no_more(seal, ONE, t).await.unwrap();
+    assert_eq!(lost(seal).await, None, "it was made anew");
+
+    for (outcome, words) in [
+        (nothing_sent(3), None),
+        (Outcome::Stale, Some(CHANGED_BY_ANOTHER.to_string())),
+        (Outcome::Failed("it reverted".into()), left("it reverted")),
+    ] {
+        let seal = running().await;
+        let open = take(store, &farewell(seal, "bye"), t).await;
+        boots.reset(seal, TWO).await;
+        assert_eq!(lost(seal).await, None, "it is on its way");
+        settle(store, &open, &outcome, t).await;
+        assert_eq!(lost(seal).await, words);
+        let again = store.submit(&farewell(seal, "bye"), ONE, OWNER, t).await.unwrap();
+        let anew = i64::from(matches!(outcome, Outcome::Failed(_)));
+        assert_eq!(again, Submitted::Open(open.number + anew), "one that failed is tried anew");
+        if anew == 1 {
+            let open = store.claim("w", t).await.unwrap().unwrap();
+            settle(store, &open, &nothing_sent(3), t).await;
+            assert_eq!(lost(seal).await, None);
+        }
+    }
+
+    for knows in [false, true] {
+        let seal = boots.agent().await;
+        boots.boot(seal, ONE).await;
+        if knows {
+            assert!(store.may_save(seal, ONE).await.unwrap());
+        } else {
+            store.runs(seal, ONE).await.unwrap();
+        }
+        boots.reset(seal, TWO).await;
+        assert_eq!(lost(seal).await, None, "it did not know of saves, or never ran");
+    }
+}
+
+async fn what_is_open_keeps_its_text(store: &dyn CommitStore, boots: &dyn Boots) {
+    let (seal, t) = (boots.agent().await, now());
+    boots.boot(seal, ONE).await;
+    let first = from_base(seal, B256::ZERO, "b", false);
+    let open = take(store, &first, t).await;
+    let update = in_tx(B256::repeat_byte(9));
+    assert!(store.sent(seal, 1, &open.claim, update, t).await.unwrap());
+    let soon = t + secs(10);
+    assert!(store.put_back(seal, 1, &open.claim, soon).await.unwrap());
+    let bye = store.submit(&farewell(seal, "bye"), ONE, OWNER, t).await.unwrap();
+    assert_eq!(bye, Submitted::Open(2), "it goes behind the one whose transaction hangs");
+    let newest = KEPT_TEXTS + 5;
+    for n in 3..=newest {
+        boots.boot(seal, nth(n)).await;
+        let next = from_base(seal, B256::ZERO, &format!("v{n}"), false);
+        let said = store.submit(&next, nth(n), OWNER, t).await.unwrap();
+        assert_eq!(said, Submitted::Open(n), "the same disk starts again");
+    }
+    let open = store.claim("w", soon).await.unwrap().unwrap();
+    assert_eq!((open.number, &open.commit), (1, &first));
+    settle(store, &open, &Outcome::Done { tx_hash: None, block: 5 }, soon).await;
+    let open = store.claim("w", soon).await.unwrap().unwrap();
+    assert_eq!(open.number, newest);
+    settle(store, &open, &Outcome::Stale, soon).await;
+    assert!(!store.holds_up_a_start(seal, OTHER_DISK, None).await.unwrap());
+}
+
+async fn what_a_save_goes_on_from_does_not_pile_up(store: &dyn CommitStore, boots: &dyn Boots) {
+    let (seal, t) = (boots.agent().await, now());
+    let mut taken = 0;
+    let at = |n: i64| t + secs(FOR_NOTHING_SECS * n);
+    loop {
+        let boot = nth(taken + 1);
+        boots.boot(seal, boot).await;
+        let next = from_base(seal, B256::ZERO, &format!("v{taken}"), false);
+        match store.submit(&next, boot, OWNER, at(taken)).await.unwrap() {
+            Submitted::Open(number) => assert_eq!(number, taken + 1),
+            said => {
+                assert_eq!(said, Submitted::AnotherOpen(taken));
+                let standing = store.standing(seal, boot, false, at(taken)).await.unwrap();
+                assert_eq!(standing.open, Some(taken), "it hears so before it uploads anything");
+                break;
+            }
+        }
+        taken += 1;
+    }
+    assert_eq!(taken as usize, MOST_BASES - 1);
+    let open = store.claim("w", at(taken)).await.unwrap().unwrap();
+    assert!(open.bases.len() < MOST_BASES, "{}", open.bases.len());
+    settle(store, &open, &Outcome::Stale, at(taken)).await;
+    let next = from_base(seal, B256::ZERO, "and on", false);
+    let said = store.submit(&next, nth(taken + 1), OWNER, at(taken + 1)).await.unwrap();
+    assert_eq!(said, Submitted::Open(taken + 1));
+    settle(store, &store.claim("w", at(taken + 1)).await.unwrap().unwrap(), &Outcome::Stale, at(taken + 1)).await;
+}
+
+async fn accounts_with_many_files(store: &dyn CommitStore, boots: &dyn Boots) {
+    let (seal, t) = (boots.agent().await, now());
+    boots.boot(seal, ONE).await;
+    let account = seal.to_string()[2..42].to_string();
+    let text = payload(seal, B256::ZERO, &["m"], &[("m", 1), ("c1", 1), ("c2", 1)], false);
+    let mut p: serde_json::Value = serde_json::from_str(&text).unwrap();
+    for file in p["files"].as_array_mut().unwrap() {
+        file["account"] = json!(account);
+    }
+    done(store, &AgentCommit::parse(&p.to_string()).unwrap(), t).await;
+    assert_eq!(store.files_held(&account).await.unwrap(), 3);
+    assert!(store.crowded(3).await.unwrap().contains(&(account.clone(), 3)));
+    assert!(store.crowded(4).await.unwrap().iter().all(|(a, _)| *a != account));
+}
+
+async fn nobody_uses_up_the_day_of_all(store: &dyn CommitStore, boots: &dyn Boots, a_day: i64) {
+    let t = now() + Duration::days(80);
+    let share = share_of(a_day);
+    assert!(share < a_day);
+    for starts_anew in [false, true] {
+        let at_first = t + Duration::days(2 * i64::from(starts_anew));
+        let (busy, mut taken) = (boots.agent().await, 0);
+        for n in 0..(24 * 12 - 1) {
+            let at = at_first + Duration::minutes(5 * n);
+            let mut boot = ONE;
+            if starts_anew {
+                boot[..8].copy_from_slice(&(n as u64 + 1).to_be_bytes());
+            }
+            boots.boot(busy, boot).await;
+            let c = from_base(busy, B256::ZERO, &format!("busy {n}"), starts_anew);
+            if let Submitted::Open(_) = store.submit(&c, boot, OWNER, at).await.unwrap() {
+                let open = store.claim("w", at).await.unwrap().unwrap();
+                mined(store, &open, GAS_OF_A_SAVE, at).await;
+                taken += 1;
+            }
+        }
+        let most = share + if starts_anew { i64::from(LAST_ONES_AHEAD) } else { 0 };
+        assert_eq!(taken, most, "in a day; starts anew each time: {starts_anew}");
+        if !starts_anew {
+            let other = boots.agent().await;
+            boots.boot(other, ONE).await;
+            let at = at_first + Duration::hours(23);
+            done(store, &commit(other, &["mine too"], &[("mine too", 1)]), at).await;
+        }
+    }
 }
 
 async fn a_day_has_an_end(store: &dyn CommitStore, boots: &dyn Boots, a_day: i64) {
@@ -752,6 +1326,12 @@ async fn a_day_has_an_end(store: &dyn CommitStore, boots: &dyn Boots, a_day: i64
     assert_eq!(store.standing(other, ONE, false, end).await.unwrap().retry_at, Some(retry_at));
     assert_eq!(store.standing(other, ONE, true, end).await.unwrap().retry_at, None);
     done(store, &farewell(other, "bye"), end).await;
+    let later = t + Duration::days(1) + Duration::minutes(a_day - 10);
+    assert_eq!(
+        store.waiting(later).await.unwrap().saves_today,
+        a_day - 35,
+        "each for a day from when it was mined"
+    );
     let tomorrow = t + Duration::days(1);
     assert!(store.waiting(tomorrow).await.unwrap().saves_today < a_day);
     done(store, &c, tomorrow).await;
@@ -761,12 +1341,25 @@ async fn a_day_has_an_end(store: &dyn CommitStore, boots: &dyn Boots, a_day: i64
 async fn all(store: &dyn CommitStore, boots: &dyn Boots) {
     one_at_a_time(store, boots).await;
     the_same_save_again(store, boots).await;
+    saves_that_cost_nothing_have_an_end_too(store, boots).await;
+    the_texts_of_what_never_happened_do_not_pile_up(store, boots).await;
+    one_that_reverted_is_paid_and_tried_again(store, boots).await;
+    who_hands_in_what_is_open(store, boots).await;
     lists_belong_to_versions(store, boots).await;
     the_pace(store, boots).await;
     a_dear_save_counts_for_several(store, boots).await;
     agents_do_not_wait_for_each_other(store, boots).await;
     put_back_and_taken_again(store, boots).await;
+    a_start_waits_for_what_another_disk_saves(store, boots).await;
+    the_last_save_and_the_one_before(store, boots).await;
+    only_what_was_mined_is_paid(store, boots).await;
+    a_save_says_from_which_block_on_it_was_made(store, boots).await;
     the_last_save_of_a_boot_that_was_ended(store, boots).await;
+    last_saves_run_ahead_of_the_pace_and_not_for_ever(store, boots).await;
+    what_a_container_did_not_get_saved(store, boots).await;
+    what_is_open_keeps_its_text(store, boots).await;
+    what_a_save_goes_on_from_does_not_pile_up(store, boots).await;
+    accounts_with_many_files(store, boots).await;
 }
 
 #[tokio::test]
@@ -776,6 +1369,7 @@ async fn the_mock_keeps_commits_as_the_contract_says() {
     let store = InMemoryCommitStore::new();
     *store.saves_a_day.lock().unwrap() = Some(40);
     a_day_has_an_end(store.as_ref(), &InMemory(store.clone()), 40).await;
+    nobody_uses_up_the_day_of_all(store.as_ref(), &InMemory(store.clone()), 40).await;
 }
 
 async fn empty_db() -> PgPool {
@@ -795,6 +1389,7 @@ async fn postgres_keeps_commits_as_the_contract_says() {
     let pool = empty_db().await;
     let store = PostgresCommitStore::with_saves_a_day(pool.clone(), 40);
     a_day_has_an_end(store.as_ref(), &Pg(pool.clone()), 40).await;
+    nobody_uses_up_the_day_of_all(store.as_ref(), &Pg(pool.clone()), 40).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -832,6 +1427,33 @@ async fn postgres_takes_one_of_many_at_once_and_none_of_a_former_boot() {
         claimed += usize::from(c.await.unwrap().is_some());
     }
     assert_eq!(claimed, 1);
+    for waits in [false, true] {
+        let seal = boots.agent().await;
+        boots.boot(seal, ONE).await;
+        let first = commit(seal, &["first"], &[("first", 1)]);
+        if waits {
+            assert_eq!(store.submit(&first, ONE, OWNER, now()).await.unwrap(), Submitted::Open(1));
+        } else {
+            take(store.as_ref(), &first, now()).await;
+        }
+        let tries: Vec<_> = (0..12)
+            .map(|n| {
+                let (store, c) = (store.clone(), farewell(seal, &format!("r{n}")));
+                tokio::spawn(async move { store.submit(&c, ONE, OWNER, now()).await.unwrap() })
+            })
+            .collect();
+        let mut taken = 0;
+        for t in tries {
+            match t.await.unwrap() {
+                Submitted::Open(2) => taken += 1,
+                Submitted::AnotherOpen(2) => {}
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(taken, 1, "one last save");
+        assert_eq!(store.outcome(seal, 1).await.unwrap().is_some(), waits);
+        boots.run("DELETE FROM agent_commits WHERE seal_id = $1", seal).await;
+    }
     boots.run("DELETE FROM deployments WHERE seal_id = $1", seal).await;
     assert!(store.outcome(seal, 1).await.is_err(), "it goes with its agent");
 }
@@ -897,7 +1519,7 @@ async fn postgres_who_ends_a_boot_leaves_it_its_last_save_or_not() {
     let (store, boots) = (PostgresCommitStore::new(pool.clone()), Pg(pool.clone()));
     let running = || async {
         let seal = boots.agent().await;
-        boots.boot(seal, ONE).await;
+        start(store.as_ref(), &boots, seal, ONE).await;
         seal
     };
     let left = |seal: SealId| {
@@ -945,6 +1567,36 @@ async fn postgres_who_ends_a_boot_leaves_it_its_last_save_or_not() {
     repo.reset_container_track(seal, None).await.unwrap();
     assert_eq!(left(seal).await, (Other, false));
 
+    for (sandbox_gone, owner, told) in [(false, OWNER, true), (true, OWNER, true), (false, buyer, false)] {
+        let seal = running().await;
+        store.runs(seal, ONE).await.unwrap();
+        if sandbox_gone {
+            repo.reset_container_track(seal, None).await.unwrap();
+        }
+        repo.prepare_status_boot(seal, new_disk, owner).await.unwrap().unwrap();
+        let lost = store.lost_before(seal, new_disk.unwrap()).await.unwrap();
+        assert_eq!(lost.is_some(), told, "a new owner hears nothing of the former one's work");
+    }
+
+    let seal = running().await;
+    let grant = attestor_shared::auth::operator::OperatorGrant {
+        version: 1,
+        owner: OWNER,
+        signed_message_b64: String::new(),
+        signature: vec![1u8].into(),
+        checkpoint_acceptance: None,
+    };
+    let update = repo.compare_and_swap_operator(seal, 0, grant).await.unwrap().unwrap();
+    assert_eq!(update.retired_sandbox_id.as_deref(), Some("sb"));
+    assert_eq!(left(seal).await, (JustClosed, false), "the owner is the same");
+    assert!(repo.pending_operator_teardowns().await.unwrap().contains(&(seal, "sb".to_string())));
+    assert!(repo.teardown_is_to_stop_first(seal, "sb").await.unwrap());
+    repo.teardown_was_told_to_stop(seal, "sb").await.unwrap();
+    assert!(!repo.teardown_is_to_stop_first(seal, "sb").await.unwrap());
+    repo.complete_operator_teardown(seal, "sb").await.unwrap();
+    boots.reset(seal, [5; 32]).await;
+    assert_eq!(left(seal).await, (JustClosed, true));
+
     let seal = running().await;
     boots.stop(seal).await;
     boots.ago(seal, CLOSED_BOOT_SAVES_SECS + 1).await;
@@ -971,6 +1623,38 @@ async fn postgres_who_ends_a_boot_leaves_it_its_last_save_or_not() {
     assert!(repo.bind_status_boot(seal, &record(), TWO, None, &claim).await.unwrap());
     assert_eq!(left(seal).await, (Other, false), "the next container has begun");
     assert_eq!(store.boot(seal, TWO).await.unwrap(), BootSeen::Current);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+async fn postgres_one_that_ends_and_one_that_comes_do_not_wait_for_each_other() {
+    let pool = empty_db().await;
+    let (store, boots) = (PostgresCommitStore::new(pool.clone()), Pg(pool.clone()));
+    let seal = boots.agent().await;
+    boots.boot(seal, ONE).await;
+    let mut refused = vec![];
+    for n in 0..100i64 {
+        let t = now() + secs(n * FOR_NOTHING_SECS);
+        let names: Vec<String> = (0..500).map(|k| format!("f{n}-{k}")).collect();
+        let named: Vec<(&str, u64)> = names.iter().map(|f| (f.as_str(), 1)).collect();
+        let c = commit(seal, &[&names[0]], &named);
+        let open = take(store.as_ref(), &c, t).await;
+        let ends = tokio::spawn({
+            let store = store.clone();
+            async move { store.settle(seal, open.number, &open.claim, &nothing_sent(1), false, t).await.map(|_| ()) }
+        });
+        let comes = tokio::spawn({
+            let store = store.clone();
+            async move { store.submit(&c, ONE, OWNER, t).await.map(|_| ()) }
+        });
+        for said in [ends.await.unwrap(), comes.await.unwrap()] {
+            refused.extend(said.err().map(|e| format!("round {n}: {e:#}")));
+        }
+        if let Some(open) = store.claim("w", t).await.unwrap() {
+            settle(store.as_ref(), &open, &Outcome::Stale, t).await;
+        }
+    }
+    assert!(refused.is_empty(), "{}: {:?}", refused.len(), refused.first());
 }
 
 /// The same history on both stores: every answer is the same.
@@ -1013,7 +1697,7 @@ async fn postgres_and_the_mock_answer_alike_whatever_happens() {
             let a = rng.gen_range(0..2);
             let seal = agents[a];
             let boot = [ONE, TWO][rng.gen_range(0..2)];
-            let what = rng.gen_range(0..16);
+            let what = rng.gen_range(0..19);
             history.push((step, what, a, boot[0]));
             let context = || format!("seed {seed}, {history:?}");
             match what {
@@ -1042,9 +1726,16 @@ async fn postgres_and_the_mock_answer_alike_whatever_happens() {
                     let more = ["f1", "f2", "f3"][rng.gen_range(0..3)];
                     let left: &[(&str, u64)] = if rng.gen_bool(0.3) { &[("l1", 7)] } else { &[] };
                     let last = rng.gen_bool(0.3);
+                    let base = version(["n1", "n2", "n3"][rng.gen_range(0..3)]);
                     let c = loose(
-                        payload(seal, B256::ZERO, &[name], &[(name, 10), (more, 1)], last),
+                        payload(seal, base, &[name], &[(name, 10), (more, 1)], last),
                         left,
+                    );
+                    assert_eq!(
+                        pg_store.has_open(&c).await.unwrap(),
+                        mock.has_open(&c).await.unwrap(),
+                        "{}",
+                        context()
                     );
                     let (x, y) = (
                         pg_store.submit(&c, boot, OWNER, t).await.unwrap(),
@@ -1082,9 +1773,19 @@ async fn postgres_and_the_mock_answer_alike_whatever_happens() {
                                 tx_hash: B256::from(rng.gen::<[u8; 32]>()),
                                 gas: rng.gen_range(1..3_000_000),
                             };
-                            pg_store.sent(seal, n, &x.claim, update, t).await.unwrap();
-                            mock.sent(seal, n, &y.claim, update, t).await.unwrap();
+                            assert_eq!(
+                                pg_store.sent(seal, n, &x.claim, update, t).await.unwrap(),
+                                mock.sent(seal, n, &y.claim, update, t).await.unwrap(),
+                                "{}",
+                                context()
+                            );
                         }
+                        14 | 15 => assert_eq!(
+                            pg_store.reverted(seal, n, &x.claim, t).await.unwrap(),
+                            mock.reverted(seal, n, &y.claim, t).await.unwrap(),
+                            "{}",
+                            context()
+                        ),
                         13 => {
                             let again = t + secs(rng.gen_range(0..100));
                             assert_eq!(
@@ -1100,9 +1801,10 @@ async fn postgres_and_the_mock_answer_alike_whatever_happens() {
                                 1 => Outcome::Failed("no".into()),
                                 _ => nothing_sent(rng.gen_range(1..1000)),
                             };
+                            let paid = rng.gen_bool(0.6);
                             assert_eq!(
-                                pg_store.settle(seal, n, &x.claim, &outcome, t).await.unwrap(),
-                                mock.settle(seal, n, &y.claim, &outcome, t).await.unwrap(),
+                                pg_store.settle(seal, n, &x.claim, &outcome, paid, t).await.unwrap(),
+                                mock.settle(seal, n, &y.claim, &outcome, paid, t).await.unwrap(),
                                 "{}",
                                 context()
                             );
@@ -1110,19 +1812,41 @@ async fn postgres_and_the_mock_answer_alike_whatever_happens() {
                     }
                 }
             }
-            if rng.gen_bool(0.1) {
-                let ticket = [rng.gen_range(1..4); 32];
+            let disk = [FIRST_DISK, [1; 32], [2; 32], [3; 32]][rng.gen_range(0..4)];
+            let since = rng.gen_bool(0.5).then(|| t - secs(rng.gen_range(0..600)));
+            assert_eq!(
+                pg_store.holds_up_a_start(seal, disk, since).await.unwrap(),
+                mock.holds_up_a_start(seal, disk, since).await.unwrap(),
+                "{}",
+                context()
+            );
+            if rng.gen_bool(0.2) {
                 assert_eq!(
-                    pg_store.leave_to_the_disk(seal, ticket, t).await.unwrap(),
-                    mock.leave_to_the_disk(seal, ticket, t).await.unwrap(),
+                    pg_store.may_save(seal, boot).await.unwrap(),
+                    mock.may_save(seal, boot).await.unwrap(),
                     "{}",
                     context()
                 );
             }
             if rng.gen_bool(0.1) {
-                pg_store.no_more(seal, boot).await.unwrap();
-                mock.no_more(seal, boot).await.unwrap();
+                pg_store.no_more(seal, boot, t).await.unwrap();
+                mock.no_more(seal, boot, t).await.unwrap();
             }
+            if rng.gen_bool(0.2) {
+                pg_store.runs(seal, boot).await.unwrap();
+                mock.runs(seal, boot).await.unwrap();
+            }
+            if rng.gen_bool(0.1) {
+                let words = rng.gen_bool(0.7).then_some("no_funds");
+                pg_store.leave_word(seal, boot, words).await.unwrap();
+                mock.leave_word(seal, boot, words).await.unwrap();
+            }
+            assert_eq!(
+                pg_store.lost_before(seal, disk).await.unwrap(),
+                mock.lost_before(seal, disk).await.unwrap(),
+                "{}",
+                context()
+            );
             if rng.gen_bool(0.05) {
                 let at = t + Duration::days(8);
                 assert_eq!(
@@ -1163,7 +1887,7 @@ async fn postgres_and_the_mock_answer_alike_whatever_happens() {
                     context()
                 );
                 for name in ["n1", "n2", "n3"] {
-                    let version = keccak256(hash(name));
+                    let version = version(name);
                     assert_eq!(
                         pg_store.files_of(*seal, version).await.unwrap(),
                         mock.files_of(*seal, version).await.unwrap(),
@@ -1190,6 +1914,29 @@ async fn postgres_and_the_mock_answer_alike_whatever_happens() {
 
 #[tokio::test]
 #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+async fn postgres_what_an_account_may_hold_is_counted_in_rows() {
+    let pool = empty_db().await;
+    let (store, boots) = (PostgresCommitStore::new(pool.clone()), Pg(pool.clone()));
+    let (seal, t) = (boots.agent().await, now());
+    boots.boot(seal, ONE).await;
+    let lists = ["x", "y"].map(|l| (0..500).map(|k| format!("{l}{k}")).collect::<Vec<_>>());
+    for n in 0..20i64 {
+        let mut named: Vec<(&str, u64)> = vec![("b", 1)];
+        named.extend(lists[n as usize % 2].iter().map(|f| (f.as_str(), 0)));
+        let at = t + secs(FOR_NOTHING_SECS * n);
+        done(store.as_ref(), &commit(seal, &["b"], &named), at).await;
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_files WHERE seal_id = $1")
+            .bind(seal.as_slice())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 1 + 500 * (n + 1), "the lists take turns");
+        assert_eq!(store.files_held(OWN).await.unwrap(), rows as u64);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
 async fn postgres_a_save_costs_the_same_however_many_came_before() {
     let pool = empty_db().await;
     let (store, boots) = (PostgresCommitStore::new(pool.clone()), Pg(pool.clone()));
@@ -1205,8 +1952,8 @@ async fn postgres_a_save_costs_the_same_however_many_came_before() {
     };
     let mut took = vec![];
     for n in 1..=1500i64 {
-        let start = std::time::Instant::now();
-        assert_eq!(done(store.as_ref(), &nth(n), t).await, n);
+        let (start, at) = (std::time::Instant::now(), t + secs(n * FOR_NOTHING_SECS));
+        assert_eq!(done(store.as_ref(), &nth(n), at).await, n);
         took.push(start.elapsed());
     }
     let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_files WHERE seal_id = $1")
@@ -1254,7 +2001,7 @@ fn what_a_commit_must_be() {
     assert_eq!(change(&|v| { v["files"].as_array_mut().unwrap().remove(0); }), BadCommit::FilesMissing);
     let malformed: [&dyn Fn(&mut serde_json::Value); 12] = [
         &|v| v["v"] = json!(2),
-        &|v| v["files"][0]["size"] = json!(i64::MAX as u64 + 1),
+        &|v| v["files"][0]["size"] = json!(MAX_FILE + 1),
         &|v| v["loose"] = json!([v["files"][0]]),
         &|v| v["loose"] = json!([{"account": "", "hash": hash("l"), "size": 1}]),
         &|v| v["agent_id"] = json!("0x2a"),
@@ -1313,12 +2060,17 @@ fn a_question_is_told_from_a_commit() {
         let handed = ask(json!({ "last": last })).unwrap();
         assert_eq!(
             handed,
-            Handed::Question(Question { seal_id: seal, agent_id: U256::from(42), last, over: false })
+            Handed::Question(Question { seal_id: seal, agent_id: U256::from(42), last, over: false, left: None })
         );
         assert_eq!((handed.seal_id(), handed.agent_id(), handed.last()), (seal, U256::from(42), last));
     }
     assert!(!ask(json!({})).unwrap().last());
     assert!(matches!(ask(json!({"over": true})), Ok(Handed::Question(Question { over: true, .. }))));
+    let words = "没存上".repeat(LONGEST_WORDS);
+    match ask(json!({"last": true, "left": words})).unwrap() {
+        Handed::Question(q) => assert_eq!(q.left.unwrap(), "没存上".repeat(LONGEST_WORDS / 3)),
+        other => panic!("{other:?}"),
+    }
     assert!(matches!(ask(json!({"v": 2})), Err(BadCommit::Malformed(_))));
     assert!(matches!(ask(json!({"agent_id": "042"})), Err(BadCommit::Malformed(_))));
     assert!(matches!(ask(json!({"seal_id": "0x01"})), Err(BadCommit::Malformed(_))));
@@ -1379,12 +2131,14 @@ async fn the_files_are_those_of_the_version_on_chain() {
         chain: chain.clone(),
         deployments: deployments.clone(),
     };
-    let [source, clone, grandchild, unminted] = [1u8, 2, 3, 4].map(B256::repeat_byte);
+    let [source, clone, grandchild, unminted, new_clone, orphan] = [1u8, 2, 3, 4, 5, 6].map(B256::repeat_byte);
     for (seal, id, from) in [
         (source, Some(5u64), None),
         (clone, Some(6), Some(source)),
         (grandchild, Some(7), Some(clone)),
         (unminted, None, None),
+        (new_clone, None, Some(clone)),
+        (orphan, None, Some(B256::repeat_byte(9))),
     ] {
         let mut d = deployment_fixture(seal);
         d.agent_id = id.map(U256::from);
@@ -1415,6 +2169,8 @@ async fn the_files_are_those_of_the_version_on_chain() {
         vec![],
     );
     assert_eq!(known.current_files(source).await.unwrap(), vec![], "nothing on v2");
+    assert_eq!(known.current_files(new_clone).await.unwrap(), vec![], "nor has its clone");
+    assert!(known.current_files(orphan).await.is_err(), "nobody knows where its data is");
     chain.seed_idata(vec![entry("a2")], vec![]);
     head(1);
     assert!(
@@ -1425,6 +2181,7 @@ async fn the_files_are_those_of_the_version_on_chain() {
     assert_eq!(known.current_files(source).await.unwrap(), new.files);
     assert_eq!(known.current_files(clone).await.unwrap(), new.files);
     assert_eq!(known.current_files(grandchild).await.unwrap(), new.files);
+    assert_eq!(known.current_files(new_clone).await.unwrap(), new.files, "it is on v2 before its mint is noted");
     chain.seed_idata(vec![entry("a1")], vec![]);
     assert_eq!(known.current_files(clone).await.unwrap(), old.files, "the version it was made from");
     chain.seed_idata(vec![entry("a3")], vec![]);

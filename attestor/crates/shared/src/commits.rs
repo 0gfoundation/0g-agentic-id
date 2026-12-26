@@ -1,4 +1,5 @@
 use crate::agent_storage::{AgentFile, AgentFiles};
+use crate::clock;
 use crate::repo::deployment_tx;
 use crate::traits::{ChainClient, DeploymentRepo, SentUpdate};
 use crate::types::{AgentId, IntelligentData, SealId};
@@ -14,15 +15,24 @@ use std::sync::{Arc, Mutex};
 pub const MAX_ENTRIES: usize = 32;
 pub const MAX_DESCRIPTION: usize = 4096;
 pub const MAX_SEALED_KEY: usize = 2048;
-pub const MAX_FILES: usize = 20_000;
+pub const MAX_FILES: usize = 25_000;
+pub const MAX_FILE: u64 = 1 << 30;
 pub const AT_ONCE: i32 = 10;
+pub const LAST_ONES_AHEAD: i32 = 10;
 pub const THEN_EVERY_SECS: i64 = 7 * 60;
 pub const GAS_OF_A_SAVE: u64 = 750_000;
 pub const SAVES_A_DAY: i64 = 2_000;
 pub const DAY_IS_FULL_SECS: i64 = 15 * 60;
+pub const FOR_NOTHING_SECS: i64 = 30;
+pub const KEPT_TEXTS: i64 = 10;
+pub const MOST_FILES_HELD: u64 = 100_000;
+pub const REVERTS: i32 = 3;
+pub const MOST_BASES: usize = 32;
+pub const LEARNS_WITHIN_SECS: i64 = 2 * 60;
 pub const CLAIM_LOST_AFTER_SECS: i64 = 60;
 pub const KEEP_UNDONE_DAYS: i64 = 7;
 pub const CLOSED_BOOT_SAVES_SECS: i64 = 60;
+pub const LONGEST_WORDS: usize = 300;
 pub const STORAGE_V2: &str = "0g-storage-v2";
 const CLONES_OF_CLONES: usize = 16;
 
@@ -36,6 +46,7 @@ pub struct AgentCommit {
     pub files: Vec<AgentFile>,
     pub loose: Vec<AgentFile>,
     pub last: bool,
+    pub block: u64,
     payload: String,
 }
 
@@ -45,6 +56,7 @@ pub struct Question {
     pub agent_id: AgentId,
     pub last: bool,
     pub over: bool,
+    pub left: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,6 +78,8 @@ impl Handed {
             last: bool,
             #[serde(default)]
             over: bool,
+            #[serde(default)]
+            left: String,
         }
         let wire: Wire = serde_json::from_str(payload)
             .map_err(|e| BadCommit::Malformed(format!("the commit cannot be read: {e}")))?;
@@ -80,6 +94,8 @@ impl Handed {
             agent_id: agent_id(&wire.agent_id)?,
             last: wire.last,
             over: wire.over,
+            left: (!wire.left.is_empty())
+                .then(|| wire.left.chars().take(LONGEST_WORDS).collect()),
         }))
     }
 
@@ -162,6 +178,8 @@ impl AgentCommit {
             loose: Vec<File>,
             #[serde(default)]
             last: bool,
+            #[serde(default)]
+            block: u64,
         }
         fn listed(files: Vec<File>) -> Vec<AgentFile> {
             in_order(
@@ -201,7 +219,7 @@ impl AgentCommit {
         }
         let mut seen = HashSet::new();
         for file in files.iter().chain(&wire.loose) {
-            if file.account.is_empty() || file.account.len() > 64 || i64::try_from(file.size).is_err() {
+            if file.account.is_empty() || file.account.len() > 64 || file.size > MAX_FILE {
                 return Err(bad("a file without an account or a size"));
             }
             if !seen.insert((&file.account, file.hash)) {
@@ -229,6 +247,7 @@ impl AgentCommit {
             files: listed(files),
             loose: listed(wire.loose),
             last: wire.last,
+            block: wire.block,
             payload: payload.to_string(),
         })
     }
@@ -286,6 +305,7 @@ pub enum BootSeen {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Standing {
     pub open: Option<i64>,
+    pub under_way: bool,
     pub retry_at: Option<DateTime<Utc>>,
     pub block: u64,
 }
@@ -295,11 +315,14 @@ pub struct OpenCommit {
     pub number: i64,
     pub claim: String,
     pub commit: AgentCommit,
+    pub bases: Vec<B256>,
     pub owner: Address,
     pub of_present_boot: bool,
+    pub disk_is_there: bool,
     pub taken_at: DateTime<Utc>,
     pub tried_at: DateTime<Utc>,
     pub tries: i32,
+    pub reverts: i32,
     pub tx_hash: Option<B256>,
     pub sent_at: Option<DateTime<Utc>>,
     pub not_before: u64,
@@ -346,7 +369,7 @@ pub trait CommitStore: Send + Sync {
         claim: &str,
         update: SentUpdate,
         now: DateTime<Utc>,
-    ) -> anyhow::Result<()>;
+    ) -> anyhow::Result<bool>;
     async fn put_back(
         &self,
         seal_id: SealId,
@@ -360,20 +383,47 @@ pub trait CommitStore: Send + Sync {
         number: i64,
         claim: &str,
         outcome: &Outcome,
+        paid_for: bool,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<bool>;
+    async fn reverted(
+        &self,
+        seal_id: SealId,
+        number: i64,
+        claim: &str,
         now: DateTime<Utc>,
     ) -> anyhow::Result<bool>;
     async fn is_open(&self, seal_id: SealId) -> anyhow::Result<bool>;
-    async fn no_more(&self, seal_id: SealId, boot: [u8; 32]) -> anyhow::Result<()>;
+    async fn has_open(&self, commit: &AgentCommit) -> anyhow::Result<bool>;
+    async fn holds_up_a_start(
+        &self,
+        seal_id: SealId,
+        disk: [u8; 32],
+        settled_since: Option<DateTime<Utc>>,
+    ) -> anyhow::Result<bool>;
+    async fn may_save(&self, seal_id: SealId, boot: [u8; 32]) -> anyhow::Result<bool>;
+    async fn runs(&self, seal_id: SealId, boot: [u8; 32]) -> anyhow::Result<()>;
+    async fn no_more(
+        &self,
+        seal_id: SealId,
+        boot: [u8; 32],
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<()>;
+    async fn leave_word(
+        &self,
+        seal_id: SealId,
+        boot: [u8; 32],
+        left: Option<&str>,
+    ) -> anyhow::Result<()>;
+    async fn lost_before(
+        &self,
+        seal_id: SealId,
+        disk: [u8; 32],
+    ) -> anyhow::Result<Option<String>>;
     async fn last_save_expected(
         &self,
         seal_id: SealId,
         within: Duration,
-    ) -> anyhow::Result<bool>;
-    async fn leave_to_the_disk(
-        &self,
-        seal_id: SealId,
-        ticket: [u8; 32],
-        now: DateTime<Utc>,
     ) -> anyhow::Result<bool>;
     async fn last_block(&self, seal_id: SealId) -> anyhow::Result<u64>;
     async fn waiting(&self, now: DateTime<Utc>) -> anyhow::Result<Waiting>;
@@ -384,6 +434,8 @@ pub trait CommitStore: Send + Sync {
     ) -> anyhow::Result<Option<Vec<AgentFile>>>;
     async fn held_bytes(&self, account: &str) -> anyhow::Result<u64>;
     async fn held_with(&self, account: &str, files: &[AgentFile]) -> anyhow::Result<u64>;
+    async fn files_held(&self, account: &str) -> anyhow::Result<u64>;
+    async fn crowded(&self, from: u64) -> anyhow::Result<Vec<(String, u64)>>;
     async fn forget_undone(&self, now: DateTime<Utc>) -> anyhow::Result<u64>;
 }
 
@@ -401,6 +453,16 @@ impl AgentFiles for FilesOnChain {
             .get(agent)
             .await?
             .ok_or_else(|| anyhow::anyhow!("no such agent"))?;
+        for _ in 0..CLONES_OF_CLONES {
+            let (None, Some(clone)) = (holder.agent_id, &holder.clone_params) else {
+                break;
+            };
+            holder = self
+                .deployments
+                .get(clone.source_seal_id)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("the agent that this clone is made from is not known"))?;
+        }
         let Some(agent_id) = holder.agent_id else {
             return Ok(Vec::new());
         };
@@ -441,8 +503,52 @@ pub fn saves_a_day(setting: Option<&str>) -> anyhow::Result<i64> {
         .ok_or_else(|| anyhow::anyhow!("ATTESTOR_SAVES_A_DAY is {setting:?}, not a number above 0"))
 }
 
-fn too_soon(paid_until: Option<DateTime<Utc>>, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
-    let retry_at = paid_until? - Duration::seconds(THEN_EVERY_SECS) * (AT_ONCE - 1);
+pub fn share_of(saves_a_day: i64) -> i64 {
+    (saves_a_day / 5).max(2 * i64::from(AT_ONCE)).min(saves_a_day)
+}
+
+pub fn did_not_get_on_chain(why: &str, disk_is_there: bool) -> String {
+    let then = if disk_is_there {
+        "its sandbox still has it and saves it at the next start; a reset loses it"
+    } else {
+        "it goes on from the save before"
+    };
+    let why = crate::without_addresses(why);
+    format!("what the agent saved last did not get on chain ({why}): {then}")
+}
+
+pub const CHANGED_BY_ANOTHER: &str = "what the agent saved last did not get on chain: its data there was changed by somebody else, and it goes on from that";
+pub const ENDED_WITHOUT_A_WORD: &str = "the agent's last container ended without saying that everything was saved; what it did last may be missing";
+
+struct Ending {
+    over: bool,
+    left: Option<String>,
+    newest: Option<(String, Option<String>)>,
+}
+
+impl Ending {
+    fn lost(self) -> Option<String> {
+        if let Some((state, reason)) = &self.newest {
+            return match state.as_str() {
+                "stale" => Some(CHANGED_BY_ANOTHER.to_string()),
+                "failed" => Some(did_not_get_on_chain(reason.as_deref().unwrap_or("it failed"), false)),
+                _ => None,
+            };
+        }
+        match self.left {
+            Some(left) => Some(did_not_get_on_chain(&left, false)),
+            None if self.over => None,
+            None => Some(ENDED_WITHOUT_A_WORD.to_string()),
+        }
+    }
+}
+
+fn too_soon(
+    paid_until: Option<DateTime<Utc>>,
+    ahead: i32,
+    now: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    let retry_at = paid_until? - Duration::seconds(THEN_EVERY_SECS) * (AT_ONCE - 1 + ahead);
     (retry_at > now).then_some(retry_at)
 }
 
@@ -450,21 +556,43 @@ fn saves_of(gas: u64) -> i32 {
     gas.div_ceil(GAS_OF_A_SAVE).clamp(1, 100) as i32
 }
 
-fn paid(paid_until: Option<DateTime<Utc>>, now: DateTime<Utc>, gas: u64) -> DateTime<Utc> {
-    paid_until.map_or(now, |t| t.max(now)) + Duration::seconds(THEN_EVERY_SECS) * saves_of(gas)
+fn paid(paid_until: Option<DateTime<Utc>>, now: DateTime<Utc>, gas: u64) -> Price {
+    let (saves, from) = (saves_of(gas), paid_until.map_or(now, |t| t.max(now)));
+    (saves, from + Duration::seconds(THEN_EVERY_SECS) * saves)
 }
+
+fn for_nothing(paid_until: Option<DateTime<Utc>>, now: DateTime<Utc>) -> Price {
+    let from = paid_until.map_or(now, |t| t.max(now));
+    (0, from + Duration::seconds(FOR_NOTHING_SECS))
+}
+
+type Price = (i32, DateTime<Utc>);
 
 struct Newest {
     number: i64,
-    open: bool,
     done: bool,
+    stale: bool,
     payload_hash: B256,
     paid_until: Option<DateTime<Utc>>,
 }
 
+struct Open {
+    number: i64,
+    boot: [u8; 32],
+    ticket: Option<[u8; 32]>,
+    waits: bool,
+    payload_hash: B256,
+    bases: Vec<B256>,
+    version: B256,
+}
+
 struct Seen {
+    boot: [u8; 32],
+    ticket: Option<[u8; 32]>,
     newest: Option<Newest>,
+    open: Vec<Open>,
     said_farewell: bool,
+    own_today: i64,
     saves_today: i64,
     saves_a_day: i64,
 }
@@ -473,32 +601,81 @@ enum Verdict {
     Same(i64),
     Another(i64),
     Wait(DateTime<Utc>),
-    Take(i64),
+    Take(Place),
+}
+
+impl Verdict {
+    fn place(self) -> Result<Place, Submitted> {
+        match self {
+            Verdict::Same(number) => Err(Submitted::Open(number)),
+            Verdict::Another(number) => Err(Submitted::AnotherOpen(number)),
+            Verdict::Wait(retry_at) => Err(Submitted::TooSoon { retry_at }),
+            Verdict::Take(place) => Ok(place),
+        }
+    }
+}
+
+struct Place {
+    number: i64,
+    replaces: Option<i64>,
+    bases: Vec<B256>,
 }
 
 impl Seen {
     fn judge(&self, payload: Option<B256>, last: bool, now: DateTime<Utc>) -> Verdict {
+        if let Some(same) = self.open.iter().find(|o| Some(o.payload_hash) == payload) {
+            return Verdict::Same(same.number);
+        }
         let newest = self.newest.as_ref();
-        let same = newest.is_some_and(|n| Some(n.payload_hash) == payload);
-        if let Some(open) = newest.filter(|n| n.open) {
-            return if same {
-                Verdict::Same(open.number)
-            } else {
-                Verdict::Another(open.number)
-            };
+        let same = newest.filter(|n| Some(n.payload_hash) == payload);
+        if let Some(over) = same.filter(|n| last && (n.done || n.stale)) {
+            return Verdict::Same(over.number);
         }
-        let repeats = same && newest.is_some_and(|n| n.done);
         let farewell = last && !self.said_farewell;
-        if !repeats && !farewell {
-            if let Some(retry_at) = too_soon(newest.and_then(|n| n.paid_until), now) {
-                return Verdict::Wait(retry_at);
+        let mut replaces = None;
+        if let Some(open) = self.open.last() {
+            let of_this_disk = self.ticket.is_some() && open.ticket == self.ticket;
+            let follows = farewell && (open.boot == self.boot || of_this_disk);
+            let instead = open.waits && (follows || of_this_disk && open.boot != self.boot);
+            if !follows && !instead {
+                return Verdict::Another(open.number);
             }
-            if self.saves_today >= self.saves_a_day {
-                return Verdict::Wait(now + Duration::seconds(DAY_IS_FULL_SECS));
+            replaces = instead.then_some(open.number);
+        }
+        let mut bases = vec![];
+        for base in self.open.iter().flat_map(|o| o.bases.iter().chain([&o.version])) {
+            if !bases.contains(base) {
+                bases.push(*base);
             }
         }
-        Verdict::Take(newest.map_or(1, |n| n.number + 1))
+        if let Some(open) = self.open.last().filter(|_| bases.len() >= MOST_BASES) {
+            return Verdict::Another(open.number);
+        }
+        let ahead = if farewell { LAST_ONES_AHEAD } else { 0 };
+        let too_soon = too_soon(newest.and_then(|n| n.paid_until), ahead, now);
+        let day_is_full = !farewell && self.saves_today >= self.saves_a_day
+            || self.own_today >= share_of(self.saves_a_day) + i64::from(ahead);
+        let day_is_full = day_is_full.then(|| now + Duration::seconds(DAY_IS_FULL_SECS));
+        if let Some(retry_at) = too_soon.or(day_is_full) {
+            let done = same.filter(|n| n.done);
+            return done.map_or(Verdict::Wait(retry_at), |n| Verdict::Same(n.number));
+        }
+        Verdict::Take(Place {
+            number: newest.map_or(1, |n| n.number + 1),
+            replaces,
+            bases,
+        })
     }
+}
+
+fn bases(commit: &AgentCommit, place: &Place) -> Vec<B256> {
+    let mut all = vec![commit.base];
+    for base in &place.bases {
+        if !all.contains(base) {
+            all.push(*base);
+        }
+    }
+    all
 }
 
 pub struct PostgresCommitStore {
@@ -520,26 +697,43 @@ impl PostgresCommitStore {
         on: &mut PgConnection,
         seal_id: SealId,
         boot: [u8; 32],
+        ticket: Option<[u8; 32]>,
         now: DateTime<Utc>,
     ) -> anyhow::Result<Seen> {
-        let newest = sqlx::query(
-            r#"SELECT number, state, payload_hash, paid_until FROM agent_commits
-               WHERE seal_id = $1 ORDER BY number DESC LIMIT 1"#,
+        let rows = sqlx::query(
+            r#"SELECT number, state, boot, ticket, payload_hash, bases, version, paid_until,
+                      state = 'queued' AND tx_hash IS NULL AS waits
+                 FROM agent_commits
+                WHERE seal_id = $1 AND (state IN ('queued', 'sending')
+                   OR number = (SELECT max(number) FROM agent_commits WHERE seal_id = $1))
+                ORDER BY number FOR UPDATE"#,
         )
         .bind(seal_id.as_slice())
-        .fetch_optional(&mut *on)
-        .await?
-        .map(|row| {
+        .fetch_all(&mut *on)
+        .await?;
+        let mut open = Vec::new();
+        let mut newest = None;
+        for row in &rows {
             let state: String = row.try_get("state")?;
-            anyhow::Ok(Newest {
+            newest = Some(Newest {
                 number: row.try_get("number")?,
-                open: matches!(state.as_str(), "queued" | "sending"),
                 done: state == "done",
-                payload_hash: hash_of(&row, "payload_hash")?,
+                stale: state == "stale",
+                payload_hash: hash_of(row, "payload_hash")?,
                 paid_until: row.try_get("paid_until")?,
-            })
-        })
-        .transpose()?;
+            });
+            if matches!(state.as_str(), "queued" | "sending") {
+                open.push(Open {
+                    number: row.try_get("number")?,
+                    boot: hash_of(row, "boot")?.0,
+                    ticket: some_hash_of(row, "ticket")?.map(|t| t.0),
+                    waits: row.try_get("waits")?,
+                    payload_hash: hash_of(row, "payload_hash")?,
+                    bases: bases_of(row)?,
+                    version: hash_of(row, "version")?,
+                });
+            }
+        }
         let said_farewell = sqlx::query_scalar(
             r#"SELECT EXISTS (SELECT 1 FROM agent_commits
                 WHERE seal_id = $1 AND boot = $2 AND last AND state IN ('queued', 'sending', 'done'))"#,
@@ -549,19 +743,39 @@ impl PostgresCommitStore {
         .fetch_one(&mut *on)
         .await?;
         Ok(Seen {
+            boot,
+            ticket,
             newest,
+            open,
             said_farewell,
-            saves_today: saves_since(on, now - Duration::days(1)).await?,
+            own_today: saves_since(on, Some(seal_id), now - Duration::days(1)).await?,
+            saves_today: saves_since(on, None, now - Duration::days(1)).await?,
             saves_a_day: self.saves_a_day,
         })
     }
 }
 
-async fn saves_since(on: &mut PgConnection, since: DateTime<Utc>) -> anyhow::Result<i64> {
-    Ok(sqlx::query_scalar(
-        "SELECT COALESCE(SUM(saves), 0)::bigint FROM agent_commits WHERE sent_at > $1",
-    )
+fn bases_of(row: &PgRow) -> anyhow::Result<Vec<B256>> {
+    row.try_get::<Vec<Vec<u8>>, _>("bases")?
+        .iter()
+        .map(|b| Ok(B256::try_from(b.as_slice())?))
+        .collect()
+}
+
+async fn saves_since(
+    on: &mut PgConnection,
+    of: Option<SealId>,
+    since: DateTime<Utc>,
+) -> anyhow::Result<i64> {
+    let whose = if of.is_some() { "seal_id = $2 AND" } else { "$2::bytea IS NULL AND" };
+    Ok(sqlx::query_scalar(&format!(
+        r#"SELECT ((SELECT COALESCE(SUM(saves), 0) FROM agent_commits
+                     WHERE {whose} saves > 0 AND settled_at > $1)
+                 + (SELECT COALESCE(SUM(saves + 1), 0) FROM agent_commits
+                     WHERE {whose} state IN ('queued', 'sending')))::bigint"#
+    ))
     .bind(since)
+    .bind(of.map(|seal| seal.to_vec()))
     .fetch_one(on)
     .await?)
 }
@@ -570,7 +784,7 @@ async fn boot_seen(
     on: &mut PgConnection,
     seal_id: SealId,
     boot: [u8; 32],
-) -> anyhow::Result<(BootSeen, Option<Vec<u8>>)> {
+) -> anyhow::Result<(BootSeen, Option<[u8; 32]>)> {
     let row = sqlx::query(
         r#"SELECT COALESCE(enabled AND binding_hash = $2, FALSE) AS current,
                   COALESCE(closed_hash = $2 AND closed_at > now() - make_interval(secs => $3), FALSE) AS closed,
@@ -585,10 +799,11 @@ async fn boot_seen(
     let Some(row) = row else {
         return Ok((BootSeen::Other, None));
     };
+    let disk = |column| anyhow::Ok(some_hash_of(&row, column)?.map(|t| t.0));
     Ok(if row.try_get("current")? {
-        (BootSeen::Current, row.try_get("ticket_hash")?)
+        (BootSeen::Current, disk("ticket_hash")?)
     } else if row.try_get("closed")? {
-        (BootSeen::JustClosed, row.try_get("closed_ticket")?)
+        (BootSeen::JustClosed, disk("closed_ticket")?)
     } else {
         (BootSeen::Other, None)
     })
@@ -709,7 +924,8 @@ impl CommitStore for PostgresCommitStore {
     ) -> anyhow::Result<Standing> {
         let block = self.last_block(seal_id).await?;
         let mut on = self.pool.acquire().await?;
-        let seen = self.seen(&mut on, seal_id, boot, now).await?;
+        let (_, ticket) = boot_seen(&mut on, seal_id, boot).await?;
+        let seen = self.seen(&mut on, seal_id, boot, ticket, now).await?;
         Ok(standing(&seen, last, now, block))
     }
 
@@ -728,35 +944,51 @@ impl CommitStore for PostgresCommitStore {
             .await?;
         let (seen, ticket) = boot_seen(&mut tx, seal, boot).await?;
         if seen != BootSeen::Current && !(seen == BootSeen::JustClosed && commit.last) {
+            tx.rollback().await?;
             return Ok(Submitted::NotTheCurrentBoot);
         }
-        let seen = self.seen(&mut tx, seal, boot, now).await?;
-        let number = match seen.judge(Some(payload_hash), commit.last, now) {
-            Verdict::Same(number) => return Ok(Submitted::Open(number)),
-            Verdict::Another(number) => return Ok(Submitted::AnotherOpen(number)),
-            Verdict::Wait(retry_at) => return Ok(Submitted::TooSoon { retry_at }),
-            Verdict::Take(number) => number,
+        let seen = self.seen(&mut tx, seal, boot, ticket, now).await?;
+        let place = match seen.judge(Some(payload_hash), commit.last, now).place() {
+            Ok(place) => place,
+            Err(said) => {
+                tx.rollback().await?;
+                return Ok(said);
+            }
         };
+        let mut paid_until = seen.newest.as_ref().and_then(|n| n.paid_until);
+        if let Some(number) = place.replaces {
+            let price = for_nothing(paid_until, now);
+            paid_until = Some(price.1);
+            let payload = sqlx::query_scalar("SELECT payload FROM agent_commits WHERE seal_id = $1 AND number = $2")
+                .bind(seal.as_slice())
+                .bind(number)
+                .fetch_one(&mut *tx)
+                .await?;
+            end(&mut tx, seal, number, payload, &Outcome::Stale, price, now).await?;
+        }
+        let bases = bases(commit, &place);
+        let bases: Vec<&[u8]> = bases.iter().map(|b| b.as_slice()).collect();
         sqlx::query(
             r#"INSERT INTO agent_commits
-                 (seal_id, number, state, boot, last, payload_hash, payload, version, paid_until, created_at, owner, ticket)
-               VALUES ($1, $2, 'queued', $3, $9, $4, $5, $6, $7, $8, $10, $11)"#,
+                 (seal_id, number, state, boot, last, payload_hash, payload, version, paid_until, created_at, owner, ticket, bases)
+               VALUES ($1, $2, 'queued', $3, $9, $4, $5, $6, $7, $8, $10, $11, $12)"#,
         )
         .bind(seal.as_slice())
-        .bind(number)
+        .bind(place.number)
         .bind(boot.as_slice())
         .bind(payload_hash.as_slice())
         .bind(&commit.payload)
         .bind(commit.version().as_slice())
-        .bind(seen.newest.and_then(|n| n.paid_until))
+        .bind(paid_until)
         .bind(now)
         .bind(commit.last)
         .bind(owner.as_slice())
-        .bind(ticket)
+        .bind(ticket.map(|t| t.to_vec()))
+        .bind(&bases)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(Submitted::Open(number))
+        Ok(Submitted::Open(place.number))
     }
 
     async fn outcome(&self, seal_id: SealId, number: i64) -> anyhow::Result<Option<Outcome>> {
@@ -786,19 +1018,26 @@ impl CommitStore for PostgresCommitStore {
             let claim = new_claim(worker);
             let row = sqlx::query(
                 r#"WITH next AS (
-                     SELECT seal_id, number FROM agent_commits
-                      WHERE (state = 'queued' AND (again_at IS NULL OR again_at <= $3))
-                         OR (state = 'sending' AND kept_at < $2)
-                      ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED)
+                     SELECT n.seal_id, n.number FROM agent_commits n
+                      WHERE (n.state = 'queued' AND (n.again_at IS NULL OR n.again_at <= $3)
+                          OR n.state = 'sending' AND n.kept_at < $2)
+                        AND NOT EXISTS (SELECT 1 FROM agent_commits o
+                                         WHERE o.seal_id = n.seal_id AND o.number < n.number
+                                           AND o.state IN ('queued', 'sending'))
+                      ORDER BY n.tx_hash IS NOT NULL, n.created_at LIMIT 1 FOR UPDATE SKIP LOCKED)
                    UPDATE agent_commits c
                       SET state = 'sending', worker = $1, kept_at = $3, again_at = NULL,
                           tried_at = COALESCE(c.tried_at, $3), tries = c.tries + 1
                      FROM next WHERE c.seal_id = next.seal_id AND c.number = next.number
-                   RETURNING c.seal_id, c.number, c.payload, c.created_at, c.tx_hash, c.sent_at, c.tried_at, c.tries, c.owner,
+                   RETURNING c.seal_id, c.number, c.payload, c.created_at, c.tx_hash, c.sent_at, c.tried_at, c.tries, c.reverts, c.owner, c.bases,
                      (SELECT d.block FROM agent_commits d WHERE d.seal_id = c.seal_id AND d.state = 'done'
                        ORDER BY d.number DESC LIMIT 1) AS not_before,
                      EXISTS (SELECT 1 FROM container_status_bindings b
-                              WHERE b.seal_id = c.seal_id AND b.enabled AND b.binding_hash = c.boot) AS present"#,
+                              WHERE b.seal_id = c.seal_id AND b.enabled AND b.binding_hash IS NOT NULL
+                                AND (b.binding_hash = c.boot OR b.ticket_hash = c.ticket)) AS present,
+                     EXISTS (SELECT 1 FROM container_status_bindings b
+                              WHERE b.seal_id = c.seal_id AND b.ticket_hash = c.ticket)
+                       AND NOT EXISTS (SELECT 1 FROM operator_teardowns t WHERE t.seal_id = c.seal_id) AS disk"#,
             )
             .bind(&claim)
             .bind(now - Duration::seconds(CLAIM_LOST_AFTER_SECS))
@@ -807,28 +1046,32 @@ impl CommitStore for PostgresCommitStore {
             .await?;
             let Some(row) = row else { return Ok(None) };
             let number: i64 = row.try_get("number")?;
-            let commit = match AgentCommit::parse(&row.try_get::<String, _>("payload")?) {
+            let payload: Option<String> = row.try_get("payload")?;
+            let commit = match AgentCommit::parse(payload.as_deref().unwrap_or_default()) {
                 Ok(commit) => commit,
                 Err(error) => {
                     let seal_id = SealId::try_from(row.try_get::<Vec<u8>, _>("seal_id")?.as_slice())?;
                     tracing::error!(?seal_id, number, %error, "a save cannot be read any more; it is given up");
                     let why = Outcome::Failed("this attestor cannot read it any more".into());
-                    self.settle(seal_id, number, &claim, &why, now).await?;
+                    self.settle(seal_id, number, &claim, &why, false, now).await?;
                     continue;
                 }
             };
             return Ok(Some(OpenCommit {
                 number,
                 claim,
+                bases: bases_of(&row)?,
+                not_before: block_of(row.try_get("not_before")?)?.max(commit.block),
                 commit,
                 owner: Address::try_from(row.try_get::<Vec<u8>, _>("owner")?.as_slice())?,
                 of_present_boot: row.try_get("present")?,
+                disk_is_there: row.try_get("disk")?,
                 taken_at: row.try_get("created_at")?,
                 tried_at: row.try_get("tried_at")?,
                 tries: row.try_get("tries")?,
+                reverts: row.try_get("reverts")?,
                 tx_hash: some_hash_of(&row, "tx_hash")?,
                 sent_at: row.try_get("sent_at")?,
-                not_before: block_of(row.try_get("not_before")?)?,
             }));
         }
     }
@@ -860,34 +1103,46 @@ impl CommitStore for PostgresCommitStore {
         claim: &str,
         update: SentUpdate,
         now: DateTime<Utc>,
-    ) -> anyhow::Result<()> {
-        let mut tx = deployment_tx(&self.pool).await?;
-        let row = sqlx::query(
-            r#"SELECT paid_until FROM agent_commits
-               WHERE seal_id = $1 AND number = $2 AND worker = $3 AND state = 'sending' FOR UPDATE"#,
-        )
-        .bind(seal_id.as_slice())
-        .bind(number)
-        .bind(claim)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some(row) = row else { return Ok(()) };
-        let paid_until: Option<DateTime<Utc>> = row.try_get("paid_until")?;
-        sqlx::query(
-            r#"UPDATE agent_commits SET tx_hash = $4, sent_at = $5, kept_at = $5, paid_until = $6, saves = saves + $7
-               WHERE seal_id = $1 AND number = $2 AND worker = $3"#,
+    ) -> anyhow::Result<bool> {
+        let sent = sqlx::query(
+            r#"UPDATE agent_commits SET tx_hash = $4, sent_at = $5, kept_at = $5, gas = $6
+               WHERE seal_id = $1 AND number = $2 AND worker = $3 AND state = 'sending'"#,
         )
         .bind(seal_id.as_slice())
         .bind(number)
         .bind(claim)
         .bind(update.tx_hash.as_slice())
         .bind(now)
-        .bind(paid(paid_until, now, update.gas))
-        .bind(saves_of(update.gas))
+        .bind(i64::try_from(update.gas)?)
+        .execute(&self.pool)
+        .await?;
+        Ok(sent.rows_affected() == 1)
+    }
+
+    async fn reverted(
+        &self,
+        seal_id: SealId,
+        number: i64,
+        claim: &str,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<bool> {
+        let mut tx = deployment_tx(&self.pool).await?;
+        let Some(row) = claimed(&mut tx, seal_id, number, claim).await? else {
+            tx.rollback().await?;
+            return Ok(false);
+        };
+        let price = paid(row.try_get("paid_until")?, now, gas_of(&row)?);
+        sqlx::query(
+            r#"UPDATE agent_commits SET tx_hash = NULL, sent_at = NULL, reverts = reverts + 1
+               WHERE seal_id = $1 AND number = $2"#,
+        )
+        .bind(seal_id.as_slice())
+        .bind(number)
         .execute(&mut *tx)
         .await?;
+        charge(&mut tx, seal_id, number, price).await?;
         tx.commit().await?;
-        Ok(())
+        Ok(true)
     }
 
     async fn put_back(
@@ -916,20 +1171,21 @@ impl CommitStore for PostgresCommitStore {
         number: i64,
         claim: &str,
         outcome: &Outcome,
+        paid_for: bool,
         now: DateTime<Utc>,
     ) -> anyhow::Result<bool> {
         let mut tx = deployment_tx(&self.pool).await?;
-        let row = sqlx::query(
-            r#"SELECT payload FROM agent_commits
-               WHERE seal_id = $1 AND number = $2 AND worker = $3 AND state = 'sending' FOR UPDATE"#,
-        )
-        .bind(seal_id.as_slice())
-        .bind(number)
-        .bind(claim)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some(row) = row else { return Ok(false) };
-        end(&mut tx, seal_id, number, row.try_get("payload")?, outcome, now).await?;
+        let Some(row) = claimed(&mut tx, seal_id, number, claim).await? else {
+            tx.rollback().await?;
+            return Ok(false);
+        };
+        let paid_until = row.try_get("paid_until")?;
+        let price = if paid_for {
+            paid(paid_until, now, gas_of(&row)?)
+        } else {
+            for_nothing(paid_until, now)
+        };
+        end(&mut tx, seal_id, number, row.try_get("payload")?, outcome, price, now).await?;
         tx.commit().await?;
         Ok(true)
     }
@@ -944,16 +1200,129 @@ impl CommitStore for PostgresCommitStore {
         .await?)
     }
 
-    async fn no_more(&self, seal_id: SealId, boot: [u8; 32]) -> anyhow::Result<()> {
+    async fn has_open(&self, commit: &AgentCommit) -> anyhow::Result<bool> {
+        Ok(sqlx::query_scalar(
+            r#"SELECT EXISTS (SELECT 1 FROM agent_commits
+                WHERE seal_id = $1 AND payload_hash = $2 AND state IN ('queued', 'sending'))"#,
+        )
+        .bind(commit.seal_id.as_slice())
+        .bind(commit.payload_hash().as_slice())
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    async fn holds_up_a_start(
+        &self,
+        seal_id: SealId,
+        disk: [u8; 32],
+        settled_since: Option<DateTime<Utc>>,
+    ) -> anyhow::Result<bool> {
+        Ok(sqlx::query_scalar(
+            r#"SELECT EXISTS (SELECT 1 FROM agent_commits
+                WHERE seal_id = $1 AND ticket IS DISTINCT FROM $2
+                  AND (state IN ('queued', 'sending') OR settled_at > $3))"#,
+        )
+        .bind(seal_id.as_slice())
+        .bind(disk.as_slice())
+        .bind(settled_since)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    async fn may_save(&self, seal_id: SealId, boot: [u8; 32]) -> anyhow::Result<bool> {
+        let told = sqlx::query(
+            r#"UPDATE container_status_bindings SET saving_hash = $2
+               WHERE seal_id = $1 AND enabled AND binding_hash = $2"#,
+        )
+        .bind(seal_id.as_slice())
+        .bind(boot.as_slice())
+        .execute(&self.pool)
+        .await?;
+        Ok(told.rows_affected() == 1)
+    }
+
+    async fn runs(&self, seal_id: SealId, boot: [u8; 32]) -> anyhow::Result<()> {
         sqlx::query(
-            r#"UPDATE container_status_bindings SET over_hash = $2
-               WHERE seal_id = $1 AND (binding_hash = $2 OR closed_hash = $2)"#,
+            r#"UPDATE container_status_bindings
+                  SET ran_hash = $2, ran_ticket = ticket_hash, ran_over_at = NULL, left_words = NULL
+               WHERE seal_id = $1 AND enabled AND binding_hash = $2 AND saving_hash = $2
+                 AND ran_hash IS DISTINCT FROM $2"#,
         )
         .bind(seal_id.as_slice())
         .bind(boot.as_slice())
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    async fn no_more(
+        &self,
+        seal_id: SealId,
+        boot: [u8; 32],
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<()> {
+        sqlx::query(
+            r#"UPDATE container_status_bindings
+                  SET over_hash = $2, ran_over_at = CASE WHEN ran_hash = $2 THEN $3 ELSE ran_over_at END
+                WHERE seal_id = $1 AND (binding_hash = $2 OR closed_hash = $2)"#,
+        )
+        .bind(seal_id.as_slice())
+        .bind(boot.as_slice())
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn leave_word(
+        &self,
+        seal_id: SealId,
+        boot: [u8; 32],
+        left: Option<&str>,
+    ) -> anyhow::Result<()> {
+        sqlx::query(
+            r#"UPDATE container_status_bindings SET left_words = $3
+               WHERE seal_id = $1 AND ran_hash = $2"#,
+        )
+        .bind(seal_id.as_slice())
+        .bind(boot.as_slice())
+        .bind(left)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn lost_before(
+        &self,
+        seal_id: SealId,
+        disk: [u8; 32],
+    ) -> anyhow::Result<Option<String>> {
+        let row = sqlx::query(
+            r#"SELECT b.ran_over_at IS NOT NULL AS over, b.left_words, c.reason,
+                      CASE WHEN c.last OR c.state IN ('stale', 'failed')
+                                AND c.settled_at > b.ran_over_at - make_interval(secs => $3)
+                           THEN c.state END AS state
+                 FROM container_status_bindings b
+                 LEFT JOIN LATERAL (SELECT state, reason, last, settled_at FROM agent_commits
+                                     WHERE seal_id = b.seal_id AND boot = b.ran_hash
+                                     ORDER BY number DESC LIMIT 1) c ON TRUE
+                WHERE b.seal_id = $1 AND b.ran_hash IS NOT NULL
+                  AND b.ran_ticket IS DISTINCT FROM $2"#,
+        )
+        .bind(seal_id.as_slice())
+        .bind(disk.as_slice())
+        .bind(LEARNS_WITHIN_SECS as f64)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else { return Ok(None) };
+        let state: Option<String> = row.try_get("state")?;
+        let reason: Option<String> = row.try_get("reason")?;
+        let ending = Ending {
+            over: row.try_get("over")?,
+            left: row.try_get("left_words")?,
+            newest: state.map(|state| (state, reason)),
+        };
+        Ok(ending.lost())
     }
 
     async fn last_save_expected(
@@ -963,7 +1332,7 @@ impl CommitStore for PostgresCommitStore {
     ) -> anyhow::Result<bool> {
         Ok(sqlx::query_scalar(
             r#"SELECT EXISTS (SELECT 1 FROM container_status_bindings b
-                WHERE b.seal_id = $1 AND b.closed_hash IS NOT NULL
+                WHERE b.seal_id = $1 AND b.saving_hash = b.closed_hash
                   AND b.over_hash IS DISTINCT FROM b.closed_hash
                   AND b.closed_ticket IS DISTINCT FROM b.ticket_hash
                   AND b.closed_at > now() - make_interval(secs => $2)
@@ -974,28 +1343,6 @@ impl CommitStore for PostgresCommitStore {
         .bind(within.num_milliseconds() as f64 / 1000.0)
         .fetch_one(&self.pool)
         .await?)
-    }
-
-    async fn leave_to_the_disk(
-        &self,
-        seal_id: SealId,
-        ticket: [u8; 32],
-        now: DateTime<Utc>,
-    ) -> anyhow::Result<bool> {
-        let mut tx = deployment_tx(&self.pool).await?;
-        let row = sqlx::query(
-            r#"SELECT number, payload FROM agent_commits
-               WHERE seal_id = $1 AND ticket = $2 AND state = 'queued' AND again_at IS NOT NULL AND tx_hash IS NULL
-               FOR UPDATE"#,
-        )
-        .bind(seal_id.as_slice())
-        .bind(ticket.as_slice())
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some(row) = row else { return Ok(false) };
-        end(&mut tx, seal_id, row.try_get("number")?, row.try_get("payload")?, &Outcome::Stale, now).await?;
-        tx.commit().await?;
-        Ok(true)
     }
 
     async fn last_block(&self, seal_id: SealId) -> anyhow::Result<u64> {
@@ -1019,7 +1366,7 @@ impl CommitStore for PostgresCommitStore {
         Ok(Waiting {
             commits: row.try_get("commits")?,
             since: row.try_get("since")?,
-            saves_today: saves_since(&mut on, now - Duration::days(1)).await?,
+            saves_today: saves_since(&mut on, None, now - Duration::days(1)).await?,
             saves_a_day: self.saves_a_day,
         })
     }
@@ -1082,6 +1429,28 @@ impl CommitStore for PostgresCommitStore {
         Ok(u64::try_from(bytes)?)
     }
 
+    async fn files_held(&self, account: &str) -> anyhow::Result<u64> {
+        let files: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM agent_files WHERE account = $1")
+                .bind(account)
+                .fetch_one(&self.pool)
+                .await?;
+        Ok(u64::try_from(files)?)
+    }
+
+    async fn crowded(&self, from: u64) -> anyhow::Result<Vec<(String, u64)>> {
+        let rows: Vec<(String, i64)> = sqlx::query_as(
+            r#"SELECT account, count(*) FROM agent_files
+               GROUP BY account HAVING count(*) >= $1 ORDER BY count(*) DESC, account LIMIT 20"#,
+        )
+        .bind(i64::try_from(from)?)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|(account, files)| Ok((account, u64::try_from(files)?)))
+            .collect()
+    }
+
     async fn forget_undone(&self, now: DateTime<Utc>) -> anyhow::Result<u64> {
         let gone = sqlx::query(
             r#"DELETE FROM agent_commits c
@@ -1096,12 +1465,58 @@ impl CommitStore for PostgresCommitStore {
     }
 }
 
+async fn claimed(
+    tx: &mut Transaction<'_, Postgres>,
+    seal_id: SealId,
+    number: i64,
+    claim: &str,
+) -> anyhow::Result<Option<PgRow>> {
+    sqlx::query("SELECT 1 FROM deployments WHERE seal_id = $1 FOR UPDATE")
+        .bind(seal_id.as_slice())
+        .execute(&mut **tx)
+        .await?;
+    Ok(sqlx::query(
+        r#"SELECT payload, gas, paid_until FROM agent_commits
+           WHERE seal_id = $1 AND number = $2 AND worker = $3 AND state = 'sending' FOR UPDATE"#,
+    )
+    .bind(seal_id.as_slice())
+    .bind(number)
+    .bind(claim)
+    .fetch_optional(&mut **tx)
+    .await?)
+}
+
+fn gas_of(row: &PgRow) -> anyhow::Result<u64> {
+    let gas: Option<i64> = row.try_get("gas")?;
+    Ok(gas.map_or(Ok(GAS_OF_A_SAVE), u64::try_from)?)
+}
+
+async fn charge(
+    tx: &mut Transaction<'_, Postgres>,
+    seal_id: SealId,
+    number: i64,
+    (saves, paid_until): Price,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        r#"UPDATE agent_commits SET paid_until = $4, saves = CASE WHEN number = $2 THEN saves + $3 ELSE saves END
+           WHERE seal_id = $1 AND number >= $2"#,
+    )
+    .bind(seal_id.as_slice())
+    .bind(number)
+    .bind(saves)
+    .bind(paid_until)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 async fn end(
     tx: &mut Transaction<'_, Postgres>,
     seal_id: SealId,
     number: i64,
     payload: Option<String>,
     outcome: &Outcome,
+    price: Price,
     now: DateTime<Utc>,
 ) -> anyhow::Result<()> {
     sqlx::query("SET LOCAL plan_cache_mode = force_custom_plan")
@@ -1135,15 +1550,16 @@ async fn end(
     .bind(now)
     .execute(&mut **tx)
     .await?;
-    if state == "done" {
-        sqlx::query(
-            "UPDATE agent_commits SET payload = NULL WHERE seal_id = $1 AND number < $2 AND payload IS NOT NULL",
-        )
-        .bind(seal_id.as_slice())
-        .bind(number)
-        .execute(&mut **tx)
-        .await?;
-    }
+    charge(tx, seal_id, number, price).await?;
+    let kept_from = if state == "done" { number } else { number - KEPT_TEXTS + 1 };
+    sqlx::query(
+        "UPDATE agent_commits SET payload = NULL WHERE seal_id = $1 AND number < $2 AND payload IS NOT NULL
+            AND state NOT IN ('queued', 'sending')",
+    )
+    .bind(seal_id.as_slice())
+    .bind(kept_from)
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
 
@@ -1163,6 +1579,7 @@ fn standing(seen: &Seen, last: bool, now: DateTime<Utc>, block: u64) -> Standing
     };
     Standing {
         open,
+        under_way: !seen.open.is_empty(),
         retry_at,
         block,
     }
@@ -1183,16 +1600,42 @@ struct Kept {
     payload_hash: B256,
     commit: Option<AgentCommit>,
     version: B256,
+    bases: Vec<B256>,
     files: Vec<AgentFile>,
     uploaded: Vec<AgentFile>,
     outcome: Option<Outcome>,
     tx_hash: Option<B256>,
+    gas: u64,
     claim: String,
     kept_at: Option<DateTime<Utc>>,
     sent_at: Option<DateTime<Utc>>,
     settled_at: Option<DateTime<Utc>>,
     paid_until: Option<DateTime<Utc>>,
     saves: i64,
+    reverts: i32,
+}
+
+fn charge_kept(rows: &mut [Kept], number: i64, (saves, paid_until): Price) {
+    for r in rows.iter_mut().filter(|r| r.number >= number) {
+        r.paid_until = Some(paid_until);
+        if r.number == number {
+            r.saves += i64::from(saves);
+        }
+    }
+}
+
+fn end_kept(rows: &mut [Kept], number: i64, outcome: &Outcome, price: Price, now: DateTime<Utc>) {
+    charge_kept(rows, number, price);
+    let done = matches!(outcome, Outcome::Done { .. });
+    let kept_from = if done { number } else { number - KEPT_TEXTS + 1 };
+    for r in rows {
+        if r.number == number {
+            r.end(outcome, now);
+        }
+        if r.number < kept_from && !r.is_open() {
+            r.commit = None;
+        }
+    }
 }
 
 impl Kept {
@@ -1231,12 +1674,16 @@ pub struct KnownBoot {
     pub closed: Option<([u8; 32], DateTime<Utc>)>,
     pub closed_ticket: Option<[u8; 32]>,
     pub over: Option<[u8; 32]>,
+    pub saving: Option<[u8; 32]>,
+    pub ran: Option<([u8; 32], Option<[u8; 32]>)>,
+    pub ran_over_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Default)]
 pub struct InMemoryCommitStore {
     agents: Mutex<HashMap<SealId, Vec<Kept>>>,
     boots: Mutex<HashMap<SealId, KnownBoot>>,
+    left: Mutex<HashMap<SealId, String>>,
     pub saves_a_day: Mutex<Option<i64>>,
 }
 
@@ -1271,7 +1718,7 @@ impl InMemoryCommitStore {
         let Some(known) = self.boots.lock().unwrap().get(&seal_id).copied() else {
             return (BootSeen::Current, None);
         };
-        let still = Utc::now() - Duration::seconds(CLOSED_BOOT_SAVES_SECS);
+        let still = clock::now() - Duration::seconds(CLOSED_BOOT_SAVES_SECS);
         if known.current == Some(boot) {
             (BootSeen::Current, known.ticket)
         } else if known.closed.is_some_and(|(b, at)| b == boot && at > still) {
@@ -1281,33 +1728,63 @@ impl InMemoryCommitStore {
         }
     }
 
-    fn saves_today(&self, now: DateTime<Utc>) -> i64 {
+    fn saves_today(&self, of: Option<SealId>, now: DateTime<Utc>) -> i64 {
         let since = now - Duration::days(1);
         self.agents
             .lock()
             .unwrap()
-            .values()
-            .flatten()
-            .filter(|r| r.sent_at.is_some_and(|t| t > since))
-            .map(|r| r.saves)
+            .iter()
+            .filter(|(seal, _)| of.is_none_or(|of| of == **seal))
+            .flat_map(|(_, rows)| rows)
+            .map(|r| {
+                if r.is_open() {
+                    r.saves + 1
+                } else if r.settled_at.is_some_and(|t| t > since) {
+                    r.saves
+                } else {
+                    0
+                }
+            })
             .sum()
     }
 
-    fn seen(&self, seal_id: SealId, boot: [u8; 32], now: DateTime<Utc>) -> Seen {
-        let saves_today = self.saves_today(now);
+    fn seen(
+        &self,
+        seal_id: SealId,
+        boot: [u8; 32],
+        ticket: Option<[u8; 32]>,
+        now: DateTime<Utc>,
+    ) -> Seen {
+        let (own_today, saves_today) = (self.saves_today(Some(seal_id), now), self.saves_today(None, now));
         let agents = self.agents.lock().unwrap();
         let rows = agents.get(&seal_id).map_or(&[][..], Vec::as_slice);
         Seen {
+            boot,
+            ticket,
             newest: rows.last().map(|r| Newest {
                 number: r.number,
-                open: r.is_open(),
                 done: r.state == "done",
+                stale: r.state == "stale",
                 payload_hash: r.payload_hash,
                 paid_until: r.paid_until,
             }),
+            open: rows
+                .iter()
+                .filter(|r| r.is_open())
+                .map(|r| Open {
+                    number: r.number,
+                    boot: r.boot,
+                    ticket: r.ticket,
+                    waits: r.state == "queued" && r.tx_hash.is_none(),
+                    payload_hash: r.payload_hash,
+                    bases: r.bases.clone(),
+                    version: r.version,
+                })
+                .collect(),
             said_farewell: rows
                 .iter()
                 .any(|r| r.last && r.boot == boot && (r.is_open() || r.state == "done")),
+            own_today,
             saves_today,
             saves_a_day: self.a_day(),
         }
@@ -1328,7 +1805,8 @@ impl CommitStore for InMemoryCommitStore {
         now: DateTime<Utc>,
     ) -> anyhow::Result<Standing> {
         let block = self.last_block(seal_id).await?;
-        Ok(standing(&self.seen(seal_id, boot, now), last, now, block))
+        let (_, ticket) = self.boot_seen(seal_id, boot);
+        Ok(standing(&self.seen(seal_id, boot, ticket, now), last, now, block))
     }
 
     async fn submit(
@@ -1342,44 +1820,48 @@ impl CommitStore for InMemoryCommitStore {
         if seen != BootSeen::Current && !(seen == BootSeen::JustClosed && commit.last) {
             return Ok(Submitted::NotTheCurrentBoot);
         }
-        let seen = self.seen(commit.seal_id, boot, now);
-        let number = match seen.judge(Some(commit.payload_hash()), commit.last, now) {
-            Verdict::Same(number) => return Ok(Submitted::Open(number)),
-            Verdict::Another(number) => return Ok(Submitted::AnotherOpen(number)),
-            Verdict::Wait(retry_at) => return Ok(Submitted::TooSoon { retry_at }),
-            Verdict::Take(number) => number,
+        let seen = self.seen(commit.seal_id, boot, ticket, now);
+        let place = match seen.judge(Some(commit.payload_hash()), commit.last, now).place() {
+            Ok(place) => place,
+            Err(said) => return Ok(said),
         };
-        self.agents
-            .lock()
-            .unwrap()
-            .entry(commit.seal_id)
-            .or_default()
-            .push(Kept {
-                number,
-                state: "queued",
-                boot,
-                ticket,
-                owner,
-                last: commit.last,
-                taken_at: now,
-                tried_at: None,
-                again_at: None,
-                tries: 0,
-                payload_hash: commit.payload_hash(),
-                commit: Some(commit.clone()),
-                version: commit.version(),
-                files: vec![],
-                uploaded: vec![],
-                outcome: None,
-                tx_hash: None,
-                claim: String::new(),
-                kept_at: None,
-                sent_at: None,
-                settled_at: None,
-                paid_until: seen.newest.and_then(|n| n.paid_until),
-                saves: 0,
-            });
-        Ok(Submitted::Open(number))
+        let mut agents = self.agents.lock().unwrap();
+        let rows = agents.entry(commit.seal_id).or_default();
+        let mut paid_until = seen.newest.as_ref().and_then(|n| n.paid_until);
+        if let Some(number) = place.replaces {
+            let price = for_nothing(paid_until, now);
+            paid_until = Some(price.1);
+            end_kept(rows, number, &Outcome::Stale, price, now);
+        }
+        rows.push(Kept {
+            number: place.number,
+            state: "queued",
+            boot,
+            ticket,
+            owner,
+            last: commit.last,
+            taken_at: now,
+            tried_at: None,
+            again_at: None,
+            tries: 0,
+            payload_hash: commit.payload_hash(),
+            commit: Some(commit.clone()),
+            version: commit.version(),
+            bases: bases(commit, &place),
+            files: vec![],
+            uploaded: vec![],
+            outcome: None,
+            tx_hash: None,
+            gas: GAS_OF_A_SAVE,
+            claim: String::new(),
+            kept_at: None,
+            sent_at: None,
+            settled_at: None,
+            paid_until,
+            saves: 0,
+            reverts: 0,
+        });
+        Ok(Submitted::Open(place.number))
     }
 
     async fn outcome(&self, seal_id: SealId, number: i64) -> anyhow::Result<Option<Outcome>> {
@@ -1410,14 +1892,17 @@ impl CommitStore for InMemoryCommitStore {
                         _ => None,
                     })
                     .unwrap_or(0);
-                rows.iter_mut().map(move |r| (not_before, r))
+                let first = rows.iter().find(|r| r.is_open()).map(|r| r.number);
+                rows.iter_mut()
+                    .filter(move |r| Some(r.number) == first)
+                    .map(move |r| (not_before, r))
             })
             .filter(|(_, r)| match r.state {
                 "queued" => r.again_at.is_none_or(|t| t <= now),
                 "sending" => r.kept_at.is_some_and(|t| t < lost),
                 _ => false,
             })
-            .min_by_key(|(_, r)| r.taken_at);
+            .min_by_key(|(_, r)| (r.tx_hash.is_some(), r.taken_at));
         Ok(next.map(|(not_before, r)| {
             r.state = "sending";
             r.claim = new_claim(worker);
@@ -1429,17 +1914,23 @@ impl CommitStore for InMemoryCommitStore {
             OpenCommit {
                 number: r.number,
                 claim: r.claim.clone(),
-                of_present_boot: boots
+                of_present_boot: boots.get(&commit.seal_id).is_none_or(|b| {
+                    b.current == Some(r.boot)
+                        || b.current.is_some() && r.ticket.is_some() && b.ticket == r.ticket
+                }),
+                disk_is_there: boots
                     .get(&commit.seal_id)
-                    .is_none_or(|b| b.current == Some(r.boot)),
+                    .is_none_or(|b| r.ticket.is_some() && b.ticket == r.ticket),
+                bases: r.bases.clone(),
+                not_before: not_before.max(commit.block),
                 commit,
                 owner: r.owner,
                 taken_at: r.taken_at,
                 tried_at: r.tried_at.unwrap(),
                 tries: r.tries,
+                reverts: r.reverts,
                 tx_hash: r.tx_hash,
                 sent_at: r.sent_at,
-                not_before,
             }
         }))
     }
@@ -1464,16 +1955,34 @@ impl CommitStore for InMemoryCommitStore {
         claim: &str,
         update: SentUpdate,
         now: DateTime<Utc>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         let mut agents = self.agents.lock().unwrap();
-        if let Some(r) = held(&mut agents, seal_id, number, claim) {
-            r.tx_hash = Some(update.tx_hash);
-            r.sent_at = Some(now);
-            r.kept_at = Some(now);
-            r.paid_until = Some(paid(r.paid_until, now, update.gas));
-            r.saves += i64::from(saves_of(update.gas));
-        }
-        Ok(())
+        Ok(held(&mut agents, seal_id, number, claim)
+            .map(|r| {
+                r.tx_hash = Some(update.tx_hash);
+                r.sent_at = Some(now);
+                r.kept_at = Some(now);
+                r.gas = update.gas;
+            })
+            .is_some())
+    }
+
+    async fn reverted(
+        &self,
+        seal_id: SealId,
+        number: i64,
+        claim: &str,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<bool> {
+        let mut agents = self.agents.lock().unwrap();
+        let Some(r) = held(&mut agents, seal_id, number, claim) else {
+            return Ok(false);
+        };
+        (r.tx_hash, r.sent_at) = (None, None);
+        r.reverts += 1;
+        let price = paid(r.paid_until, now, r.gas);
+        charge_kept(agents.get_mut(&seal_id).unwrap(), number, price);
+        Ok(true)
     }
 
     async fn put_back(
@@ -1500,20 +2009,19 @@ impl CommitStore for InMemoryCommitStore {
         number: i64,
         claim: &str,
         outcome: &Outcome,
+        paid_for: bool,
         now: DateTime<Utc>,
     ) -> anyhow::Result<bool> {
         let mut agents = self.agents.lock().unwrap();
         let Some(r) = held(&mut agents, seal_id, number, claim) else {
             return Ok(false);
         };
-        r.end(outcome, now);
-        if matches!(outcome, Outcome::Done { .. }) {
-            for r in agents.get_mut(&seal_id).unwrap() {
-                if r.number < number {
-                    r.commit = None;
-                }
-            }
-        }
+        let price = if paid_for {
+            paid(r.paid_until, now, r.gas)
+        } else {
+            for_nothing(r.paid_until, now)
+        };
+        end_kept(agents.get_mut(&seal_id).unwrap(), number, outcome, price, now);
         Ok(true)
     }
 
@@ -1526,13 +2034,125 @@ impl CommitStore for InMemoryCommitStore {
             .is_some_and(|rows| rows.iter().any(Kept::is_open)))
     }
 
-    async fn no_more(&self, seal_id: SealId, boot: [u8; 32]) -> anyhow::Result<()> {
+    async fn has_open(&self, commit: &AgentCommit) -> anyhow::Result<bool> {
+        let agents = self.agents.lock().unwrap();
+        Ok(agents.get(&commit.seal_id).is_some_and(|rows| {
+            rows.iter()
+                .any(|r| r.is_open() && r.payload_hash == commit.payload_hash())
+        }))
+    }
+
+    async fn holds_up_a_start(
+        &self,
+        seal_id: SealId,
+        disk: [u8; 32],
+        settled_since: Option<DateTime<Utc>>,
+    ) -> anyhow::Result<bool> {
+        let agents = self.agents.lock().unwrap();
+        Ok(agents.get(&seal_id).is_some_and(|rows| {
+            rows.iter().filter(|r| r.ticket != Some(disk)).any(|r| {
+                let settled = r.settled_at.filter(|_| r.state != "forgotten");
+                r.is_open() || settled.zip(settled_since).is_some_and(|(at, since)| at > since)
+            })
+        }))
+    }
+
+    async fn may_save(&self, seal_id: SealId, boot: [u8; 32]) -> anyhow::Result<bool> {
+        let mut boots = self.boots.lock().unwrap();
+        let Some(known) = boots.get_mut(&seal_id) else {
+            return Ok(true);
+        };
+        if known.current != Some(boot) {
+            return Ok(false);
+        }
+        known.saving = Some(boot);
+        Ok(true)
+    }
+
+    async fn runs(&self, seal_id: SealId, boot: [u8; 32]) -> anyhow::Result<()> {
         if let Some(known) = self.boots.lock().unwrap().get_mut(&seal_id) {
-            if known.current == Some(boot) || known.closed.is_some_and(|(b, _)| b == boot) {
-                known.over = Some(boot);
+            let ran = known.ran.is_some_and(|(b, _)| b == boot);
+            if known.current == Some(boot) && known.saving == Some(boot) && !ran {
+                known.ran = Some((boot, known.ticket));
+                known.ran_over_at = None;
+                self.left.lock().unwrap().remove(&seal_id);
             }
         }
         Ok(())
+    }
+
+    async fn no_more(
+        &self,
+        seal_id: SealId,
+        boot: [u8; 32],
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<()> {
+        if let Some(known) = self.boots.lock().unwrap().get_mut(&seal_id) {
+            if known.current == Some(boot) || known.closed.is_some_and(|(b, _)| b == boot) {
+                known.over = Some(boot);
+                if known.ran.is_some_and(|(b, _)| b == boot) {
+                    known.ran_over_at = Some(now);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn leave_word(
+        &self,
+        seal_id: SealId,
+        boot: [u8; 32],
+        left: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let known = self.known(seal_id).unwrap_or_default();
+        if known.ran.is_some_and(|(b, _)| b == boot) {
+            let mut words = self.left.lock().unwrap();
+            match left {
+                Some(left) => words.insert(seal_id, left.to_string()),
+                None => words.remove(&seal_id),
+            };
+        }
+        Ok(())
+    }
+
+    async fn lost_before(
+        &self,
+        seal_id: SealId,
+        disk: [u8; 32],
+    ) -> anyhow::Result<Option<String>> {
+        let Some(known) = self.known(seal_id) else {
+            return Ok(None);
+        };
+        let Some((boot, _)) = known.ran.filter(|(_, ticket)| *ticket != Some(disk)) else {
+            return Ok(None);
+        };
+        let left = self.left.lock().unwrap().get(&seal_id).cloned();
+        let agents = self.agents.lock().unwrap();
+        let knew = known.ran_over_at.map(|at| at - Duration::seconds(LEARNS_WITHIN_SECS));
+        let newest = agents
+            .get(&seal_id)
+            .and_then(|rows| {
+                rows.iter()
+                    .rev()
+                    .find(|r| r.boot == boot && r.state != "forgotten")
+            })
+            .filter(|r| {
+                let later = r.settled_at.zip(knew).is_some_and(|(at, knew)| at > knew);
+                r.last || matches!(r.state, "stale" | "failed") && later
+            })
+            .map(|r| {
+                let reason = match &r.outcome {
+                    Some(Outcome::Failed(reason)) => Some(reason.clone()),
+                    _ => None,
+                };
+                (r.state.to_string(), reason)
+            });
+        let ending = Ending {
+            over: known.ran_over_at.is_some(),
+            left,
+            newest,
+        };
+        Ok(ending.lost())
     }
 
     async fn last_save_expected(
@@ -1546,8 +2166,11 @@ impl CommitStore for InMemoryCommitStore {
             .unwrap()
             .get(&seal_id)
             .filter(|b| b.closed_ticket != b.ticket)
-            .and_then(|b| b.closed.filter(|(boot, _)| b.over != Some(*boot)))
-            .filter(|(_, at)| *at > Utc::now() - within);
+            .and_then(|b| {
+                b.closed
+                    .filter(|(boot, _)| b.over != Some(*boot) && b.saving == Some(*boot))
+            })
+            .filter(|(_, at)| *at > clock::now() - within);
         let agents = self.agents.lock().unwrap();
         Ok(closed.is_some_and(|(boot, _)| {
             !agents.get(&seal_id).is_some_and(|rows| {
@@ -1555,24 +2178,6 @@ impl CommitStore for InMemoryCommitStore {
                     .any(|r| r.boot == boot && r.last && r.state == "done")
             })
         }))
-    }
-
-    async fn leave_to_the_disk(
-        &self,
-        seal_id: SealId,
-        ticket: [u8; 32],
-        now: DateTime<Utc>,
-    ) -> anyhow::Result<bool> {
-        let mut agents = self.agents.lock().unwrap();
-        let found = agents.get_mut(&seal_id).and_then(|rows| {
-            rows.iter_mut().find(|r| {
-                r.state == "queued"
-                    && r.ticket == Some(ticket)
-                    && r.again_at.is_some()
-                    && r.tx_hash.is_none()
-            })
-        });
-        Ok(found.map(|r| r.end(&Outcome::Stale, now)).is_some())
     }
 
     async fn last_block(&self, seal_id: SealId) -> anyhow::Result<u64> {
@@ -1589,7 +2194,7 @@ impl CommitStore for InMemoryCommitStore {
     }
 
     async fn waiting(&self, now: DateTime<Utc>) -> anyhow::Result<Waiting> {
-        let saves_today = self.saves_today(now);
+        let saves_today = self.saves_today(None, now);
         let agents = self.agents.lock().unwrap();
         let open: Vec<_> = agents
             .values()
@@ -1640,10 +2245,33 @@ impl CommitStore for InMemoryCommitStore {
             .chain(files)
         {
             if f.account == account {
-                held.insert(f.hash, f.size);
+                let size = held.entry(f.hash).or_insert(f.size);
+                *size = f.size.max(*size);
             }
         }
         Ok(held.values().sum())
+    }
+
+    async fn files_held(&self, account: &str) -> anyhow::Result<u64> {
+        let agents = self.agents.lock().unwrap();
+        let files = agents.values().flatten().flat_map(|r| &r.uploaded);
+        let hashes: HashSet<_> = files.filter(|f| f.account == account).map(|f| f.hash).collect();
+        Ok(hashes.len() as u64)
+    }
+
+    async fn crowded(&self, from: u64) -> anyhow::Result<Vec<(String, u64)>> {
+        let mut held: HashMap<String, HashSet<B256>> = HashMap::new();
+        for f in self.agents.lock().unwrap().values().flatten().flat_map(|r| &r.uploaded) {
+            held.entry(f.account.clone()).or_default().insert(f.hash);
+        }
+        let mut crowded: Vec<_> = held
+            .into_iter()
+            .map(|(account, hashes)| (account, hashes.len() as u64))
+            .filter(|(_, files)| *files >= from)
+            .collect();
+        crowded.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        crowded.truncate(20);
+        Ok(crowded)
     }
 
     async fn forget_undone(&self, now: DateTime<Utc>) -> anyhow::Result<u64> {

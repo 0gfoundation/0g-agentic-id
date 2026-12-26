@@ -6,7 +6,7 @@ use attestor_shared::agent_storage::AgentFile;
 use attestor_shared::auth::commit::verify_commit_signature;
 use attestor_shared::auth::status::{binding_hash, is_status_token};
 use attestor_shared::commits::{
-    AgentCommit, BadCommit, BootSeen, Handed, Outcome, Question, Submitted,
+    AgentCommit, BadCommit, BootSeen, Handed, Outcome, Question, Submitted, MOST_FILES_HELD,
 };
 use attestor_shared::Deployment;
 use axum::extract::rejection::JsonRejection;
@@ -129,8 +129,14 @@ async fn owner_of_the_boot(
 }
 
 async fn ask(state: &AppState, question: &Question, boot: [u8; 32]) -> ApiResult<Response> {
+    if question.last && (question.over || question.left.is_some()) {
+        state
+            .commits
+            .leave_word(question.seal_id, boot, question.left.as_deref())
+            .await?;
+    }
     if question.over {
-        state.commits.no_more(question.seal_id, boot).await?;
+        state.commits.no_more(question.seal_id, boot, Utc::now()).await?;
     }
     let now = Utc::now();
     let standing = state
@@ -144,6 +150,9 @@ async fn ask(state: &AppState, question: &Question, boot: [u8; 32]) -> ApiResult
         "next_in": standing.retry_at.map_or(0, |at| seconds_until(at, now)),
         "block": standing.block,
     });
+    if standing.under_way {
+        body["open"] = json!(true);
+    }
     if let Some(room) = room_of(state, question.seal_id).await? {
         body["held_bytes"] = json!(room.held);
         body["max_bytes"] = json!(room.max);
@@ -158,17 +167,21 @@ async fn take(
     owner: Address,
 ) -> ApiResult<Response> {
     let seal_id = commit.seal_id;
-    let standing = state
-        .commits
-        .standing(seal_id, boot, commit.last, Utc::now())
-        .await?;
-    let mut room = None;
-    if standing.open.is_none() {
+    let room = if state.commits.has_open(commit).await? {
+        None
+    } else {
+        there_is_such_a_block(state, commit.block).await?;
         match room_for(state, commit).await? {
-            Ok(after) => room = after,
-            Err(full) => return Ok(full),
+            Ok(room) => room,
+            Err(refusal) => {
+                let standing = state
+                    .commits
+                    .standing(seal_id, boot, commit.last, Utc::now())
+                    .await?;
+                return Ok(if standing.open.is_some() { running() } else { refusal });
+            }
         }
-    }
+    };
     let number = match state.commits.submit(commit, boot, owner, Utc::now()).await? {
         Submitted::Open(number) => number,
         Submitted::AnotherOpen(_) => return Ok(running()),
@@ -217,6 +230,22 @@ async fn take(
     }
 }
 
+async fn there_is_such_a_block(state: &AppState, block: u64) -> ApiResult<()> {
+    let head = state
+        .chain
+        .head()
+        .await
+        .map_err(|e| ApiError::unavailable(format!("the chain could not be asked: {e}")))?;
+    if block <= head.highest_by(Utc::now()) {
+        return Ok(());
+    }
+    Err(ApiError::with_code(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "chain_behind",
+        format!("the save was made from block {block}, and the chain is at {}", head.block),
+    ))
+}
+
 async fn room_of(
     state: &AppState,
     seal_id: attestor_shared::SealId,
@@ -251,6 +280,14 @@ async fn room_for(
         return Err(refused(BadCommit::Malformed(
             "the commit names files in a storage account that is not the agent's own".into(),
         )));
+    }
+    if state.commits.files_held(&own.account).await? > MOST_FILES_HELD {
+        return Ok(Err(ApiError::with_code(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "commit_too_large",
+            "the agent's storage account holds more files than one agent may have",
+        )
+        .into_response()));
     }
     let after = state.commits.held_with(&own.account, &named).await?;
     if after > own.held && after > own.max {
@@ -440,13 +477,13 @@ mod tests {
 
         async fn settle(&self, outcome: Outcome) {
             let open = self.commits.claim("w", Utc::now()).await.unwrap().unwrap();
-            self.settle_this(&open, outcome).await;
+            self.settle_this(&open, outcome, false).await;
         }
 
-        async fn settle_this(&self, open: &OpenCommit, outcome: Outcome) {
+        async fn settle_this(&self, open: &OpenCommit, outcome: Outcome, paid_for: bool) {
             assert!(self
                 .commits
-                .settle(SEAL, open.number, &open.claim, &outcome, Utc::now())
+                .settle(SEAL, open.number, &open.claim, &outcome, paid_for, Utc::now())
                 .await
                 .unwrap());
         }
@@ -455,7 +492,7 @@ mod tests {
             let open = self.commits.claim("w", Utc::now()).await.unwrap().unwrap();
             let update = SentUpdate { tx_hash: B256::ZERO, gas: 1 };
             self.commits.sent(SEAL, open.number, &open.claim, update, Utc::now()).await.unwrap();
-            self.settle_this(&open, DONE).await;
+            self.settle_this(&open, DONE, true).await;
         }
 
         async fn ask(&self, last: bool) -> Said {
@@ -525,7 +562,7 @@ mod tests {
                 let open = commits.claim("w", Utc::now()).await.unwrap().unwrap();
                 assert_eq!(open.owner, Address::ZERO);
                 let done = Outcome::Done { tx_hash: Some(tx), block: 77 };
-                commits.settle(SEAL, open.number, &open.claim, &done, Utc::now()).await.unwrap();
+                commits.settle(SEAL, open.number, &open.claim, &done, true, Utc::now()).await.unwrap();
             }
         });
         let said = w.hand_in(payload("a", &[("own", "f", 60)])).await;
@@ -555,7 +592,7 @@ mod tests {
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 let open = commits.claim("w", Utc::now()).await.unwrap().unwrap();
-                commits.settle(SEAL, open.number, &open.claim, &settled, Utc::now()).await.unwrap();
+                commits.settle(SEAL, open.number, &open.claim, &settled, false, Utc::now()).await.unwrap();
             });
             let said = w.hand_in(payload("a", &[])).await;
             assert_eq!((said.status, said.code()), (status, code));
@@ -573,11 +610,13 @@ mod tests {
         );
         assert!(!w.commits.is_open(SEAL).await.unwrap());
         w.hand_in(payload("a", &[("own", "f", 60)])).await;
-        let said = w.ask(true).await;
+        let said = w.ask(false).await;
         assert_eq!(
             (said.status, said.code(), said.retry_after.as_deref()),
             (StatusCode::CONFLICT, "commit_running", Some("10"))
         );
+        let said = w.ask(true).await;
+        assert_eq!((said.status, &said.body["open"]), (StatusCode::OK, &json!(true)), "a last one goes behind it");
         w.settle(Outcome::Done { tx_hash: None, block: 31 }).await;
         let said = w.ask(false).await;
         assert_eq!(said.body, json!({"next_in": 0, "block": 31, "held_bytes": 60, "max_bytes": 100}));
@@ -596,7 +635,7 @@ mod tests {
             (said.status, said.code(), said.retry_after.as_deref()),
             (StatusCode::CONFLICT, "commit_running", Some("10"))
         );
-        w.settle(Outcome::Stale).await;
+        let w = world();
         for n in 0..10 {
             assert_eq!(w.ask(false).await.body["next_in"], 0);
             w.hand_in(payload(&format!("n{n}"), &[])).await;
@@ -660,6 +699,38 @@ mod tests {
         assert_eq!((said.status, &said.body["next_in"]), (StatusCode::OK, &json!(0)));
         assert_eq!(w.hand_in(last(payload("b", &[]))).await.status, StatusCode::ACCEPTED);
 
+        for under_way in [false, true] {
+            let w = world();
+            w.hand_in(payload("a", &[("own", "f", 60)])).await;
+            if under_way {
+                w.commits.claim("w", Utc::now()).await.unwrap().unwrap();
+            }
+            w.end_the_boot(w.owner().await);
+            assert_eq!(w.ask(true).await.status, StatusCode::OK);
+            let full = w.hand_in(last(payload("b", &[("own", "g", 101)]))).await;
+            assert_eq!(full.code(), "storage_full");
+            assert_eq!(w.commits.outcome(SEAL, 1).await.unwrap(), None, "one that is refused takes nobody's place");
+            let said = w.hand_in(last(payload("b", &[("own", "g", 40)]))).await;
+            assert_eq!((said.status, &said.body["commit"]), (StatusCode::ACCEPTED, &json!(2)));
+            assert_eq!(w.commits.outcome(SEAL, 1).await.unwrap(), (!under_way).then_some(Outcome::Stale));
+            let again = w.hand_in(last(payload("b", &[("own", "g", 40)]))).await;
+            assert_eq!((again.status, &again.body["commit"]), (StatusCode::ACCEPTED, &json!(2)));
+        }
+
+        for (outcome, status) in [
+            (Outcome::Done { tx_hash: None, block: 9 }, StatusCode::OK),
+            (Outcome::Stale, StatusCode::CONFLICT),
+        ] {
+            let w = world();
+            assert_eq!(w.hand_in(last(payload("b", &[]))).await.status, StatusCode::ACCEPTED);
+            w.settle(outcome).await;
+            for _ in 0..2 {
+                let again = w.hand_in(last(payload("b", &[]))).await;
+                assert_eq!(again.status, status, "it is told what became of it: {}", again.body);
+            }
+            assert!(!w.commits.is_open(SEAL).await.unwrap(), "and it is no new one");
+        }
+
         let w = world();
         w.end_the_boot(w.owner().await);
         assert_eq!(w.ask(true).await.status, StatusCode::OK);
@@ -667,6 +738,20 @@ mod tests {
         assert_eq!(known().over, None);
         assert_eq!(w.says_no_more().await.status, StatusCode::OK);
         assert_eq!(known().over, known().closed.map(|(boot, _)| boot));
+
+        let w = world();
+        w.end_the_boot(w.owner().await);
+        let known = w.commits.known(SEAL).unwrap();
+        let ran = known.closed.map(|(boot, _)| (boot, None));
+        w.commits.know(SEAL, KnownBoot { ran, ..known });
+        let lost = || async { w.commits.lost_before(SEAL, [9; 32]).await.unwrap() };
+        let without_a_word = lost().await;
+        assert!(without_a_word.is_some());
+        let left = json!({"v": 1, "seal_id": SEAL, "agent_id": "42", "ask": true, "last": true, "left": "no_funds"});
+        assert_eq!(w.hand_in(left).await.status, StatusCode::OK);
+        assert!(lost().await.unwrap().contains("(no_funds)"), "it may be killed before it says more");
+        assert_eq!(w.says_no_more().await.status, StatusCode::OK);
+        assert_eq!(lost().await, None, "everything was saved in the end");
 
         let w = world();
         w.end_the_boot(Address::repeat_byte(5));
@@ -770,6 +855,67 @@ mod tests {
         w.settle(Outcome::Stale).await;
         let other = w.hand_in(payload("b", &[("own", "g", 60)])).await;
         assert_eq!(other.code(), "storage_full");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn whose_files_it_names_is_looked_at_while_another_one_is_open_too() {
+        let w = world();
+        assert_eq!(w.hand_in(payload("a", &[("own", "f", 60)])).await.status, StatusCode::ACCEPTED);
+        for loose in [false, true] {
+            let mut theirs = payload("b", &[("the source's", "g", 1)]);
+            if loose {
+                theirs["loose"] = theirs["files"].take();
+                theirs["files"] = json!([]);
+            }
+            let said = w.hand_in(theirs).await;
+            assert_eq!((said.status, said.code()), (StatusCode::BAD_REQUEST, "malformed_commit"));
+        }
+        assert_eq!(w.commits.held_bytes("the source's").await.unwrap(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_save_from_a_block_that_nobody_has_seen_is_not_taken() {
+        let w = world();
+        w.chain.updates.head.store(1000, Ordering::SeqCst);
+        for (minutes_behind, block, status) in [
+            (0, u64::MAX, StatusCode::SERVICE_UNAVAILABLE),
+            (0, 1400, StatusCode::SERVICE_UNAVAILABLE),
+            (20, u64::MAX, StatusCode::SERVICE_UNAVAILABLE),
+            (20, 14_000, StatusCode::SERVICE_UNAVAILABLE),
+            (20, 3_500, StatusCode::ACCEPTED),
+        ] {
+            let made_at = Utc::now() - chrono::Duration::minutes(minutes_behind);
+            *w.chain.updates.head_made_at.lock().unwrap() = Some(made_at);
+            let mut p = payload("a", &[]);
+            p["block"] = json!(block);
+            let said = w.hand_in(p).await;
+            assert_eq!(said.status, status, "{block}: {}", said.body);
+            let taken = status == StatusCode::ACCEPTED;
+            assert!(taken || said.code() == "chain_behind");
+            assert_eq!(w.commits.is_open(SEAL).await.unwrap(), taken);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_account_does_not_fill_with_files_for_ever() {
+        let w = world();
+        w.storage.own.lock().unwrap().as_mut().unwrap().max_bytes = u64::MAX;
+        let mut held = 0;
+        for round in 0u64.. {
+            let files: Vec<_> = (0..attestor_shared::commits::MAX_FILES)
+                .map(|n| json!({"account": "own", "hash": keccak256(format!("{round} {n}")), "size": 0}))
+                .collect();
+            let mut p = payload(&format!("v{round}"), &[]);
+            p["files"] = json!(files);
+            let said = w.hand_in(p).await;
+            if said.status != StatusCode::ACCEPTED {
+                assert_eq!((said.status, said.code()), (StatusCode::PAYLOAD_TOO_LARGE, "commit_too_large"));
+                break;
+            }
+            w.settle(Outcome::Stale).await;
+            held += files.len() as u64;
+        }
+        assert!(held > MOST_FILES_HELD && held < 2 * MOST_FILES_HELD, "{held}");
     }
 
     #[tokio::test(start_paused = true)]

@@ -124,13 +124,14 @@ pub async fn handle(
         return result.map(Json);
     };
     tracing::warn!(?seal_id, generation, status = %e.status, error = %e.message, "provision rejected");
-    if matches!(e.code, "commit_running" | "commits_off") {
+    if e.code == "commit_running" {
         tell_the_row(&state, seal_id, &e.message).await;
     }
-    if matches!(
+    let refused = matches!(
         e.status,
         axum::http::StatusCode::UNAUTHORIZED | axum::http::StatusCode::FORBIDDEN
-    ) {
+    );
+    if refused || matches!(e.code, "commits_off" | "storage_unavailable") {
         match state
             .deployments
             .record_provision_refusal(seal_id, e.message.clone(), Some(generation))
@@ -499,6 +500,7 @@ async fn provision(
     // A fresh opaque status token per boot; only its hash is stored, beside
     // the settings actually served.
     let token = status::new_status_token();
+    let bound = status::binding_hash(&token);
     let token_packet = serde_json::to_vec(&serde_json::json!({ "token": token }))
         .map_err(|e| ApiError::internal(e.to_string()))?;
     let encrypted_status_binding = sealer
@@ -516,7 +518,7 @@ async fn provision(
         .bind_status_boot(
             req.seal_id,
             &record,
-            status::binding_hash(&token),
+            bound,
             served,
             &claim,
         )
@@ -538,6 +540,24 @@ async fn provision(
         None
     };
     let commit_block = state.commits.last_block(req.seal_id).await?;
+    let mut lost = None;
+    if commits {
+        lost = state.commits.lost_before(req.seal_id, claim.ticket_hash).await?;
+        state.commits.may_save(req.seal_id, bound).await?;
+    }
+    if let Some(words) = &lost {
+        tracing::warn!(seal_id = ?req.seal_id, %words, "provision: the container before did not get everything saved");
+    }
+    if !state
+        .deployments
+        .status_token_is_current(req.seal_id, bound)
+        .await?
+    {
+        *authorized = None;
+        return Err(ApiError::forbidden(
+            "boot authorization changed during provisioning",
+        ));
+    }
     Ok(ProvisionResponse {
         encrypted_agent_seal_priv: encrypted,
         encrypted_settings,
@@ -545,6 +565,7 @@ async fn provision(
         encrypted_storage,
         commits: commits.then(|| "attestor".to_string()),
         commit_block: (commit_block > 0).then_some(commit_block),
+        lost,
         encrypted_status_binding,
         hybrid_data_keys: state.cfg.pq_data_keys_enabled && encrypted_pq_root.is_some(),
         encrypted_pq_root,
@@ -578,19 +599,13 @@ async fn wait_for_saves(
 ) -> ApiResult<()> {
     let until = tokio::time::Instant::now() + SAVES_WAIT;
     loop {
-        if state
-            .commits
-            .leave_to_the_disk(seal_id, ticket, Utc::now())
-            .await?
-        {
-            tracing::warn!(?seal_id, "provision: a save that could not be sent is left to the container, which starts again and has it on its disk");
-        }
         let expected = one_may_come
             && state
                 .commits
                 .last_save_expected(seal_id, chrono::Duration::seconds(LAST_SAVE_WITHIN_SECS))
                 .await?;
-        if !expected && !state.commits.is_open(seal_id).await? {
+        let open = state.commits.holds_up_a_start(seal_id, ticket, None).await?;
+        if !expected && !open {
             return Ok(());
         }
         if tokio::time::Instant::now() >= until {
@@ -1154,9 +1169,40 @@ pub(crate) mod tests {
         storage.refuse("for_boot", StorageError::Unavailable("not now".into()));
         let e = call(&state, later(&repo, seal).await).await.unwrap_err();
         assert_eq!((e.status, e.code), (StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable"));
+        assert_eq!(reasons(&repo, seal).await, [Some(e.message.clone()), Some(e.message)]);
         chain.updates.unreadable.store(true, Ordering::SeqCst);
         let e = call(&state, later(&repo, seal).await).await.unwrap_err();
         assert_eq!(e.status, StatusCode::SERVICE_UNAVAILABLE, "never an answer that sounds like the old way");
+    }
+
+    async fn reasons(repo: &InMemoryDeploymentRepo, seal: B256) -> [Option<String>; 2] {
+        let d = repo.get(seal).await.unwrap().unwrap();
+        [d.container_status.and_then(|s| s.reason), d.last_provision_refusal]
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_keys_go_only_to_a_boot_that_is_still_the_present_one() {
+        use std::time::Duration;
+        for ended in [true, false] {
+            let (mut state, repo, seal) = setup(None).await;
+            let s = saving(&mut state, seal);
+            s.storage.slow_down("for_boot", Duration::from_secs(3));
+            let ((), answer) = tokio::join!(
+                async {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    if ended {
+                        repo.status_bindings.lock().unwrap().remove(&seal);
+                    }
+                },
+                async { call(&state, first(&repo, seal).await).await }
+            );
+            if ended {
+                assert_eq!(answer.unwrap_err().status, StatusCode::FORBIDDEN);
+                assert_eq!(reasons(&repo, seal).await, [None, None], "nothing is wrong with the agent");
+            } else {
+                answer.unwrap();
+            }
+        }
     }
 
     struct Saving {
@@ -1194,7 +1240,7 @@ pub(crate) mod tests {
         async fn settle(&self, outcome: Outcome) {
             let open = self.commits.claim("w", Utc::now()).await.unwrap().unwrap();
             self.commits
-                .settle(self.seal, open.number, &open.claim, &outcome, Utc::now())
+                .settle(self.seal, open.number, &open.claim, &outcome, false, Utc::now())
                 .await
                 .unwrap();
         }
@@ -1204,8 +1250,13 @@ pub(crate) mod tests {
                 self.seal,
                 KnownBoot {
                     ticket: Some(binding_hash(&ticket())),
-                    closed: Some((THEN, Utc::now() - chrono::Duration::seconds(closed_ago))),
+                    closed: Some((
+                        THEN,
+                        attestor_shared::clock::now() - chrono::Duration::seconds(closed_ago),
+                    )),
                     closed_ticket,
+                    saving: Some(THEN),
+                    ran: Some((THEN, closed_ticket)),
                     ..Default::default()
                 },
             );
@@ -1223,8 +1274,8 @@ pub(crate) mod tests {
         s.hand_in().await;
         let e = call(&state, first(&repo, seal).await).await.unwrap_err();
         assert_eq!((e.status, e.code), (StatusCode::SERVICE_UNAVAILABLE, "commit_running"));
-        let said = repo.get(seal).await.unwrap().unwrap().container_status.unwrap();
-        assert_eq!(said.reason.as_deref(), Some(e.message.as_str()), "the owner sees why it does not start");
+        let said = reasons(&repo, seal).await;
+        assert_eq!(said, [Some(e.message), None], "the owner sees why it does not start");
 
         let started = tokio::time::Instant::now();
         let ((), resp) = tokio::join!(
@@ -1285,7 +1336,6 @@ pub(crate) mod tests {
             while let Err(e) = call(&state, request).await {
                 assert_eq!(e.code, "commit_running");
                 tries += 1;
-                s.boots(closed_ticket, closed_ago + started.elapsed().as_secs() as i64);
                 request = first(&repo, seal).await;
             }
             let took = started.elapsed();
@@ -1311,14 +1361,24 @@ pub(crate) mod tests {
         );
         assert!(started.elapsed() <= Duration::from_secs(6), "{:?}", started.elapsed());
         assert_eq!(resp.commit_block, Some(8), "what it saved last is there");
+        assert_eq!(resp.lost, None);
 
         let (mut state, repo, seal) = setup(None).await;
         let s = saving(&mut state, seal);
         s.boots(other_disk, 1);
-        s.commits.no_more(seal, THEN).await.unwrap();
+        s.commits.no_more(seal, THEN, Utc::now()).await.unwrap();
         let started = tokio::time::Instant::now();
         call(&state, first(&repo, seal).await).await.unwrap();
         assert_eq!(started.elapsed(), Duration::ZERO, "it has said that it saves nothing more");
+
+        let (mut state, repo, seal) = setup(None).await;
+        let s = saving(&mut state, seal);
+        s.boots(other_disk, 1);
+        let before = s.commits.known(seal).unwrap();
+        s.commits.know(seal, KnownBoot { saving: None, ..before });
+        let started = tokio::time::Instant::now();
+        call(&state, first(&repo, seal).await).await.unwrap();
+        assert_eq!(started.elapsed(), Duration::ZERO, "it did not know of saves");
 
         let (mut state, repo, seal) = setup(None).await;
         let s = saving(&mut state, seal);
@@ -1330,8 +1390,28 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_save_that_cannot_be_sent_is_left_to_the_disk_that_has_it() {
-        for (same_disk, starts) in [(true, true), (false, false)] {
+    async fn a_new_container_is_told_what_the_one_before_did_not_get_saved() {
+        use attestor_shared::commits::{did_not_get_on_chain, ENDED_WITHOUT_A_WORD};
+        let this_disk = binding_hash(&ticket());
+        for (disk, left, says) in [
+            ([0xd0; 32], None, Some(ENDED_WITHOUT_A_WORD.to_string())),
+            ([0xd0; 32], Some("no_funds"), Some(did_not_get_on_chain("no_funds", false))),
+            (this_disk, Some("no_funds"), None),
+        ] {
+            let (mut state, repo, seal) = setup(None).await;
+            let s = saving(&mut state, seal);
+            s.boots(Some(disk), 40);
+            if left.is_some() {
+                s.commits.leave_word(seal, THEN, left).await.unwrap();
+                s.commits.no_more(seal, THEN, Utc::now()).await.unwrap();
+            }
+            assert_eq!(call(&state, first(&repo, seal).await).await.unwrap().lost, says);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_container_does_not_wait_for_a_save_that_its_own_disk_has() {
+        for same_disk in [true, false] {
             let (mut state, repo, seal) = setup(None).await;
             let s = saving(&mut state, seal);
             let disk = if same_disk { binding_hash(&ticket()) } else { [0xd0; 32] };
@@ -1344,15 +1424,15 @@ pub(crate) mod tests {
                 },
             );
             s.hand_in().await;
-            let open = s.commits.claim("w", Utc::now()).await.unwrap().unwrap();
-            let later = Utc::now() + chrono::Duration::minutes(2);
-            s.commits.put_back(seal, open.number, &open.claim, later).await.unwrap();
             let started = tokio::time::Instant::now();
             let answer = call(&state, first(&repo, seal).await).await;
-            assert_eq!(answer.is_ok(), starts);
-            assert_eq!(s.commits.is_open(seal).await.unwrap(), !starts);
-            if starts {
+            assert!(s.commits.is_open(seal).await.unwrap(), "it is carried out all the same");
+            if same_disk {
+                answer.unwrap();
                 assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+            } else {
+                assert_eq!(answer.unwrap_err().code, "commit_running");
+                assert_eq!(started.elapsed(), SAVES_WAIT);
             }
         }
     }
@@ -1384,8 +1464,7 @@ pub(crate) mod tests {
             }
             let e = answer.unwrap_err();
             assert_eq!((e.status, e.code), (StatusCode::SERVICE_UNAVAILABLE, "commits_off"));
-            let said = repo.get(seal).await.unwrap().unwrap().container_status.unwrap();
-            assert_eq!(said.reason, Some(e.message));
+            assert_eq!(reasons(&repo, seal).await, [Some(e.message.clone()), Some(e.message)]);
         }
     }
 

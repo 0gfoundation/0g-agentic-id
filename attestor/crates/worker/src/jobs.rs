@@ -756,9 +756,9 @@ async fn resolve_old_mint(ctx: &Ctx, seal_id: SealId, tx_hash: Option<B256>) -> 
         TransactionOutcome::Unknown => {
             close_mint(ctx, seal_id, tx_hash, DROPPED_MINT.to_string()).await
         }
-        TransactionOutcome::Mined(receipt) => {
-            settle_mined_mint(ctx, seal_id, receipt).await.map(|_| ())
-        }
+        TransactionOutcome::Mined(receipt) => settle_mined_mint(ctx, seal_id, tx_hash, receipt)
+            .await
+            .map(|_| ()),
     }
 }
 
@@ -783,6 +783,7 @@ async fn close_mint(
 async fn settle_mined_mint(
     ctx: &Ctx,
     seal_id: SealId,
+    on_the_row: Option<B256>,
     receipt: ReceiptSummary,
 ) -> anyhow::Result<Option<String>> {
     let minted = match (receipt.success, receipt.agent_id) {
@@ -802,7 +803,7 @@ async fn settle_mined_mint(
     } else {
         format!("mint tx reverted: {:?}", receipt.tx_hash)
     };
-    close_mint(ctx, seal_id, Some(receipt.tx_hash), reason.clone()).await?;
+    close_mint(ctx, seal_id, on_the_row, reason.clone()).await?;
     Ok(Some(reason))
 }
 
@@ -956,6 +957,20 @@ async fn reap(ctx: &Ctx, pending: Vec<(SealId, String)>) -> anyhow::Result<usize
         if bound {
             tracing::warn!(?seal, %sandbox, "operator cleanup target is currently bound; refusing to delete");
             continue;
+        }
+        if ctx.deployments.teardown_is_to_stop_first(seal, &sandbox).await? {
+            match ctx.sandbox.stop_as_app(seal, &sandbox).await {
+                Ok(()) => {
+                    ctx.deployments
+                        .teardown_was_told_to_stop(seal, &sandbox)
+                        .await?;
+                    tracing::info!(?seal, %sandbox, "operator cleanup: the sandbox stops and saves; it is deleted in the next round");
+                    continue;
+                }
+                Err(e) => {
+                    tracing::warn!(?seal, %sandbox, error = %e, "operator cleanup: the sandbox could not be told to stop; it is deleted as it is")
+                }
+            }
         }
         match ctx.sandbox.admin_delete(&sandbox).await {
             Ok(()) => {
@@ -2558,7 +2573,7 @@ async fn resolve_submitted_mint(
                 )
             })?,
     };
-    match settle_mined_mint(ctx, seal_id, receipt).await? {
+    match settle_mined_mint(ctx, seal_id, Some(tx_hash), receipt).await? {
         None => Ok(()),
         Some(reason) => anyhow::bail!(reason),
     }
@@ -4056,7 +4071,7 @@ async fn finish_submitted_mint(ctx: &Ctx, seal_id: SealId, submit: B256) -> anyh
              retaining Submitted, reconcile before retrying: {err:#}"
         )
     })?;
-    match settle_mined_mint(ctx, seal_id, receipt).await? {
+    match settle_mined_mint(ctx, seal_id, Some(submit), receipt).await? {
         None => Ok(()),
         Some(reason) => anyhow::bail!(reason),
     }
@@ -5536,7 +5551,16 @@ pub(crate) mod tests {
         .await
         .is_err());
         t.sandbox.admin_delete_fails.store(true, Ordering::SeqCst);
+        let (stops, deletes) = (&t.sandbox.app_stop_calls, &t.sandbox.admin_delete_calls);
+        let before = stops.load(Ordering::SeqCst);
         assert_eq!(reap_operator_teardowns(&t.ctx).await.unwrap(), 0);
+        assert_eq!(
+            (stops.load(Ordering::SeqCst), deletes.load(Ordering::SeqCst)),
+            (before + 1, 0),
+            "it saves first"
+        );
+        assert_eq!(reap_operator_teardowns(&t.ctx).await.unwrap(), 0);
+        assert_eq!(deletes.load(Ordering::SeqCst), 1);
         assert_eq!(
             t.deployments
                 .pending_operator_teardowns()
@@ -5578,6 +5602,22 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_retired_sandbox_that_cannot_be_told_to_stop_is_deleted_all_the_same() {
+        let (t, _, _) = operator_fixture().await;
+        t.deployments
+            .by_seal
+            .lock()
+            .unwrap()
+            .get_mut(&dummy_seal())
+            .unwrap()
+            .sandbox_id = Some("sb-gone".into());
+        install_operator(&t, 1, None, false, 0).await;
+        t.sandbox.app_stop_fails.store(true, Ordering::SeqCst);
+        assert_eq!(reap_operator_teardowns(&t.ctx).await.unwrap(), 1);
+        assert_eq!(t.sandbox.last_admin_delete_id.lock().unwrap().as_deref(), Some("sb-gone"));
     }
 
     fn dummy_envelope(action: &str) -> SandboxEnvelope {

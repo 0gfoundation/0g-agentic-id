@@ -288,7 +288,7 @@ upgrade (§2): no registry change, no migration, nothing to hand over.
    then `/provision` says nothing about commits and every agent goes on sending
    `update` from its own wallet. An agent learns of the change at its next boot.
 4. After the execution: `VERSION()` is 1.5.0, and the attestor's wallet holds what
-   the agents' commits cost from now on (its log warns below 100 commits). Set
+   the agents' commits cost from now on (its log says so below 100 commits). Set
    `ATTESTOR_SAVES_A_DAY` to what the wallet can pay in a day: a commit is about
    0.55 0G on the testnet and 0.0011 0G on mainnet.
 
