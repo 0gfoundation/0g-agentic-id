@@ -1,6 +1,3 @@
-//! What the rules say at the edges: the process without settings, the login
-//! beside a live card, and what the swallowing of notices says in the log.
-
 use super::rows::{
     MemoryStorageStore, PostgresStorageStore, RowWrite, Seen, SeenState, StorageStore,
 };
@@ -96,8 +93,6 @@ fn a_small_world() -> (
     (store, service, files, storage)
 }
 
-/// Without settings the store is the same one: a row that another process
-/// wrote is answered, not ignored as an empty table would be.
 #[tokio::test]
 async fn without_settings_the_rows_are_answered_not_ignored() {
     let (store, service, files, _) = a_small_world();
@@ -127,8 +122,6 @@ async fn without_settings_the_rows_are_answered_not_ignored() {
     assert!(listed.is_some(), "the table is not empty any more");
 }
 
-/// Without settings a boot reads the agent's row and nothing else for an
-/// agent without a storage account: the list of files is not asked.
 #[tokio::test]
 async fn without_settings_a_boot_reads_one_row_and_no_list_of_files() {
     let (store, service, files, _storage) = a_small_world();
@@ -159,8 +152,6 @@ async fn without_settings_a_boot_reads_one_row_and_no_list_of_files() {
     }
 }
 
-/// Without settings an agent whose row has an account but nothing on the new
-/// storage boots as on v1.
 #[tokio::test]
 async fn without_settings_a_row_with_an_account_and_nothing_on_v2_boots_as_on_v1() {
     let (store, service, files, _storage) = a_small_world();
@@ -187,9 +178,6 @@ async fn without_settings_a_row_with_an_account_and_nothing_on_v2_boots_as_on_v1
     );
 }
 
-/// A login may replace a live card only when the row says somebody else
-/// brought it: the present owner's, and one that nobody is known to have
-/// brought, need the wallet.
 #[tokio::test]
 async fn a_login_replaces_a_live_card_only_when_somebody_else_brought_it() {
     let (store, service, files, storage) = a_small_world();
@@ -286,8 +274,6 @@ async fn a_login_replaces_a_live_card_only_when_somebody_else_brought_it() {
     );
 }
 
-/// What the notices routes swallow is said in the log with its operation and
-/// the account service's reason, and the address is never there.
 #[tokio::test]
 async fn swallowed_notices_are_logged_with_the_reason_and_not_the_address() {
     let (store, service, _files, storage) = a_small_world();
@@ -320,8 +306,6 @@ async fn swallowed_notices_are_logged_with_the_reason_and_not_the_address() {
     assert!(!log.contains("123456"), "{log}");
 }
 
-/// A guest key that was made is never named in a debug line: what it says is
-/// the row, not the secret.
 #[tokio::test]
 async fn a_guest_is_shown_by_its_row_and_never_by_its_secret() {
     let (store, service, _files, _storage) = a_small_world();
@@ -352,8 +336,6 @@ async fn a_guest_is_shown_by_its_row_and_never_by_its_secret() {
     );
 }
 
-/// A merge reads its own account with its own key only when that key was made
-/// for the reader's present owner.
 #[tokio::test]
 async fn a_merge_reads_its_own_account_with_the_key_of_its_present_owner_only() {
     let (store, service, files, storage) = a_small_world();
@@ -406,8 +388,6 @@ async fn a_merge_reads_its_own_account_with_the_key_of_its_present_owner_only() 
     );
 }
 
-/// The guest keys of a merge are made at once, and all of it is over within
-/// the time of one request.
 #[tokio::test(start_paused = true)]
 async fn the_guest_keys_of_a_merge_are_made_at_once_within_one_request() {
     let (store, service, files, storage) = a_small_world();
@@ -440,9 +420,6 @@ async fn the_guest_keys_of_a_merge_are_made_at_once_within_one_request() {
     );
 }
 
-/// What a guest may cost its host a month: a little, and five times what one
-/// download of each file the list names costs, each file at least one
-/// micro-USD, and none of it ever overflows.
 #[test]
 fn the_money_of_a_guest_at_the_edges() {
     let gib = 1u64 << 30;
@@ -465,8 +442,6 @@ fn the_money_of_a_guest_at_the_edges() {
     );
 }
 
-/// What the amount of a card pays for is never more than a JSON number holds
-/// exactly: at the edge, one below it and one above it.
 #[test]
 fn the_money_of_a_card_never_passes_a_json_number() {
     let at_the_edge = 9007199254740991u64;
@@ -488,9 +463,6 @@ fn the_money_of_a_card_never_passes_a_json_number() {
     assert_eq!(settle::max_bytes(-1), 0);
 }
 
-/// The pass takes what is open first: a wish, or a card that is `active`
-/// while its key belongs to another owner than the one who brought the card.
-/// Within the open ones, and within the rest, whoever was tried longest ago.
 async fn the_pass_takes_what_is_open_first(store: Arc<dyn StorageStore>, agents: u32) {
     let now = chrono::Utc::now().timestamp();
     let seal = |n: u32| SealId::from(alloy::primitives::U256::from(n + 1));
@@ -655,8 +627,6 @@ async fn the_pass_takes_what_is_open_first_in_postgres() {
     the_pass_takes_what_is_open_first(PostgresStorageStore::new(pool), 1_000).await;
 }
 
-/// The index on `read_at` serves nobody: the pass goes by what is open and by
-/// who was tried longest ago.
 #[test]
 fn the_read_at_index_is_gone() {
     let schema = include_str!("../schema.sql");
