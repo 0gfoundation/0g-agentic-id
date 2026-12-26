@@ -2721,9 +2721,12 @@ fn said_of(result: Result<(), AccountError>) -> Said {
 
 fn answer_matrix() -> Vec<(&'static str, u16, String)> {
     let long_code = "l".repeat(65);
+    let edge_code = "e".repeat(64);
     let mut rows = Vec::new();
     for status in [400u16, 403, 404, 409, 422, 429] {
         rows.push(("the services own shape", status, shape_body("later_no")));
+        rows.push(("a code of one character", status, shape_body("x")));
+        rows.push(("a code of 64 characters", status, shape_body(&edge_code)));
         rows.push((
             "a page of something in between",
             status,
@@ -2742,10 +2745,16 @@ fn answer_matrix() -> Vec<(&'static str, u16, String)> {
 }
 
 fn matrix_said(variant: &str, status: u16, email: bool) -> Said {
-    if variant == "the services own shape" && !(status == 429 && !email) {
-        return Said::Refused("later_no".into());
+    let code = match variant {
+        "the services own shape" => Some("later_no".to_string()),
+        "a code of one character" => Some("x".to_string()),
+        "a code of 64 characters" => Some("e".repeat(64)),
+        _ => None,
+    };
+    match code {
+        Some(code) if email || status != 429 => Said::Refused(code),
+        _ => Said::Unavailable(format!("status {status}")),
     }
-    Said::Unavailable(format!("status {status}"))
 }
 
 async fn run_matrix(
