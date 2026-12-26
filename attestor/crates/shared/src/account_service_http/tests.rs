@@ -2481,6 +2481,10 @@ async fn an_answer_without_its_list_cannot_be_read() {
                 ),
             )],
         ),
+        (
+            ("GET", "/v1/accounts/*/keys"),
+            vec![(200, keys_list(&[own_key_entry()]))],
+        ),
     ]);
     let principals_service = service(&principals);
     let added = principals_service
@@ -3134,12 +3138,14 @@ async fn a_key_that_is_gone_already_is_fine() {
 #[tokio::test]
 async fn a_revoke_without_an_answer_is_unavailable_and_the_second_try_ends_well() {
     let cut_once = Arc::new(AtomicUsize::new(0));
-    let cutter = cut_once.clone();
     let list = keys_list(&[
         own_key_entry(),
         key_entry(OLD_KEY_ID, OLD_KEY_ADDRESS, SERVICE_ID, 0),
     ]);
-    let mut map = HashMap::new();
+    let mut map: HashMap<String, std::collections::VecDeque<(u16, String)>> = HashMap::new();
+    for ((method, path), answers) in add_key_routes() {
+        map.insert(format!("{method} {path}"), answers.clone().into());
+    }
     map.insert(
         "POST /v1/accounts/*/keys".to_string(),
         vec![

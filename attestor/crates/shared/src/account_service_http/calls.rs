@@ -827,6 +827,7 @@ impl Inner {
         };
         let body = serde_json::to_value(&register)
             .map_err(|_| unavailable(OP, "the answer cannot be read"))?;
+        let own = matches!(key.role, crate::account_service::KeyRole::Own { .. });
         match self
             .send(
                 AccountUser::Owner,
@@ -843,44 +844,92 @@ impl Inner {
             Ok(answer) => {
                 let entry: KeyEntry = serde_json::from_slice(&answer)
                     .map_err(|_| unavailable(OP, "the answer cannot be read"))?;
-                Ok(crate::account_service::AddedKey {
-                    key_id: entry.id,
-                    principal_id,
+                let added = crate::account_service::AddedKey {
+                    key_id: entry.id.clone(),
+                    principal_id: principal_id.clone(),
                     address,
                     expires_at: (entry.expires_at != 0).then_some(entry.expires_at),
-                })
+                };
+                if own {
+                    let list = self.keys_of(&key.account_id).await?;
+                    self.revoke_other_keys(&list, &principal_id, &entry.id, &address)
+                        .await?;
+                }
+                Ok(added)
             }
             Err(AccountError::KeyTaken) => {
-                let list = self
-                    .send(
-                        AccountUser::Owner,
-                        OP,
-                        "GET",
-                        &format!("/v1/accounts/{}/keys", key.account_id),
-                        None,
-                        None,
-                        200,
-                        false,
-                    )
-                    .await?;
-                let list: KeysAnswer = serde_json::from_slice(&list)
-                    .map_err(|_| unavailable(OP, "the answer cannot be read"))?;
+                let list = self.keys_of(&key.account_id).await?;
                 let want = format!("{address:#x}");
-                list.keys
+                let found = list
+                    .keys
                     .iter()
                     .find(|entry| {
                         entry.address.to_ascii_lowercase() == want
                             && entry.principal_id == principal_id
                     })
-                    .map(|entry| crate::account_service::AddedKey {
-                        key_id: entry.id.clone(),
-                        principal_id: entry.principal_id.clone(),
-                        address,
-                        expires_at: (entry.expires_at != 0).then_some(entry.expires_at),
-                    })
-                    .ok_or(AccountError::KeyTaken)
+                    .ok_or(AccountError::KeyTaken)?;
+                let added = crate::account_service::AddedKey {
+                    key_id: found.id.clone(),
+                    principal_id: found.principal_id.clone(),
+                    address,
+                    expires_at: (found.expires_at != 0).then_some(found.expires_at),
+                };
+                if own {
+                    self.revoke_other_keys(&list, &principal_id, &found.id, &address)
+                        .await?;
+                }
+                Ok(added)
             }
             Err(error) => Err(error),
+        }
+    }
+
+    async fn keys_of(&self, account_id: &str) -> Result<KeysAnswer, AccountError> {
+        const OP: &str = "add_key";
+        let answer = self
+            .send(
+                AccountUser::Owner,
+                OP,
+                "GET",
+                &format!("/v1/accounts/{account_id}/keys"),
+                None,
+                None,
+                200,
+                false,
+            )
+            .await?;
+        serde_json::from_slice(&answer).map_err(|_| unavailable(OP, "the answer cannot be read"))
+    }
+
+    async fn revoke_other_keys(
+        &self,
+        list: &KeysAnswer,
+        principal_id: &str,
+        own_id: &str,
+        own_address: &alloy::primitives::Address,
+    ) -> Result<(), AccountError> {
+        let own = format!("{own_address:#x}");
+        let targets: Vec<String> = list
+            .keys
+            .iter()
+            .filter(|entry| {
+                entry.principal_id == principal_id
+                    && entry.id != own_id
+                    && entry.address.to_ascii_lowercase() != own
+            })
+            .map(|entry| entry.id.clone())
+            .collect();
+        futures::future::try_join_all(targets.iter().map(|id| self.revoke_one(id))).await?;
+        Ok(())
+    }
+
+    async fn revoke_one(&self, key_id: &str) -> Result<(), AccountError> {
+        const OP: &str = "add_key";
+        match self.revoke_key(key_id).await {
+            Ok(()) => Ok(()),
+            Err(AccountError::Refused { code, .. }) if code == "not_found" => Ok(()),
+            Err(AccountError::Unavailable { why, .. }) => Err(unavailable(OP, &why)),
+            Err(_) => Err(unavailable(OP, "a key of this agent cannot be revoked")),
         }
     }
 
