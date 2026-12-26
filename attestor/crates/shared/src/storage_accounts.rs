@@ -2,7 +2,7 @@
 //! the account service, with two tables of their own.
 
 use crate::account_service::AccountService;
-use crate::agent_storage::{AgentFiles, AgentOwners, AgentStorage, NoStorage};
+use crate::agent_storage::{AgentFiles, AgentOwners, AgentStorage};
 use crate::config::{Config, StorageAccounts};
 use crate::kms::KmsClient;
 use crate::storage_accounts::rows::StorageStore;
@@ -92,10 +92,9 @@ pub async fn from_config(
     .await
 }
 
-/// No settings and an empty table: [`NoStorage`], no agent of today waits for
-/// anything. A table with accounts but no settings: a start decides from the
-/// row alone. With settings: the whole thing, over the account service's
-/// client.
+/// The one store for every process, with or without the settings: without
+/// them every owner-facing answer is off and a start or a boot decides from
+/// the row alone.
 pub(crate) async fn build(
     settings: Option<crate::config::StorageAccounts>,
     chain_id: u64,
@@ -106,9 +105,6 @@ pub(crate) async fn build(
     files: Arc<dyn AgentFiles>,
     owners: Arc<dyn AgentOwners>,
 ) -> anyhow::Result<Arc<dyn AgentStorage>> {
-    if settings.is_none() && store.is_empty().await? {
-        return Ok(Arc::new(NoStorage));
-    }
     Ok(AccountStorage::over(
         settings, chain_id, contract, store, service, kms, files, owners,
     ))

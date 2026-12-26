@@ -363,6 +363,10 @@ impl AgentStorage for AccountStorage {
         agent: SealId,
         owner: Address,
     ) -> Result<Option<StorageAccess>, StorageError> {
+        if self.settings.is_none() {
+            self.store.get(agent).await.map_err(records)?;
+            return Ok(None);
+        }
         let files = match self.files.current_files(agent).await {
             Ok(files) => files,
             Err(_) => return Err(StorageError::Unavailable(NOT_READ.into())),
@@ -547,6 +551,10 @@ impl AgentStorage for AccountStorage {
                 tracing::error!(op, code = %code, "storage: the code for notices was not taken");
                 Err(StorageError::NoticesRefused(code))
             }
+            Err(AccountError::Unavailable { op, why }) => {
+                tracing::warn!(op, why = %why, "storage: no answer about the notices address");
+                Err(StorageError::Unavailable(AWAY.into()))
+            }
             Err(_) => Err(StorageError::Unavailable(AWAY.into())),
         }
     }
@@ -560,6 +568,10 @@ impl AgentStorage for AccountStorage {
             Err(AccountError::Refused { op, code }) => {
                 tracing::error!(op, code = %code, "storage: the address for notices was not taken");
                 Err(StorageError::NoticesRefused(code))
+            }
+            Err(AccountError::Unavailable { op, why }) => {
+                tracing::warn!(op, why = %why, "storage: no answer about the notices address");
+                Err(StorageError::Unavailable(AWAY.into()))
             }
             Err(_) => Err(StorageError::Unavailable(AWAY.into())),
         }
@@ -661,7 +673,7 @@ impl AccountStorage {
             let seen = sight(&row, &cards, None);
             if seen.state == SeenState::Active
                 && seen.live.as_deref() != Some(offer)
-                && brought_by(&row, seen.live.as_deref()) == Some(owner)
+                && !matches!(brought_by(&row, seen.live.as_deref()), Some(by) if by != owner)
             {
                 return Err(StorageError::WalletNeeded);
             }

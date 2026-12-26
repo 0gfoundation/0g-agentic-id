@@ -2642,11 +2642,10 @@ async fn a_start_without_the_settings_is_unavailable_to_an_agent_on_the_new_stor
         storage.ready(agent, LI).await.unwrap_err(),
         StorageError::Unavailable(AWAY.into())
     );
-    let told = storage.for_boot(agent, LI).await.unwrap_err();
+    let told = storage.for_boot(agent, LI).await.unwrap();
     assert_eq!(
-        told,
-        StorageError::Unavailable(AWAY.into()),
-        "an agent on the new storage never gets an answer that says nothing"
+        told, None,
+        "without the settings a boot reads the row and says nothing"
     );
 }
 
