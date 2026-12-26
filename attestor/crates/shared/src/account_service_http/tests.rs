@@ -2772,3 +2772,112 @@ async fn take_card_takes_a_page_in_between_for_our_own_trouble() {
         );
     }
 }
+
+
+const DEAD_SESSION: &str = r#"{"error":{"code":"invalid_credential","message":"expired"}}"#;
+
+#[tokio::test]
+async fn a_session_refused_twice_is_our_own_trouble() {
+    let rig = rig(&[(("GET", "/v1/me"), vec![(401, DEAD_SESSION.into())])]);
+    let service = service(&rig);
+    let result = service.inner.notices_ready().await;
+    assert!(matches!(
+        result,
+        Err(AccountError::Unavailable { why, .. }) if why == "our own session is refused"
+    ));
+    assert_eq!(count(&rig, "GET", "/v1/me"), 2);
+    assert_eq!(count(&rig, "POST", "/v1/auth/wallet/verify"), 2);
+}
+
+#[tokio::test]
+async fn take_card_with_our_own_session_refused_twice_is_our_own_trouble() {
+    let now = unix_now();
+    let offered = format!(
+        r#"{{"sponsorships":[{}]}}"#,
+        sponsorship(CARD_ID, ORG_ID, r#"["storage"]"#, "offered", 0, now + 3600)
+    );
+    let rig = rig(&[
+        (
+            ("GET", "/v1/accounts/*/sponsorships"),
+            vec![(200, offered)],
+        ),
+        (
+            ("POST", "/v1/sponsorships/*/accept"),
+            vec![(401, DEAD_SESSION.into())],
+        ),
+    ]);
+    let service = service(&rig);
+    let result = service.inner.take_card(ORG_ID, CARD_ID).await;
+    assert!(matches!(
+        result,
+        Err(AccountError::Unavailable { why, .. }) if why == "our own session is refused"
+    ));
+}
+
+#[tokio::test]
+async fn a_refused_session_of_one_user_stops_no_call_of_the_other() {
+    let rig = rig(&[
+        (("GET", "/v1/me"), vec![(401, DEAD_SESSION.into())]),
+        (("GET", "/v1/accounts"), vec![(200, r#"{"accounts":[]}"#.into())]),
+    ]);
+    let service = service(&rig);
+    let notices = service.inner.notices_ready().await;
+    assert!(matches!(notices, Err(AccountError::Unavailable { .. })));
+    let owner = service
+        .inner
+        .send(
+            AccountUser::Owner,
+            "open",
+            "GET",
+            "/v1/accounts",
+            None,
+            None,
+            200,
+            false,
+        )
+        .await;
+    assert!(owner.is_ok());
+    let notices_again = service.inner.notices_ready().await;
+    assert!(matches!(notices_again, Err(AccountError::Unavailable { .. })));
+    let owner_again = service
+        .inner
+        .send(
+            AccountUser::Owner,
+            "open",
+            "GET",
+            "/v1/accounts",
+            None,
+            None,
+            200,
+            false,
+        )
+        .await;
+    assert!(owner_again.is_ok());
+}
+
+#[tokio::test]
+async fn forty_calls_with_a_refused_session_make_one_sign_in_and_say_unavailable() {
+    let rig = rig(&[(("GET", "/v1/me"), vec![(401, DEAD_SESSION.into())])]);
+    let service = Arc::new(service(&rig));
+    service.inner.users[1].sessions.put(session::Session {
+        token: "session-dead".into(),
+        expires_at: unix_now() + 7 * 86400,
+    });
+    let mut calls = Vec::new();
+    for _ in 0..40 {
+        let one = service.clone();
+        calls.push(tokio::spawn(async move { one.inner.notices_ready().await }));
+    }
+    for call in calls {
+        let said = call.await.unwrap();
+        assert!(
+            matches!(said, Err(AccountError::Unavailable { .. })),
+            "every call says unavailable, got {said:?}"
+        );
+    }
+    let sign_ins = count(&rig, "POST", "/v1/auth/wallet/verify");
+    assert!(
+        (1..=2).contains(&sign_ins),
+        "one sign-in for the whole pass, got {sign_ins}"
+    );
+}
