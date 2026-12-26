@@ -2632,3 +2632,151 @@ async fn from_config_is_none_without_the_settings() {
         std::env::remove_var(key);
     }
 }
+
+
+fn shape_body(code: &str) -> String {
+    format!(r#"{{"error":{{"code":"{code}","message":"no"}}}}"#)
+}
+
+#[derive(Debug, PartialEq)]
+enum Said {
+    Refused(String),
+    Unavailable(String),
+}
+
+fn said_of(result: Result<(), AccountError>) -> Said {
+    match result {
+        Err(AccountError::Refused { code, .. }) => Said::Refused(code),
+        Err(AccountError::Unavailable { why, .. }) => Said::Unavailable(why),
+        other => panic!("expected an error, got {other:?}"),
+    }
+}
+
+fn answer_matrix() -> Vec<(&'static str, u16, String)> {
+    let long_code = "l".repeat(65);
+    let mut rows = Vec::new();
+    for status in [400u16, 403, 404, 409, 422, 429] {
+        rows.push(("the services own shape", status, shape_body("later_no")));
+        rows.push((
+            "a page of something in between",
+            status,
+            "<html>Just a moment...</html>".to_string(),
+        ));
+        rows.push(("an empty body", status, String::new()));
+        rows.push((
+            "json of another shape",
+            status,
+            r#"{"error":{"message":"no code"}}"#.to_string(),
+        ));
+        rows.push((
+            "a code of 65 characters",
+            status,
+            shape_body(&long_code),
+        ));
+        rows.push(("a code with a space", status, shape_body("no not")));
+    }
+    rows
+}
+
+fn matrix_said(variant: &str, status: u16, email: bool) -> Said {
+    if variant == "the services own shape" && !(status == 429 && !email) {
+        return Said::Refused("later_no".into());
+    }
+    Said::Unavailable(format!("status {status}"))
+}
+
+async fn run_matrix(
+    name: &str,
+    route: (&'static str, &'static str),
+    email: bool,
+    call: impl Fn(&HttpAccountService) -> futures::future::BoxFuture<'_, Result<(), AccountError>>,
+) {
+    for (variant, status, body) in answer_matrix() {
+        let rig = rig(&[(
+            (route.0, route.1),
+            vec![(status, body)],
+        )]);
+        let service = service(&rig);
+        let result = call(&service).await;
+        let expected = matrix_said(variant, status, email);
+        assert_eq!(said_of(result), expected, "{name} / {variant} / {status}");
+    }
+}
+
+#[tokio::test]
+async fn only_the_services_own_shape_is_a_refusal_for_an_ordinary_call() {
+    run_matrix("ordinary", ("GET", "/v1/me"), false, |service| {
+        Box::pin(async move { service.inner.notices_ready().await.map(|_| ()) })
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn only_the_services_own_shape_is_a_refusal_for_an_e_mail_call() {
+    run_matrix("e-mail", ("POST", "/v1/me/logins/email/start"), true, |service| {
+        Box::pin(async move { service.inner.send_notices_code(MAIL).await })
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn only_the_services_own_shape_is_a_refusal_for_the_first_call_of_the_sign_in() {
+    for (variant, status, body) in answer_matrix() {
+        let rig = rig(&[(("POST", "/v1/auth/wallet/nonce"), vec![(status, body)])]);
+        let service = service(&rig);
+        let result = service.inner.notices_ready().await.map(|_| ());
+        let expected = matrix_said(variant, status, false);
+        assert_eq!(
+            said_of(result),
+            expected,
+            "sign-in nonce / {variant} / {status}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn only_the_services_own_shape_is_a_refusal_for_the_second_call_of_the_sign_in() {
+    for (variant, status, body) in answer_matrix() {
+        let rig = rig(&[(("POST", "/v1/auth/wallet/verify"), vec![(status, body)])]);
+        let service = service(&rig);
+        let result = service.inner.notices_ready().await.map(|_| ());
+        let expected = matrix_said(variant, status, false);
+        assert_eq!(
+            said_of(result),
+            expected,
+            "sign-in verify / {variant} / {status}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn take_card_takes_a_page_in_between_for_our_own_trouble() {
+    let now = unix_now();
+    let offered = format!(
+        r#"{{"sponsorships":[{}]}}"#,
+        sponsorship(CARD_ID, ORG_ID, r#"["storage"]"#, "offered", 0, now + 3600)
+    );
+    for (status, body) in [
+        (403u16, "<html>Just a moment...</html>".to_string()),
+        (409, String::new()),
+        (429, String::new()),
+    ] {
+        let rig = rig(&[
+            (
+                ("GET", "/v1/accounts/*/sponsorships"),
+                vec![(200, offered.clone())],
+            ),
+            (
+                ("POST", "/v1/sponsorships/*/accept"),
+                vec![(status, body)],
+            ),
+        ]);
+        let service = service(&rig);
+        let result = service.inner.take_card(ORG_ID, CARD_ID).await;
+        assert_eq!(
+            said_of(result.map(|_| ())),
+            Said::Unavailable(format!("status {status}")),
+            "{status}"
+        );
+    }
+}
