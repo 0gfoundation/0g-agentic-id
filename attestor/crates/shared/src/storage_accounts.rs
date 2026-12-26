@@ -21,6 +21,8 @@ mod owner_tests;
 mod rule_tests;
 #[cfg(test)]
 mod review_tests;
+#[cfg(test)]
+mod edge_tests;
 
 pub use checks::AccountStorage;
 

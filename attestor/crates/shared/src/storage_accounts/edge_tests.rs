@@ -1,0 +1,286 @@
+//! What the rules say at the edges: the process without settings, the login
+//! beside a live card, and what the swallowing of notices says in the log.
+
+use super::rows::{MemoryStorageStore, StorageStore};
+use super::tests::{an_agent_in_order, put_row, settings, KEYS};
+use super::{build, AccountStorage};
+use crate::account_service::mocks::MockAccountService;
+use crate::account_service::{storage_key_material, AccountError, AccountService, KeyRole, NewKey};
+use crate::agent_storage::mocks::{MockAgentFiles, MockAgentOwners};
+use crate::agent_storage::{AgentStorage as _, StorageError};
+use crate::kms::{KmsClient as _, MockKmsClient};
+use crate::types::SealId;
+use alloy::primitives::Address;
+use std::cell::RefCell;
+use std::io::Write;
+use std::sync::atomic::Ordering::SeqCst;
+use std::sync::{Arc, Once};
+
+const S: Address = Address::repeat_byte(0xa1);
+const ANOTHER: Address = Address::repeat_byte(0xd4);
+const AGENT: SealId = SealId::repeat_byte(0x31);
+const UNKNOWN_BRIGHT: SealId = SealId::repeat_byte(0x37);
+const SOMEONE_ELSES_AGENT: SealId = SealId::repeat_byte(0x38);
+
+thread_local! {
+    static LINES: RefCell<Vec<String>> = RefCell::new(Vec::new());
+}
+
+struct Sink;
+
+impl Write for Sink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        LINES.with(|lines| {
+            lines
+                .borrow_mut()
+                .push(String::from_utf8_lossy(buf).into_owned());
+        });
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct ToSink;
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for ToSink {
+    type Writer = Sink;
+    fn make_writer(&'a self) -> Sink {
+        Sink
+    }
+}
+
+static CAPTURED: Once = Once::new();
+
+fn capture_the_log() {
+    CAPTURED.call_once(|| {
+        let _ = tracing::subscriber::set_global_default(
+            tracing_subscriber::fmt().with_writer(ToSink).finish(),
+        );
+    });
+    LINES.with(|lines| lines.borrow_mut().clear());
+}
+
+fn the_log() -> String {
+    LINES.with(|lines| lines.borrow().join(""))
+}
+
+fn a_small_world() -> (
+    Arc<MemoryStorageStore>,
+    Arc<MockAccountService>,
+    Arc<MockAgentFiles>,
+    Arc<AccountStorage>,
+) {
+    let service = MockAccountService::new();
+    let clock = service.clone();
+    let store = MemoryStorageStore::with_now({
+        let clock = clock.clone();
+        move || clock.now.load(SeqCst)
+    });
+    let files = MockAgentFiles::new();
+    let storage = AccountStorage::over(
+        Some(settings()),
+        16602,
+        KEYS.contract,
+        store.clone(),
+        Some(service.clone()),
+        Arc::new(MockKmsClient::dev()),
+        files.clone(),
+        MockAgentOwners::all(S),
+    )
+    .with_clock(move || clock.now.load(SeqCst));
+    (store, service, files, storage)
+}
+
+/// Without settings the store is the same one: a row that another process
+/// wrote is answered, not ignored as an empty table would be.
+#[tokio::test]
+async fn without_settings_the_rows_are_answered_not_ignored() {
+    let (store, service, files, _) = a_small_world();
+    let blind = build(
+        None,
+        16602,
+        KEYS.contract,
+        None,
+        Arc::new(MockKmsClient::dev()),
+        store.clone(),
+        files.clone(),
+        MockAgentOwners::all(S),
+    )
+    .await
+    .unwrap();
+    let agent = SealId::repeat_byte(0x41);
+    let account = service.open(agent).await.unwrap();
+    put_row(store.as_ref(), agent, Some(&account), None, None, None).await;
+    let said = blind.own_account(agent).await.unwrap();
+    assert_eq!(said.map(|own| own.account), Some(account.clone()));
+    let listed = blind
+        .listed(&[(agent, S)])
+        .await
+        .unwrap()
+        .get(&agent)
+        .cloned();
+    assert!(listed.is_some(), "the table is not empty any more");
+}
+
+/// Without settings a boot reads the agent's row and nothing else: the list
+/// of files is not asked, whatever is on the new storage.
+#[tokio::test]
+async fn without_settings_a_boot_reads_one_row_and_no_list_of_files() {
+    let (store, service, files, storage) = a_small_world();
+    let account = an_agent_in_order(store.clone(), service.clone(), files.clone(), AGENT, S).await;
+    let blind = build(
+        None,
+        16602,
+        KEYS.contract,
+        None,
+        Arc::new(MockKmsClient::dev()),
+        store.clone(),
+        files.clone(),
+        MockAgentOwners::all(S),
+    )
+    .await
+    .unwrap();
+    *files.broken.lock().unwrap() = true;
+    let said = blind.for_boot(AGENT, S).await;
+    assert_eq!(
+        said,
+        Ok(None),
+        "an agent on v2 is told the settings are away"
+    );
+    let _ = account;
+}
+
+/// A login may replace a live card only when the row says somebody else
+/// brought it: the present owner's, and one that nobody is known to have
+/// brought, need the wallet.
+#[tokio::test]
+async fn a_login_replaces_a_live_card_only_when_somebody_else_brought_it() {
+    let (store, service, files, storage) = a_small_world();
+    let account = an_agent_in_order(store.clone(), service.clone(), files.clone(), AGENT, S).await;
+    let offer = service.offer(&account, "buyer", 1_000_000);
+    let said = storage.accept(AGENT, S, &offer, false).await;
+    assert!(
+        matches!(said, Err(StorageError::WalletNeeded)),
+        "the present owner's live card: {said:?}"
+    );
+
+    let a_card_nobody_is_known_to_have_brought = async {
+        let account = service.open(UNKNOWN_BRIGHT).await.unwrap();
+        let giver = service.offer(&account, "giver", 1_000_000);
+        service.take_card(&account, &giver).await.unwrap();
+        let secret = MockKmsClient::dev()
+            .derive(&storage_key_material(
+                16602,
+                KEYS.contract,
+                &account,
+                UNKNOWN_BRIGHT,
+                S,
+                1,
+            ))
+            .await
+            .unwrap();
+        let key = service
+            .add_key(&NewKey {
+                account_id: account.clone(),
+                holder: UNKNOWN_BRIGHT,
+                role: KeyRole::Own,
+                private_key: secret,
+            })
+            .await
+            .unwrap();
+        put_row(
+            store.as_ref(),
+            UNKNOWN_BRIGHT,
+            Some(&account),
+            None,
+            Some((1, &key.key_id, key.address, &key.principal_id, S)),
+            None,
+        )
+        .await;
+        (account, giver)
+    }
+    .await;
+    let (account, giver) = a_card_nobody_is_known_to_have_brought;
+    let offer = service.offer(&account, "buyer", 1_000_000);
+    let said = storage.accept(UNKNOWN_BRIGHT, S, &offer, false).await;
+    assert!(
+        matches!(said, Err(StorageError::WalletNeeded)),
+        "a card whose bringer the row does not know: {said:?}"
+    );
+    let _ = giver;
+
+    let account = service.open(SOMEONE_ELSES_AGENT).await.unwrap();
+    let theirs = service.offer(&account, "theirs", 1_000_000);
+    service.take_card(&account, &theirs).await.unwrap();
+    let secret = MockKmsClient::dev()
+        .derive(&storage_key_material(
+            16602,
+            KEYS.contract,
+            &account,
+            SOMEONE_ELSES_AGENT,
+            S,
+            1,
+        ))
+        .await
+        .unwrap();
+    let key = service
+        .add_key(&NewKey {
+            account_id: account.clone(),
+            holder: SOMEONE_ELSES_AGENT,
+            role: KeyRole::Own,
+            private_key: secret,
+        })
+        .await
+        .unwrap();
+    put_row(
+        store.as_ref(),
+        SOMEONE_ELSES_AGENT,
+        Some(&account),
+        Some((&theirs, ANOTHER, 1_000_000)),
+        Some((1, &key.key_id, key.address, &key.principal_id, S)),
+        None,
+    )
+    .await;
+    let offer = service.offer(&account, "buyer", 1_000_000);
+    let said = storage.accept(SOMEONE_ELSES_AGENT, S, &offer, false).await;
+    assert!(
+        matches!(said, Ok(_)),
+        "a live card that somebody else brought yields to a login: {said:?}"
+    );
+}
+
+/// What the notices routes swallow is said in the log with its operation and
+/// the account service's reason, and the address is never there.
+#[tokio::test]
+async fn swallowed_notices_are_logged_with_the_reason_and_not_the_address() {
+    let (store, service, _files, storage) = a_small_world();
+    let _ = store;
+    capture_the_log();
+    service.refuse(
+        "send_notices_code",
+        AccountError::Unavailable {
+            op: "send_notices_code",
+            why: "no answer".into(),
+        },
+    );
+    service.refuse(
+        "bind_notices",
+        AccountError::Unavailable {
+            op: "bind_notices",
+            why: "no answer".into(),
+        },
+    );
+    let address = "the-owner@example.test";
+    let said = storage.send_notices_code(address).await;
+    assert!(matches!(said, Err(StorageError::Unavailable(_))));
+    let said = storage.bind_notices(address, "123456").await;
+    assert!(matches!(said, Err(StorageError::Unavailable(_))));
+    let log = the_log();
+    assert!(log.contains("send_notices_code"), "{log}");
+    assert!(log.contains("bind_notices"), "{log}");
+    assert!(log.contains("no answer"), "{log}");
+    assert!(!log.contains(address), "{log}");
+    assert!(!log.contains("123456"), "{log}");
+}

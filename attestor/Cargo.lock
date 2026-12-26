@@ -1155,6 +1155,7 @@ dependencies = [
  "tonic-build",
  "tower 0.5.3",
  "tracing",
+ "tracing-subscriber",
  "typenum",
  "uuid 1.23.1",
  "x509-parser",
