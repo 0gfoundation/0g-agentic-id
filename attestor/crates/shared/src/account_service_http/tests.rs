@@ -3285,6 +3285,40 @@ async fn a_revoke_without_an_answer_is_unavailable_and_the_second_try_ends_well(
     assert_eq!(deletes(&rig).len(), 2);
 }
 
+// The former owner's key goes on spending from the account until it is revoked: whoever may not revoke it
+// hears that, not that all is well.
+#[tokio::test]
+async fn a_revoke_that_is_refused_is_never_a_success() {
+    for (status, code) in [(403, "forbidden"), (409, "key_conflict"), (422, "never_seen")] {
+        let mut routes = add_key_routes();
+        routes.push((
+            ("GET", "/v1/accounts/*/keys"),
+            vec![(
+                200,
+                keys_list(&[
+                    own_key_entry(),
+                    key_entry(OLD_KEY_ID, OLD_KEY_ADDRESS, SERVICE_ID, 0),
+                ]),
+            )],
+        ));
+        routes.push((
+            ("DELETE", "/v1/keys/*"),
+            vec![(
+                status,
+                format!(r#"{{"error":{{"code":"{code}","message":"no"}}}}"#),
+            )],
+        ));
+        let rig = rig(&routes);
+        let service = service(&rig);
+        let answer = service.inner.add_key(&registered_key()).await;
+        assert!(
+            matches!(answer, Err(AccountError::Unavailable { .. })),
+            "{code}: {answer:?}"
+        );
+        assert_eq!(deletes(&rig).len(), 1, "{code}");
+    }
+}
+
 #[tokio::test]
 async fn the_list_is_read_once_in_the_case_of_key_taken() {
     let mut routes = add_key_routes();
