@@ -58,7 +58,7 @@ type Price = (u128, u128);
 
 impl Sent {
     fn was_raised(&self) -> bool {
-        self.hashes.len() > 1
+        self.hashes.len() > 1 && !self.void
     }
 
     fn price(&self) -> Price {
@@ -881,7 +881,7 @@ impl WalletBook for PostgresBook {
     async fn raised_since(&self, since: DateTime<Utc>) -> anyhow::Result<Option<(u128, u128)>> {
         let row = sqlx::query(
             "SELECT max(tip)::text AS tip, max(most)::text AS most FROM wallet_transactions
-             WHERE sender = $1 AND settled_at > $2 AND cardinality(hashes) > 1 HAVING count(*) > 0",
+             WHERE sender = $1 AND settled_at > $2 AND cardinality(hashes) > 1 AND NOT void HAVING count(*) > 0",
         )
         .bind(self.sender.as_slice())
         .bind(since)

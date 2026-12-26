@@ -916,6 +916,8 @@ async fn the_way_out_by_hand_works_while_a_node_has_the_call() {
     net.all_settled_within(minutes(1)).await;
     net.all_are_at("b");
     assert_eq!((net.mined("empty"), net.mined("update")), (1, 2), "what had to give way is sent again");
+    let dearest = net.sim.set(|w| w.mined.iter().filter(|m| m.what == "update").map(|m| m.tip / GWEI).max());
+    assert_eq!(dearest, Some(4), "what the empty one cost is no price for the others");
 }
 
 #[tokio::test(start_paused = true)]
