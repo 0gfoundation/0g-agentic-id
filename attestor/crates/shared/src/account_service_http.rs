@@ -25,6 +25,7 @@ pub struct Limits {
     pub idempotency_tries: u32,
     pub signin_wait: Duration,
     pub session_fresh: i64,
+    pub session_error_pause: Duration,
 }
 
 impl Default for Limits {
@@ -39,6 +40,7 @@ impl Default for Limits {
             idempotency_tries: 10,
             signin_wait: Duration::from_secs(60),
             session_fresh: 3600,
+            session_error_pause: Duration::from_secs(60),
         }
     }
 }
@@ -54,6 +56,7 @@ struct Inner {
     limits: Limits,
     users: [session::User; 2],
     notices_bound: std::sync::atomic::AtomicBool,
+    session_errors: std::sync::Mutex<[Option<std::time::Instant>; 2]>,
 }
 
 impl HttpAccountService {
@@ -77,6 +80,7 @@ impl HttpAccountService {
                 chain_id,
                 users: [make(owner_key), make(notices_key)],
                 notices_bound: std::sync::atomic::AtomicBool::new(false),
+                session_errors: std::sync::Mutex::new([None, None]),
                 limits,
             },
         })

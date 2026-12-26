@@ -33,6 +33,7 @@ fn quick_limits() -> Limits {
         idempotency_tries: 2,
         signin_wait: Duration::from_secs(60),
         session_fresh: 3600,
+        session_error_pause: Duration::from_millis(50),
     }
 }
 
@@ -271,23 +272,86 @@ async fn a_refused_session_signs_in_again_and_sends_once_more() {
     assert_eq!(count(&rig, "GET", "/v1/me"), 2);
 }
 
-#[tokio::test]
-async fn a_second_401_is_refused() {
-    let rig = rig(&[(
-        ("GET", "/v1/me"),
-        vec![(
-            401,
-            r#"{"error":{"code":"invalid_credential","message":"expired"}}"#.into(),
-        )],
-    )]);
-    let service = service(&rig);
-    match service.inner.notices_ready().await {
-        Err(AccountError::Refused { op, code }) => {
-            assert_eq!((op, code.as_str()), ("notices_ready", "invalid_credential"));
-        }
-        other => panic!("expected a refusal, got {other:?}"),
+struct Capture(Arc<Mutex<Vec<String>>>);
+
+impl tracing::Subscriber for Capture {
+    fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+        *meta.level() == tracing::Level::ERROR
     }
-    assert_eq!(count(&rig, "GET", "/v1/me"), 2);
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Fields(Vec<String>);
+        impl tracing::field::Visit for Fields {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0.push(format!("{}={:?}", field.name(), value));
+            }
+        }
+        let mut fields = Fields(Vec::new());
+        event.record(&mut fields);
+        self.0.lock().unwrap().push(format!(
+            "{:?} {}",
+            event.metadata().level(),
+            fields.0.join(" ")
+        ));
+    }
+}
+
+#[tokio::test]
+async fn a_session_refused_twice_is_one_line_a_minute_for_each_user() {
+    let said = Arc::new(Mutex::new(Vec::new()));
+    let _guard = tracing::subscriber::set_default(Capture(said.clone()));
+    let rig = rig(&[(("GET", "/v1/me"), vec![(401, DEAD_SESSION.into())])]);
+    let service = service(&rig);
+    assert!(matches!(
+        service.inner.notices_ready().await,
+        Err(AccountError::Unavailable { .. })
+    ));
+    assert!(matches!(
+        service.inner.notices_ready().await,
+        Err(AccountError::Unavailable { .. })
+    ));
+    let lines = said.lock().unwrap().clone();
+    assert_eq!(lines.len(), 1, "two flows, one line: {lines:?}");
+    assert!(lines[0].contains("Level(Error)"), "{lines:?}");
+    assert!(lines[0].contains(r#"user="notices""#), "{lines:?}");
+    assert!(
+        lines[0].contains(r#"operation="notices_ready""#),
+        "{lines:?}"
+    );
+    service
+        .inner
+        .note_refused_session(AccountUser::Owner, "take_card");
+    let lines = said.lock().unwrap().clone();
+    assert_eq!(lines.len(), 2, "the other user has its own line: {lines:?}");
+    assert!(lines[1].contains(r#"user="owner""#), "{lines:?}");
+    assert!(lines[1].contains(r#"operation="take_card""#), "{lines:?}");
+    service
+        .inner
+        .note_refused_session(AccountUser::Owner, "take_card");
+    service
+        .inner
+        .note_refused_session(AccountUser::Notices, "open");
+    let lines = said.lock().unwrap().clone();
+    assert_eq!(lines.len(), 2, "nothing more within the pause: {lines:?}");
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    service
+        .inner
+        .note_refused_session(AccountUser::Notices, "open");
+    let lines = said.lock().unwrap().clone();
+    assert_eq!(lines.len(), 3, "a line again after the pause: {lines:?}");
+    assert!(lines[2].contains(r#"user="notices""#), "{lines:?}");
 }
 
 #[tokio::test]
@@ -2773,7 +2837,6 @@ async fn take_card_takes_a_page_in_between_for_our_own_trouble() {
     }
 }
 
-
 const DEAD_SESSION: &str = r#"{"error":{"code":"invalid_credential","message":"expired"}}"#;
 
 #[tokio::test]
@@ -2797,10 +2860,7 @@ async fn take_card_with_our_own_session_refused_twice_is_our_own_trouble() {
         sponsorship(CARD_ID, ORG_ID, r#"["storage"]"#, "offered", 0, now + 3600)
     );
     let rig = rig(&[
-        (
-            ("GET", "/v1/accounts/*/sponsorships"),
-            vec![(200, offered)],
-        ),
+        (("GET", "/v1/accounts/*/sponsorships"), vec![(200, offered)]),
         (
             ("POST", "/v1/sponsorships/*/accept"),
             vec![(401, DEAD_SESSION.into())],
@@ -2818,7 +2878,10 @@ async fn take_card_with_our_own_session_refused_twice_is_our_own_trouble() {
 async fn a_refused_session_of_one_user_stops_no_call_of_the_other() {
     let rig = rig(&[
         (("GET", "/v1/me"), vec![(401, DEAD_SESSION.into())]),
-        (("GET", "/v1/accounts"), vec![(200, r#"{"accounts":[]}"#.into())]),
+        (
+            ("GET", "/v1/accounts"),
+            vec![(200, r#"{"accounts":[]}"#.into())],
+        ),
     ]);
     let service = service(&rig);
     let notices = service.inner.notices_ready().await;
@@ -2838,7 +2901,10 @@ async fn a_refused_session_of_one_user_stops_no_call_of_the_other() {
         .await;
     assert!(owner.is_ok());
     let notices_again = service.inner.notices_ready().await;
-    assert!(matches!(notices_again, Err(AccountError::Unavailable { .. })));
+    assert!(matches!(
+        notices_again,
+        Err(AccountError::Unavailable { .. })
+    ));
     let owner_again = service
         .inner
         .send(

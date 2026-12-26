@@ -1,4 +1,4 @@
-use super::session::{eip191, refused, signin_message, unavailable, unix_now, Session};
+use super::session::{eip191, refused, signin_message, unavailable, unix_now, user_word, Session};
 use super::Inner;
 use crate::account_service::{AccountError, AccountUser};
 use crate::types::SealId;
@@ -391,13 +391,32 @@ impl Inner {
                         self.users[user as usize]
                             .sessions
                             .hold(self.limits.signin_wait);
-                        return Err(refused(op, code));
+                        self.note_refused_session(user, op);
+                        return Err(unavailable(op, "our own session is refused"));
                     }
                     resent = true;
                     self.users[user as usize].sessions.forget(&session.token);
                 }
             }
         }
+    }
+
+    pub(crate) fn note_refused_session(&self, user: AccountUser, op: &'static str) {
+        let now = std::time::Instant::now();
+        let mut last = self.session_errors.lock().unwrap();
+        let due = last[user as usize].map_or(true, |at| {
+            now.saturating_duration_since(at) >= self.limits.session_error_pause
+        });
+        if !due {
+            return;
+        }
+        last[user as usize] = Some(now);
+        drop(last);
+        tracing::error!(
+            operation = op,
+            user = user_word(user),
+            "our own sign-in is refused twice"
+        );
     }
 
     pub(crate) async fn session_of(
