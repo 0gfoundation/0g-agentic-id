@@ -443,6 +443,11 @@ impl Inner {
                 store.put(session.clone());
                 Ok(session)
             }
+            Err(AccountError::Refused { .. }) => {
+                store.hold(self.limits.signin_wait);
+                self.note_refused_session(user, op);
+                Err(unavailable(op, "our own sign-in is refused"))
+            }
             Err(error) => {
                 store.hold(self.limits.signin_wait);
                 Err(error)
