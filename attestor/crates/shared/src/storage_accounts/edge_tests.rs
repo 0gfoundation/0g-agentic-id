@@ -457,7 +457,10 @@ fn the_money_of_a_guest_at_the_edges() {
         settle::guest_month_micros(&a_thousand_files_of_one_byte),
         1_000 + 5 * 1_000
     );
-    assert_eq!(settle::guest_month_micros(&[u64::MAX]), i64::MAX);
+    assert_eq!(
+        settle::guest_month_micros(&[u64::MAX]),
+        4_294_967_296_001_000
+    );
 }
 
 /// What the amount of a card pays for is never more than a JSON number holds

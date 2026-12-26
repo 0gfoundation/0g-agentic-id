@@ -157,7 +157,7 @@ pub(crate) fn max_bytes(cap_micros: i64) -> u64 {
     }
     let paid = (cap_micros as u128) << 30;
     let bytes = paid / 50_000;
-    bytes.min(u64::MAX as u128) as u64
+    bytes.min(9_007_199_254_740_991) as u64
 }
 
 /// This UTC month's first midnight, and the next midnight from `now`.
@@ -439,19 +439,31 @@ pub(crate) async fn settle(
 const GUEST_LIFE: i64 = 30 * 86_400;
 const GUEST_LEFT: i64 = 7 * 86_400;
 
-/// What a guest may cost its host a month: a little, and five times what one
-/// download of everything the list names costs.
+/// What a guest may cost its host a month: 0.001 USD, and five times what
+/// one download of everything the list names there costs, each file at least
+/// one micro-USD.
 pub(crate) fn guest_month_micros(sizes: &[u64]) -> i64 {
-    let bytes = sizes.iter().map(|size| *size as u128).sum::<u128>();
-    let cost = (bytes * 50_000).div_ceil(1 << 30);
-    10_000 + 5 * cost.min(i64::MAX as u128) as i64
+    let one_download = |size: u64| (size as u128 * 50_000).div_ceil(1 << 30).max(1);
+    let all = sizes
+        .iter()
+        .map(|size| one_download(*size))
+        .fold(0u128, u128::saturating_add);
+    1_000u128
+        .saturating_add(all.saturating_mul(5))
+        .min(i64::MAX as u128) as i64
 }
 
 /// A guest key that was made, or found there already.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct Guest {
     pub row: GuestRow,
     pub secret: [u8; 32],
+}
+
+impl std::fmt::Debug for Guest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Guest").field("row", &self.row).finish()
+    }
 }
 
 /// The key that `reader`, who belongs to `owner` now, reads with in `account`:

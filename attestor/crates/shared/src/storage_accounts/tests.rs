@@ -501,7 +501,7 @@ fn how_much_a_card_pays_for() {
     assert_eq!(max_bytes(2_000_000), 42_949_672_960);
     assert_eq!(max_bytes(0), 0);
     assert_eq!(max_bytes(-1), 0);
-    assert_eq!(max_bytes(i64::MAX), u64::MAX);
+    assert_eq!(max_bytes(i64::MAX), 9_007_199_254_740_991);
 }
 
 #[test]
@@ -2117,9 +2117,9 @@ async fn wherever_it_dies_the_next_accept_start_or_pass_finishes_it_the_same_way
 
 #[test]
 fn a_guest_pays_little_and_only_by_what_there_is_to_read() {
-    assert_eq!(guest_month_micros(&[0]), 10_000);
-    assert_eq!(guest_month_micros(&[2_u64.pow(30)]), 260_000);
-    assert_eq!(guest_month_micros(&[100]), 10_005);
+    assert_eq!(guest_month_micros(&[0]), 1_005);
+    assert_eq!(guest_month_micros(&[2_u64.pow(30)]), 251_000);
+    assert_eq!(guest_month_micros(&[100, 2_u64.pow(30)]), 251_005);
 }
 
 #[tokio::test]
@@ -2148,7 +2148,7 @@ async fn a_guest_key_lasts_a_month_and_grows_with_the_list() {
     .unwrap();
     assert_eq!(guest.row.key_number, 1);
     assert_eq!(guest.row.expires_at, now + 30 * 86_400);
-    assert_eq!(guest.row.month_micros, 10_000 + 5 * 233);
+    assert_eq!(guest.row.month_micros, 1_000 + 5 * 233);
 
     store.put_guest(&guest.row).await.unwrap();
 
@@ -3864,7 +3864,7 @@ async fn a_guest_key_the_service_no_longer_knows_starts_the_next_number() {
     .unwrap();
     assert_eq!(again.row.key_number, 2, "the first number is used up");
     assert_ne!(again.secret, first.secret);
-    assert_eq!(again.row.month_micros, 10_015);
+    assert_eq!(again.row.month_micros, 1_015);
 }
 
 #[tokio::test]

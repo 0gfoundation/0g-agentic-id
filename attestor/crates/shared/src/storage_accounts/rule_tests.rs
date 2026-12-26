@@ -629,7 +629,7 @@ async fn a_merge_reads_the_reader_s_own_account_with_the_reader_s_own_key() {
     let store = MemoryStorageStore::new();
     let files = MockAgentFiles::new();
     let (source, reader) = (SealId::repeat_byte(0x4a), SealId::repeat_byte(0x4b));
-    let reader_owner = Address::repeat_byte(0x64);
+    let reader_owner = LI;
     let reader_account = an_agent_in_order(
         store.clone(),
         service.clone(),

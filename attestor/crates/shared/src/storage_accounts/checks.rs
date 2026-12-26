@@ -489,30 +489,44 @@ impl AgentStorage for AccountStorage {
         };
         let reader_row = self.store.get(reader).await.map_err(records)?;
         let own = reader_row.as_ref().and_then(|row| row.account_id.clone());
-        let mut read = Vec::new();
-        for account in other_accounts(&files, None) {
-            if Some(&account) == own.as_ref() {
-                let Some(row) = reader_row.as_ref() else {
-                    return Err(StorageError::Unavailable(AWAY.into()));
-                };
-                let Some(secret) = self.own_key_of(row, &account).await? else {
-                    return Err(StorageError::Unavailable(AWAY.into()));
-                };
-                read.push(ReadKey {
-                    account,
-                    key: B256::from(secret),
-                });
-            } else {
-                let guest = self
-                    .guest_for(reader, owner, &account, account_sizes(&files, &account))
-                    .await
-                    .map_err(guest_said)?;
-                read.push(ReadKey {
-                    account,
-                    key: B256::from(guest.secret),
-                });
-            }
-        }
+        let accounts = other_accounts(&files, None);
+        let made = tokio::time::timeout(self.limits.request, async {
+            let each = accounts.into_iter().map(|account| {
+                let own = own.clone();
+                let reader_row = &reader_row;
+                let files = &files;
+                async move {
+                    if Some(&account) == own.as_ref() {
+                        let Some(row) = reader_row.as_ref() else {
+                            return Err(StorageError::Unavailable(AWAY.into()));
+                        };
+                        if row.key_owner != Some(owner) {
+                            return Err(StorageError::Unavailable(AWAY.into()));
+                        }
+                        let Some(secret) = self.own_key_of(row, &account).await? else {
+                            return Err(StorageError::Unavailable(AWAY.into()));
+                        };
+                        Ok(ReadKey {
+                            account,
+                            key: B256::from(secret),
+                        })
+                    } else {
+                        let guest = self
+                            .guest_for(reader, owner, &account, account_sizes(&files, &account))
+                            .await
+                            .map_err(guest_said)?;
+                        Ok(ReadKey {
+                            account,
+                            key: B256::from(guest.secret),
+                        })
+                    }
+                }
+            });
+            futures::future::join_all(each).await
+        })
+        .await
+        .map_err(|_| StorageError::Unavailable(AWAY.into()))?;
+        let read = made.into_iter().collect::<Result<Vec<_>, _>>()?;
         Ok(Some(StorageAccess {
             version: 1,
             relayer: settings.relayer.clone(),
