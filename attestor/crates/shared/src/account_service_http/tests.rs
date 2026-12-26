@@ -472,9 +472,9 @@ async fn the_answer_table_is_mapped() {
             Box::new(refused_with("invalid_json")),
         ),
         (
-            "4xx without code",
+            "4xx without the shape",
             vec![(404, String::new())],
-            Box::new(refused_with("http_404")),
+            Box::new(unavailable_with("status 404")),
         ),
     ];
     for (name, answers, check) in rows {
@@ -2633,7 +2633,6 @@ async fn from_config_is_none_without_the_settings() {
     }
 }
 
-
 fn shape_body(code: &str) -> String {
     format!(r#"{{"error":{{"code":"{code}","message":"no"}}}}"#)
 }
@@ -2668,11 +2667,7 @@ fn answer_matrix() -> Vec<(&'static str, u16, String)> {
             status,
             r#"{"error":{"message":"no code"}}"#.to_string(),
         ));
-        rows.push((
-            "a code of 65 characters",
-            status,
-            shape_body(&long_code),
-        ));
+        rows.push(("a code of 65 characters", status, shape_body(&long_code)));
         rows.push(("a code with a space", status, shape_body("no not")));
     }
     rows
@@ -2692,10 +2687,7 @@ async fn run_matrix(
     call: impl Fn(&HttpAccountService) -> futures::future::BoxFuture<'_, Result<(), AccountError>>,
 ) {
     for (variant, status, body) in answer_matrix() {
-        let rig = rig(&[(
-            (route.0, route.1),
-            vec![(status, body)],
-        )]);
+        let rig = rig(&[((route.0, route.1), vec![(status, body)])]);
         let service = service(&rig);
         let result = call(&service).await;
         let expected = matrix_said(variant, status, email);
@@ -2713,9 +2705,12 @@ async fn only_the_services_own_shape_is_a_refusal_for_an_ordinary_call() {
 
 #[tokio::test]
 async fn only_the_services_own_shape_is_a_refusal_for_an_e_mail_call() {
-    run_matrix("e-mail", ("POST", "/v1/me/logins/email/start"), true, |service| {
-        Box::pin(async move { service.inner.send_notices_code(MAIL).await })
-    })
+    run_matrix(
+        "e-mail",
+        ("POST", "/v1/me/logins/email/start"),
+        true,
+        |service| Box::pin(async move { service.inner.send_notices_code(MAIL).await }),
+    )
     .await;
 }
 
@@ -2766,10 +2761,7 @@ async fn take_card_takes_a_page_in_between_for_our_own_trouble() {
                 ("GET", "/v1/accounts/*/sponsorships"),
                 vec![(200, offered.clone())],
             ),
-            (
-                ("POST", "/v1/sponsorships/*/accept"),
-                vec![(status, body)],
-            ),
+            (("POST", "/v1/sponsorships/*/accept"), vec![(status, body)]),
         ]);
         let service = service(&rig);
         let result = service.inner.take_card(ORG_ID, CARD_ID).await;

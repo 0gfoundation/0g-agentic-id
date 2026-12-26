@@ -231,13 +231,14 @@ impl Transport {
     }
 }
 
-pub(crate) fn error_code(body: &[u8]) -> Option<String> {
+pub(crate) fn refusal_code(body: &[u8]) -> Option<String> {
     let value = serde_json::from_slice::<serde_json::Value>(body).ok()?;
-    value
-        .get("error")?
-        .get("code")?
-        .as_str()
-        .map(str::to_string)
+    let code = value.get("error")?.get("code")?.as_str()?;
+    let well_made = (1..=64).contains(&code.len())
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    well_made.then(|| code.to_string())
 }
 
 pub(crate) fn classify(status: u16, body: &[u8], expected: u16, due_json: bool) -> Mapped {
@@ -247,19 +248,20 @@ pub(crate) fn classify(status: u16, body: &[u8], expected: u16, due_json: bool) 
         }
         return Mapped::Unavailable("the answer cannot be read".into());
     }
+    let code = refusal_code(body);
     match status {
-        200..=299 | 300..=399 | 429 | 500..=599 => Mapped::Unavailable(format!("status {status}")),
-        401 => Mapped::Unauthorized(error_code(body)),
-        409 => match error_code(body).as_deref() {
+        401 => Mapped::Unauthorized(code),
+        409 => match code.as_deref() {
             Some("key_taken") => Mapped::KeyTaken,
             Some("already_sponsored") => Mapped::OtherCard,
             Some("idempotency_in_progress") => Mapped::InProgress,
             Some(other) => Mapped::Refused(other.to_string()),
-            None => Mapped::Refused("http_409".into()),
+            None => Mapped::Unavailable("status 409".into()),
         },
-        _ => match error_code(body) {
+        200..=299 | 300..=399 | 429 | 500..=599 => Mapped::Unavailable(format!("status {status}")),
+        _ => match code {
             Some(code) => Mapped::Refused(code),
-            None => Mapped::Refused(format!("http_{status}")),
+            None => Mapped::Unavailable(format!("status {status}")),
         },
     }
 }
@@ -359,8 +361,10 @@ impl Inner {
                 Err(transport) => return Err(unavailable(op, transport.why())),
             };
             if email_flow && status == 429 {
-                let code = error_code(&bytes).unwrap_or_else(|| "http_429".into());
-                return Err(refused(op, code));
+                return match refusal_code(&bytes) {
+                    Some(code) => Err(refused(op, code)),
+                    None => Err(unavailable(op, "status 429")),
+                };
             }
             let due_json = expected != 204 && expected != 202;
             match classify(status, &bytes, expected, due_json) {
@@ -380,11 +384,14 @@ impl Inner {
                     if email_flow && code.as_deref() == Some("bad_code") {
                         return Err(refused(op, code.unwrap()));
                     }
+                    let Some(code) = code else {
+                        return Err(unavailable(op, "status 401"));
+                    };
                     if resent {
                         self.users[user as usize]
                             .sessions
                             .hold(self.limits.signin_wait);
-                        return Err(refused(op, code.unwrap_or_else(|| "http_401".into())));
+                        return Err(refused(op, code));
                     }
                     resent = true;
                     self.users[user as usize].sessions.forget(&session.token);
@@ -477,17 +484,19 @@ impl Inner {
                     }
                     Mapped::Refused(code) => Err(refused(OP, code)),
                     Mapped::Unavailable(why) => Err(unavailable(OP, &why)),
-                    Mapped::Unauthorized(code) => {
-                        Err(refused(OP, code.unwrap_or_else(|| "http_401".into())))
-                    }
+                    Mapped::Unauthorized(code) => match code {
+                        Some(code) => Err(refused(OP, code)),
+                        None => Err(unavailable(OP, "status 401")),
+                    },
                     _ => Err(unavailable(OP, "status 409")),
                 }
             }
             Mapped::Refused(code) => Err(refused(OP, code)),
             Mapped::Unavailable(why) => Err(unavailable(OP, &why)),
-            Mapped::Unauthorized(code) => {
-                Err(refused(OP, code.unwrap_or_else(|| "http_401".into())))
-            }
+            Mapped::Unauthorized(code) => match code {
+                Some(code) => Err(refused(OP, code)),
+                None => Err(unavailable(OP, "status 401")),
+            },
             _ => Err(unavailable(OP, "status 409")),
         }
     }
