@@ -3236,3 +3236,71 @@ async fn an_own_key_that_is_alone_makes_one_call_more_and_no_other() {
     );
     assert_eq!(deletes(&rig), Vec::<String>::new());
 }
+
+#[tokio::test]
+async fn two_add_keys_at_once_end_with_the_same_key_and_the_old_one_gone() {
+    let list = keys_list(&[
+        own_key_entry(),
+        key_entry(OLD_KEY_ID, OLD_KEY_ADDRESS, SERVICE_ID, 0),
+    ]);
+    let mut map: HashMap<String, std::collections::VecDeque<(u16, String)>> = HashMap::new();
+    for ((method, path), answers) in add_key_routes() {
+        map.insert(format!("{method} {path}"), answers.clone().into());
+    }
+    map.insert(
+        "POST /v1/accounts/*/keys".to_string(),
+        vec![
+            (201, own_key_entry()),
+            (
+                409,
+                r#"{"error":{"code":"key_taken","message":"taken"}}"#.to_string(),
+            ),
+        ]
+        .into(),
+    );
+    map.insert(
+        "GET /v1/accounts/*/keys".to_string(),
+        vec![(200, list)].into(),
+    );
+    map.insert(
+        "DELETE /v1/keys/*".to_string(),
+        vec![(204, String::new())].into(),
+    );
+    let rig = rig_with(Arc::new(Fake {
+        routes: Mutex::new(map),
+        over: None,
+        verifies: AtomicUsize::new(0),
+    }));
+    let service = Arc::new(service(&rig));
+    let mut calls = Vec::new();
+    for _ in 0..2 {
+        let one = service.clone();
+        calls.push(tokio::spawn(async move {
+            one.inner.add_key(&registered_key()).await
+        }));
+    }
+    for call in calls {
+        let added = call.await.unwrap().unwrap();
+        assert_eq!(added.key_id, KEY_ID);
+        assert_eq!(added.address, session::address_of(&[0x42; 32]));
+    }
+    assert!(
+        deletes(&rig)
+            .iter()
+            .any(|path| path == &format!("/v1/keys/{OLD_KEY_ID}")),
+        "the old key is revoked whatever order the two arrive in"
+    );
+}
+
+#[tokio::test]
+async fn a_list_that_cannot_be_read_makes_the_whole_call_unavailable() {
+    let mut routes = add_key_routes();
+    routes.push((("GET", "/v1/accounts/*/keys"), vec![(500, String::new())]));
+    let rig = rig(&routes);
+    let service = service(&rig);
+    let result = service.inner.add_key(&registered_key()).await;
+    assert!(
+        matches!(result, Err(AccountError::Unavailable { .. })),
+        "{result:?}"
+    );
+}
