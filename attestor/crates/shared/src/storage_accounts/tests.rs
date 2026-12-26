@@ -28,7 +28,7 @@ fn owner(byte: u8) -> Address {
     Address::repeat_byte(byte)
 }
 
-fn test_database_url() -> String {
+pub(super) fn test_database_url() -> String {
     let url = std::env::var("AGENTDNA_TEST_DATABASE_URL").expect("isolated DB URL");
     format!(
         "{}{}application_name=agentdna_{}",

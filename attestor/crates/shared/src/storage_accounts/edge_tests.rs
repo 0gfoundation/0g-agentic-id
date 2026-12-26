@@ -1,9 +1,11 @@
 //! What the rules say at the edges: the process without settings, the login
 //! beside a live card, and what the swallowing of notices says in the log.
 
-use super::rows::{MemoryStorageStore, StorageStore};
+use super::rows::{
+    MemoryStorageStore, PostgresStorageStore, RowWrite, Seen, SeenState, StorageStore,
+};
 use super::settle;
-use super::tests::{an_agent_in_order, put_row, settings, KEYS};
+use super::tests::{an_agent_in_order, put_row, settings, test_database_url, KEYS};
 use super::{build, AccountStorage};
 use crate::account_service::mocks::MockAccountService;
 use crate::account_service::{storage_key_material, AccountError, AccountService, KeyRole, NewKey};
@@ -484,4 +486,179 @@ fn the_money_of_a_card_never_passes_a_json_number() {
     assert_eq!(settle::max_bytes(1_000_000), 21_474_836_480);
     assert_eq!(settle::max_bytes(0), 0);
     assert_eq!(settle::max_bytes(-1), 0);
+}
+
+/// The pass takes what is open first: a wish, or a card that is `active`
+/// while its key belongs to another owner than the one who brought the card.
+/// Within the open ones, and within the rest, whoever was tried longest ago.
+async fn the_pass_takes_what_is_open_first(store: Arc<dyn StorageStore>, agents: u32) {
+    let now = chrono::Utc::now().timestamp();
+    let seal = |n: u32| SealId::from(alloy::primitives::U256::from(n + 1));
+    for n in 0..agents {
+        let agent = seal(n);
+        store.make(agent).await.unwrap();
+        let turn = store.take_turn(agent, 60).await.unwrap().unwrap();
+        store
+            .write(agent, &turn.id, &RowWrite::Account(format!("account-{n}")))
+            .await
+            .unwrap();
+        store.end_turn(agent, &turn.id).await.unwrap();
+        store
+            .tried(agent, now - 10 * 86_400 + n as i64 * 60)
+            .await
+            .unwrap();
+        store
+            .seen(&Seen {
+                agent,
+                card_id: None,
+                state: SeenState::Waiting,
+                ends_at: None,
+                cap_micros: None,
+                read_at: now - 10 * 86_400 + n as i64 * 60,
+            })
+            .await
+            .unwrap();
+    }
+    let wishing = seal(agents - 1);
+    store.make(wishing).await.unwrap();
+    let turn = store.take_turn(wishing, 60).await.unwrap().unwrap();
+    store
+        .write(
+            wishing,
+            &turn.id,
+            &RowWrite::Account(format!("account-{}", agents - 1)),
+        )
+        .await
+        .unwrap();
+    store
+        .write(
+            wishing,
+            &turn.id,
+            &RowWrite::Wanted {
+                card: "wanted".into(),
+                owner: ANOTHER,
+            },
+        )
+        .await
+        .unwrap();
+    store.end_turn(wishing, &turn.id).await.unwrap();
+    store.tried(wishing, now).await.unwrap();
+    store
+        .seen(&Seen {
+            agent: wishing,
+            card_id: None,
+            state: SeenState::Waiting,
+            ends_at: None,
+            cap_micros: None,
+            read_at: now,
+        })
+        .await
+        .unwrap();
+
+    let with_another_owners_card = seal(agents - 2);
+    store.make(with_another_owners_card).await.unwrap();
+    let turn = store
+        .take_turn(with_another_owners_card, 60)
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .write(
+            with_another_owners_card,
+            &turn.id,
+            &RowWrite::Account(format!("account-{}", agents - 2)),
+        )
+        .await
+        .unwrap();
+    store
+        .write(
+            with_another_owners_card,
+            &turn.id,
+            &RowWrite::Card {
+                id: "their-card".into(),
+                owner: ANOTHER,
+                cap_micros: 1_000_000,
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .write(
+            with_another_owners_card,
+            &turn.id,
+            &RowWrite::Key {
+                number: 1,
+                id: "key-1".into(),
+                address: Address::repeat_byte(0x99),
+                principal: "principal-1".into(),
+                owner: S,
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .end_turn(with_another_owners_card, &turn.id)
+        .await
+        .unwrap();
+    store.tried(with_another_owners_card, now).await.unwrap();
+    store
+        .seen(&Seen {
+            agent: with_another_owners_card,
+            card_id: Some("their-card".into()),
+            state: SeenState::Active,
+            ends_at: None,
+            cap_micros: Some(1_000_000),
+            read_at: now,
+        })
+        .await
+        .unwrap();
+
+    let limits = super::Limits::default();
+    let first_ten = store
+        .due(limits.not_active_after, limits.seen_after, 10)
+        .await
+        .unwrap();
+    assert!(
+        first_ten.contains(&wishing),
+        "an open wish does not wait behind ten thousand closed ones: {first_ten:?}"
+    );
+    assert!(
+        first_ten.contains(&with_another_owners_card),
+        "a card that is active while its key is another owner's is open too: {first_ten:?}"
+    );
+    let all = store
+        .due(limits.not_active_after, limits.seen_after, agents as usize)
+        .await
+        .unwrap();
+    assert_eq!(all.len(), agents as usize);
+    let open: Vec<SealId> = all.iter().copied().take(2).collect();
+    assert!(
+        open.contains(&wishing) && open.contains(&with_another_owners_card),
+        "the open ones come first: {all:?}"
+    );
+    assert_eq!(
+        all[2],
+        seal(0),
+        "within the rest, whoever was tried longest ago: {all:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_pass_takes_what_is_open_first_in_memory() {
+    the_pass_takes_what_is_open_first(MemoryStorageStore::new(), 10_000).await;
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+async fn the_pass_takes_what_is_open_first_in_postgres() {
+    let pool = crate::repo::connect(&test_database_url()).await.unwrap();
+    the_pass_takes_what_is_open_first(PostgresStorageStore::new(pool), 1_000).await;
+}
+
+/// The index on `read_at` serves nobody: the pass goes by what is open and by
+/// who was tried longest ago.
+#[test]
+fn the_read_at_index_is_gone() {
+    let schema = include_str!("../schema.sql");
+    assert!(!schema.contains("storage_accounts_read_at"), "{schema}");
 }
