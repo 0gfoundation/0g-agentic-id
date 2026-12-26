@@ -144,14 +144,15 @@ async fn ask(state: &AppState, question: &Question, boot: [u8; 32]) -> ApiResult
         .standing(question.seal_id, boot, question.last, now)
         .await?;
     if standing.open.is_some() {
-        return Ok(running());
+        let version = json!({"open": standing.open_version});
+        return Ok(later(another_one_runs().with_details(version), RUNNING_RETRY_SECS));
     }
     let mut body = json!({
         "next_in": standing.retry_at.map_or(0, |at| seconds_until(at, now)),
         "block": standing.block,
     });
-    if standing.under_way {
-        body["open"] = json!(true);
+    if let Some(version) = standing.open_version {
+        body["open"] = json!(version);
     }
     if let Some(room) = room_of(state, question.seal_id).await? {
         body["held_bytes"] = json!(room.held);
@@ -187,9 +188,11 @@ async fn take(
         Submitted::AnotherOpen(_) => return Ok(running()),
         Submitted::TooSoon { retry_at } => {
             return Ok(later(
-                StatusCode::TOO_MANY_REQUESTS,
-                "commit_pace",
-                "this agent has made many commits; changes are kept together until the next one",
+                ApiError::with_code(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "commit_pace",
+                    "this agent has made many commits; changes are kept together until the next one",
+                ),
                 seconds_until(retry_at, Utc::now()),
             ))
         }
@@ -317,17 +320,20 @@ fn seconds_until(at: DateTime<Utc>, now: DateTime<Utc>) -> i64 {
     (at - now).num_seconds() + 1
 }
 
-fn running() -> Response {
-    later(
+fn another_one_runs() -> ApiError {
+    ApiError::with_code(
         StatusCode::CONFLICT,
         "commit_running",
         "another commit of this agent is under way",
-        RUNNING_RETRY_SECS,
     )
 }
 
-fn later(status: StatusCode, code: &'static str, message: &str, seconds: i64) -> Response {
-    let mut response = ApiError::with_code(status, code, message).into_response();
+fn running() -> Response {
+    later(another_one_runs(), RUNNING_RETRY_SECS)
+}
+
+fn later(why: ApiError, seconds: i64) -> Response {
+    let mut response = why.into_response();
     response
         .headers_mut()
         .insert(header::RETRY_AFTER, seconds.max(1).into());
@@ -615,8 +621,10 @@ mod tests {
             (said.status, said.code(), said.retry_after.as_deref()),
             (StatusCode::CONFLICT, "commit_running", Some("10"))
         );
+        let version = json!(keccak256(keccak256("a")));
+        assert_eq!(said.body["open"], version);
         let said = w.ask(true).await;
-        assert_eq!((said.status, &said.body["open"]), (StatusCode::OK, &json!(true)), "a last one goes behind it");
+        assert_eq!((said.status, &said.body["open"]), (StatusCode::OK, &version), "a last one goes behind it");
         w.settle(Outcome::Done { tx_hash: None, block: 31 }).await;
         let said = w.ask(false).await;
         assert_eq!(said.body, json!({"next_in": 0, "block": 31, "held_bytes": 60, "max_bytes": 100}));

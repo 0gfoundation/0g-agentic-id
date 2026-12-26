@@ -543,7 +543,9 @@ async fn provision(
     let mut lost = None;
     if commits {
         lost = state.commits.lost_before(req.seal_id, claim.ticket_hash).await?;
-        state.commits.may_save(req.seal_id, bound).await?;
+        if req.kem_key().is_some() {
+            state.commits.may_save(req.seal_id, bound).await?;
+        }
     }
     if let Some(words) = &lost {
         tracing::warn!(seal_id = ?req.seal_id, %words, "provision: the container before did not get everything saved");
@@ -1387,6 +1389,23 @@ pub(crate) mod tests {
         let started = tokio::time::Instant::now();
         call(&state, first(&repo, seal).await).await.unwrap();
         assert_eq!(started.elapsed(), Duration::ZERO, "nobody saves through this attestor");
+    }
+
+    #[tokio::test]
+    async fn a_sealed_that_saves_by_itself_is_not_taken_for_one_that_saves_through_us() {
+        for knows in [false, true] {
+            let (mut state, repo, seal) = setup(None).await;
+            let s = saving(&mut state, seal);
+            let chain = layered_chain(&mut state, &[SEALED]);
+            chain.updates.allowed.store(true, std::sync::atomic::Ordering::SeqCst);
+            let req = if knows {
+                first_hybrid(&repo, seal, &hybrid_kem::KemKeyPair::generate()).await
+            } else {
+                first_layered(&repo, seal, SEALED).await
+            };
+            call(&state, req).await.unwrap();
+            assert_eq!(*s.commits.told_to_save.lock().unwrap(), vec![seal; usize::from(knows)]);
+        }
     }
 
     #[tokio::test(start_paused = true)]

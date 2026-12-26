@@ -1094,8 +1094,9 @@ mod tests {
         async fn runs(&self, _: B256, _: [u8; 32]) -> anyhow::Result<()> {
             unimplemented!()
         }
-        async fn crowded(&self, _: u64) -> anyhow::Result<Vec<(String, u64)>> {
-            anyhow::bail!("pool timed out")
+        async fn crowded(&self, from: u64) -> anyhow::Result<Vec<(String, u64)>> {
+            self.works()?;
+            Ok(vec![("acc".into(), from)])
         }
         async fn no_more(&self, _: B256, _: [u8; 32], _: DateTime<Utc>) -> anyhow::Result<()> {
             unimplemented!()
@@ -1209,7 +1210,7 @@ mod tests {
     async fn the_wallet_is_looked_after_all_the_time() {
         let w = world("a");
         let now = tokio::time::Instant::now();
-        let stuck = Stuck { nonce: 7, block: 100, since: now, refused: None };
+        let stuck = Stuck { nonce: 7, block: 100, since: now, refused_at: None, refused_for: Duration::ZERO };
         w.chain.updates.tends.lock().unwrap().extend([
             Ok(Tended { stuck: Some(stuck), pending: 1, ..Tended::default() }),
             Err(anyhow::anyhow!("the chain does not answer")),
@@ -1245,6 +1246,10 @@ mod tests {
         assert!(said.len() == 1 && said[0].contains("50 saves in 24 hours, the attestor pays for 100"), "{said:?}");
         let clumsy = Clumsy { store: w.store.clone(), broken: 0.into(), kept: 0.into() };
         assert_eq!(alarms(&clumsy, now).await.len(), 1);
+        let said = crowded_accounts(&clumsy).await;
+        assert!(said.len() == 1 && said[0].contains("storage account acc has 50000 files"), "{said:?}");
+        clumsy.broken.store(1, Ordering::SeqCst);
+        assert_eq!(crowded_accounts(&clumsy).await, ["the files of the storage accounts could not be counted"]);
 
         *w.chain.updates.left.lock().unwrap() = Some(3);
         assert_eq!(nearly_empty(w.chain.as_ref(), 2000).await, None, "this attestor sends no saves");

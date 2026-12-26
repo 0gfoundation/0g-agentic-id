@@ -3,7 +3,7 @@ use alloy::primitives::{keccak256, Address, B256, U256};
 use attestor_shared::commits::{AgentCommit, InMemoryCommitStore, KnownBoot, Submitted};
 use attestor_shared::mocks::{InMemoryDeploymentRepo, InMemoryEventBus};
 use attestor_shared::sim_chain::{Sim, World, GWEI, OG};
-use attestor_shared::wallet::WalletBook;
+use attestor_shared::wallet::{Sent, WalletBook};
 use attestor_shared::{IntelligentData, MintParams};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -878,7 +878,7 @@ async fn a_price_has_a_limit_of_its_own_whatever_the_node_recommends() {
 #[tokio::test(start_paused = true)]
 async fn only_what_the_wallet_can_pay_is_made_dearer() {
     let net = Net::new(4, 1, |w| {
-        w.balance = 6 * OG;
+        w.balance = 5 * OG + OG / 2;
         w.suggested = 2000 * GWEI;
         w.min_tip = 1500 * GWEI;
     });
@@ -905,9 +905,7 @@ async fn the_way_out_by_hand_works_while_a_node_has_the_call() {
     sleep(minutes(30)).await;
     let first = || net.sim.set(|w| (w.pools[0][&0].what(), w.pools[0][&0].tip / GWEI));
     assert_eq!(first(), ("update", 12), "it hangs at the highest price");
-    let mut by_hand = net.sim.book.all()[0].clone();
-    by_hand.void = true;
-    net.sim.book.write(&by_hand).await.unwrap();
+    give_up_by_hand(&net).await.unwrap();
     sleep(minutes(1)).await;
     assert_eq!(first(), ("empty", 15));
     net.hand_in(&save(1, "a", "b")).await;
@@ -941,7 +939,16 @@ fn troubles() -> u64 {
 
 fn trouble(w: &mut World, rng: &mut StdRng, agents: usize) -> String {
     let node = rng.gen_range(0..w.pools.len());
-    match rng.gen_range(0..11) {
+    match rng.gen_range(0..13) {
+        11 => {
+            w.suggested = [1, 4, 9, 40][rng.gen_range(0..4)] * GWEI;
+            format!("the nodes recommend {} gwei", w.suggested / GWEI)
+        }
+        12 => {
+            w.slots = if w.slots.is_some() { None } else { Some(16) };
+            w.answers_only[node] = !w.answers_only[node];
+            format!("node {node} hands nothing on: {}", w.answers_only[node])
+        }
         0 => {
             w.behind[node] = [0, 3, 40, 700][rng.gen_range(0..4)];
             format!("node {node} is {} blocks behind", w.behind[node])
@@ -980,7 +987,7 @@ fn trouble(w: &mut World, rng: &mut StdRng, agents: usize) -> String {
             format!("the nodes say {words:?} to {whose:?}")
         }
         6 => {
-            w.balance = [0, OG / 100, OG, 1000 * OG][rng.gen_range(0..4)];
+            w.balance = [0, OG / 150, OG / 60, OG / 20, OG, 1000 * OG][rng.gen_range(0..6)];
             format!("the wallet has {} wei", w.balance)
         }
         7 => {
@@ -1011,6 +1018,14 @@ fn all_is_well_again(w: &mut World) {
     }
     (w.min_tip, w.balance, w.producing, w.paused) = (3 * GWEI, 1000 * OG, true, false);
     (w.refuses, w.answers_lost, w.reverts, w.version) = (None, 0, 0, "1.5.0".into());
+    (w.suggested, w.slots, w.answers_only) = (4 * GWEI, None, vec![false; w.pools.len()]);
+}
+
+async fn give_up_by_hand(net: &Net) -> Option<Sent> {
+    let first = net.sim.book.all().into_iter().find(|s| s.settled_at.is_none())?;
+    let marked = Sent { void: true, ..first };
+    net.sim.book.write(&marked).await.unwrap();
+    Some(marked)
 }
 
 fn nth_save(k: usize) -> String {
@@ -1081,9 +1096,14 @@ async fn whatever_happens_every_save_lands_once_or_not_at_all_and_nothing_stays_
             sleep(Duration::from_secs(rng.gen_range(5..600))).await;
             if rng.gen_bool(0.2) {
                 works.drain(..).for_each(|work| work.abort());
+                let away = if rng.gen_bool(0.3) { rng.gen_range(1..60) } else { 0 };
+                sleep(minutes(away)).await;
                 works.extend((0..rng.gen_range(1..3)).map(|_| net.work((4, 10))));
-                said.push(format!("{} workers start anew", works.len()));
+                said.push(format!("{} workers start anew after {away} minutes", works.len()));
                 kills += 1;
+            } else if rng.gen_bool(0.1) {
+                let given_up = give_up_by_hand(&net).await;
+                said.extend(given_up.map(|s| format!("nonce {} ({}) is given up by hand", s.nonce, s.what)));
             } else {
                 said.push(net.sim.set(|w| trouble(w, &mut rng, agents)));
             }
@@ -1124,9 +1144,143 @@ async fn whatever_happens_every_save_lands_once_or_not_at_all_and_nothing_stays_
             "{mined} were mined and {counted} counted, {}",
             context()
         );
-        assert!(dearest <= 12, "{dearest} gwei, {}", context());
+        assert!(dearest <= 30, "{dearest} gwei, {}", context());
+        let most = net.sim.set(|w| w.sent.iter().filter(|(_, _, tx, _)| tx.what() != "empty").map(|(_, _, tx, _)| tx.max).max());
+        assert!(most.is_none_or(|most| most <= 30 * GWEI), "a fee of {most:?}, {}", context());
         let nonces: Vec<u64> = net.sim.book.all().iter().map(|s| s.nonce).collect();
         assert!(nonces.windows(2).all(|w| w[0] + 1 == w[1]), "{nonces:?}, {}", context());
         works.iter().for_each(JoinHandle::abort);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn neither_the_tip_nor_the_fee_goes_above_the_limit() {
+    for (prices, usual, then) in [((1000, 2000), 2000, 2000), ((1000, 2000), 1000, 2000), ((2, 10), 4, 4), ((2, 10), 4, 90)] {
+        let net = Net::new(3, 1, |w| {
+            w.suggested = usual * GWEI;
+            w.min_tip = 1_000_000 * GWEI;
+            w.balance = 1_000_000 * OG;
+        });
+        let work = net.work(prices);
+        net.everybody_saves().await;
+        sleep(minutes(40)).await;
+        net.sim.set(|w| w.suggested = then * GWEI);
+        sleep(minutes(40)).await;
+        let limit = 3 * u128::from(prices.1) * GWEI;
+        let (tip, most) = net.sim.set(|w| {
+            let offers = || w.sent.iter().map(|(_, _, tx, _)| tx);
+            (offers().map(|tx| tx.tip).max().unwrap(), offers().map(|tx| tx.max).max().unwrap())
+        });
+        assert!(tip <= limit.min(3 * then * GWEI) && most <= limit, "{prices:?}, {usual}, {then}: {tip}, {most}");
+        assert!(tip * 5 >= limit.min(3 * then * GWEI) * 3, "{prices:?}, {usual}, {then}: {tip} is all it offers");
+        work.abort();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_empty_one_that_hangs_is_no_price_for_the_others() {
+    let net = Net::new(3, 1, |w| {
+        w.suggested = 4 * GWEI;
+        w.min_tip = 1000 * GWEI;
+    });
+    let _work = net.work((4, 10));
+    net.hand_in(&save(0, "a", "b")).await;
+    sleep(minutes(30)).await;
+    give_up_by_hand(&net).await.unwrap();
+    sleep(minutes(1)).await;
+    net.hand_in(&save(1, "a", "b")).await;
+    sleep(minutes(5)).await;
+    net.sim.set(|w| w.min_tip = 0);
+    sleep(minutes(20)).await;
+    net.hand_in(&save(2, "a", "b")).await;
+    net.all_settled_within(minutes(2)).await;
+    net.all_are_at("b");
+    let paid: Vec<u128> = net.sim.set(|w| w.mined.iter().filter(|m| m.what == "update").map(|m| m.tip / GWEI).collect());
+    assert!(paid.len() == 3 && paid.iter().all(|tip| *tip <= 6), "{paid:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_odd_answer_now_and_then_costs_no_call() {
+    for between in ["no money", "the node is away", "no answer to what is sent"] {
+        let net = Net::new(1, 1, |w| {
+            w.suggested = 4 * GWEI;
+            w.min_tip = 1000 * GWEI;
+        });
+        let chain = net.sim.client((4, 10));
+        let work = net.work_with(chain.clone());
+        let card = "https://cards/0.json";
+        chain.set_agent_uri(id(0), card.into()).await.unwrap();
+        sleep(minutes(2)).await;
+        for _ in 0..3 {
+            net.sim.set(|w| {
+                w.balance = if between == "no money" { OG / 1000 } else { w.balance };
+                (w.down, w.answers_lost) = (false, 0);
+                w.refuses = Some(Arc::new(|tx| (tx.what() != "empty").then(|| "upstream request timeout".to_string())));
+            });
+            sleep(Duration::from_secs(40)).await;
+            net.sim.set(|w| {
+                w.refuses = None;
+                w.down = between == "the node is away";
+                w.answers_lost = if between == "no answer to what is sent" { 1 << 20 } else { 0 };
+            });
+            sleep(minutes(25)).await;
+        }
+        net.sim.set(|w| {
+            (w.down, w.answers_lost) = (false, 0);
+            w.balance = 1000 * OG;
+            w.min_tip = 0;
+        });
+        sleep(minutes(10)).await;
+        assert_eq!(net.sim.set(|w| w.state().uris.get(&id(0)).cloned()).as_deref(), Some(card), "{between}");
+        assert_eq!(net.mined("empty"), 0, "{between}");
+        work.abort();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_call_that_the_book_does_not_know_holds_nobody_up_for_ever() {
+    for tip in [1000, 2000] {
+        let net = Net::new(4, 1, |w| {
+            w.suggested = 2000 * GWEI;
+            w.min_tip = 2100 * GWEI;
+            w.balance = 100 * OG;
+        });
+        net.sim.set(|w| {
+            let unknown = attestor_shared::sim_chain::PoolTx {
+                hash: B256::repeat_byte(0x5d),
+                nonce: 0,
+                tip: tip * GWEI,
+                max: tip * GWEI,
+                gas: 300_000,
+                to: Address::repeat_byte(0x22),
+                input: vec![1u8; 36].into(),
+            };
+            w.pools[0].insert(0, unknown);
+        });
+        let work = net.work((1000, 2000));
+        net.everybody_saves().await;
+        net.all_settled_within(minutes(45)).await;
+        net.all_are_at("b");
+        assert_eq!((net.mined("empty"), net.mined("update")), (1, 4), "one at {tip} gwei hung there");
+        work.abort();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_workers_give_a_call_up_once() {
+    let net = Net::new(2, 1, |w| {
+        w.suggested = 4 * GWEI;
+        w.min_tip = 1000 * GWEI;
+    });
+    let _one = net.work((4, 10));
+    let _two = net.work((4, 10));
+    net.hand_in(&save(0, "a", "b")).await;
+    sleep(minutes(30)).await;
+    give_up_by_hand(&net).await.unwrap();
+    sleep(minutes(10)).await;
+    let taken = net.sim.set(|w| {
+        let empty = w.sent.iter().filter(|(_, _, tx, said)| tx.what() == "empty" && said.is_ok());
+        empty.map(|(_, _, tx, _)| tx.hash).collect::<std::collections::HashSet<_>>().len()
+    });
+    assert_eq!(taken, 1);
 }

@@ -28,7 +28,8 @@ pub const KEPT_TEXTS: i64 = 10;
 pub const MOST_FILES_HELD: u64 = 100_000;
 pub const REVERTS: i32 = 3;
 pub const MOST_BASES: usize = 32;
-pub const LEARNS_WITHIN_SECS: i64 = 2 * 60;
+pub const LEARNS_WITHIN_SECS: i64 = 8 * 60;
+pub const MAX_CALL: usize = 100_000;
 pub const CLAIM_LOST_AFTER_SECS: i64 = 60;
 pub const KEEP_UNDONE_DAYS: i64 = 7;
 pub const CLOSED_BOOT_SAVES_SECS: i64 = 60;
@@ -211,6 +212,9 @@ impl AgentCommit {
             || files.len() + wire.loose.len() > MAX_FILES
             || wire.entries.iter().any(|e| e.description.len() > MAX_DESCRIPTION)
             || wire.sealed_keys.iter().any(|k| k.len() > MAX_SEALED_KEY)
+            || wire.entries.iter().map(|e| e.description.len()).sum::<usize>()
+                + wire.sealed_keys.iter().map(|k| k.len()).sum::<usize>()
+                > MAX_CALL
         {
             return Err(BadCommit::TooLarge("more than a commit may hold".into()));
         }
@@ -305,7 +309,7 @@ pub enum BootSeen {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Standing {
     pub open: Option<i64>,
-    pub under_way: bool,
+    pub open_version: Option<B256>,
     pub retry_at: Option<DateTime<Utc>>,
     pub block: u64,
 }
@@ -532,6 +536,7 @@ impl Ending {
             return match state.as_str() {
                 "stale" => Some(CHANGED_BY_ANOTHER.to_string()),
                 "failed" => Some(did_not_get_on_chain(reason.as_deref().unwrap_or("it failed"), false)),
+                "done" if self.over => self.left.map(|left| did_not_get_on_chain(&left, false)),
                 _ => None,
             };
         }
@@ -1244,9 +1249,10 @@ impl CommitStore for PostgresCommitStore {
     async fn runs(&self, seal_id: SealId, boot: [u8; 32]) -> anyhow::Result<()> {
         sqlx::query(
             r#"UPDATE container_status_bindings
-                  SET ran_hash = $2, ran_ticket = ticket_hash, ran_over_at = NULL, left_words = NULL
-               WHERE seal_id = $1 AND enabled AND binding_hash = $2 AND saving_hash = $2
-                 AND ran_hash IS DISTINCT FROM $2"#,
+                  SET ran_hash = CASE WHEN saving_hash = $2 THEN $2 END, ran_ticket = ticket_hash,
+                      ran_over_at = NULL, left_words = NULL
+                WHERE seal_id = $1 AND enabled AND binding_hash = $2
+                  AND ran_hash IS DISTINCT FROM CASE WHEN saving_hash = $2 THEN $2 END"#,
         )
         .bind(seal_id.as_slice())
         .bind(boot.as_slice())
@@ -1299,12 +1305,12 @@ impl CommitStore for PostgresCommitStore {
     ) -> anyhow::Result<Option<String>> {
         let row = sqlx::query(
             r#"SELECT b.ran_over_at IS NOT NULL AS over, b.left_words, c.reason,
-                      CASE WHEN c.last OR c.state IN ('stale', 'failed')
+                      CASE WHEN c.last AND c.boot = b.ran_hash OR c.state IN ('stale', 'failed')
                                 AND c.settled_at > b.ran_over_at - make_interval(secs => $3)
                            THEN c.state END AS state
                  FROM container_status_bindings b
-                 LEFT JOIN LATERAL (SELECT state, reason, last, settled_at FROM agent_commits
-                                     WHERE seal_id = b.seal_id AND boot = b.ran_hash
+                 LEFT JOIN LATERAL (SELECT state, reason, last, boot, settled_at FROM agent_commits
+                                     WHERE seal_id = b.seal_id AND ticket IS NOT DISTINCT FROM b.ran_ticket
                                      ORDER BY number DESC LIMIT 1) c ON TRUE
                 WHERE b.seal_id = $1 AND b.ran_hash IS NOT NULL
                   AND b.ran_ticket IS DISTINCT FROM $2"#,
@@ -1579,7 +1585,7 @@ fn standing(seen: &Seen, last: bool, now: DateTime<Utc>, block: u64) -> Standing
     };
     Standing {
         open,
-        under_way: !seen.open.is_empty(),
+        open_version: seen.open.last().map(|o| o.version),
         retry_at,
         block,
     }
@@ -1684,6 +1690,7 @@ pub struct InMemoryCommitStore {
     agents: Mutex<HashMap<SealId, Vec<Kept>>>,
     boots: Mutex<HashMap<SealId, KnownBoot>>,
     left: Mutex<HashMap<SealId, String>>,
+    pub told_to_save: Mutex<Vec<SealId>>,
     pub saves_a_day: Mutex<Option<i64>>,
 }
 
@@ -2058,6 +2065,7 @@ impl CommitStore for InMemoryCommitStore {
     }
 
     async fn may_save(&self, seal_id: SealId, boot: [u8; 32]) -> anyhow::Result<bool> {
+        self.told_to_save.lock().unwrap().push(seal_id);
         let mut boots = self.boots.lock().unwrap();
         let Some(known) = boots.get_mut(&seal_id) else {
             return Ok(true);
@@ -2072,8 +2080,9 @@ impl CommitStore for InMemoryCommitStore {
     async fn runs(&self, seal_id: SealId, boot: [u8; 32]) -> anyhow::Result<()> {
         if let Some(known) = self.boots.lock().unwrap().get_mut(&seal_id) {
             let ran = known.ran.is_some_and(|(b, _)| b == boot);
-            if known.current == Some(boot) && known.saving == Some(boot) && !ran {
-                known.ran = Some((boot, known.ticket));
+            if known.current == Some(boot) && !ran {
+                let saves = known.saving == Some(boot);
+                known.ran = saves.then_some((boot, known.ticket));
                 known.ran_over_at = None;
                 self.left.lock().unwrap().remove(&seal_id);
             }
@@ -2123,7 +2132,7 @@ impl CommitStore for InMemoryCommitStore {
         let Some(known) = self.known(seal_id) else {
             return Ok(None);
         };
-        let Some((boot, _)) = known.ran.filter(|(_, ticket)| *ticket != Some(disk)) else {
+        let Some((boot, ticket)) = known.ran.filter(|(_, ticket)| *ticket != Some(disk)) else {
             return Ok(None);
         };
         let left = self.left.lock().unwrap().get(&seal_id).cloned();
@@ -2134,11 +2143,11 @@ impl CommitStore for InMemoryCommitStore {
             .and_then(|rows| {
                 rows.iter()
                     .rev()
-                    .find(|r| r.boot == boot && r.state != "forgotten")
+                    .find(|r| r.ticket == ticket && r.state != "forgotten")
             })
             .filter(|r| {
                 let later = r.settled_at.zip(knew).is_some_and(|(at, knew)| at > knew);
-                r.last || matches!(r.state, "stale" | "failed") && later
+                r.last && r.boot == boot || matches!(r.state, "stale" | "failed") && later
             })
             .map(|r| {
                 let reason = match &r.outcome {

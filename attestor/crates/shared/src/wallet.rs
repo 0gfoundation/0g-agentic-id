@@ -28,6 +28,7 @@ pub const MOST_OPEN: usize = 16;
 pub const MOST_OPEN_SAVES: usize = 12;
 pub const ROOM_WAIT: Duration = Duration::from_secs(5 * 60);
 const LOOK_FOR_ROOM: Duration = Duration::from_secs(2);
+const BETWEEN_TWO_LOOKS: Duration = Duration::from_secs(2 * 60);
 const PRICED_LATELY: Duration = Duration::from_secs(150);
 const SURE_AFTER_BLOCKS: u64 = 100;
 const TRIES: u32 = 8;
@@ -138,6 +139,10 @@ fn said<R>(answer: Result<R, TransportError>) -> Said {
 
 fn dearer(price: u128) -> u128 {
     price + price / 4 + 1
+}
+
+fn enough(price: u128) -> u128 {
+    price + price / 10 + 1
 }
 
 fn replaces(price: u128, former: u128) -> bool {
@@ -310,8 +315,8 @@ where
             .max(self.tip))
     }
 
-    fn at_most(&self, usual: u128) -> u128 {
-        usual.min(self.most.max(self.tip)) * TIMES_THE_USUAL
+    fn limit(&self) -> u128 {
+        self.most.max(self.tip) * TIMES_THE_USUAL
     }
 
     async fn price_now(&self, open: &[Sent]) -> anyhow::Result<Price> {
@@ -320,13 +325,14 @@ where
             .raised_since(clock::now() - Age::seconds(STAYS_DEAR_SECS))
             .await?;
         let raised = open.iter().filter(|s| s.was_raised()).map(Sent::price);
-        Ok(raised.chain(lately).fold((self.tip, self.most), dearest))
+        let (tip, most) = raised.chain(lately).fold((self.tip, self.most), dearest);
+        Ok((tip.min(self.limit()), most.min(self.limit())))
     }
 
-    async fn dearer_than(&self, price: Price) -> anyhow::Result<Price> {
-        let usual = self.usual().await?;
-        let tip = dearer(price.0).max(usual).min(self.at_most(usual));
-        Ok((tip, dearer(price.1).max(tip)))
+    fn dearer_than(&self, (tip, most): Price, usual: u128) -> Price {
+        let at_most = (usual * TIMES_THE_USUAL).min(self.limit());
+        let tip = dearer(tip).max(usual).min(at_most);
+        (tip, enough(most).max(tip).min(self.limit()))
     }
 
     async fn send_next(
@@ -393,7 +399,7 @@ where
                             tokio::time::sleep(Duration::from_secs(1)).await
                         }
                         Refusal::TooCheap if tries < TRIES => {
-                            let next = self.dearer_than(price).await?;
+                            let next = self.dearer_than(price, self.usual().await?);
                             if next.0 <= price.0 {
                                 return Err(decode_err(error));
                             }
@@ -467,13 +473,14 @@ where
             nonce: mined,
             block,
             since: instant,
-            refused: None,
+            refused_at: None,
+            refused_for: Duration::ZERO,
         });
         let first = open.first().filter(|s| s.nonce == mined);
         let mut first_is_refused = first.is_none().then_some(true);
         for sent in open.iter().take(AT_ONCE) {
             let refused = match self.broadcast(&sent.raw).await {
-                Said::Taken | Said::Refused(Refusal::NonceUsed, _) => Some(false),
+                Said::Taken => Some(false),
                 Said::Nothing(error) => {
                     tracing::warn!(nonce = sent.nonce, what = %sent.what, %error, "no answer to a transaction of the attestor's wallet");
                     None
@@ -484,18 +491,20 @@ where
                 }
                 Said::Refused(_, error) => {
                     tracing::warn!(nonce = sent.nonce, what = %sent.what, %error, "a transaction of the attestor's wallet is refused for now");
-                    None
+                    Some(false)
                 }
             };
             if sent.nonce == mined {
                 first_is_refused = refused;
             }
         }
-        stuck.refused = match first_is_refused {
-            Some(true) => stuck.refused.or(Some(instant)),
-            Some(false) => None,
-            None => stuck.refused,
+        let refused_before = stuck.refused_at.map_or(Duration::ZERO, |at| (instant - at).min(BETWEEN_TWO_LOOKS));
+        stuck.refused_for = match first_is_refused {
+            Some(true) => stuck.refused_for + refused_before,
+            Some(false) => Duration::ZERO,
+            None => stuck.refused_for,
         };
+        stuck.refused_at = (first_is_refused == Some(true)).then_some(instant);
         let mut tended = Tended {
             pending: end - mined,
             ..Tended::default()
@@ -503,10 +512,9 @@ where
         if first.is_some_and(|s| s.void && !self.is_empty(s)) {
             self.give_way(mined).await?;
         } else if instant - stuck.since >= HANGS_AFTER && block >= stuck.block + HANGS_AFTER_BLOCKS {
-            let refused_for = stuck.refused.map_or(Duration::ZERO, |since| instant - since);
             tended.hangs = match self.raise(mined).await? {
                 Raised::FirstIsOut | Raised::NotNow => false,
-                Raised::FirstIsNot => refused_for < VOID_AFTER || !self.give_way(mined).await?,
+                Raised::FirstIsNot => stuck.refused_for < VOID_AFTER || !self.give_way(mined).await?,
             };
             (stuck.since, stuck.block) = (instant, block);
         }
@@ -535,19 +543,24 @@ where
                 if of_the_first.is_none() {
                     return Ok(Raised::FirstIsNot);
                 }
-                let now = open.iter().map(Sent::price).fold(self.price_now(&open).await?, dearest);
-                let price = self.dearer_than(now).await?;
+                let usual = self.usual().await?;
+                let calls = open.iter().filter(|s| !s.void).map(Sent::price);
+                let now = calls.fold(self.price_now(&open).await?, dearest);
                 let mut money = self.provider.get_balance(self.address).await?;
                 let mut answer = Raised::FirstIsNot;
                 let mut raised = 0;
                 for sent in open.iter().filter(|s| s.nonce >= first).take(AT_ONCE) {
                     let tx = unsigned(&sent.raw)?;
-                    let Some(rest) = money.checked_sub(cost_of(&tx, price)) else {
+                    let from = if sent.void { dearest(now, sent.price()) } else { now };
+                    let price = self.dearer_than(from, usual);
+                    let is_dearer = replaces(price.0, sent.tip) && replaces(price.1, sent.most);
+                    let cost = cost_of(&tx, if is_dearer { price } else { sent.price() });
+                    let Some(rest) = money.checked_sub(cost) else {
                         tracing::warn!(nonce = sent.nonce, tip = price.0, "the attestor's wallet cannot pay the higher price for this and what comes after it");
                         break;
                     };
                     money = rest;
-                    if !replaces(price.0, sent.tip) || !replaces(price.1, sent.most) {
+                    if !is_dearer {
                         continue;
                     }
                     if self.again(sent, tx, price).await? {
@@ -558,7 +571,8 @@ where
                     }
                 }
                 if raised > 0 {
-                    tracing::warn!(nonce = first, raised, tip = price.0, "transactions of the attestor's wallet hung; they were sent again at a higher price");
+                    let tip = self.dearer_than(now, usual).0;
+                    tracing::warn!(nonce = first, raised, tip, "transactions of the attestor's wallet hung; they were sent again at a higher price");
                 }
                 Ok(answer)
             })
@@ -601,18 +615,30 @@ where
                     return Ok(true);
                 }
                 let known = open.iter().find(|s| s.nonce == first);
-                let price = match known {
-                    Some(s) => dearest(self.price_now(&open).await?, (dearer(s.tip), dearer(s.most))),
-                    None => self.dearer_than(self.price_now(&open).await?).await?,
-                };
-                let (raw, _) = self.sign(self.empty(first), price).await?;
-                match self.broadcast(&raw).await {
-                    Said::Taken => {}
-                    Said::Nothing(error) | Said::Unknown(error) | Said::Refused(_, error) => {
-                        tracing::warn!(nonce = first, tip = price.0, %error, "an empty transaction is not taken either; everything stays as it is");
-                        return Ok(false);
-                    }
+                let fresh = Age::from_std(PRICED_LATELY).unwrap_or_default();
+                if known.is_some_and(|s| self.is_empty(s) && clock::now() - s.priced_at < fresh) {
+                    return Ok(true);
                 }
+                let now = self.price_now(&open).await?;
+                let mut price = match known {
+                    Some(s) => dearest(now, (dearer(s.tip), dearer(s.most))),
+                    None => self.dearer_than(now, self.usual().await?),
+                };
+                let mut tries = 0;
+                let raw = loop {
+                    let (raw, _) = self.sign(self.empty(first), price).await?;
+                    tries += 1;
+                    match self.broadcast(&raw).await {
+                        Said::Taken => break raw,
+                        Said::Refused(Refusal::TooCheap, _) if tries < TRIES => {
+                            price = (dearer(price.0), dearer(price.1));
+                        }
+                        Said::Nothing(error) | Said::Unknown(error) | Said::Refused(_, error) => {
+                            tracing::warn!(nonce = first, tip = price.0, %error, "an empty transaction is not taken either; everything stays as it is");
+                            return Ok(false);
+                        }
+                    }
+                };
                 let what = known.map_or("nothing", |s| s.what.as_str());
                 let concerns = known.and_then(|s| unsigned(&s.raw).ok()).and_then(|tx| first_argument(&tx));
                 tracing::error!(nonce = first, what, ?concerns, "no node takes this transaction of the attestor's wallet; an empty one has taken its place");

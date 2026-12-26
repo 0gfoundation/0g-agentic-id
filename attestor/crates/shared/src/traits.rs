@@ -82,7 +82,8 @@ pub struct Stuck {
     pub nonce: u64,
     pub block: u64,
     pub since: tokio::time::Instant,
-    pub refused: Option<tokio::time::Instant>,
+    pub refused_at: Option<tokio::time::Instant>,
+    pub refused_for: std::time::Duration,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

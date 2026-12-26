@@ -7,7 +7,7 @@ use attestor_shared::commits::{
     PostgresCommitStore, Question, Standing, Submitted, Waiting, AT_ONCE, CHANGED_BY_ANOTHER,
     CLAIM_LOST_AFTER_SECS, CLOSED_BOOT_SAVES_SECS, DAY_IS_FULL_SECS, ENDED_WITHOUT_A_WORD,
     FOR_NOTHING_SECS, GAS_OF_A_SAVE, KEEP_UNDONE_DAYS, KEPT_TEXTS, LAST_ONES_AHEAD,
-    LEARNS_WITHIN_SECS, LONGEST_WORDS, MAX_ENTRIES, MAX_FILE, MAX_FILES, MAX_SEALED_KEY,
+    LEARNS_WITHIN_SECS, LONGEST_WORDS, MAX_CALL, MAX_ENTRIES, MAX_FILE, MAX_FILES, MAX_SEALED_KEY,
     MOST_BASES, SAVES_A_DAY, THEN_EVERY_SECS,
 };
 use attestor_shared::mocks::{deployment_fixture, InMemoryDeploymentRepo, MockChain};
@@ -311,7 +311,7 @@ async fn one_at_a_time(store: &dyn CommitStore, boots: &dyn Boots) {
     );
     let asked = Standing {
         open: Some(1),
-        under_way: true,
+        open_version: Some(first.version()),
         ..Standing::default()
     };
     assert_eq!(store.standing(seal, ONE, false, t).await.unwrap(), asked);
@@ -424,23 +424,55 @@ async fn saves_that_cost_nothing_have_an_end_too(store: &dyn CommitStore, boots:
     for outcome in [nothing_sent(1), Outcome::Stale] {
         let (seal, t) = (boots.agent().await, now());
         boots.boot(seal, ONE).await;
-        let mut taken = 0;
-        for n in 0..500 {
-            let at = t + secs(3 * n);
-            let name = format!("free {n}");
-            let c = commit(seal, &[&name], &[(&name, 1)]);
-            match store.submit(&c, ONE, OWNER, at).await.unwrap() {
-                Submitted::Open(_) => {
-                    let open = store.claim("w", at).await.unwrap().unwrap();
-                    settle(store, &open, &outcome, at).await;
-                    taken += 1;
+        for days in [0, 2] {
+            let mut taken = 0;
+            for n in 0..300 {
+                let at = t + Duration::days(days) + secs(3 * n);
+                let name = format!("free {days} {n}");
+                let c = commit(seal, &[&name], &[(&name, 1)]);
+                match store.submit(&c, ONE, OWNER, at).await.unwrap() {
+                    Submitted::Open(_) => {
+                        let open = store.claim("w", at).await.unwrap().unwrap();
+                        settle(store, &open, &outcome, at).await;
+                        taken += 1;
+                    }
+                    Submitted::TooSoon { .. } => {}
+                    other => panic!("{other:?}"),
                 }
-                Submitted::TooSoon { .. } => {}
-                other => panic!("{other:?}"),
             }
+            let at_once = THEN_EVERY_SECS * i64::from(AT_ONCE - 1) / FOR_NOTHING_SECS;
+            let more = 3 * 300 / FOR_NOTHING_SECS;
+            assert!((at_once..at_once + more + 5).contains(&taken), "{taken} after {days} days of rest");
         }
-        let at_once = THEN_EVERY_SECS * i64::from(AT_ONCE - 1) / FOR_NOTHING_SECS;
-        assert!((at_once..at_once + 55).contains(&taken), "{taken}");
+    }
+}
+
+async fn one_that_gives_its_place_has_its_price(store: &dyn CommitStore, boots: &dyn Boots) {
+    let (seal, t) = (boots.agent().await, now());
+    let at_once = THEN_EVERY_SECS * i64::from(AT_ONCE - 1) / FOR_NOTHING_SECS;
+    let mut taken = 0;
+    let the_open_one_is_done = || async {
+        let open = store.claim("w", t).await.unwrap().unwrap();
+        settle(store, &open, &nothing_sent(1), t).await;
+    };
+    for boot in [ONE, TWO].iter().cycle().take(at_once as usize + 20) {
+        boots.boot(seal, *boot).await;
+        let name = format!("r{taken}");
+        match store.submit(&commit(seal, &[&name], &[(&name, 1)]), *boot, OWNER, t).await.unwrap() {
+            Submitted::Open(number) => {
+                taken += 1;
+                assert_eq!(number, taken);
+                if taken % 20 == 0 {
+                    the_open_one_is_done().await;
+                }
+            }
+            Submitted::TooSoon { .. } => break,
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!((at_once..at_once + 3).contains(&taken), "{taken} at one moment, {at_once} would do");
+    if store.is_open(seal).await.unwrap() {
+        the_open_one_is_done().await;
     }
 }
 
@@ -1188,6 +1220,36 @@ async fn what_a_container_did_not_get_saved(store: &dyn CommitStore, boots: &dyn
         boots.reset(seal, TWO).await;
         assert_eq!(lost(seal).await, None, "it did not know of saves, or never ran");
     }
+
+    let seal = running().await;
+    boots.reset(seal, OTHER_DISK).await;
+    boots.boot(seal, TWO).await;
+    store.runs(seal, TWO).await.unwrap();
+    boots.reset(seal, TWO).await;
+    assert_eq!(lost(seal).await, None, "the one that ran last saved by itself");
+
+    let seal = running().await;
+    let open = take(store, &from_base(seal, B256::ZERO, "b", false), t).await;
+    store.no_more(seal, ONE, t).await.unwrap();
+    boots.stop(seal).await;
+    start(store, boots, seal, TWO).await;
+    store.runs(seal, TWO).await.unwrap();
+    store.no_more(seal, TWO, t + secs(60)).await.unwrap();
+    boots.reset(seal, OTHER_DISK).await;
+    assert_eq!(store.lost_before(seal, OTHER_DISK).await.unwrap(), None, "it is on its way");
+    settle(store, &open, &Outcome::Failed("it reverted".into()), t + secs(90)).await;
+    let told = store.lost_before(seal, OTHER_DISK).await.unwrap();
+    assert_eq!(told, left("it reverted"), "the boot before had handed it in, from the same disk");
+
+    for (said, words) in [(None, None), (Some("all but memory/"), left("all but memory/"))] {
+        let seal = running().await;
+        let open = take(store, &farewell(seal, "bye"), t).await;
+        settle(store, &open, &nothing_sent(3), t).await;
+        boots.reset(seal, TWO).await;
+        store.leave_word(seal, ONE, said).await.unwrap();
+        store.no_more(seal, ONE, t + secs(3)).await.unwrap();
+        assert_eq!(lost(seal).await, words, "its last save is done, and it says what is not in it");
+    }
 }
 
 async fn what_is_open_keeps_its_text(store: &dyn CommitStore, boots: &dyn Boots) {
@@ -1360,6 +1422,7 @@ async fn all(store: &dyn CommitStore, boots: &dyn Boots) {
     what_is_open_keeps_its_text(store, boots).await;
     what_a_save_goes_on_from_does_not_pile_up(store, boots).await;
     accounts_with_many_files(store, boots).await;
+    one_that_gives_its_place_has_its_price(store, boots).await;
 }
 
 #[tokio::test]
@@ -2023,6 +2086,19 @@ fn what_a_commit_must_be() {
     let many = |from: usize, to: usize| -> serde_json::Value {
         (from..to).map(|n| json!({"account": "a", "hash": hash(&n.to_string()), "size": 1})).collect()
     };
+    let many_entries = |each: usize| {
+        let mut v: serde_json::Value = serde_json::from_str(&good).unwrap();
+        let description = format!("{{\"role\":\"p\",\"x\":\"{}\"}}", "x".repeat(each));
+        let room = MAX_CALL / MAX_ENTRIES - 1;
+        v["entries"] = (0..MAX_ENTRIES).map(|n| json!({"description": description, "hash": hash(&n.to_string())})).collect();
+        v["sealed_keys"] = json!(vec!["0xaa"; MAX_ENTRIES]);
+        v["files"] = json!([]);
+        (description.len() <= room, AgentCommit::parse(&v.to_string()).map(|_| ()))
+    };
+    let fits = many_entries(MAX_CALL / MAX_ENTRIES - 40);
+    assert!(fits.0 && fits.1.is_ok(), "{fits:?}");
+    let one_more = many_entries(MAX_CALL / MAX_ENTRIES);
+    assert!(!one_more.0 && matches!(one_more.1, Err(BadCommit::TooLarge(_))), "{one_more:?}");
     let large: [&dyn Fn(&mut serde_json::Value); 5] = [
         &|v| {
             v["entries"] = json!(vec![v["entries"][0].clone(); MAX_ENTRIES + 1]);
