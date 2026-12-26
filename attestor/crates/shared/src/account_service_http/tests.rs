@@ -2947,3 +2947,286 @@ async fn forty_calls_with_a_refused_session_make_one_sign_in_and_say_unavailable
         "one sign-in for the whole pass, got {sign_ins}"
     );
 }
+
+const OLD_KEY_ID: &str = "01a2aca3-60a1-74e2-8a1b-1f0e2d3c4d01";
+const OLD_KEY_ADDRESS: &str = "0x2100000000000000000000000000000000000001";
+const SECOND_OLD_KEY_ID: &str = "01a2aca3-60a2-74e2-8a1b-1f0e2d3c4d02";
+const SECOND_OLD_KEY_ADDRESS: &str = "0x2100000000000000000000000000000000000002";
+const THIRD_OLD_KEY_ID: &str = "01a2aca3-60a3-74e2-8a1b-1f0e2d3c4d03";
+const THIRD_OLD_KEY_ADDRESS: &str = "0x2100000000000000000000000000000000000003";
+const OTHER_PRINCIPAL: &str = "01a2aca3-62bb-74e2-8a1b-1f0e2d3c4d0b";
+const OTHER_PRINCIPAL_KEY_ID: &str = "01a2aca3-62bc-74e2-8a1b-1f0e2d3c4d0c";
+const OTHER_PRINCIPAL_KEY_ADDRESS: &str = "0x6200000000000000000000000000000000000001";
+
+fn key_entry(id: &str, address: &str, principal: &str, expires_at: i64) -> String {
+    format!(
+        r#"{{"id":"{id}","address":"{address}","principal_id":"{principal}","expires_at":{expires_at}}}"#
+    )
+}
+
+fn own_key_entry() -> String {
+    key_entry(
+        KEY_ID,
+        &format!("{:#x}", session::address_of(&[0x42; 32])),
+        SERVICE_ID,
+        0,
+    )
+}
+
+fn keys_list(entries: &[String]) -> String {
+    format!(r#"{{"keys":[{}]}}"#, entries.join(","))
+}
+
+fn deletes(rig: &Rig) -> Vec<String> {
+    rig.server
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.method == "DELETE")
+        .map(|r| r.path.clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn an_own_key_revokes_one_other_key_of_the_same_principal() {
+    let mut routes = add_key_routes();
+    routes.push((
+        ("GET", "/v1/accounts/*/keys"),
+        vec![(
+            200,
+            keys_list(&[
+                own_key_entry(),
+                key_entry(OLD_KEY_ID, OLD_KEY_ADDRESS, SERVICE_ID, 0),
+            ]),
+        )],
+    ));
+    routes.push((("DELETE", "/v1/keys/*"), vec![(204, String::new())]));
+    let rig = rig(&routes);
+    let service = service(&rig);
+    let added = service.inner.add_key(&registered_key()).await.unwrap();
+    assert_eq!(added.key_id, KEY_ID);
+    assert_eq!(
+        deletes(&rig),
+        vec![format!("/v1/keys/{OLD_KEY_ID}")],
+        "the seller's key is revoked before the answer"
+    );
+}
+
+#[tokio::test]
+async fn an_own_key_revokes_three_other_keys_of_the_same_principal() {
+    let mut routes = add_key_routes();
+    routes.push((
+        ("GET", "/v1/accounts/*/keys"),
+        vec![(
+            200,
+            keys_list(&[
+                key_entry(OLD_KEY_ID, OLD_KEY_ADDRESS, SERVICE_ID, 0),
+                key_entry(SECOND_OLD_KEY_ID, SECOND_OLD_KEY_ADDRESS, SERVICE_ID, 0),
+                key_entry(THIRD_OLD_KEY_ID, THIRD_OLD_KEY_ADDRESS, SERVICE_ID, 0),
+                own_key_entry(),
+            ]),
+        )],
+    ));
+    routes.push((("DELETE", "/v1/keys/*"), vec![(204, String::new())]));
+    let rig = rig(&routes);
+    let service = service(&rig);
+    let added = service.inner.add_key(&registered_key()).await.unwrap();
+    assert_eq!(added.key_id, KEY_ID);
+    let mut gone = deletes(&rig);
+    gone.sort();
+    let mut wanted = vec![
+        format!("/v1/keys/{OLD_KEY_ID}"),
+        format!("/v1/keys/{SECOND_OLD_KEY_ID}"),
+        format!("/v1/keys/{THIRD_OLD_KEY_ID}"),
+    ];
+    wanted.sort();
+    assert_eq!(gone, wanted);
+}
+
+#[tokio::test]
+async fn only_keys_of_the_same_principal_are_revoked() {
+    let mut routes = add_key_routes();
+    routes.push((
+        ("GET", "/v1/accounts/*/keys"),
+        vec![(
+            200,
+            keys_list(&[
+                own_key_entry(),
+                key_entry(OLD_KEY_ID, OLD_KEY_ADDRESS, SERVICE_ID, 0),
+                key_entry(
+                    OTHER_PRINCIPAL_KEY_ID,
+                    OTHER_PRINCIPAL_KEY_ADDRESS,
+                    OTHER_PRINCIPAL,
+                    1800784714,
+                ),
+            ]),
+        )],
+    ));
+    routes.push((("DELETE", "/v1/keys/*"), vec![(204, String::new())]));
+    let rig = rig(&routes);
+    let service = service(&rig);
+    service.inner.add_key(&registered_key()).await.unwrap();
+    assert_eq!(
+        deletes(&rig),
+        vec![format!("/v1/keys/{OLD_KEY_ID}")],
+        "the guest of another agent keeps its key"
+    );
+}
+
+#[tokio::test]
+async fn a_guests_key_touches_no_other_key() {
+    let mut routes = add_key_routes();
+    routes.push((
+        ("POST", "/v1/accounts/*/keys"),
+        vec![(
+            201,
+            key_answer(
+                &format!("{:#x}", session::address_of(&[0x42; 32])),
+                SERVICE_ID,
+                1800784714,
+            ),
+        )],
+    ));
+    routes.push((
+        ("GET", "/v1/accounts/*/keys"),
+        vec![(
+            200,
+            keys_list(&[key_entry(OLD_KEY_ID, OLD_KEY_ADDRESS, SERVICE_ID, 0)]),
+        )],
+    ));
+    routes.push((("DELETE", "/v1/keys/*"), vec![(204, String::new())]));
+    let rig = rig(&routes);
+    let service = service(&rig);
+    let added = service.inner.add_key(&guest_key()).await.unwrap();
+    assert_eq!(added.expires_at, Some(1800784714));
+    assert_eq!(count_prefix(&rig, "GET", "/v1/accounts/"), 1);
+    assert_eq!(deletes(&rig), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_key_that_is_gone_already_is_fine() {
+    let mut routes = add_key_routes();
+    routes.push((
+        ("GET", "/v1/accounts/*/keys"),
+        vec![(
+            200,
+            keys_list(&[
+                own_key_entry(),
+                key_entry(OLD_KEY_ID, OLD_KEY_ADDRESS, SERVICE_ID, 0),
+            ]),
+        )],
+    ));
+    routes.push((
+        ("DELETE", "/v1/keys/*"),
+        vec![(
+            404,
+            r#"{"error":{"code":"not_found","message":"gone already"}}"#.into(),
+        )],
+    ));
+    let rig = rig(&routes);
+    let service = service(&rig);
+    let added = service.inner.add_key(&registered_key()).await.unwrap();
+    assert_eq!(added.key_id, KEY_ID);
+    assert_eq!(deletes(&rig), vec![format!("/v1/keys/{OLD_KEY_ID}")]);
+}
+
+#[tokio::test]
+async fn a_revoke_without_an_answer_is_unavailable_and_the_second_try_ends_well() {
+    let cut_once = Arc::new(AtomicUsize::new(0));
+    let cutter = cut_once.clone();
+    let list = keys_list(&[
+        own_key_entry(),
+        key_entry(OLD_KEY_ID, OLD_KEY_ADDRESS, SERVICE_ID, 0),
+    ]);
+    let mut map = HashMap::new();
+    map.insert(
+        "POST /v1/accounts/*/keys".to_string(),
+        vec![
+            (201, own_key_entry()),
+            (
+                409,
+                r#"{"error":{"code":"key_taken","message":"taken"}}"#.to_string(),
+            ),
+        ]
+        .into(),
+    );
+    map.insert(
+        "GET /v1/accounts/*/keys".to_string(),
+        vec![(200, list.clone()), (200, list)].into(),
+    );
+    map.insert(
+        "DELETE /v1/keys/*".to_string(),
+        vec![(204, String::new())].into(),
+    );
+    let rig = rig_with(Arc::new(Fake {
+        routes: Mutex::new(map),
+        over: Some(Box::new(move |recorded: &Recorded| {
+            if recorded.method == "DELETE" && cut_once.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Some(Reaction::Cut);
+            }
+            None
+        })),
+        verifies: AtomicUsize::new(0),
+    }));
+    let service = service(&rig);
+    let first = service.inner.add_key(&registered_key()).await;
+    assert!(
+        matches!(first, Err(AccountError::Unavailable { .. })),
+        "{first:?}"
+    );
+    let second = service.inner.add_key(&registered_key()).await.unwrap();
+    assert_eq!(second.key_id, KEY_ID);
+    assert_eq!(second.address, session::address_of(&[0x42; 32]));
+    assert_eq!(deletes(&rig).len(), 2);
+}
+
+#[tokio::test]
+async fn the_list_is_read_once_in_the_case_of_key_taken() {
+    let mut routes = add_key_routes();
+    routes.push((
+        ("POST", "/v1/accounts/*/keys"),
+        vec![(
+            409,
+            r#"{"error":{"code":"key_taken","message":"taken"}}"#.into(),
+        )],
+    ));
+    routes.push((
+        ("GET", "/v1/accounts/*/keys"),
+        vec![(
+            200,
+            keys_list(&[
+                own_key_entry(),
+                key_entry(OLD_KEY_ID, OLD_KEY_ADDRESS, SERVICE_ID, 0),
+            ]),
+        )],
+    ));
+    routes.push((("DELETE", "/v1/keys/*"), vec![(204, String::new())]));
+    let rig = rig(&routes);
+    let service = service(&rig);
+    let added = service.inner.add_key(&registered_key()).await.unwrap();
+    assert_eq!(added.key_id, KEY_ID);
+    assert_eq!(
+        count(&rig, "GET", &format!("/v1/accounts/{ORG_ID}/keys")),
+        1
+    );
+    assert_eq!(deletes(&rig), vec![format!("/v1/keys/{OLD_KEY_ID}")]);
+}
+
+#[tokio::test]
+async fn an_own_key_that_is_alone_makes_one_call_more_and_no_other() {
+    let mut routes = add_key_routes();
+    routes.push((
+        ("GET", "/v1/accounts/*/keys"),
+        vec![(200, keys_list(&[own_key_entry()]))],
+    ));
+    let rig = rig(&routes);
+    let service = service(&rig);
+    let added = service.inner.add_key(&registered_key()).await.unwrap();
+    assert_eq!(added.key_id, KEY_ID);
+    assert_eq!(
+        count(&rig, "GET", &format!("/v1/accounts/{ORG_ID}/keys")),
+        1
+    );
+    assert_eq!(deletes(&rig), Vec::<String>::new());
+}
