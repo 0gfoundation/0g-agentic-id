@@ -364,8 +364,21 @@ impl AgentStorage for AccountStorage {
         owner: Address,
     ) -> Result<Option<StorageAccess>, StorageError> {
         if self.settings.is_none() {
-            self.store.get(agent).await.map_err(records)?;
-            return Ok(None);
+            let row = self.store.get(agent).await.map_err(records)?;
+            let Some(row) = row else {
+                return Ok(None);
+            };
+            if row.account_id.is_none() {
+                return Ok(None);
+            }
+            let files = match self.files.current_files(agent).await {
+                Ok(files) => files,
+                Err(_) => return Err(StorageError::Unavailable(NOT_READ.into())),
+            };
+            if files.is_empty() {
+                return Ok(None);
+            }
+            return Err(StorageError::Unavailable(AWAY.into()));
         }
         let files = match self.files.current_files(agent).await {
             Ok(files) => files,

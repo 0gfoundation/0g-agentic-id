@@ -20,7 +20,7 @@ use std::sync::{Arc, Once};
 const S: Address = Address::repeat_byte(0xa1);
 const ANOTHER: Address = Address::repeat_byte(0xd4);
 const AGENT: SealId = SealId::repeat_byte(0x31);
-const UNKNOWN_BRIGHT: SealId = SealId::repeat_byte(0x37);
+const UNKNOWN_BRINGER: SealId = SealId::repeat_byte(0x37);
 const SOMEONE_ELSES_AGENT: SealId = SealId::repeat_byte(0x38);
 
 thread_local! {
@@ -125,12 +125,15 @@ async fn without_settings_the_rows_are_answered_not_ignored() {
     assert!(listed.is_some(), "the table is not empty any more");
 }
 
-/// Without settings a boot reads the agent's row and nothing else: the list
-/// of files is not asked, whatever is on the new storage.
+/// Without settings a boot reads the agent's row and nothing else for an
+/// agent without a storage account: the list of files is not asked.
 #[tokio::test]
 async fn without_settings_a_boot_reads_one_row_and_no_list_of_files() {
-    let (store, service, files, storage) = a_small_world();
-    let account = an_agent_in_order(store.clone(), service.clone(), files.clone(), AGENT, S).await;
+    let (store, service, files, _storage) = a_small_world();
+    let without_an_account = SealId::repeat_byte(0x41);
+    let without_a_row = SealId::repeat_byte(0x42);
+    let _ = service.open(without_an_account).await.unwrap();
+    put_row(store.as_ref(), without_an_account, None, None, None, None).await;
     let blind = build(
         None,
         16602,
@@ -144,13 +147,42 @@ async fn without_settings_a_boot_reads_one_row_and_no_list_of_files() {
     .await
     .unwrap();
     *files.broken.lock().unwrap() = true;
-    let said = blind.for_boot(AGENT, S).await;
+    for agent in [without_an_account, without_a_row] {
+        let said = blind.for_boot(agent, S).await;
+        assert_eq!(
+            said,
+            Ok(None),
+            "nothing on the new storage: no list is asked"
+        );
+    }
+}
+
+/// Without settings an agent whose row has an account but nothing on the new
+/// storage boots as on v1.
+#[tokio::test]
+async fn without_settings_a_row_with_an_account_and_nothing_on_v2_boots_as_on_v1() {
+    let (store, service, files, _storage) = a_small_world();
+    let agent = SealId::repeat_byte(0x43);
+    let account = service.open(agent).await.unwrap();
+    put_row(store.as_ref(), agent, Some(&account), None, None, None).await;
+    let blind = build(
+        None,
+        16602,
+        KEYS.contract,
+        None,
+        Arc::new(MockKmsClient::dev()),
+        store,
+        files,
+        MockAgentOwners::all(S),
+    )
+    .await
+    .unwrap();
+    let said = blind.for_boot(agent, S).await;
     assert_eq!(
         said,
         Ok(None),
-        "an agent on v2 is told the settings are away"
+        "the list is empty, so nothing is on the new storage"
     );
-    let _ = account;
 }
 
 /// A login may replace a live card only when the row says somebody else
@@ -168,7 +200,7 @@ async fn a_login_replaces_a_live_card_only_when_somebody_else_brought_it() {
     );
 
     let a_card_nobody_is_known_to_have_brought = async {
-        let account = service.open(UNKNOWN_BRIGHT).await.unwrap();
+        let account = service.open(UNKNOWN_BRINGER).await.unwrap();
         let giver = service.offer(&account, "giver", 1_000_000);
         service.take_card(&account, &giver).await.unwrap();
         let secret = MockKmsClient::dev()
@@ -176,7 +208,7 @@ async fn a_login_replaces_a_live_card_only_when_somebody_else_brought_it() {
                 16602,
                 KEYS.contract,
                 &account,
-                UNKNOWN_BRIGHT,
+                UNKNOWN_BRINGER,
                 S,
                 1,
             ))
@@ -185,7 +217,7 @@ async fn a_login_replaces_a_live_card_only_when_somebody_else_brought_it() {
         let key = service
             .add_key(&NewKey {
                 account_id: account.clone(),
-                holder: UNKNOWN_BRIGHT,
+                holder: UNKNOWN_BRINGER,
                 role: KeyRole::Own,
                 private_key: secret,
             })
@@ -193,7 +225,7 @@ async fn a_login_replaces_a_live_card_only_when_somebody_else_brought_it() {
             .unwrap();
         put_row(
             store.as_ref(),
-            UNKNOWN_BRIGHT,
+            UNKNOWN_BRINGER,
             Some(&account),
             None,
             Some((1, &key.key_id, key.address, &key.principal_id, S)),
@@ -205,7 +237,7 @@ async fn a_login_replaces_a_live_card_only_when_somebody_else_brought_it() {
     .await;
     let (account, giver) = a_card_nobody_is_known_to_have_brought;
     let offer = service.offer(&account, "buyer", 1_000_000);
-    let said = storage.accept(UNKNOWN_BRIGHT, S, &offer, false).await;
+    let said = storage.accept(UNKNOWN_BRINGER, S, &offer, false).await;
     assert!(
         matches!(said, Err(StorageError::WalletNeeded)),
         "a card whose bringer the row does not know: {said:?}"

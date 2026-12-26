@@ -2627,7 +2627,9 @@ async fn a_start_without_the_settings_is_unavailable_to_an_agent_on_the_new_stor
     let service = MockAccountService::new();
     let files = MockAgentFiles::new();
     let agent = SealId::repeat_byte(0x11);
-    files.stores_in(agent, &["00000000-0000-7000-8000-000000000099"]);
+    let account = service.open(agent).await.unwrap();
+    put_row(store.as_ref(), agent, Some(&account), None, None, None).await;
+    files.stores_in(agent, &[&account]);
     let storage = AccountStorage::over(
         None,
         16602,
@@ -2642,10 +2644,11 @@ async fn a_start_without_the_settings_is_unavailable_to_an_agent_on_the_new_stor
         storage.ready(agent, LI).await.unwrap_err(),
         StorageError::Unavailable(AWAY.into())
     );
-    let told = storage.for_boot(agent, LI).await.unwrap();
+    let told = storage.for_boot(agent, LI).await.unwrap_err();
     assert_eq!(
-        told, None,
-        "without the settings a boot reads the row and says nothing"
+        told,
+        StorageError::Unavailable(AWAY.into()),
+        "an agent on the new storage never gets an answer that says nothing"
     );
 }
 
