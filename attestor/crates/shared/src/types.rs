@@ -1742,6 +1742,10 @@ pub struct MergeKeysRequest {
     /// either way, and an attestor from before this field answers with the current keys.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub block: Option<u64>,
+    /// The token of the boot that asks, as `POST /agent/commit` has it. Not signed, like `block`.
+    /// A sealed from before this field leaves it out and hears nothing about 0G Storage v2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_binding: Option<String>,
 }
 
 /// One of the source's current iData entries with its data key sealed to the
