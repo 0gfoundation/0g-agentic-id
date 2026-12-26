@@ -2,6 +2,7 @@
 //! beside a live card, and what the swallowing of notices says in the log.
 
 use super::rows::{MemoryStorageStore, StorageStore};
+use super::settle;
 use super::tests::{an_agent_in_order, put_row, settings, KEYS};
 use super::{build, AccountStorage};
 use crate::account_service::mocks::MockAccountService;
@@ -283,4 +284,124 @@ async fn swallowed_notices_are_logged_with_the_reason_and_not_the_address() {
     assert!(log.contains("no answer"), "{log}");
     assert!(!log.contains(address), "{log}");
     assert!(!log.contains("123456"), "{log}");
+}
+
+/// A guest key that was made is never named in a debug line: what it says is
+/// the row, not the secret.
+#[tokio::test]
+async fn a_guest_is_shown_by_its_row_and_never_by_its_secret() {
+    let (store, service, _files, _storage) = a_small_world();
+    let host = SealId::repeat_byte(0x52);
+    let account = service.open(host).await.unwrap();
+    let guest = settle::guest_key(
+        store.as_ref(),
+        service.as_ref(),
+        &MockKmsClient::dev(),
+        &KEYS,
+        AGENT,
+        S,
+        &account,
+        5_000_000,
+        1_798_190_000,
+    )
+    .await
+    .unwrap();
+    let said = format!("{guest:?}");
+    assert!(said.contains(&account), "{said}");
+    assert!(!said.contains(&format!("{:?}", guest.secret)), "{said}");
+    assert!(
+        !said.contains(&format!(
+            "{:x}",
+            alloy::primitives::B256::from(guest.secret)
+        )),
+        "{said}"
+    );
+}
+
+/// A merge reads its own account with its own key only when that key was made
+/// for the reader's present owner.
+#[tokio::test]
+async fn a_merge_reads_its_own_account_with_the_key_of_its_present_owner_only() {
+    let (store, service, files, storage) = a_small_world();
+    let source = SealId::repeat_byte(0x42);
+    let account = an_agent_in_order(store.clone(), service.clone(), files.clone(), AGENT, S).await;
+    files.stores_in(source, &[&account]);
+    let told = storage.for_merge(source, AGENT).await.unwrap();
+    assert!(
+        told.is_some() && told.as_ref().unwrap().read.len() == 1,
+        "the reader's own account is read with its own key: {told:?}"
+    );
+
+    let (store, service, files, storage) = a_small_world();
+    let agent_of_a_former_owner = SealId::repeat_byte(0x43);
+    let account = service.open(agent_of_a_former_owner).await.unwrap();
+    let secret = MockKmsClient::dev()
+        .derive(&storage_key_material(
+            16602,
+            KEYS.contract,
+            &account,
+            agent_of_a_former_owner,
+            ANOTHER,
+            1,
+        ))
+        .await
+        .unwrap();
+    let key = service
+        .add_key(&NewKey {
+            account_id: account.clone(),
+            holder: agent_of_a_former_owner,
+            role: KeyRole::Own,
+            private_key: secret,
+        })
+        .await
+        .unwrap();
+    put_row(
+        store.as_ref(),
+        agent_of_a_former_owner,
+        Some(&account),
+        None,
+        Some((1, &key.key_id, key.address, &key.principal_id, ANOTHER)),
+        None,
+    )
+    .await;
+    files.stores_in(source, &[&account]);
+    let said = storage.for_merge(source, agent_of_a_former_owner).await;
+    assert!(
+        matches!(said, Err(StorageError::Unavailable(_))),
+        "a key that was made for another owner is never handed out: {said:?}"
+    );
+}
+
+/// The guest keys of a merge are made at once, and all of it is over within
+/// the time of one request.
+#[tokio::test(start_paused = true)]
+async fn the_guest_keys_of_a_merge_are_made_at_once_within_one_request() {
+    let (store, service, files, storage) = a_small_world();
+    let source = SealId::repeat_byte(0x44);
+    let first = service.open(SealId::repeat_byte(0x45)).await.unwrap();
+    let second = service.open(SealId::repeat_byte(0x46)).await.unwrap();
+    files.stores_in(source, &[&first, &second]);
+    service.slow_down("add_key", std::time::Duration::from_secs(20));
+    let began = tokio::time::Instant::now();
+    let told = storage.for_merge(source, AGENT).await.unwrap();
+    assert!(
+        told.is_some() && told.as_ref().unwrap().read.len() == 2,
+        "{told:?}"
+    );
+    assert!(
+        began.elapsed() < std::time::Duration::from_secs(30),
+        "two keys of twenty seconds are made side by side, not one after the other: {:?}",
+        began.elapsed()
+    );
+
+    let (store, service, files, storage) = a_small_world();
+    let source = SealId::repeat_byte(0x47);
+    let only = service.open(SealId::repeat_byte(0x48)).await.unwrap();
+    files.stores_in(source, &[&only]);
+    service.slow_down("add_key", std::time::Duration::from_secs(35));
+    let said = storage.for_merge(source, AGENT).await;
+    assert!(
+        matches!(said, Err(StorageError::Unavailable(_))),
+        "a key that is not made in time says so: {said:?}"
+    );
 }
