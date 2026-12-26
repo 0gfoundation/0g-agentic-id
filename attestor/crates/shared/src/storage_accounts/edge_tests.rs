@@ -437,3 +437,48 @@ async fn the_guest_keys_of_a_merge_are_made_at_once_within_one_request() {
         "a key that is not made in time says so: {said:?}"
     );
 }
+
+/// What a guest may cost its host a month: a little, and five times what one
+/// download of each file the list names costs, each file at least one
+/// micro-USD, and none of it ever overflows.
+#[test]
+fn the_money_of_a_guest_at_the_edges() {
+    let gib = 1u64 << 30;
+    assert_eq!(settle::guest_month_micros(&[]), 1_000);
+    assert_eq!(settle::guest_month_micros(&[0]), 1_005);
+    assert_eq!(settle::guest_month_micros(&[gib]), 251_000);
+    assert_eq!(settle::guest_month_micros(&[gib + 1]), 251_005);
+    assert_eq!(
+        settle::guest_month_micros(&[0, gib]),
+        1_000 + 5 * (1 + 50_000)
+    );
+    let a_thousand_files_of_one_byte = vec![1u64; 1_000];
+    assert_eq!(
+        settle::guest_month_micros(&a_thousand_files_of_one_byte),
+        1_000 + 5 * 1_000
+    );
+    assert_eq!(settle::guest_month_micros(&[u64::MAX]), i64::MAX);
+}
+
+/// What the amount of a card pays for is never more than a JSON number holds
+/// exactly: at the edge, one below it and one above it.
+#[test]
+fn the_money_of_a_card_never_passes_a_json_number() {
+    let at_the_edge = 9007199254740991u64;
+    assert_eq!(
+        settle::max_bytes(419_430_399_999),
+        9_007_199_254_719_517,
+        "one below the edge"
+    );
+    assert_eq!(
+        settle::max_bytes(419_430_400_000),
+        at_the_edge,
+        "the amount whose bytes first reach the edge"
+    );
+    assert_eq!(settle::max_bytes(419_430_400_001), at_the_edge);
+    assert_eq!(settle::max_bytes(1_000_000_000_000), at_the_edge);
+    assert_eq!(settle::max_bytes(i64::MAX), at_the_edge);
+    assert_eq!(settle::max_bytes(1_000_000), 21_474_836_480);
+    assert_eq!(settle::max_bytes(0), 0);
+    assert_eq!(settle::max_bytes(-1), 0);
+}
