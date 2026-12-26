@@ -234,7 +234,7 @@ func TestDownloadV2_TriesAgainWhatIsMissingEverywhere(t *testing.T) {
 	if !errors.Is(err, transfer.ErrNoSuchFile) || strings.Contains(err.Error(), "\n") {
 		t.Fatalf("err = %v", err)
 	}
-	if pauses != downloadAttempts-1 || len(r.tickets) != 2*downloadAttempts {
+	if pauses != absentReads-1 || len(r.tickets) != 2*absentReads {
 		t.Fatalf("%d pauses, %d asks", pauses, len(r.tickets))
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -414,7 +414,7 @@ func TestDownload_BriefGivesUpSoon(t *testing.T) {
 		t.Fatalf("%v after %d tries", err, len(r.tickets))
 	}
 	r.tickets = nil
-	if _, err = Download(context.Background(), common.Hash{1}.Hex(), Location{V2: true}); !NotThere(err) || len(r.tickets) != downloadAttempts {
+	if _, err = Download(context.Background(), common.Hash{1}.Hex(), Location{V2: true}); !NotThere(err) || len(r.tickets) != absentReads {
 		t.Fatalf("%v after %d tries", err, len(r.tickets))
 	}
 	if NotThere(errors.New("connection reset")) {

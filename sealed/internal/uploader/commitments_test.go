@@ -142,7 +142,7 @@ func TestUploadsCarryCommitments(t *testing.T) {
 		}
 
 		w := &work{role: "skills/"}
-		if err := u.sortFiles(context.Background(), w, &building{plaintext: plain, dataKey: key, kid: keyID(key)}); err != nil {
+		if err := u.sortFiles(context.Background(), w, &building{plaintext: plain, dataKey: key, kid: keyID(key)}, false); err != nil {
 			t.Fatal(err)
 		}
 		if err := u.push(context.Background(), w); err != nil {

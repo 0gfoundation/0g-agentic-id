@@ -48,11 +48,14 @@ func (u *Uploader) pushFiles(ctx context.Context, w *work) (chain.IntelligentDat
 		var err error
 		if f.carried[e.Path] {
 			if ct, err = u.committedFile(ctx, e.StoragePtr, f.at, b); err != nil {
-				err = fmt.Errorf("move %s entry %s: %w", w.role, e.Path, err)
-				if u.home == nil || !u.replaceable(ctx, unreadable{err}) || u.tryAgain(sha256.Sum256([]byte(w.role+e.Path+e.ContentHash))) {
+				err = unreadable{fmt.Errorf("move %s entry %s: %w", w.role, e.Path, err)}
+				if u.home == nil || !u.replaceable(ctx, err) {
 					return chain.IntelligentData{}, err
 				}
-				logger.Logf("uploader.Apply: %v; the file is over its size limit and is left out", err)
+				if u.mayComeBack(sha256.Sum256([]byte(w.role+e.Path+e.ContentHash)), err, heldWait) {
+					return chain.IntelligentData{}, &Waiting{err}
+				}
+				logger.Logf("uploader.Apply: %v; the file is over its size limit and its saved version is gone, so it is left out", err)
 				gone[e.Path] = true
 				continue
 			}
@@ -156,7 +159,11 @@ func (u *Uploader) committedFile(ctx context.Context, p manifest.StoragePtr, at 
 	if err != nil {
 		return nil, err
 	}
-	return u.storage.Download(ctx, hash, at)
+	ct, err := u.storage.Download(ctx, hash, at)
+	if err != nil {
+		return nil, outOfReach{err}
+	}
+	return ct, nil
 }
 
 func sha256Hex(b []byte) string {
@@ -185,7 +192,7 @@ func resolveHeld(role string, m, old *manifest.Manifest) map[string]bool {
 				continue
 			}
 		}
-		logger.Once("uploader.held-new:"+role+e.Path, "uploader: %s entry %q is over its size limit and was never committed; it is left out until it is back under the limit", role, e.Path)
+		logger.Once("uploader.held-new:"+role+e.Path, "uploader: %s entry %q is over its size limit and has no saved version; it is left out until it is back under the limit", role, e.Path)
 	}
 	m.Entries = kept
 	return held
@@ -208,8 +215,9 @@ func (u *Uploader) fetchOldManifest(
 	}
 	ciphertext, err := u.storage.Download(ctx, root, u.locationOf(oldEntry))
 	if err != nil {
-		return nil, fmt.Errorf("download manifest blob: %w", err)
+		return nil, fmt.Errorf("download manifest blob: %w", outOfReach{err})
 	}
+	delete(u.missed, oldEntry.DataHash)
 	plaintext, err := dataplane.Decrypt(ciphertext, dataKey)
 	if err != nil {
 		return nil, fmt.Errorf("decrypt manifest blob: %w", err)

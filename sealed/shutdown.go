@@ -105,7 +105,9 @@ type (
 func stopAgent(ctx context.Context, w stopWatcher, mgr stopManager, graceful time.Duration) {
 	w.Stop()
 	if graceful > 0 {
-		mgr.StopWithin(ctx, graceful)
+		soon, cancel := context.WithTimeout(ctx, restartWait)
+		mgr.StopWithin(soon, graceful)
+		cancel()
 	} else {
 		mgr.Stop(ctx)
 	}

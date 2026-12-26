@@ -21,6 +21,8 @@ import (
 
 const (
 	refusedReads   = 2
+	absentReads    = 3
+	uploadBytes    = 256 << 10
 	readPurpose    = "read"
 	uploadPurpose  = "upload"
 	maxReadBackoff = 60 * time.Second
@@ -28,9 +30,16 @@ const (
 
 var maxV2File int64 = 1 << 30
 
-var purposes = map[string]relayclient.Options{
-	readPurpose:   {Timeout: time.Minute, Wait: 10 * time.Second, HotWait: 20 * time.Second},
-	uploadPurpose: {},
+var (
+	ReadBackoff = time.Second
+	NoNodeWait  = 20 * time.Second
+)
+
+func options(purpose string) relayclient.Options {
+	if purpose == readPurpose {
+		return relayclient.Options{Timeout: time.Minute, Wait: 10 * time.Second, HotWait: NoNodeWait}
+	}
+	return relayclient.Options{}
 }
 
 var relayers = struct {
@@ -45,7 +54,7 @@ func (v V2) client(key *ecdsa.PrivateKey, purpose string) (*relayclient.Client, 
 	if c := relayers.clients[id]; c != nil {
 		return c, nil
 	}
-	c, err := relayclient.New(v.Relayer, key, v.domain(), purposes[purpose])
+	c, err := relayclient.New(v.Relayer, key, v.domain(), options(purpose))
 	if err != nil {
 		return nil, err
 	}
@@ -114,8 +123,6 @@ func (v V2) Look(ctx context.Context, hash [32]byte) (bool, error) {
 	}
 }
 
-var ReadBackoff = time.Second
-
 func backoff(ctx context.Context, attempt int) error {
 	delay := time.Duration(1<<uint(min(attempt, 6))) * ReadBackoff
 	select {
@@ -128,7 +135,7 @@ func backoff(ctx context.Context, attempt int) error {
 
 func downloadV2(ctx context.Context, v V2, keys []StorageKey, hash [32]byte, attempts int, pause func(context.Context, int) error) ([]byte, error) {
 	var lastErr error
-	refused := 0
+	refused, absent := 0, 0
 	for i := range attempts {
 		if i > 0 {
 			if err := pause(ctx, i); err != nil {
@@ -150,6 +157,11 @@ func downloadV2(ctx context.Context, v V2, keys []StorageKey, hash [32]byte, att
 				return nil, err
 			}
 		}
+		if NotThere(err) {
+			if absent++; absent == absentReads {
+				return nil, lastErr
+			}
+		}
 	}
 	return nil, lastErr
 }
@@ -169,7 +181,7 @@ func UploadV2(ctx context.Context, ciphertext []byte, v V2) ([32]byte, error) {
 	if err != nil {
 		return [32]byte{}, fmt.Errorf("0g-storage upload: %w", flatError{err})
 	}
-	uctx, cancel := context.WithTimeout(ctx, perUploadTimeout)
+	uctx, cancel := context.WithTimeout(ctx, perUploadTimeout+time.Duration(len(ciphertext)/uploadBytes)*time.Second)
 	defer cancel()
 	_, m, err := c.UploadFile(uctx, bytes.NewReader(ciphertext), int64(len(ciphertext)))
 	if err != nil {

@@ -141,12 +141,24 @@ type Uploader struct {
 	room            Room
 	loose           map[[32]byte]int64
 	stuck           map[[32]byte]bool
-	missed          map[[32]byte]int
+	missed          map[[32]byte]time.Time
 	sure            int
+	trust           int
+	looking         bool
+	onHome          func(account string)
 	looked          time.Time
 	untold          bool
-	handingIn       func(map[string]string) func()
-	onLanded        func(role, onChain string)
+	aside           bool
+	earlier         bool
+	left            string
+	onOpen          func(bool)
+	handingIn       func(map[string]Version)
+	onLanded        func(role string, v Version)
+	kept            *keptRecord
+	saveRecord      func([]byte) error
+	saveCarried     func([]byte) error
+	saveLists       func([]byte) error
+	lists           map[string][]manifest.StoragePtr
 	open            *handedIn
 	unsettled       atomic.Bool
 	heldBack        atomic.Bool
@@ -264,7 +276,9 @@ func newWith(
 		versions:        map[string][]outcome{},
 		loose:           map[[32]byte]int64{},
 		stuck:           map[[32]byte]bool{},
-		missed:          map[[32]byte]int{},
+		missed:          map[[32]byte]time.Time{},
+		sure:            -1,
+		trust:           -1,
 		looked:          now(),
 	}
 }

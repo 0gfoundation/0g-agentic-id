@@ -52,6 +52,7 @@ type HTTPAttestor struct {
 	URL    string
 	SealID string // hex, no 0x
 	Priv   []byte // agent_seal_priv
+	Token  func() string
 	// Now is the clock; nil means time.Now.
 	Now func() time.Time
 }
@@ -101,6 +102,11 @@ func (a HTTPAttestor) MergeKeys(ctx context.Context, block uint64) (*KeysAnswer,
 	}
 	if block > 0 {
 		req["block"] = block
+	}
+	if a.Token != nil {
+		if token := a.Token(); token != "" {
+			req["status_binding"] = token
+		}
 	}
 	body, _ := json.Marshal(req)
 	raw, err := a.call(ctx, http.MethodPost, "/merge/keys", body)

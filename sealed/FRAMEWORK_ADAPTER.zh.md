@@ -116,10 +116,10 @@ sealed 之外的:
 |---|---|---|---|
 | `SubprocessLogProvider` | `SubprocessLogPath()` | proxy `/log/agent` | 日志页报不可用 |
 | `RouteProvider` | `FrameworkRoutes() []Route` | proxy:只转发声明过的前缀(最长前缀优先;设了 `Route.Endpoints` 的路由只转发列出的请求),从不签名,并在 `/hello` 里按 `Kind` 列出(§11 第 11 步) | 所有框架路径都 404——没有"全部转发"的兜底 |
-| `LegacySettingsSeeder` | `SeededSettings()` | bootstrap,紧跟 C 轮的 `HandleLegacy` 调用之后,且仅当已存的 settings 文档没有 model 时 | pin 只存在于 `Roles()` 之外某条链上条目里的 agent 拿不回 pin(§5.5) |
+| `LegacySettingsSeeder` | `SeededSettings()`、`SeedFromLegacy(role, read)` | bootstrap,紧跟 C 轮之后,且仅当已存的 settings 文档没有 model 时。同一容器再次启动时 C 轮不调 `HandleLegacy`,由 `SeedFromLegacy` 只找回 pin,不动磁盘 | pin 只存在于 `Roles()` 之外某条链上条目里的 agent 拿不回 pin(§5.5) |
 | `SessionClearer` | `ClearSession(ctx)` | `POST /_seal/clear`(owner 签名)+ CLI `/clear`,随后进程重启 | 该路由答 501——历史在客户端侧,服务端无可清 |
 | `SessionCompactor` | `CompactSession(ctx) (note string, err error)` | `POST /_seal/compact`(owner 签名、同一时间只跑一个、拒绝重放)+ CLI `/compact`:立刻运行框架**自己的**压缩,不重启;note 展示给 owner。框架暂时拒绝(忙、会话已变)时包装 `framework.ErrCompactRefused`——owner 收到可重试的 409,而不是失败;已安装的框架版本缺少你的 adapter 用来触发压缩的东西时,包装 `framework.ErrCompactUnsupported`——答 501,和没实现这个接口一样 | 该路由答 501——无法从外部让该框架压缩 |
-| `UncommittedKeeper` | `KeepsUncommitted(role) bool` | bootstrap A 轮:同一容器再次启动时,对列出的 role,agent 在上次提交之后改过的盘上内容保留,前提是链上仍是这个容器上次同步时的版本(`synced.go`);随后 watcher 提交它。只列 agent 自己写的内容,不列平台自有的状态 | 每次启动都用链上版本覆盖盘上内容 |
+| `UncommittedKeeper` | `KeepsUncommitted(role) bool` | bootstrap A 轮:同一容器再次启动时,只要链上是这个容器读过或交过的版本(`synced.go`),列出的 role 就保持盘上的样子,也不去存储里读;随后 watcher 提交 agent 改过的。只列 agent 自己写的内容,不列平台自有的状态 | 每次启动都用链上版本覆盖盘上内容 |
 | `BearerTranslator` | `TranslateBearer(token) (frameworkToken string, ok bool)` | proxy,在 `Auth` 为 `bearer` 的路由上:只转发带 owner token 的请求,并把它换成框架自己的 token,框架看不到 owner 的 token。`AuthResponse` 这时交给 owner 的是 owner 的 token,不是框架的 | `AuthResponse` 返回的 token 原样转发 |
 | `PlaintextCommitter` | `CommitsPlaintext() bool` | uploader:上传的每个条目都在 `dataDescription` 里带一个对明文的加盐 sha256 承诺(`LAYERS.zh.md` §7.1) | 没有承诺 |
 | `ServiceFieldLimiter` | `ServiceFieldLimits() (description, inputExample int)` | proxy,注册服务时:描述或输入示例超长(按字节)就拒绝 | 不限长度 |
@@ -194,7 +194,8 @@ uploader 用它维持一条双向不变量:
 
 每次 `Apply`,当前 plaintext 的 hash 等于 `sha256(Defaults(role))` 的
 role 会被 *排除* 在整体替换式 `update` 交易之外——于是"恢复默认"等于
-链上条目消失,全默认状态的新 agent 链上足迹最小。因此你的 `Defaults`
+链上条目消失,全默认状态的新 agent 链上足迹最小。(合约不收空列表:所有
+role 都是默认值时,第一个目录型 role 带着默认内容留在链上。)因此你的 `Defaults`
 必须永远字节稳定(它是按 sha256 比较的),且 `Restore(role, nil)` 落
 出的磁盘状态经 `EvolutionFor` 必须精确回到这份默认字节——否则每次开机
 都是 phantom drift,白白往链上写。
@@ -484,7 +485,9 @@ agent 写的任何东西报错**。PreStart 路径上的错误不是"一次被�
 的 `inference` 那一半(§5.4),或者对 0g-harness 来说,一条以 DSH settings 文件
 形状存着 pin 的 `settings.yaml` 条目。bootstrap 在 C 轮把这种条目交给
 `HandleLegacy`,而可选的 `SeededSettings() (settings.Doc, bool)` 就是 adapter
-把回收到的东西交还给平台的方式。`main.go` **只在**已存文档没有 model 时才问它,
+把回收到的东西交还给平台的方式。之前启动时已经收过这条条目的容器不会再收一次,否则
+mint 时的 persona 会盖掉 agent 现在的;那里由 `SeedFromLegacy(role, read)` 只找回 pin。
+`main.go` **只在**已存文档没有 model 时才问 `SeededSettings`,
 所以真正的 owner 文档永远压过回收来的那份;拿到后用 `report.SeedSettings` 持久化
 (`startAgent` 的 owner settings 一步)。
 
@@ -554,8 +557,8 @@ harness 自己的(`BearerTranslator`)。Start 还没准备好凭据时返回错�
 开机(main.go Phase 3):
   Roles()                              枚举 + 去重检查(重复 role ⇒ 硬失败)
   A 轮  每个链上存在的声明 role:
-    (KeepsUncommitted(role) 且链上仍是这个容器上次同步的版本
-     ⇒ 保留盘上内容,由 watcher 提交;否则:)
+    (KeepsUncommitted(role) 且链上是这个容器读过或交过的版本,
+     或者盘上和链上一样 ⇒ 盘上不动,有差别的由 watcher 提交;否则:)
     Restore(role, chainPlaintext)
     RestoreEntry(role, path, pt)…      manifest 子条目,由 sealed 下载解密
     SeedChainSnapshot(sha256(剥指针后的 plaintext))
@@ -563,8 +566,10 @@ harness 自己的(`BearerTranslator`)。Start 还没准备好凭据时返回错�
     Restore(role, nil)                 落 Defaults
     SeedChainSnapshot(sha256(Defaults(role)))
   C 轮  convertRetiredFramework        LEGACY(framework-migration),§3
-        每个不在 Roles() 里的链上条目:
+        容器还没有自己的记录(第一次启动)时,每个不在 Roles() 里的链上条目:
     HandleLegacy(role, plaintext)
+        以后的启动,且 settings 文档没有 model 时:
+    SeedFromLegacy(role, read)
   owner settings:
     settings.Parse(/provision 下发的 blob)   attestor 存着的那份文档
     SeededSettings()                   可选;仅当文档里没有 model 时——从链上

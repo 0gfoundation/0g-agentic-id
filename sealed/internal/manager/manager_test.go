@@ -334,8 +334,7 @@ func TestStop_NothingStartsAfterward(t *testing.T) {
 	}
 }
 
-// A reload under way when Stop is called finishes first; Stop then stops
-// the process the reload started, so none is left running.
+// A reload under way when Stop is called ends first, and starts nothing.
 func TestStop_WaitsForAReloadUnderWay(t *testing.T) {
 	var mu sync.Mutex
 	var order []string
@@ -387,13 +386,63 @@ func TestStop_WaitsForAReloadUnderWay(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	want := []string{"start", "stop", "start", "stop"}
+	want := []string{"start", "stop", "stop"}
 	if len(order) != len(want) {
 		t.Fatalf("order %v, want %v", order, want)
 	}
 	for i := range want {
 		if order[i] != want[i] {
 			t.Fatalf("order %v, want %v", order, want)
+		}
+	}
+}
+
+func TestStop_ARestartItCannotWaitForLeavesNothingRunning(t *testing.T) {
+	for _, during := range []string{"the stop of a reload", "the start of a reload", "the start after a crash"} {
+		var running atomic.Int32
+		var again atomic.Bool
+		under, release := make(chan struct{}), make(chan struct{})
+		holdOnce := sync.Once{}
+		hold := func() { holdOnce.Do(func() { close(under); <-release }) }
+		a := &fakeAdapter{
+			stopFn: func() error {
+				if again.Load() && during == "the stop of a reload" {
+					hold()
+				}
+				running.Store(0)
+				return nil
+			},
+			startFn: func(framework.RuntimeContext) (framework.StartResult, error) {
+				if again.Load() && during != "the stop of a reload" {
+					hold()
+				}
+				running.Store(1)
+				return framework.StartResult{Upstream: "http://127.0.0.1:0"}, nil
+			},
+		}
+		m := New(a, state.New(), Config{LivenessProbeInterval: time.Hour, BackoffSeq: []time.Duration{time.Millisecond}, MaxRetries: 3})
+		if err := m.Start(context.Background(), StartParams{}); err != nil {
+			t.Fatal(err)
+		}
+		again.Store(true)
+		if during == "the start after a crash" {
+			a.triggerExit(errors.New("killed"))
+		} else {
+			go func() { _ = m.Reload(context.Background()) }()
+		}
+		<-under
+		soon, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		done := make(chan struct{})
+		go func() { m.StopWithin(soon, time.Second); close(done) }()
+		<-soon.Done()
+		cancel()
+		close(release)
+		<-done
+		for deadline := time.Now().Add(2 * time.Second); m.Busy() && time.Now().Before(deadline); {
+			time.Sleep(time.Millisecond)
+		}
+		if running.Load() != 0 {
+			t.Fatalf("a stop during %s: the agent runs again", during)
 		}
 	}
 }

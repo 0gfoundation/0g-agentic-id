@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ethereum/go-ethereum/crypto"
 
@@ -33,6 +34,7 @@ const (
 	watchEvery  = 3 * time.Second
 	minLater    = 5 * time.Second
 	maxLater    = time.Hour
+	maxLeft     = 300
 )
 
 type Reader interface {
@@ -61,6 +63,7 @@ type payload struct {
 	SealID     string          `json:"seal_id"`
 	AgentID    string          `json:"agent_id"`
 	Base       string          `json:"base"`
+	Block      uint64          `json:"block,omitempty"`
 	Entries    []entry         `json:"entries"`
 	SealedKeys []string        `json:"sealed_keys"`
 	Files      []uploader.File `json:"files"`
@@ -75,6 +78,7 @@ type question struct {
 	Ask     bool   `json:"ask"`
 	Last    bool   `json:"last,omitempty"`
 	Over    bool   `json:"over,omitempty"`
+	Left    string `json:"left,omitempty"`
 }
 
 func Digest(entries []chain.IntelligentData) string {
@@ -95,7 +99,7 @@ func (a *Attestor) seal() string {
 }
 
 func (a *Attestor) body(c uploader.Commit) ([]byte, error) {
-	p := payload{V: 1, SealID: a.seal(), AgentID: c.AgentID.String(), Base: Digest(c.Base),
+	p := payload{V: 1, SealID: a.seal(), AgentID: c.AgentID.String(), Base: Digest(c.Base), Block: c.Block,
 		Entries: make([]entry, 0, len(c.Entries)), SealedKeys: make([]string, 0, len(c.SealedKeys)), Files: c.Files, Loose: c.Loose, Last: c.Last}
 	for _, e := range c.Entries {
 		p.Entries = append(p.Entries, entry{Description: e.DataDescription, Hash: "0x" + hex.EncodeToString(e.DataHash[:])})
@@ -134,6 +138,7 @@ type answer struct {
 	TxHash string `json:"tx_hash"`
 	Block  uint64 `json:"block"`
 	NextIn int64  `json:"next_in"`
+	Open   bool   `json:"open"`
 	Held   int64  `json:"held_bytes"`
 	Max    int64  `json:"max_bytes"`
 	Error  struct {
@@ -154,23 +159,36 @@ func (a answer) refusal() error {
 	case a.status == http.StatusRequestEntityTooLarge && code == "storage_full":
 		return &uploader.Answered{Err: &dataplane.Refused{Reason: uploader.Full}, Over: true}
 	case a.status == http.StatusConflict && code == "stale_commit":
-		return &uploader.Answered{Err: uploader.ErrStale, Over: true}
-	case a.status == http.StatusTooManyRequests, a.status == http.StatusConflict && code == "commit_running":
+		return &uploader.Answered{Err: uploader.ErrStale, Over: true, Taken: true}
+	case a.status == http.StatusTooManyRequests, a.status == http.StatusConflict && code == uploader.Running:
 		return &uploader.Answered{Err: &uploader.Later{After: a.after, Why: code}, Over: true}
 	case a.status == http.StatusConflict && code == "commits_off", a.status == http.StatusForbidden && code == "not_the_current_boot":
 		return &uploader.Answered{Err: &uploader.Closed{Code: code, Text: code + ": " + a.Error.Message}}
+	case a.status == http.StatusConflict && code == "commit_failed":
+		return &uploader.Answered{Err: errors.New(a.text()), Over: true, Taken: true}
 	default:
-		return &uploader.Answered{Err: errors.New(a.text()), Over: a.status == http.StatusConflict && code == "commit_failed"}
+		never := a.status == http.StatusBadRequest || a.status == http.StatusNotFound || a.status == http.StatusRequestEntityTooLarge
+		return &uploader.Answered{Err: errors.New(a.text()), Over: never && code != ""}
 	}
 }
 
-func (a *Attestor) Ask(ctx context.Context, agentID *big.Int, last bool) (uploader.Standing, error) {
-	return a.ask(ctx, question{AgentID: agentID.String(), Last: last})
+func (a *Attestor) Ask(ctx context.Context, agentID *big.Int, last bool, left string) (uploader.Standing, error) {
+	return a.ask(ctx, question{AgentID: agentID.String(), Last: last, Left: short(left)})
 }
 
-func (a *Attestor) NoMore(ctx context.Context, agentID *big.Int) error {
-	_, err := a.ask(ctx, question{AgentID: agentID.String(), Last: true, Over: true})
+func (a *Attestor) NoMore(ctx context.Context, agentID *big.Int, left string) error {
+	_, err := a.ask(ctx, question{AgentID: agentID.String(), Last: true, Over: true, Left: short(left)})
 	return err
+}
+
+func short(s string) string {
+	for len(s) > maxLeft {
+		s = s[:maxLeft]
+		for len(s) > 0 && !utf8.ValidString(s) {
+			s = s[:len(s)-1]
+		}
+	}
+	return s
 }
 
 func (a *Attestor) ask(ctx context.Context, q question) (uploader.Standing, error) {
@@ -183,7 +201,7 @@ func (a *Attestor) ask(ctx context.Context, q question) (uploader.Standing, erro
 	if err != nil {
 		return uploader.Standing{}, err
 	}
-	standing := uploader.Standing{Room: ans.room(), Wait: time.Duration(ans.NextIn) * time.Second}
+	standing := uploader.Standing{Room: ans.room(), Wait: time.Duration(ans.NextIn) * time.Second, Open: ans.Open}
 	switch {
 	case ans.status == http.StatusOK:
 		a.Chain.NotBefore(ans.Block)
@@ -289,6 +307,6 @@ func (a *Attestor) wait(ctx context.Context, c uploader.Commit, n int64) error {
 		case <-time.After(every):
 			continue
 		}
-		return fmt.Errorf("%w: commit %d is not on chain yet", uploader.ErrUnsettled, n)
+		return fmt.Errorf("%w (%w): commit %d is not on chain yet", uploader.ErrUnsettled, uploader.ErrTaken, n)
 	}
 }

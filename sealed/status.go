@@ -62,6 +62,10 @@ type runtimeStatus struct {
 	// settings choose cannot be used (modelkey.go). Cleared once a key
 	// renders, whichever start path rendered it.
 	modelKeyIssue string
+	saveIssue     string
+	startsAgain   string
+	lost          string
+	lostUntil     time.Time
 	// ownerChanged is set while the agent belongs to an owner other than the
 	// one this container was started for: the container no longer serves it.
 	ownerChanged string
@@ -73,6 +77,9 @@ var currentStatus = &runtimeStatus{level: "running"}
 func (s *runtimeStatus) effective() (string, string) {
 	if s.ownerChanged != "" {
 		return "error", s.ownerChanged
+	}
+	if s.startsAgain != "" {
+		return "starting", s.startsAgain
 	}
 	// Before a supervisor failure: the restarts it gave up on failed over
 	// the model key, and this says so.
@@ -87,6 +94,12 @@ func (s *runtimeStatus) effective() (string, string) {
 	}
 	if s.level == "running" && s.settingsIssue != "" {
 		return "warning", s.settingsIssue
+	}
+	if s.level == "running" && s.saveIssue != "" {
+		return "warning", s.saveIssue
+	}
+	if s.level == "running" && time.Now().Before(s.lostUntil) {
+		return "warning", s.lost
 	}
 	return s.level, s.message
 }
@@ -120,6 +133,26 @@ func (s *runtimeStatus) Pin(message string) bool {
 	changed := s.pinned != message
 	s.pinned = message
 	return changed
+}
+
+func (s *runtimeStatus) SaveIssue(message string) (changed bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	changed = s.saveIssue != message
+	s.saveIssue = message
+	return changed
+}
+
+func (s *runtimeStatus) Lost(message string, until time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lost, s.lostUntil = message, until
+}
+
+func (s *runtimeStatus) StartsAgain(message string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.startsAgain = message
 }
 
 // OwnerChanged sets (or, with "", clears) the owner-change error described

@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 
 	"seal-verify/internal/chain"
 	"seal-verify/internal/dataplane"
@@ -49,10 +50,16 @@ func (u *Uploader) Rekey(ctx context.Context, plaintexts func() map[string][]byt
 		return n, fmt.Errorf("%w: it holds %s OG and needs about %s OG", ErrRekeyFunds, FormatOG(f.Balance), FormatOG(f.Need))
 	}
 	logger.Logf("uploader.Rekey: %d entries have an ECIES data key; uploading %d blobs under new keys", n, plan.Uploads)
-	if err := u.apply(ctx, contents, nil, applyMode{rekey: true}); err != nil {
+	if err := u.apply(ctx, func() map[string][]byte { return contents }, nil, applyMode{rekey: true}); err != nil {
 		return n, err
 	}
 	return u.eciesEntries(ctx)
+}
+
+func (u *Uploader) movesAndRekeys(entries []chain.IntelligentData) bool {
+	return u.sealsHybrid() && u.home != nil && (u.untold || slices.ContainsFunc(entries, func(e chain.IntelligentData) bool {
+		return u.keeps(roleOf(e.DataDescription)) && u.onV1(&e)
+	}))
 }
 
 func (u *Uploader) eciesEntries(ctx context.Context) (n int, err error) {
@@ -109,7 +116,7 @@ func (u *Uploader) rekeyOf(entry *chain.IntelligentData, keys map[[32]byte][]byt
 func (u *Uploader) committedBlob(ctx context.Context, root [32]byte, at dataplane.Location, oldKey []byte) ([]byte, error) {
 	ct, err := u.storage.Download(ctx, root, at)
 	if err != nil {
-		return nil, fmt.Errorf("download: %w", err)
+		return nil, fmt.Errorf("download: %w", outOfReach{err})
 	}
 	return dataplane.Decrypt(ct, oldKey)
 }
@@ -132,6 +139,9 @@ func (u *Uploader) committedEntry(ctx context.Context, ptr manifest.StoragePtr, 
 // recordOnChain is the committed upstream record as a new commit of it, for
 // a move to a new key or to the agent's own storage account.
 func (u *Uploader) recordOnChain(ctx context.Context, entry *chain.IntelligentData, oldKey []byte) (*UpstreamCommit, error) {
+	if up := u.recordCopy(entry); up != nil {
+		return up, nil
+	}
 	ctx, cancel := context.WithTimeout(ctx, recordTimeout)
 	defer cancel()
 	var d onChainDescription

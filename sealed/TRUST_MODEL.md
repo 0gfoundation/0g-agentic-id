@@ -1037,7 +1037,10 @@ not agentSeal: one writes into and reads from that account, others only read (a
 clone's from its source's account, a merge's likewise), and none can publish or
 delete. sealed holds them in memory, writes them nowhere and hands
 them to no child process; agentSeal signs nothing for a storage account
-(`internal/proxy/signrules.go`), so the agent cannot open one in its name.
+(`internal/proxy/signrules.go`), so the agent cannot write into one in its own name.
+It can sign in to the account service with agentSeal and open an account there; that
+account is not the one `/provision` names, sealed uses it for nothing, and the attestor
+does not know of it.
 
 **Reads are checked against what the chain names.** A v2 read is checked
 against its data hash as it arrives (the v2 SDK), which is the hash the chain

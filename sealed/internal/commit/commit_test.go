@@ -165,19 +165,26 @@ func TestCommit_NoFilesIsAnEmptyListAndLooseOnesAreTold(t *testing.T) {
 func TestAsk(t *testing.T) {
 	d := &desk{status: 200, body: `{"next_in":420,"block":77,"held_bytes":12,"max_bytes":34}`}
 	a, fc, _ := world(t, d)
-	s, err := a.Ask(context.Background(), big.NewInt(42), false)
+	s, err := a.Ask(context.Background(), big.NewInt(42), false, "")
 	if err != nil || s.Wait != 7*time.Minute || s.Room != (uploader.Room{Held: 12, Max: 34}) || fc.floor != 77 || fc.reads != 0 {
 		t.Fatalf("%+v, %v, not before block %d", s, err, fc.floor)
+	}
+	busy, _, _ := world(t, &desk{status: 200, body: `{"next_in":0,"open":true}`})
+	if later, err := busy.Ask(context.Background(), big.NewInt(42), true, ""); err != nil || !later.Open || s.Open {
+		t.Fatalf("%+v, %v", later, err)
 	}
 	seal := "0x" + strings.Repeat("ab", 32)
 	if want := `{"v":1,"seal_id":"` + seal + `","agent_id":"42","ask":true}`; d.got[0]["payload"] != want || len(d.got[0]) != 3 {
 		t.Fatalf("asked %v", d.got[0])
 	}
-	if _, err = a.Ask(context.Background(), big.NewInt(42), true); err != nil || !strings.HasSuffix(d.got[1]["payload"], `"ask":true,"last":true}`) {
+	if _, err = a.Ask(context.Background(), big.NewInt(42), true, "no_funds"); err != nil || !strings.HasSuffix(d.got[1]["payload"], `"ask":true,"last":true,"left":"no_funds"}`) {
 		t.Fatalf("asked %v, %v", d.got[1], err)
 	}
-	if err = a.NoMore(context.Background(), big.NewInt(42)); err != nil || !strings.HasSuffix(d.got[2]["payload"], `"ask":true,"last":true,"over":true}`) {
+	if err = a.NoMore(context.Background(), big.NewInt(42), ""); err != nil || !strings.HasSuffix(d.got[2]["payload"], `"ask":true,"last":true,"over":true}`) {
 		t.Fatalf("said %v, %v", d.got[2], err)
+	}
+	if err = a.NoMore(context.Background(), big.NewInt(42), strings.Repeat("没存上", 100)); err != nil || !strings.HasSuffix(d.got[3]["payload"], `"over":true,"left":"`+strings.Repeat("没存上", 33)+`没"}`) {
+		t.Fatalf("said %v, %v", d.got[3], err)
 	}
 
 	var closed *uploader.Closed
@@ -187,16 +194,16 @@ func TestAsk(t *testing.T) {
 		code   string
 	}{{409, "commits_off"}, {403, "not_the_current_boot"}} {
 		a, _, _ := world(t, &desk{status: c.status, body: `{"error":{"code":"` + c.code + `","message":"m"},"held_bytes":1,"max_bytes":2}`})
-		if s, err := a.Ask(context.Background(), big.NewInt(42), false); !errors.As(err, &closed) || closed.Code != c.code || !errors.As(err, &answered) || s.Room.Max != 2 {
+		if s, err := a.Ask(context.Background(), big.NewInt(42), false, ""); !errors.As(err, &closed) || closed.Code != c.code || !errors.As(err, &answered) || s.Room.Max != 2 {
 			t.Fatalf("%s: %+v, %v", c.code, s, err)
 		}
-		if err := a.NoMore(context.Background(), big.NewInt(42)); !errors.As(err, &closed) {
+		if err := a.NoMore(context.Background(), big.NewInt(42), ""); !errors.As(err, &closed) {
 			t.Fatalf("%s: %v", c.code, err)
 		}
 	}
 	for _, d := range []*desk{{hangUp: true}, {status: 502, body: "bad gateway"}} {
 		a, _, _ := world(t, d)
-		if _, err := a.Ask(context.Background(), big.NewInt(42), false); err == nil || errors.As(err, &answered) || errors.Is(err, uploader.ErrUnsettled) {
+		if _, err := a.Ask(context.Background(), big.NewInt(42), false, ""); err == nil || errors.As(err, &answered) || errors.Is(err, uploader.ErrUnsettled) {
 			t.Fatalf("no answer: %v", err)
 		}
 	}
@@ -232,6 +239,16 @@ func TestCommit_AListOfFilesThatChangesNoEntryIsNeverSeenOnChain(t *testing.T) {
 		if _, err := a.Commit(context.Background(), c); !errors.Is(err, uploader.ErrUnsettled) || fc.reads != 0 {
 			t.Fatalf("err = %v after %d reads; the chain cannot tell whether the list was taken", err, fc.reads)
 		}
+	}
+}
+
+func TestCommit_AListAloneIsNotWaitedFor(t *testing.T) {
+	a, _, c := world(t, &desk{status: 202, body: `{"commit":3}`})
+	a.watchFor, a.watchEvery = time.Minute, time.Millisecond
+	c.Entries = c.Base
+	began := time.Now()
+	if _, err := a.Commit(context.Background(), c); !errors.Is(err, uploader.ErrUnsettled) || time.Since(began) > 10*time.Second {
+		t.Fatalf("%v after %s", err, time.Since(began))
 	}
 }
 
@@ -274,6 +291,36 @@ func TestCommit_OneThatWasGivenUpIsNotAStaleOne(t *testing.T) {
 		var later *uploader.Later
 		if !settled(err) || errors.Is(err, uploader.ErrStale) || errors.As(err, &later) || !strings.Contains(err.Error(), code) {
 			t.Fatalf("%s: %v", code, err)
+		}
+	}
+}
+
+func TestCommit_WhatARefusalSaysOfTheCommit(t *testing.T) {
+	for _, c := range []struct {
+		status      int
+		body        string
+		over, taken bool
+	}{
+		{409, `{"error":{"code":"stale_commit"}}`, true, true},
+		{409, `{"error":{"code":"commit_failed"}}`, true, true},
+		{400, `{"error":{"code":"malformed_commit"}}`, true, false},
+		{400, `{"error":{"code":"files_missing"}}`, true, false},
+		{404, `{"error":{"code":"not_found"}}`, true, false},
+		{413, `{"error":{"code":"commit_too_large"}}`, true, false},
+		{413, `{"error":{"code":"storage_full"}}`, true, false},
+		{429, `{"error":{"code":"commit_pace"}}`, true, false},
+		{400, `<html>bad request</html>`, false, false},
+		{404, `not found`, false, false},
+		{413, `payload too large`, false, false},
+		{401, `{"error":{"code":"unauthorized"}}`, false, false},
+		{403, `{"error":{"code":"not_the_current_boot"}}`, false, false},
+		{409, `{"error":{"code":"commits_off"}}`, false, false},
+	} {
+		a, _, commit := world(t, &desk{status: c.status, body: c.body})
+		_, err := a.Commit(context.Background(), commit)
+		var answered *uploader.Answered
+		if !errors.As(err, &answered) || answered.Over != c.over || answered.Taken != c.taken {
+			t.Errorf("HTTP %d %s: %+v", c.status, c.body, answered)
 		}
 	}
 }
@@ -344,7 +391,7 @@ func TestCommit_NothingLeavesWithoutAToken(t *testing.T) {
 	if _, err := a.Commit(context.Background(), c); err == nil || settled(err) || errors.Is(err, uploader.ErrUnsettled) || len(d.got) != 0 {
 		t.Fatalf("err = %v, %d requests", err, len(d.got))
 	}
-	if _, err := a.Ask(context.Background(), c.AgentID, false); err == nil || len(d.got) != 0 {
+	if _, err := a.Ask(context.Background(), c.AgentID, false, ""); err == nil || len(d.got) != 0 {
 		t.Fatalf("err = %v, %d requests", err, len(d.got))
 	}
 }

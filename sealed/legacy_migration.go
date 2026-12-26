@@ -9,11 +9,64 @@ import (
 	"sort"
 	"strings"
 
+	"seal-verify/internal/dataplane"
 	"seal-verify/internal/framework"
 	"seal-verify/internal/framework/harness/legacy"
 	"seal-verify/internal/logger"
 	"seal-verify/internal/manifest"
+	"seal-verify/internal/state"
+	"seal-verify/internal/uploader"
 )
+
+func takeInLegacyRoles(ctx context.Context, adapter, idata framework.Framework, agent *state.Agent, entries []decryptedEntry, declared map[string]bool, own, haveModel bool, sealID, owner string) error {
+	if own {
+		seeder, ok := any(adapter).(framework.LegacySettingsSeeder)
+		if haveModel || !ok {
+			return nil
+		}
+		for i := range entries {
+			e := &entries[i]
+			if declared[e.Role] || e.Role == uploader.UpstreamRole {
+				continue
+			}
+			err := seeder.SeedFromLegacy(e.Role, func() ([]byte, error) {
+				err := e.read(ctx)
+				return e.Plaintext, err
+			})
+			if dataplane.NotThere(err) {
+				logger.Logf("the owner settings in role %q cannot be read any more: %v", e.Role, err)
+			} else if err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	converted, err := convertRetiredFramework(ctx, adapter, entries, sealID, owner)
+	if err != nil {
+		return err
+	}
+	for i := range entries {
+		e := &entries[i]
+		if declared[e.Role] || converted[e.Role] || e.Role == uploader.UpstreamRole {
+			continue
+		}
+		if err := e.read(ctx); err != nil {
+			return err
+		}
+		if err := adapter.HandleLegacy(ctx, e.Role, e.Plaintext); err != nil {
+			return fmt.Errorf("HandleLegacy %s: %w", e.Role, err)
+		}
+	}
+	for _, r := range adapter.Roles() {
+		if findEntry(entries, r.Name) != nil {
+			continue
+		}
+		if _, hash, err := diskContent(ctx, idata, r.Name); err == nil && hash != agent.ChainEntry(r.Name).ContentHash {
+			agent.SeedChainSnapshot(r.Name, notOnChain, "")
+		}
+	}
+	return nil
+}
 
 // LEGACY(framework-migration): an agent minted on a retired framework
 // (openclaw, hermes, prime-agent) runs on 0g-harness, and its first boot there
@@ -30,7 +83,7 @@ import (
 // agent's data. An error stops the boot before anything is committed, so the
 // chain keeps the old roles.
 func convertRetiredFramework(ctx context.Context, adapter framework.Framework, entries []decryptedEntry, sealID, owner string) (map[string]bool, error) {
-	from, err := bindingFrameworkName(entries)
+	from, err := bindingFrameworkName(ctx, entries)
 	if err != nil {
 		return nil, err
 	}
@@ -53,19 +106,22 @@ func convertRetiredFramework(ctx context.Context, adapter framework.Framework, e
 	if !ok {
 		return nil, fmt.Errorf("convert %s: adapter %s cannot take converted roles", from, adapter.Name())
 	}
-	roles := make([]legacy.Role, 0, len(entries))
-	for i := range entries {
-		e := &entries[i]
-		roles = append(roles, legacy.Role{
-			Name:      e.Role,
-			Plaintext: e.Plaintext,
-			Entry: func(ctx context.Context, me manifest.Entry) ([]byte, error) {
-				return loadManifestEntry(ctx, me, e.DataKey, e.At)
-			},
-		})
-	}
 	return convertOnce(sealID, owner, from, chainDigest(entries), func() (map[string]bool, error) {
 		logger.Logf("converting the agent from %s to %s (%d roles on chain)", from, legacy.To, len(entries))
+		roles := make([]legacy.Role, 0, len(entries))
+		for i := range entries {
+			e := &entries[i]
+			if err := e.read(ctx); err != nil {
+				return nil, err
+			}
+			roles = append(roles, legacy.Role{
+				Name:      e.Role,
+				Plaintext: e.Plaintext,
+				Entry: func(ctx context.Context, me manifest.Entry) ([]byte, error) {
+					return loadManifestEntry(ctx, me, e.DataKey, e.At)
+				},
+			})
+		}
 		converted, err := legacy.Convert(ctx, from, roles, to)
 		if err != nil {
 			return nil, err
@@ -147,10 +203,13 @@ func chainDigest(entries []decryptedEntry) string {
 
 // bindingFrameworkName is the name in the agent's framework role, "" when it
 // has none.
-func bindingFrameworkName(entries []decryptedEntry) (string, error) {
+func bindingFrameworkName(ctx context.Context, entries []decryptedEntry) (string, error) {
 	e := findEntry(entries, "framework")
 	if e == nil {
 		return "", nil
+	}
+	if err := e.read(ctx); err != nil {
+		return "", err
 	}
 	var b struct {
 		Name string `json:"name"`

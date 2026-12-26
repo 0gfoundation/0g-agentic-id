@@ -603,6 +603,38 @@ func WriteFileFrom(path string, r io.Reader, perm fs.FileMode) (int64, error) {
 	return writeFileFrom(path, r, perm, false)
 }
 
+func Overwrite(path string, data []byte, fill byte) error {
+	pfd, base, err := openParent("overwrite", path)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(pfd)
+	fd, err := openat(pfd, base, unix.O_WRONLY|unix.O_NOFOLLOW|unix.O_NOCTTY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return classify(pfd, base, "overwrite", path, err)
+	}
+	f := os.NewFile(uintptr(fd), path)
+	defer f.Close()
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return pathErr("overwrite", path, err)
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Nlink != 1 {
+		return unsafeErr("overwrite", path, "not a regular file of its own")
+	}
+	rest := int(st.Size) - len(data)
+	if rest < 0 {
+		return pathErr("overwrite", path, fmt.Errorf("it has %d bytes, and %d are to be written", st.Size, len(data)))
+	}
+	if _, err := f.WriteAt(append(bytes.Clone(data), bytes.Repeat([]byte{fill}, rest)...), 0); err != nil {
+		return pathErr("overwrite", path, err)
+	}
+	if err := f.Sync(); err != nil {
+		return pathErr("overwrite", path, err)
+	}
+	return nil
+}
+
 func writeFileFrom(path string, r io.Reader, perm fs.FileMode, durable bool) (int64, error) {
 	pfd, base, err := openParent("write", path)
 	if err != nil {

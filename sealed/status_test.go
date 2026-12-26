@@ -294,6 +294,34 @@ func TestRuntimeStatus_SettingsIssueShowsUntilCleared(t *testing.T) {
 
 // While the agent belongs to another owner, the container reports so, over
 // any other state, until it is back with its owner.
+func TestRuntimeStatus_AStartThatIsTriedAgainAndASaveThatWaits(t *testing.T) {
+	s := &runtimeStatus{level: "running"}
+	want := func(level, msg string) {
+		t.Helper()
+		if l, m := s.Get(); l != level || m != msg {
+			t.Fatalf("%s %q, want %s %q", l, m, level, msg)
+		}
+	}
+	if !s.SaveIssue("waits") || s.SaveIssue("waits") {
+		t.Fatal("changed is wrong")
+	}
+	want("warning", "waits")
+	s.SettingsIssue("no model")
+	want("warning", "no model")
+	s.SettingsIssue("")
+	s.Set("warning", "storage refused: full")
+	want("warning", "storage refused: full")
+	s.Set("running", "")
+	want("warning", "waits")
+	s.StartsAgain("the chain node is behind")
+	want("starting", "the chain node is behind")
+	s.StartsAgain("")
+	if !s.SaveIssue("") {
+		t.Fatal("not cleared")
+	}
+	want("running", "")
+}
+
 func TestOwnerChangedStatus(t *testing.T) {
 	s := &runtimeStatus{level: "running"}
 	s.Pin("pinned warning")

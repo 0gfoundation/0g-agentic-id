@@ -13,8 +13,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/0gfoundation/0g-storage-v2-sdk/0g-storage-client/transfer"
 	"github.com/ethereum/go-ethereum/common"
 
+	"seal-verify/internal/chain"
 	"seal-verify/internal/config"
 	"seal-verify/internal/dataplane"
 	"seal-verify/internal/framework"
@@ -146,9 +148,10 @@ func TestHandInLast_TriesAgainAsLongAsItMayHelp(t *testing.T) {
 		{"commits are off", &uploader.Answered{Err: &uploader.Closed{Code: "commits_off", Text: "commits_off: m"}}, false},
 		{"another boot is the present one, and a commit is open", fmt.Errorf("%w; %w", &uploader.Answered{Err: &uploader.Closed{Code: "not_the_current_boot"}}, uploader.ErrUnsettled), false},
 		{"no money for storage", &dataplane.Refused{Reason: "no_funds"}, false},
+		{"all is saved but a role that waits", fmt.Errorf("everything but skills/ is saved: %w", &uploader.Waiting{Err: errors.New("connection reset")}), false},
 	} {
 		tries := 0
-		handInLast(soon, w, func(context.Context, map[string][]byte) error {
+		handInLast(soon, w, func(context.Context, func() map[string][]byte) error {
 			if tries++; tries < 3 {
 				return c.err
 			}
@@ -160,14 +163,44 @@ func TestHandInLast_TriesAgainAsLongAsItMayHelp(t *testing.T) {
 	}
 	tries := 0
 	ctx, cancel := context.WithCancel(context.Background())
-	handInLast(ctx, w, func(context.Context, map[string][]byte) error {
+	handInLast(ctx, w, func(context.Context, func() map[string][]byte) error {
 		cancel()
 		return &uploader.Later{After: time.Hour, Why: "commit_running"}
 	})
 	tries = 0
-	handInLast(ctx, w, func(context.Context, map[string][]byte) error { tries++; return nil })
+	handInLast(ctx, w, func(context.Context, func() map[string][]byte) error { tries++; return nil })
 	if tries != 0 {
 		t.Fatal("begins after the budget is spent")
+	}
+}
+
+type everNew struct {
+	framework.Framework
+	reads int
+}
+
+func (*everNew) Roles() []framework.RoleSpec { return []framework.RoleSpec{{Name: "notes.md"}} }
+
+func (f *everNew) EvolutionFor(context.Context, string) ([]byte, error) {
+	f.reads++
+	return fmt.Appendf(nil, "read %d", f.reads), nil
+}
+
+func TestHandInLast_ReadsTheDiskAgainForEachTry(t *testing.T) {
+	again := lastAgain
+	lastAgain = time.Millisecond
+	t.Cleanup(func() { lastAgain = again })
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	var had []string
+	handInLast(ctx, watcher.New(&everNew{}, state.New(), watcher.Config{}), func(_ context.Context, read func() map[string][]byte) error {
+		if had = append(had, string(read()["notes.md"])); len(had) < 3 {
+			return uploader.ErrUnsettled
+		}
+		return nil
+	})
+	if want := []string{"read 1", "read 2", "read 3"}; !slices.Equal(had, want) {
+		t.Fatalf("it hands in %v, want %v", had, want)
 	}
 }
 
@@ -237,7 +270,7 @@ func TestSaves_AStopHandsInWhatIsThere(t *testing.T) {
 					asked++
 				}
 			}
-			if said := w.att.over == w.att.token; said != (!c.wallet && !c.sold && !c.held) {
+			if said := w.att.over == w.att.token; said != (!c.wallet && !c.sold) {
 				t.Fatalf("it has said that nothing more is saved: %v", said)
 			}
 			tried := asked > 0 || w.att.lastAsks > 0
@@ -261,6 +294,170 @@ func TestSaves_AStopHandsInWhatIsThere(t *testing.T) {
 	}
 }
 
+func (w *modelWorld) writes(name, content string) {
+	w.disk.write(name, content)
+	w.note(name, content)
+}
+
+func waitFor(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(2 * time.Millisecond) {
+		if ok() {
+			return
+		}
+	}
+	t.Fatalf("waited in vain: %s", what)
+}
+
+func TestSaves_AStopWhileASaveIsOpenSavesWhatCameAfterIt(t *testing.T) {
+	for _, c := range []struct{ closed, afterTheStop bool }{{false, false}, {true, false}, {true, true}} {
+		closed := c.closed
+		w := savedWorld(t, false)
+		s := w.proc.saving
+		w.att.stuck = true
+		w.writes("APPEND_SYSTEM.md", "persona 1")
+		ticked := make(chan error, 1)
+		go s.watch.Exclusive(func() { ticked <- s.upload.Apply(w.ctx, s.watch.Read(w.ctx)) })
+		waitFor(t, "the save is taken", func() bool {
+			w.att.mu.Lock()
+			defer w.att.mu.Unlock()
+			return len(w.att.rows) == 1
+		})
+		w.writes("APPEND_SYSTEM.md", "persona 2, written while the save was open")
+		w.att.mu.Lock()
+		if closed {
+			w.att.token, w.att.closed = "closed", w.att.token
+		}
+		w.att.mu.Unlock()
+		worked := func() {
+			w.att.mu.Lock()
+			defer w.att.mu.Unlock()
+			w.att.stuck = false
+			w.att.carryOutAll()
+		}
+		budget := 10 * time.Second
+		if c.afterTheStop {
+			budget = 2 * time.Second
+		} else {
+			time.AfterFunc(200*time.Millisecond, worked)
+		}
+		go s.watch.Run(w.ctx)
+		ctx, cancel := context.WithTimeout(context.Background(), budget)
+		s.stop(ctx, &stopNoted{})
+		cancel()
+		if c.afterTheStop {
+			worked()
+		}
+		if err := <-ticked; !errors.Is(err, uploader.ErrUnsettled) {
+			t.Fatalf("the open save says %v", err)
+		}
+		if got := w.onChain()["APPEND_SYSTEM.md"]; got != "persona 2, written while the save was open" || len(w.att.rows) < 2 || !w.att.rows[1].last {
+			t.Fatalf("%+v: %q on chain, %d saves", c, got, len(w.att.rows))
+		}
+	}
+}
+
+func TestSaves_AStopEndsALook(t *testing.T) {
+	w := savedWorld(t, false)
+	s := w.proc.saving
+	w.writes("APPEND_SYSTEM.md", "persona 1")
+	never := make(chan struct{})
+	defer close(never)
+	w.chain.mu.Lock()
+	w.chain.hangs = never
+	w.chain.mu.Unlock()
+	go s.watch.Run(w.ctx)
+	go s.keep(w.ctx)
+	waitFor(t, "the look has begun", func() bool {
+		w.chain.mu.Lock()
+		defer w.chain.mu.Unlock()
+		return w.chain.hangs == nil
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	s.stop(ctx, &stopNoted{})
+	if got := w.onChain()["APPEND_SYSTEM.md"]; got != "persona 1" {
+		t.Fatalf("on chain %q", got)
+	}
+}
+
+func TestSaves_TheOwnerIsToldWhatWaitsAndWhatCannotBeNoted(t *testing.T) {
+	t.Cleanup(func() {
+		commitRetry.Succeeded()
+		currentStatus.SaveIssue("")
+	})
+	w := savedWorld(t, false)
+	s := w.proc.saving
+	reports := 0
+	s.watchFor(w.disk, w.proc.agent, func(ctx context.Context, plaintexts map[string][]byte) {
+		handleDrift(ctx, plaintexts, s.upload, "http://127.0.0.1:1", w.seal, w.sealID, nil)
+	}, func() { reports++ })
+	w.att.pace = 1000
+	w.writes("APPEND_SYSTEM.md", "persona 1")
+	s.commit(w.ctx, s.watch.Read(w.ctx))
+	now := time.Now()
+	for after, want := range map[time.Duration]string{time.Minute: "", waitsLong: "more than 30 minutes", 2 * time.Hour: "for 2 hours", 5*time.Hour + time.Minute: "for 5 hours"} {
+		if got := s.issue(now.Add(after)); (got == "") != (want == "") || !strings.Contains(got, want) {
+			t.Fatalf("after %s: %q", after, got)
+		}
+	}
+	commitRetry.since = now.Add(-time.Hour)
+	s.tell()
+	s.tell()
+	if level, msg := currentStatus.Get(); level != "warning" || !strings.Contains(msg, "more than 30 minutes") || reports != 1 {
+		t.Fatalf("%s %q, %d reports", level, msg, reports)
+	}
+	w.att.pace = 0
+	commitRetry.held = time.Time{}
+	s.commit(w.ctx, s.watch.Read(w.ctx))
+	if level, msg := currentStatus.Get(); level != "running" || reports != 2 || w.onChain()["APPEND_SYSTEM.md"] != "persona 1" {
+		t.Fatalf("%s %q, %d reports", level, msg, reports)
+	}
+
+	commitRetry.Hold(now.Add(-time.Hour), time.Hour)
+	if got := s.issue(now); got != "" {
+		t.Fatalf("nothing has changed, and the owner reads %q", got)
+	}
+
+	writeState = func(string, []byte) error { return errors.New("no space left on device") }
+	framework.StateDir = "/dev/null/full"
+	w.writes("APPEND_SYSTEM.md", "persona 2")
+	s.commit(w.ctx, s.watch.Read(w.ctx))
+	if level, msg := currentStatus.Get(); level != "warning" || !strings.Contains(msg, "no space left on device") || w.onChain()["APPEND_SYSTEM.md"] != "persona 2" {
+		t.Fatalf("%s %q", level, msg)
+	}
+	writeState, framework.StateDir = framework.WriteState, w.stateDir
+	s.tell()
+	if level, _ := currentStatus.Get(); level != "running" {
+		t.Fatal("there is room again, and nobody notices")
+	}
+	if rec, ok := loadSynced(); !ok || rec.Roles["APPEND_SYSTEM.md"] != sha256Hex([]byte("persona 2")) {
+		t.Fatalf("record %+v", rec.Roles)
+	}
+}
+
+func TestStartFailureLevel(t *testing.T) {
+	loader := &config.Bootstrap{SealedHash: strings.Repeat("aa", 32)}
+	gone := transient(fmt.Errorf("persona is gone from the storage: %w", transfer.ErrNoSuchFile))
+	for _, c := range []struct {
+		name string
+		cfg  *config.Bootstrap
+		err  error
+		want string
+	}{
+		{"the chain node is behind", loader, transient(chain.ErrBehind), "starting"},
+		{"wrapped", loader, fmt.Errorf("restore: %w", transient(errors.New("connection reset"))), "starting"},
+		{"nobody starts it again", &config.Bootstrap{}, transient(chain.ErrBehind), "error"},
+		{"nothing from outside", loader, errors.New("open sealedKey: bad key"), "error"},
+		{"the owner has to pay first", loader, transient(&dataplane.Refused{Reason: "no_funds"}), "error"},
+		{"waiting brings nothing back", loader, gone, "error"},
+	} {
+		if got := startFailureLevel(c.cfg, c.err); got != c.want {
+			t.Errorf("%s: %s, want %s", c.name, got, c.want)
+		}
+	}
+}
+
 func TestSaves_RunWatchesKeepsAndStops(t *testing.T) {
 	first := checkFirst
 	checkFirst = 10 * time.Millisecond
@@ -272,7 +469,7 @@ func TestSaves_RunWatchesKeepsAndStops(t *testing.T) {
 		s.sold = func() bool { return sold }
 		s.watchFor(w.disk, w.proc.agent, func(ctx context.Context, plaintexts map[string][]byte) {
 			commits <- string(plaintexts["APPEND_SYSTEM.md"])
-		})
+		}, nil)
 		w.chain.mu.Lock()
 		w.chain.write(w.chain.tip().entries, w.chain.tip().keys)
 		w.chain.mu.Unlock()

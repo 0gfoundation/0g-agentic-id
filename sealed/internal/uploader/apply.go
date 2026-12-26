@@ -60,20 +60,43 @@ func (u *Uploader) Apply(ctx context.Context, plaintexts map[string][]byte) erro
 // merged content and the record of what it merged together). The caller
 // keeps it from running beside another Apply (watcher.Exclusive).
 func (u *Uploader) ApplyWith(ctx context.Context, plaintexts map[string][]byte, up *UpstreamCommit) error {
-	return u.apply(ctx, plaintexts, up, applyMode{})
+	return u.apply(ctx, func() map[string][]byte { return plaintexts }, up, applyMode{})
 }
 
-func (u *Uploader) HandInLast(ctx context.Context, plaintexts map[string][]byte) error {
-	return u.apply(ctx, plaintexts, nil, applyMode{last: true})
+func (u *Uploader) HandInLast(ctx context.Context, read func() map[string][]byte) error {
+	return u.apply(ctx, read, nil, applyMode{last: true})
 }
 
-func (u *Uploader) OnHandIn(f func(onChain map[string]string) (undo func())) { u.handingIn = f }
+type Version struct {
+	Data    string `json:"data"`
+	Content string `json:"content"`
+}
 
-func (u *Uploader) OnLanded(f func(role, onChain string)) { u.onLanded = f }
+func (u *Uploader) OnHandIn(f func(versions map[string]Version)) { u.handingIn = f }
+
+func (u *Uploader) OnLanded(f func(role string, v Version)) { u.onLanded = f }
+
+func (u *Uploader) OnOpen(f func(open bool)) { u.onOpen = f }
+
+func (u *Uploader) EarlierMayBeOpen() {
+	u.earlier = true
+	u.noteOpen()
+}
+
+func (u *Uploader) Remember(versions map[string][]Version) {
+	for role, list := range versions {
+		for _, v := range list {
+			u.own(outcome{role: role, contentHash: v.Content, onChain: v.Content, dataHash: v.Data})
+		}
+	}
+}
 
 // applyMode: last is the commit of a container told to stop; with rekey every
 // role with an ECIES data key moves to a new one in the same update (rekey.go).
-type applyMode struct{ last, rekey bool }
+type applyMode struct {
+	last, rekey bool
+	holder      string
+}
 
 // outcome: contentHash is the role's content as the watcher reads it, onChain
 // the content as the next boot reads it from the chain. They differ while a
@@ -84,6 +107,8 @@ type outcome struct {
 	onChain     string
 	dataHash    string // 0x... when on chain after this tx; "" when role was dropped
 }
+
+func (o outcome) version() Version { return Version{Data: o.dataHash, Content: o.onChain} }
 
 func (u *Uploader) readChain(ctx context.Context) (st chainState, err error) {
 	for range 3 {
@@ -100,39 +125,39 @@ func (u *Uploader) readChain(ctx context.Context) (st chainState, err error) {
 	return st, err
 }
 
-const mostVersions = 64
+const MostVersions = 64
+
+func (u *Uploader) owned(role, dataHash string) int {
+	return slices.IndexFunc(u.versions[role], func(v outcome) bool { return v.dataHash == dataHash })
+}
 
 func (u *Uploader) own(o outcome) {
 	if o.dataHash == "" {
 		return
 	}
 	list := u.versions[o.role]
-	if i := slices.IndexFunc(list, func(v outcome) bool { return v.dataHash == o.dataHash }); i >= 0 {
+	if i := u.owned(o.role, o.dataHash); i >= 0 {
 		list[i] = o
 		return
 	}
 	list = append(list, o)
-	u.versions[o.role] = list[max(0, len(list)-mostVersions):]
+	u.versions[o.role] = list[max(0, len(list)-MostVersions):]
 }
 
 func (u *Uploader) record(o outcome) {
 	u.agent.RecordChainUpload(o.role, o.contentHash, o.dataHash)
 	if u.onLanded != nil {
-		u.onLanded(o.role, o.onChain)
+		u.onLanded(o.role, o.version())
 	}
 }
 
 func (u *Uploader) catchUp(entries []chain.IntelligentData) {
 	for _, r := range u.adapter.Roles() {
-		had := u.agent.ChainEntry(r.Name)
-		if len(u.versions[r.Name]) == 0 {
-			u.own(outcome{role: r.Name, contentHash: had.ContentHash, onChain: had.ContentHash, dataHash: had.DataHash})
-		}
 		e := findChainEntry(entries, r.Name)
-		if e == nil || rootHexOf(*e) == had.DataHash {
+		if e == nil || u.known(r.Name, e) {
 			continue
 		}
-		i := slices.IndexFunc(u.versions[r.Name], func(v outcome) bool { return v.dataHash == rootHexOf(*e) })
+		i := u.owned(r.Name, rootHexOf(*e))
 		if i < 0 {
 			continue
 		}
@@ -142,7 +167,7 @@ func (u *Uploader) catchUp(entries []chain.IntelligentData) {
 }
 
 // apply is ApplyWith in one of these modes.
-func (u *Uploader) apply(ctx context.Context, plaintexts map[string][]byte, up *UpstreamCommit, mode applyMode) (err error) {
+func (u *Uploader) apply(ctx context.Context, read func() map[string][]byte, up *UpstreamCommit, mode applyMode) (err error) {
 	// Lock every declared role for the duration so a concurrent Apply
 	// (e.g. a future caller besides the watcher tick) can't race.
 	for _, r := range u.adapter.Roles() {
@@ -155,6 +180,15 @@ func (u *Uploader) apply(ctx context.Context, plaintexts map[string][]byte, up *
 			err = fmt.Errorf("%w; %w", err, ErrUnsettled)
 		}
 	}()
+	asked := false
+	if mode.last && (u.earlier || u.open != nil && !u.open.commit.Last) {
+		open, err := u.mayHandIn(ctx, true)
+		if err != nil {
+			return err
+		}
+		asked, u.aside, u.earlier = true, open, false
+		u.setOpen(nil)
+	}
 	if u.open != nil {
 		if err := u.settle(ctx); err != nil {
 			return err
@@ -166,35 +200,49 @@ func (u *Uploader) apply(ctx context.Context, plaintexts map[string][]byte, up *
 	}
 	u.catchUp(st.entries)
 	if up != nil {
-		u.CarryUpstream(nil)
+		u.CarryUpstream(up)
 	} else if up = u.carried(findChainEntry(st.entries, UpstreamRole)); up != nil {
 		logger.Logf("uploader.Apply: carrying the upstream record of merge %s, whose own commit has not been seen on chain", up.Merge)
 	}
-	p, err := u.prepare(ctx, plaintexts, up, st, mode)
+	mode.rekey = mode.rekey || u.movesAndRekeys(st.entries)
+	p, err := u.prepare(ctx, read(), up, st, mode, asked)
 	if err != nil {
 		return err
 	}
-	tell := u.untold && u.committer != nil
+	tell := u.mustTell()
 	if !p.Send && !tell {
 		u.nothingToSend(p)
-		return nil
+		return p.waits()
 	}
 
 	var outcomes []outcome
+	var record *keptRecord
 	newEntries := make([]chain.IntelligentData, 0, len(p.works))
 	newSealedKeys := make([][]byte, 0, len(p.works))
-	if !p.Send {
-		p.inTheOrderOf(st.entries)
-	}
 	for _, w := range p.works {
-		if w.build != nil {
-			if err := u.push(ctx, w); err != nil {
+		if w.build == nil {
+			continue
+		}
+		if err := u.push(ctx, w); err != nil {
+			if err = u.staysAsItIs(w, st, err); err != nil {
 				return err
 			}
 		}
+	}
+	if p.count(st); !p.Send {
+		if !tell {
+			u.nothingToSend(p)
+			return p.waits()
+		}
+		p.inTheOrderOf(st.entries)
+	}
+	for _, w := range p.works {
 		if w.entry != nil {
 			newEntries = append(newEntries, *w.entry)
 			newSealedKeys = append(newSealedKeys, w.sealed)
+			if w.up != nil {
+				record = recordOf(*w.entry, w.up)
+			}
 		}
 		if w.records {
 			o := w.outcome()
@@ -224,25 +272,29 @@ func (u *Uploader) apply(ctx context.Context, plaintexts map[string][]byte, up *
 	u.keyGas = keyGasOf(newSealedKeys, st.keys)
 	logger.Logf("uploader.Apply: submitting wholesale update tx (%d entries, %d state changes)",
 		len(newEntries), len(outcomes))
-	return u.handIn(ctx, &handedIn{
-		commit:   Commit{AgentID: u.tokenID, Base: st.entries, Entries: newEntries, SealedKeys: newSealedKeys, Last: mode.last},
+	if err := u.handIn(ctx, &handedIn{
+		commit:   Commit{AgentID: u.tokenID, Base: st.entries, Block: u.readFrom(), Entries: newEntries, SealedKeys: newSealedKeys, Last: mode.last},
 		outcomes: outcomes,
 		doubts:   p.doubts,
-	})
+		record:   record,
+	}); err != nil {
+		return err
+	}
+	return p.waits()
 }
 
-func (u *Uploader) prepare(ctx context.Context, plaintexts map[string][]byte, up *UpstreamCommit, st chainState, mode applyMode) (*plan, error) {
-	lost, asked := map[string]bool{}, false
+func (u *Uploader) prepare(ctx context.Context, plaintexts map[string][]byte, up *UpstreamCommit, st chainState, mode applyMode, asked bool) (*plan, error) {
+	lost := map[string]bool{}
 	for {
 		p, err := u.decide(ctx, plaintexts, up, st, mode, lost)
 		if err != nil {
 			return nil, fmt.Errorf("uploader.Apply: %w", err)
 		}
-		if !p.Send && p.copies == 0 && !(u.untold && u.committer != nil) {
+		if !p.Send && p.copies == 0 && !u.mustTell() {
 			return p, nil
 		}
 		if u.committer != nil && !asked {
-			if err := u.mayHandIn(ctx, mode.last); err != nil {
+			if _, err := u.mayHandIn(ctx, mode.last); err != nil {
 				return nil, err
 			}
 			asked = true
@@ -282,9 +334,7 @@ func (u *Uploader) nothingToSend(p *plan) {
 			u.record(o)
 		}
 	}
-	if u.Doubts() == p.doubts {
-		u.sure = p.doubts
-	}
+	u.allIsHere(p.doubts)
 }
 
 // resolveKey decides whether to reuse the chain entry's existing data_key

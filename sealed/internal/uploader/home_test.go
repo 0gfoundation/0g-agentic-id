@@ -11,6 +11,7 @@ import (
 	"math/big"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/0gfoundation/0g-storage-v2-sdk/0g-storage-client/transfer"
@@ -24,6 +25,7 @@ import (
 )
 
 type houses struct {
+	mu       sync.Mutex
 	v1       *mockStorage
 	accounts map[string]map[[32]byte][]byte
 	served   map[[32]byte]string
@@ -39,6 +41,7 @@ type houses struct {
 	doubts   int
 	looks    int
 	readErr  error
+	silent   map[[32]byte]bool
 }
 
 func newHouses(v1 *mockStorage, accounts ...string) *houses {
@@ -66,6 +69,10 @@ func (h *houses) Upload(_ context.Context, ct []byte) ([32]byte, error) {
 func (h *houses) Download(ctx context.Context, root [32]byte, at dataplane.Location) ([]byte, error) {
 	if h.onRead != nil {
 		h.onRead(root)
+	}
+	if h.silent[root] {
+		<-ctx.Done()
+		return nil, ctx.Err()
 	}
 	if h.readErr != nil {
 		return nil, h.readErr
@@ -98,18 +105,22 @@ func (h *houses) others() []string {
 func (h *houses) Account() string { return h.mine }
 
 func (h *houses) Served(hash [32]byte) (string, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	a, ok := h.served[hash]
 	return a, ok
 }
 
 func (h *houses) Holds(ctx context.Context, hash [32]byte) (bool, error) {
-	if a, ok := h.served[hash]; ok {
+	if a, ok := h.Served(hash); ok {
 		return a == h.mine, nil
 	}
 	return h.Look(ctx, hash)
 }
 
 func (h *houses) Look(_ context.Context, hash [32]byte) (bool, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	h.asked++
 	if h.refuse != nil {
 		h.Forget()
@@ -144,21 +155,28 @@ type taken struct {
 	standing  Standing
 	askFail   error
 	over      int
+	left      string
+	during    func()
 }
 
-func (c *taken) NoMore(context.Context, *big.Int) error {
+func (c *taken) NoMore(_ context.Context, _ *big.Int, left string) error {
 	c.over++
+	c.left = left
 	return c.askFail
 }
 
-func (c *taken) Ask(_ context.Context, _ *big.Int, last bool) (Standing, error) {
+func (c *taken) Ask(_ context.Context, _ *big.Int, last bool, left string) (Standing, error) {
 	c.asked++
+	c.left = left
 	c.askedLast = last
 	return c.standing, c.askFail
 }
 
 func (c *taken) Commit(ctx context.Context, commit Commit) (Room, error) {
 	c.commits = append(c.commits, commit)
+	if c.during != nil {
+		c.during()
+	}
 	fail := c.fail
 	if len(c.next) > 0 {
 		fail, c.next = c.next[0], c.next[1:]
@@ -591,43 +609,40 @@ func TestMove_CopiesCountAgainstTheCard(t *testing.T) {
 	}
 }
 
-func TestApply_SaysWhatItHandsInBeforeItDoesAndTakesARefusalBack(t *testing.T) {
+func TestApply_SaysWhatItHandsInBeforeItDoes(t *testing.T) {
 	h := onV1(t)
 	hs := newHouses(h.storage, "mine")
 	h.nextBoot(t, hs, hs)
 	c := &taken{chain: h.chain}
 	h.up.SetCommitter(c)
-	var said []map[string]string
-	undone := 0
+	var said []map[string]Version
 	at := 0
-	h.up.OnHandIn(func(m map[string]string) func() {
+	h.up.OnHandIn(func(m map[string]Version) {
 		at = len(c.commits)
 		said = append(said, m)
-		return func() { undone++ }
 	})
-	for _, step := range []struct {
-		fail   error
-		undone int
-	}{{&Answered{Err: errors.New("no")}, 1}, {errors.New("no token"), 2}, {ErrUnsettled, 2}} {
-		c.fail = step.fail
+	for _, fail := range []error{&Answered{Err: errors.New("no")}, errors.New("no token"), ErrUnsettled} {
+		c.fail = fail
 		if err := h.up.Apply(context.Background(), h.plaintexts()); err == nil {
 			t.Fatal("no error")
 		}
-		if undone != step.undone || len(c.commits) != at+1 {
-			t.Fatalf("after %v: taken back %d times, want %d; said at %d of %d commits", step.fail, undone, step.undone, at, len(c.commits))
+		if len(c.commits) != at+1 {
+			t.Fatalf("after %v: said at %d of %d commits", fail, at, len(c.commits))
 		}
 	}
-	for _, m := range said {
-		if len(m) != 2 || m["APPEND_SYSTEM.md"] != sha256Hex([]byte("persona")) || m["skills/"] != sha256Hex(h.adapter.evo["skills/"]) {
-			t.Fatalf("said %v", m)
+	for i, m := range said {
+		for role, content := range map[string]string{"APPEND_SYSTEM.md": sha256Hex([]byte("persona")), "skills/": sha256Hex(h.adapter.evo["skills/"])} {
+			if want := (Version{Data: rootHexOf(*findChainEntry(c.commits[i].Entries, role)), Content: content}); len(m) != 2 || m[role] != want {
+				t.Fatalf("said %v, want %v of %s", m, want, role)
+			}
 		}
 	}
 	c.fail = nil
 	apply(t, h)
 	h.adapter.defaults["APPEND_SYSTEM.md"] = []byte("persona")
 	apply(t, h)
-	if m := said[len(said)-1]; len(m) != 1 || m["APPEND_SYSTEM.md"] != sha256Hex([]byte("persona")) || undone != 2 {
-		t.Fatalf("a role that leaves the chain: said %v, taken back %d times", m, undone)
+	if m := said[len(said)-1]; len(m) != 1 || m["APPEND_SYSTEM.md"] != (Version{Content: sha256Hex([]byte("persona"))}) {
+		t.Fatalf("a role that leaves the chain: said %v", m)
 	}
 }
 
@@ -640,26 +655,16 @@ func (c deafChain) Update(context.Context, *big.Int, []chain.IntelligentData, []
 	return common.Hash{}, c.fail
 }
 
-func TestApply_ATransactionThatMayStillLandStaysWrittenDown(t *testing.T) {
-	for _, c := range []struct {
-		fail   error
-		undone int
-	}{{fmt.Errorf("no receipt: %w", chain.ErrMayLand), 0}, {errors.New("insufficient funds"), 1}} {
-		h := newHarness(t, twoRoles)
-		h.stubLeafRole("APPEND_SYSTEM.md", []byte("persona"))
-		h.stubManifestRole(t, "skills/", map[string][]byte{"a.md": []byte("a1")})
-		h.up.chain = deafChain{h.chain, c.fail}
-		said, undone := 0, 0
-		h.up.OnHandIn(func(map[string]string) func() {
-			said++
-			return func() { undone++ }
-		})
-		if err := h.up.Apply(context.Background(), h.plaintexts()); !errors.Is(err, c.fail) {
-			t.Fatalf("err = %v", err)
-		}
-		if said != 1 || undone != c.undone {
-			t.Fatalf("after %q: written down %d times, taken back %d times, want %d", c.fail, said, undone, c.undone)
-		}
+func TestApply_ATransactionIsWrittenDownBeforeItIsSent(t *testing.T) {
+	fail := fmt.Errorf("no receipt: %w", chain.ErrMayLand)
+	h := newHarness(t, twoRoles)
+	h.stubLeafRole("APPEND_SYSTEM.md", []byte("persona"))
+	h.stubManifestRole(t, "skills/", map[string][]byte{"a.md": []byte("a1")})
+	h.up.chain = deafChain{h.chain, fail}
+	said := 0
+	h.up.OnHandIn(func(map[string]Version) { said++ })
+	if err := h.up.Apply(context.Background(), h.plaintexts()); !errors.Is(err, fail) || said != 1 {
+		t.Fatalf("err = %v, written down %d times", err, said)
 	}
 }
 
@@ -692,11 +697,11 @@ func TestHandInLast(t *testing.T) {
 	c := &taken{chain: h.chain}
 	h.up.SetCommitter(c)
 	apply(t, h)
-	if err := h.up.HandInLast(context.Background(), h.plaintexts()); err != nil || len(c.commits) != 1 {
+	if err := h.up.HandInLast(context.Background(), h.plaintexts); err != nil || len(c.commits) != 1 {
 		t.Fatalf("nothing changed: %v, %d commits", err, len(c.commits))
 	}
 	h.stubLeafRole("APPEND_SYSTEM.md", []byte("persona 2"))
-	if err := h.up.HandInLast(context.Background(), h.plaintexts()); err != nil || len(c.commits) != 2 || !c.commits[1].Last || c.commits[0].Last {
+	if err := h.up.HandInLast(context.Background(), h.plaintexts); err != nil || len(c.commits) != 2 || !c.commits[1].Last || c.commits[0].Last {
 		t.Fatalf("%v, commits %+v", err, c.commits)
 	}
 }

@@ -36,6 +36,7 @@ type commitBackoff struct {
 	content  string    // the drift the failures were for
 	next     time.Time // no attempt for that content before then
 	held     time.Time
+	since    time.Time
 	told     bool // the wait after the last failure was logged
 }
 
@@ -88,17 +89,35 @@ func (b *commitBackoff) Failed(now time.Time, content string) time.Duration {
 	return d
 }
 
-func (b *commitBackoff) Hold(until time.Time) {
+func (b *commitBackoff) Hold(now time.Time, wait time.Duration) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.held = until
+	b.held = now.Add(wait)
+	if b.since.IsZero() {
+		b.since = now
+	}
+}
+
+func (b *commitBackoff) Waited(now time.Time) time.Duration {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.since.IsZero() {
+		return 0
+	}
+	return now.Sub(b.since)
+}
+
+func (b *commitBackoff) NothingWaits() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.since = time.Time{}
 }
 
 // Succeeded starts over.
 func (b *commitBackoff) Succeeded() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.failures, b.content, b.next, b.told, b.held = 0, "", time.Time{}, false, time.Time{}
+	b.failures, b.content, b.next, b.told, b.held, b.since = 0, "", time.Time{}, false, time.Time{}, time.Time{}
 }
 
 // driftKey names what a tick would commit: each role's content hash.

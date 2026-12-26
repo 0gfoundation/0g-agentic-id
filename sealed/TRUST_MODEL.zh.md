@@ -851,7 +851,8 @@ v1 下载仍运行这个 CLI，经由 `privsep.RootCommand`，且不涉及密钥
 agentSeal：一把写进、读出这一个账户，其他的只能读（克隆读它的源的账户，合并时也一样），都
 不能公开文件，也不能删除。sealed 只放在内存里，
 不写盘，不交给任何子进程；agentSeal 不为存储账户签名（`internal/proxy/signrules.go`），
-所以 agent 没法用它的名义开存储账户。
+所以 agent 没法用自己的名义往里写。它可以用 agentSeal 登录账户服务，在那里另开一个账户；那个
+账户不是 `/provision` 给的那个，sealed 不用它，attestor 也不知道它。
 
 **读到的内容要对得上链上的名字。** v2 读一边收一边对照 data hash 校验（v2 SDK），
 它就是链上写的那个哈希。

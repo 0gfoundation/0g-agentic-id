@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -92,7 +93,10 @@ const (
 	patientFor = 60
 )
 
-var ReadPause = time.Second
+var (
+	ReadPause = time.Second
+	oneCall   = time.Minute
+)
 
 func (c *Client) BePatient(on bool) { c.patient.Store(on) }
 
@@ -153,13 +157,14 @@ func (c *Client) atHead(ctx context.Context, read func(block *big.Int) error) er
 		if i > 0 {
 			select {
 			case <-ctx.Done():
-				return ctx.Err()
+				return fmt.Errorf("%w: %w", ctx.Err(), err)
 			case <-time.After(ReadPause):
 			}
 		}
 		var head uint64
 		if head, err = c.eth.BlockNumber(ctx); err != nil {
-			return fmt.Errorf("block number: %w", err)
+			err = fmt.Errorf("block number: %w", err)
+			continue
 		}
 		if floor := c.floor.Load(); head < floor {
 			err = fmt.Errorf("%w: at block %d, and what is asked for is in block %d", ErrBehind, head, floor)
@@ -172,13 +177,28 @@ func (c *Client) atHead(ctx context.Context, read func(block *big.Int) error) er
 	return err
 }
 
+func DialPatiently(ctx context.Context, rpcURL, contractHex string) (c *Client, err error) {
+	for range patientFor {
+		if c, err = Dial(ctx, rpcURL, contractHex); err == nil {
+			return c, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, err
+		case <-time.After(ReadPause):
+		}
+	}
+	return nil, err
+}
+
 // Dial connects to rpcURL and binds the AgenticID ABI at contractHex.
 // Caller is responsible for c.Close() when done.
 func Dial(ctx context.Context, rpcURL, contractHex string) (*Client, error) {
-	eth, err := ethclient.DialContext(ctx, rpcURL)
+	conn, err := rpc.DialOptions(ctx, rpcURL, rpc.WithHTTPClient(&http.Client{Timeout: oneCall}))
 	if err != nil {
 		return nil, fmt.Errorf("dial rpc: %w", err)
 	}
+	eth := ethclient.NewClient(conn)
 	// Fetch the chain id once at dial. It's part of the serve-proof digest
 	// (domain separation), so the runtime must know it without a per-request
 	// round-trip.
@@ -284,11 +304,23 @@ func (c *Client) IntelligentDatasOfAt(ctx context.Context, agentID, block *big.I
 
 // OwnerOf returns the ERC-721 NFT owner of agentID.
 func (c *Client) OwnerOf(ctx context.Context, agentID *big.Int) (common.Address, error) {
+	return c.ownerAt(ctx, agentID, nil)
+}
+
+func (c *Client) OwnerAtHead(ctx context.Context, agentID *big.Int) (owner common.Address, err error) {
+	err = c.atHead(ctx, func(block *big.Int) (err error) {
+		owner, err = c.ownerAt(ctx, agentID, block)
+		return err
+	})
+	return owner, err
+}
+
+func (c *Client) ownerAt(ctx context.Context, agentID, block *big.Int) (common.Address, error) {
 	data, err := c.abi.Pack("ownerOf", agentID)
 	if err != nil {
 		return common.Address{}, err
 	}
-	out, err := c.eth.CallContract(ctx, ethereum.CallMsg{To: &c.contract, Data: data}, nil)
+	out, err := c.eth.CallContract(ctx, ethereum.CallMsg{To: &c.contract, Data: data}, block)
 	if err != nil {
 		return common.Address{}, err
 	}

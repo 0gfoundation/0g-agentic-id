@@ -42,7 +42,11 @@ func StateSubdir(name string) (string, error) {
 // ReadState reads one state file. A missing file satisfies
 // errors.Is(err, fs.ErrNotExist).
 func ReadState(name string) ([]byte, error) {
-	return privsep.ReadFile(StatePath(name), privsep.LimitConfig)
+	return ReadStateUpTo(name, privsep.LimitConfig)
+}
+
+func ReadStateUpTo(name string, limit int64) ([]byte, error) {
+	return privsep.ReadFile(StatePath(name), limit)
 }
 
 // WriteState atomically replaces one state file (mode 0600).
@@ -51,6 +55,17 @@ func WriteState(name string, data []byte) error {
 		return err
 	}
 	return privsep.WriteFile(StatePath(name), data, 0o600)
+}
+
+func WriteStateSync(name string, data []byte) error {
+	if _, err := StateSubdir(""); err != nil {
+		return err
+	}
+	return privsep.WriteFileSync(StatePath(name), data, 0o600)
+}
+
+func OverwriteState(name string, data []byte, fill byte) error {
+	return privsep.Overwrite(StatePath(name), data, fill)
 }
 
 // RemoveState removes one state file; a missing file is not an error.

@@ -4,71 +4,58 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"reflect"
+	"strings"
 	"testing"
 
 	"seal-verify/internal/framework"
 	"seal-verify/internal/state"
+	"seal-verify/internal/uploader"
 )
 
-func TestKeepsUncommitted(t *testing.T) {
-	const (
-		seal  = "0x5ea1"
-		owner = "0x00000000000000000000000000000000000000C1"
-		role  = "APPEND_SYSTEM.md"
-		chain = "c0ffee"
-		disk  = "d15c"
-	)
-	rec := syncedRecord{SealID: seal, Owner: owner, Roles: map[string]string{role: chain}}
-	handed := syncedRecord{SealID: seal, Owner: owner, Roles: map[string]string{role: "0ld"}, Handed: map[string][]string{role: {"first", chain, "last"}}}
-	cases := []struct {
-		name  string
-		rec   syncedRecord
-		ok    bool
-		owner string
-		chain string
-		disk  string
-		want  bool
-	}{
-		{"edited after the last commit, chain unchanged", rec, true, owner, chain, disk, true},
-		{"owner address in another case", rec, true, "0x00000000000000000000000000000000000000c1", chain, disk, true},
-		{"disk as on chain", rec, true, owner, chain, chain, false},
-		{"chain moved since", rec, true, owner, "beef", disk, false},
-		{"no record", syncedRecord{}, false, owner, chain, disk, false},
-		{"record of another agent", syncedRecord{SealID: "0x0bad", Owner: owner, Roles: rec.Roles}, true, owner, chain, disk, false},
-		{"record from before a transfer", rec, true, "0x00000000000000000000000000000000000000D2", chain, disk, false},
-		{"owner unknown", rec, true, "", chain, disk, false},
-		{"role not in the record", syncedRecord{SealID: seal, Owner: owner, Roles: map[string]string{}}, true, owner, chain, disk, false},
-		{"disk unreadable", rec, true, owner, chain, "", false},
-		{"edited after a commit that landed unseen", handed, true, owner, chain, disk, true},
-		{"the first of several handed in", handed, true, owner, "first", disk, true},
-		{"the last of several handed in", handed, true, owner, "last", disk, true},
-		{"the commit handed in did not land", handed, true, owner, "0ld", disk, true},
-		{"handed in, and the chain is elsewhere", handed, true, owner, "beef", disk, false},
-		{"handed in before a transfer", handed, true, "0x00000000000000000000000000000000000000D2", chain, disk, false},
+func inTempState(t *testing.T) {
+	t.Helper()
+	old := framework.StateDir
+	framework.StateDir = t.TempDir()
+	t.Cleanup(func() { framework.StateDir = old })
+}
+
+func version(n string) uploader.Version { return uploader.Version{Data: "0x" + n, Content: n} }
+
+func TestOwnRecord(t *testing.T) {
+	inTempState(t)
+	const owner = "0x00000000000000000000000000000000000000C1"
+	if _, ok := ownRecord("5ea1", owner); ok {
+		t.Fatal("a record in an empty state dir")
 	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			if got := keepsUncommitted(c.rec, c.ok, seal, c.owner, role, c.chain, c.disk); got != c.want {
-				t.Fatalf("keepsUncommitted = %v, want %v", got, c.want)
-			}
-		})
+	newSyncedStore("5ea1", owner, syncedRecord{}, nil).allInSync(map[string]uploader.Version{"APPEND_SYSTEM.md": version("p1")})
+	for _, c := range []struct {
+		name, seal, owner string
+		want              bool
+	}{
+		{"this agent's", "5ea1", owner, true},
+		{"the same in other letters", "5EA1", strings.ToLower(owner), true},
+		{"another agent's", "0bad", owner, false},
+		{"from before a transfer", "5ea1", "0x00000000000000000000000000000000000000D2", false},
+		{"the owner is not known", "5ea1", "", false},
+	} {
+		if _, ok := ownRecord(c.seal, c.owner); ok != c.want {
+			t.Errorf("%s: %v, want %v", c.name, ok, c.want)
+		}
 	}
 }
 
 func TestSyncedRecordRoundTrip(t *testing.T) {
-	old := framework.StateDir
-	framework.StateDir = t.TempDir()
-	defer func() { framework.StateDir = old }()
-
+	inTempState(t)
 	if _, ok := loadSynced(); ok {
 		t.Fatal("loadSynced found a record in an empty state dir")
 	}
 	block := uint64(7)
-	s := newSyncedStore("0x5ea1", "0xC1", func() uint64 { return block })
-	s.setAll(map[string]string{"framework": "f1", "APPEND_SYSTEM.md": "p1"})
+	s := newSyncedStore("0x5ea1", "0xC1", syncedRecord{}, func() uint64 { return block })
+	s.allInSync(map[string]uploader.Version{"framework": version("f1"), "APPEND_SYSTEM.md": version("p1")})
 	block = 9
-	s.set("APPEND_SYSTEM.md", "p2")
+	s.inSync("APPEND_SYSTEM.md", version("p2"))
 
 	rec, ok := loadSynced()
 	if !ok {
@@ -87,61 +74,105 @@ func TestSyncedRecordRoundTrip(t *testing.T) {
 	}
 }
 
-func TestSyncedRecordRemembersWhatWasHandedIn(t *testing.T) {
-	old := framework.StateDir
-	framework.StateDir = t.TempDir()
-	defer func() { framework.StateDir = old }()
-
-	s := newSyncedStore("0x5ea1", "0xC1", nil)
-	s.setAll(map[string]string{"a": "a1", "b": "b1"})
-	want := func(what string, roles map[string]string, handed map[string][]string) {
+func TestSyncedRecordKnowsEveryVersionTheDiskHasTakenIn(t *testing.T) {
+	inTempState(t)
+	s := newSyncedStore("0x5ea1", "0xC1", syncedRecord{}, nil)
+	s.allInSync(map[string]uploader.Version{"a": version("a1"), "b": version("b1")})
+	want := func(what string, inSync map[string]string, known map[string][]string) {
 		t.Helper()
-		if rec, _ := loadSynced(); !reflect.DeepEqual(rec.Roles, roles) || len(rec.Handed)+len(handed) > 0 && !reflect.DeepEqual(rec.Handed, handed) {
-			t.Fatalf("%s: record %+v", what, rec)
+		rec, _ := loadSynced()
+		got := map[string][]string{}
+		for role, list := range rec.Versions {
+			for _, v := range list {
+				if v.Data != "0x"+v.Content {
+					t.Fatalf("%s: %+v", what, v)
+				}
+				got[role] = append(got[role], v.Content)
+			}
+		}
+		if !reflect.DeepEqual(rec.Roles, inSync) || !reflect.DeepEqual(got, known) {
+			t.Fatalf("%s: in sync %v, known %v", what, rec.Roles, got)
 		}
 	}
-	s.handIn(map[string]string{"a": "a2", "b": "b2"})
-	want("handed in", map[string]string{"a": "a1", "b": "b1"}, map[string][]string{"a": {"a2"}, "b": {"b2"}})
-	s.handIn(map[string]string{"a": "a3"})
-	undo := s.handIn(map[string]string{"a": "a1"})
-	want("three open", map[string]string{"a": "a1", "b": "b1"}, map[string][]string{"a": {"a2", "a3", "a1"}, "b": {"b2"}})
-	undo()
-	want("the third refused", map[string]string{"a": "a1", "b": "b1"}, map[string][]string{"a": {"a2", "a3"}, "b": {"b2"}})
-	undo = s.handIn(map[string]string{"a": "a3"})
-	undo()
-	want("the second again, refused, and still open from before", map[string]string{"a": "a1", "b": "b1"}, map[string][]string{"a": {"a2", "a3"}, "b": {"b2"}})
-	s.set("a", "a2")
-	want("the first is on chain, the second may still come", map[string]string{"a": "a2", "b": "b1"}, map[string][]string{"a": {"a3"}, "b": {"b2"}})
-	s.set("a", "a9")
-	want("another one is on chain", map[string]string{"a": "a9", "b": "b1"}, map[string][]string{"a": {"a3"}, "b": {"b2"}})
-	s.set("a", "a3")
-	want("the second too", map[string]string{"a": "a3", "b": "b1"}, map[string][]string{"b": {"b2"}})
+	want("read from the chain", map[string]string{"a": "a1", "b": "b1"}, map[string][]string{"a": {"a1"}, "b": {"b1"}})
+	s.handIn(map[string]uploader.Version{"a": version("a2"), "b": {Content: "empty"}})
+	want("handed in", map[string]string{"a": "a1", "b": "b1"}, map[string][]string{"a": {"a1", "a2"}, "b": {"b1"}})
+	s.handIn(map[string]uploader.Version{"a": version("a3")})
+	s.inSync("a", version("a2"))
+	want("the first is on chain, the second may still come", map[string]string{"a": "a2", "b": "b1"}, map[string][]string{"a": {"a1", "a3", "a2"}, "b": {"b1"}})
+	s.inSync("b", uploader.Version{Content: "empty"})
+	want("a role leaves the chain", map[string]string{"a": "a2", "b": "empty"}, map[string][]string{"a": {"a1", "a3", "a2"}, "b": {"b1"}})
 
 	rec, _ := loadSynced()
-	next := newSyncedStore("0x5ea1", "0xC1", nil)
-	next.stillHanded(rec, []string{"b"})
-	next.setAll(map[string]string{"a": "a3", "b": "b1"})
-	want("the next boot kept b", map[string]string{"a": "a3", "b": "b1"}, map[string][]string{"b": {"b2"}})
-	next = newSyncedStore("0x5ea1", "0xC1", nil)
-	next.stillHanded(rec, []string{"a"})
-	next.setAll(map[string]string{"a": "a3", "b": "b2"})
-	want("the next boot restored b", map[string]string{"a": "a3", "b": "b2"}, nil)
-
 	forgetSynced(rec, []string{"b"})
-	want("before a restore", map[string]string{"a": "a3"}, nil)
-	for i := range 3 * mostHanded {
-		s.handIn(map[string]string{"a": fmt.Sprint(i)})
+	want("before a restore", map[string]string{"a": "a2"}, map[string][]string{"a": {"a1", "a3", "a2"}})
+	next := newSyncedStore("0x5ea1", "0xC1", rec, nil)
+	next.allInSync(map[string]uploader.Version{"a": version("a2"), "b": version("b2")})
+	want("the next boot", map[string]string{"a": "a2", "b": "b2"}, map[string][]string{"a": {"a1", "a3", "a2"}, "b": {"b2"}})
+	if len(rec.Versions["b"]) != 0 || len(rec.Versions["a"]) != 3 {
+		t.Fatalf("the record handed over has changed: %v", rec.Versions)
 	}
-	if rec, _ = loadSynced(); len(rec.Handed["a"]) != mostHanded || rec.Handed["a"][mostHanded-1] != fmt.Sprint(3*mostHanded-1) {
-		t.Fatalf("%d versions kept", len(rec.Handed["a"]))
+
+	for i := range 3 * uploader.MostVersions {
+		s.handIn(map[string]uploader.Version{"a": version(fmt.Sprint(i))})
+	}
+	if rec, _ = loadSynced(); len(rec.Versions["a"]) != uploader.MostVersions || rec.Versions["a"][uploader.MostVersions-1] != version(fmt.Sprint(3*uploader.MostVersions-1)) {
+		t.Fatalf("%d versions kept", len(rec.Versions["a"]))
+	}
+	if content, ok := rec.contentOf("a", version(fmt.Sprint(3*uploader.MostVersions-2)).Data); !ok || content != fmt.Sprint(3*uploader.MostVersions-2) {
+		t.Fatalf("content %q, %v", content, ok)
+	}
+	if _, ok := rec.contentOf("b", "0xa1"); ok {
+		t.Fatal("a version of another role is known")
+	}
+}
+
+func TestSyncedRecordOnAFullDisk(t *testing.T) {
+	inTempState(t)
+	full := errors.New("no space left on device")
+	write := writeState
+	t.Cleanup(func() { writeState = write })
+	s := newSyncedStore("0x5ea1", "0xC1", syncedRecord{}, nil)
+	writeState = func(string, []byte) error { return full }
+	s.allInSync(map[string]uploader.Version{"a": version("a1")})
+	if _, ok := loadSynced(); ok || !errors.Is(s.trouble(), full) {
+		t.Fatalf("no file to write over: %v", s.trouble())
+	}
+	writeState = write
+	if err := s.trouble(); err != nil {
+		t.Fatalf("not written again when there is room: %v", err)
+	}
+	if rec, ok := loadSynced(); !ok || rec.Roles["a"] != "a1" {
+		t.Fatalf("record %+v", rec)
+	}
+	size := func() int64 {
+		st, err := os.Stat(framework.StatePath(syncedStateFile))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st.Size()
+	}
+	before := size()
+	writeState = func(string, []byte) error { return full }
+	for i := range uploader.MostVersions {
+		s.handIn(map[string]uploader.Version{"a": {Data: "0x" + strings.Repeat("ab", 32), Content: strings.Repeat("cd", 32)}, "b": {Data: fmt.Sprintf("0x%064x", i), Content: strings.Repeat("ef", 32)}})
+	}
+	rec, ok := loadSynced()
+	if err := s.trouble(); err != nil || !ok || len(rec.Versions["b"]) != uploader.MostVersions || size() != before {
+		t.Fatalf("on a full disk: %v, %d versions, %d bytes, before %d", err, len(rec.Versions["b"]), size(), before)
+	}
+	s.inSync("a", version("a1"))
+	if rec, ok = loadSynced(); !ok || rec.Roles["a"] != "a1" {
+		t.Fatalf("a shorter record over a longer one: %+v, %v", rec.Roles, ok)
+	}
+	forgetSynced(rec, []string{"b"})
+	if rec, ok = loadSynced(); !ok || len(rec.Versions["b"]) != 0 {
+		t.Fatal("a role being restored is still known")
 	}
 }
 
 func TestSyncedRecordUnparseableKeepsNothing(t *testing.T) {
-	old := framework.StateDir
-	framework.StateDir = t.TempDir()
-	defer func() { framework.StateDir = old }()
-
+	inTempState(t)
 	if err := framework.WriteState(syncedStateFile, []byte("{not json")); err != nil {
 		t.Fatal(err)
 	}
@@ -150,27 +181,29 @@ func TestSyncedRecordUnparseableKeepsNothing(t *testing.T) {
 	}
 }
 
-// A confirmed commit moves the record to the committed content (the hook
-// state.RecordChainUpload calls).
-func TestSyncedRecordFollowsCommits(t *testing.T) {
-	old := framework.StateDir
-	framework.StateDir = t.TempDir()
-	defer func() { framework.StateDir = old }()
-
+func TestStartRecord(t *testing.T) {
+	inTempState(t)
 	agent := state.New()
-	agent.SeedChainSnapshot("APPEND_SYSTEM.md", "p1", "0xroot1")
-	s := newSyncedStore("0x5ea1", "0xC1", nil)
-	s.setAll(map[string]string{"APPEND_SYSTEM.md": agent.ChainEntry("APPEND_SYSTEM.md").ContentHash})
-	agent.SetChainUploadHook(s.set)
-
-	agent.RecordChainUpload("APPEND_SYSTEM.md", "p2", "0xroot2")
+	agent.SeedChainSnapshot("APPEND_SYSTEM.md", "p2", "0xroot2")
+	agent.SeedChainSnapshot("memory/", "empty", "")
+	known := syncedRecord{Versions: map[string][]uploader.Version{"APPEND_SYSTEM.md": {{Data: "0xroot1", Content: "p1"}}}}
+	s := startRecord("0x5ea1", "0xC1", agent, []framework.RoleSpec{{Name: "APPEND_SYSTEM.md"}, {Name: "memory/"}}, known, nil)
 	rec, ok := loadSynced()
-	if !ok || rec.Roles["APPEND_SYSTEM.md"] != "p2" {
-		t.Fatalf("record after a commit = %v (ok=%v), want APPEND_SYSTEM.md=p2", rec.Roles, ok)
+	want := map[string][]uploader.Version{"APPEND_SYSTEM.md": {{Data: "0xroot1", Content: "p1"}, {Data: "0xroot2", Content: "p2"}}}
+	if !ok || !reflect.DeepEqual(rec.Versions, want) || !reflect.DeepEqual(rec.Roles, map[string]string{"APPEND_SYSTEM.md": "p2", "memory/": "empty"}) {
+		t.Fatalf("record %+v", rec)
+	}
+	versions := s.versions()
+	if !reflect.DeepEqual(versions, want) {
+		t.Fatalf("versions %v", versions)
+	}
+	versions["APPEND_SYSTEM.md"][0].Content = "changed"
+	if s.versions()["APPEND_SYSTEM.md"][0].Content != "p1" {
+		t.Fatal("whoever asks for the versions can change them")
 	}
 }
 
-// evoFake answers EvolutionFor for diskContentHash.
+// evoFake answers EvolutionFor for diskContent.
 type evoFake struct {
 	framework.Framework
 	b   []byte
@@ -179,24 +212,22 @@ type evoFake struct {
 
 func (f evoFake) EvolutionFor(context.Context, string) ([]byte, error) { return f.b, f.err }
 
-func TestDiskContentHash(t *testing.T) {
-	if got, want := diskContentHash(context.Background(), evoFake{b: []byte("persona")}, "APPEND_SYSTEM.md"), sha256Hex([]byte("persona")); got != want {
-		t.Fatalf("diskContentHash = %q, want %q", got, want)
+func TestDiskContent(t *testing.T) {
+	b, got, err := diskContent(context.Background(), evoFake{b: []byte("persona")}, "APPEND_SYSTEM.md")
+	if want := sha256Hex([]byte("persona")); got != want || string(b) != "persona" || err != nil {
+		t.Fatalf("diskContent = %q, %q, %v", b, got, err)
 	}
-	if got := diskContentHash(context.Background(), evoFake{err: errors.New("busy")}, "APPEND_SYSTEM.md"); got != "" {
-		t.Fatalf("diskContentHash on a read error = %q, want \"\"", got)
+	if _, got, err := diskContent(context.Background(), evoFake{err: errors.New("busy")}, "APPEND_SYSTEM.md"); got != "" || err == nil {
+		t.Fatalf("diskContent on a read error = %q, %v", got, err)
 	}
 }
 
 // A role a boot restores from chain leaves the record before the restore
 // begins: a boot that dies part-way keeps nothing of it.
 func TestForgetSyncedDropsTheRolesRestored(t *testing.T) {
-	old := framework.StateDir
-	framework.StateDir = t.TempDir()
-	defer func() { framework.StateDir = old }()
-
-	s := newSyncedStore("0xseal", "0xowner", nil)
-	s.setAll(map[string]string{"APPEND_SYSTEM.md": "aaaa", "skills/": "bbbb"})
+	inTempState(t)
+	s := newSyncedStore("0xseal", "0xowner", syncedRecord{}, nil)
+	s.allInSync(map[string]uploader.Version{"APPEND_SYSTEM.md": version("aaaa"), "skills/": version("bbbb")})
 	rec, ok := loadSynced()
 	if !ok {
 		t.Fatal("no record")
@@ -210,7 +241,35 @@ func TestForgetSyncedDropsTheRolesRestored(t *testing.T) {
 		t.Fatalf("restored role still recorded: %+v", rec)
 	}
 	// So the next boot does not keep a partial skills/ copy.
-	if keepsUncommitted(rec, ok, "0xseal", "0xowner", "skills/", "bbbb", "partial") {
+	if _, known := rec.contentOf("skills/", "0xbbbb"); known {
 		t.Fatal("a role being restored would be kept")
+	}
+}
+
+func TestSyncedRecordSaysWhetherASaveMayBeOpen(t *testing.T) {
+	was := framework.StateDir
+	framework.StateDir = t.TempDir()
+	t.Cleanup(func() { framework.StateDir = was })
+	open := func() bool {
+		rec, ok := loadSynced()
+		if !ok {
+			t.Fatal("no record")
+		}
+		return rec.Open
+	}
+	s := newSyncedStore("0x5ea1", "0xC1", syncedRecord{}, nil)
+	s.handIn(map[string]uploader.Version{"skills/": {Data: "0x01", Content: "c"}})
+	if !open() || !s.isOpen() {
+		t.Fatal("a save that is handed in is not open")
+	}
+	rec, _ := loadSynced()
+	next := newSyncedStore("0x5ea1", "0xC1", rec, nil)
+	next.allInSync(map[string]uploader.Version{"skills/": {Data: "0x00", Content: "b"}})
+	if !open() || !next.isOpen() {
+		t.Fatal("the next boot does not know of it")
+	}
+	next.setOpen(false)
+	if open() || next.isOpen() {
+		t.Fatal("open for ever")
 	}
 }

@@ -119,7 +119,10 @@ func TestARefusalOfTheStorageAccountShowsAtOnce(t *testing.T) {
 func TestCommitBackoffHoldsEveryContent(t *testing.T) {
 	var b commitBackoff
 	t0 := time.Unix(1000, 0)
-	b.Hold(t0.Add(7 * time.Minute))
+	if b.Waited(t0) != 0 {
+		t.Fatal("waits before anything was put off")
+	}
+	b.Hold(t0, 7*time.Minute)
 	for _, content := range []string{"a", "b"} {
 		if wait, told := b.Wait(t0.Add(time.Minute), content); wait != 6*time.Minute || told {
 			t.Fatalf("%s: wait %s, told %v", content, wait, told)
@@ -128,10 +131,21 @@ func TestCommitBackoffHoldsEveryContent(t *testing.T) {
 	if wait, _ := b.Wait(t0.Add(7*time.Minute), "a"); wait != 0 {
 		t.Fatalf("still waits %s", wait)
 	}
-	b.Hold(t0.Add(time.Hour))
+	b.Hold(t0.Add(8*time.Minute), time.Hour)
+	if got := b.Waited(t0.Add(10 * time.Minute)); got != 10*time.Minute {
+		t.Fatalf("put off twice, waited %s since the first time", got)
+	}
 	b.Succeeded()
-	if wait, _ := b.Wait(t0, "a"); wait != 0 {
+	if wait, _ := b.Wait(t0, "a"); wait != 0 || b.Waited(t0.Add(time.Hour)) != 0 {
 		t.Fatalf("waits %s after a commit went through", wait)
+	}
+	b.Hold(t0, time.Hour)
+	b.NothingWaits()
+	if b.Waited(t0.Add(time.Hour)) != 0 {
+		t.Fatal("a change that is gone waits on")
+	}
+	if wait, _ := b.Wait(t0, "a"); wait != time.Hour {
+		t.Fatalf("the attestor is asked again after %s", wait)
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"strings"
 	"testing"
@@ -11,7 +12,9 @@ import (
 
 	"seal-verify/internal/dataplane"
 	"seal-verify/internal/framework"
+	"seal-verify/internal/state"
 	"seal-verify/internal/uploader"
+	"seal-verify/internal/watcher"
 )
 
 func onV2(t *testing.T) *world {
@@ -143,5 +146,51 @@ func TestMerge_ACommitTheAttestorMayStillSendKeepsTheFiles(t *testing.T) {
 	w.commitErr = errors.New("attestor POST /agent/commit: HTTP 400: files_missing")
 	if st := w.run(); st.State != StateFailed || !strings.Contains(st.Reason, "put back") {
 		t.Fatalf("status %+v", st)
+	}
+}
+
+func TestStop_EndsAMergeThatWaitsForItsTurnOrIsAtWork(t *testing.T) {
+	for _, atWork := range []bool{false, true} {
+		base, theirs, ours := scenario(t)
+		w := newWorld(t, base, theirs, ours)
+		before := w.files.snapshot()
+		watch := watcher.New(w.files, state.New(), watcher.Config{})
+		stopping, asked := make(chan struct{}), make(chan struct{})
+		deps := w.deps()
+		deps.Exclusive, deps.Stopping = watch.Exclusive, stopping
+		tries := 0
+		deps.Commit = func(ctx context.Context, _ *uploader.UpstreamCommit) error {
+			if tries++; tries == 1 {
+				close(asked)
+			}
+			if atWork {
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			return &uploader.Answered{Err: &uploader.Later{After: 7 * time.Minute, Why: "commit_pace"}}
+		}
+		svc := New(deps)
+		if _, err := svc.Start(); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-asked:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the merge commits nothing")
+		}
+		close(stopping)
+		free := make(chan map[string]string, 1)
+		go watch.Exclusive(func() { free <- w.files.snapshot() })
+		select {
+		case got := <-free:
+			if !maps.Equal(got, before) {
+				t.Fatalf("at work %v: the last save finds %v, want %v", atWork, got, before)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("at work %v: the last save does not get its turn", atWork)
+		}
+		if st := waitEnd(t, svc); st.State != StateFailed || tries != 1 {
+			t.Fatalf("at work %v: %+v after %d tries", atWork, st, tries)
+		}
 	}
 }

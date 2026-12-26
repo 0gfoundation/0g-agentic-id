@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"seal-verify/internal/chain"
@@ -21,19 +22,32 @@ import (
 
 const (
 	commitsByAttestor = "attestor"
+	upstreamCopyFile  = "upstream.json"
+	upstreamNextFile  = "upstream-next.json"
+	storedListsFile   = "stored-lists.json"
 	floorTimeout      = 2 * time.Minute
 	stopBeforeSave    = 4 * time.Second
+	restartWait       = time.Second
+	waitsLong         = 30 * time.Minute
+	saysWithin        = 3 * time.Second
+	lossShows         = 30 * time.Minute
+	storedListsLimit  = 32 << 20
 )
 
 type saves struct {
-	upload *uploader.Uploader
-	watch  *watcher.Watcher
-	commit func(ctx context.Context, plaintexts map[string][]byte)
-	sold   func() bool
+	upload  *uploader.Uploader
+	watch   *watcher.Watcher
+	agent   *state.Agent
+	record  *syncedStore
+	commit  func(ctx context.Context, plaintexts map[string][]byte)
+	sold    func() bool
+	changed func()
 
 	once  sync.Once
 	hurry chan struct{}
 }
+
+var diskStays atomic.Bool
 
 func newSaves(cfg *config.Bootstrap, idata framework.Framework, commitments bool, agent *state.Agent, res *chainBootstrapResult, agentSealPriv []byte, commits string, record *syncedStore, sold func() bool) (*saves, error) {
 	upload, err := uploader.New(idata, agent, res.client, res.agentID,
@@ -41,11 +55,32 @@ func newSaves(cfg *config.Bootstrap, idata framework.Framework, commitments bool
 	if err != nil {
 		return nil, fmt.Errorf("init uploader: %w", err)
 	}
-	s := &saves{upload: upload, sold: sold, hurry: make(chan struct{})}
+	s := &saves{upload: upload, agent: agent, record: record, sold: sold, hurry: make(chan struct{})}
 	if record != nil {
+		upload.Remember(record.versions())
 		upload.OnHandIn(record.handIn)
-		upload.OnLanded(record.set)
+		upload.OnLanded(record.inSync)
+		upload.OnOpen(record.setOpen)
+		if record.isOpen() {
+			upload.EarlierMayBeOpen()
+		}
+		upload.EverythingWasIn(record.home())
+		upload.OnHome(record.setHome)
 	}
+	upload.KeepUpstreamIn(
+		func() ([]byte, error) { return framework.ReadState(upstreamCopyFile) },
+		func(b []byte) error { return framework.WriteState(upstreamCopyFile, b) })
+	upload.KeepListsIn(
+		func() ([]byte, error) { return framework.ReadStateUpTo(storedListsFile, storedListsLimit) },
+		func(b []byte) error { return framework.WriteState(storedListsFile, b) })
+	upload.CarryUpstreamIn(
+		func() ([]byte, error) { return framework.ReadState(upstreamNextFile) },
+		func(b []byte) error {
+			if b == nil {
+				return framework.RemoveState(upstreamNextFile)
+			}
+			return framework.WriteStateSync(upstreamNextFile, b)
+		})
 	if commits == commitsByAttestor {
 		upload.SetCommitter(&commit.Attestor{URL: cfg.AttestorURL, SealID: cfg.Attestation.SealID, Priv: agentSealPriv,
 			Token: cfg.StatusBinding.Token, Chain: res.client, Hurry: s.hurry})
@@ -62,16 +97,34 @@ func newSaves(cfg *config.Bootstrap, idata framework.Framework, commitments bool
 	return s, nil
 }
 
-func (s *saves) watchFor(idata framework.Framework, agent *state.Agent, commit func(ctx context.Context, plaintexts map[string][]byte)) *watcher.Watcher {
+func (s *saves) watchFor(idata framework.Framework, agent *state.Agent, commit func(ctx context.Context, plaintexts map[string][]byte), changed func()) *watcher.Watcher {
+	s.changed = changed
 	s.commit = func(ctx context.Context, plaintexts map[string][]byte) {
 		if !s.sold() {
+			ctx, enough := s.untilStop(ctx)
+			defer enough()
 			commit(ctx, plaintexts)
+			s.tell()
 		}
 	}
 	s.watch = watcher.New(idata, agent, watcher.Config{
 		OnDrift: func(plaintexts map[string][]byte, _ []string) { s.commit(context.Background(), plaintexts) },
 	})
 	return s.watch
+}
+
+func (s *saves) untilStop(ctx context.Context) (context.Context, context.CancelFunc) {
+	ctx, enough := context.WithCancel(ctx)
+	if s.upload.ThroughAttestor() {
+		go func() {
+			select {
+			case <-s.hurry:
+				enough()
+			case <-ctx.Done():
+			}
+		}()
+	}
+	return ctx, enough
 }
 
 func (s *saves) run(ctx context.Context, mgr stopManager, stops *stopHooks) {
@@ -81,12 +134,52 @@ func (s *saves) run(ctx context.Context, mgr stopManager, stops *stopHooks) {
 }
 
 func (s *saves) keep(ctx context.Context) {
-	keepChain(ctx, s.watch, s.upload.Behind, s.upload.Unsettled, s.commit)
+	looking, enough := context.WithCancel(ctx)
+	defer enough()
+	go func() {
+		select {
+		case <-s.hurry:
+			enough()
+		case <-looking.Done():
+		}
+	}()
+	keepChain(ctx, s.watch,
+		func(context.Context) (string, error) { return s.upload.Behind(looking) },
+		func() bool {
+			s.tell()
+			return s.upload.Unsettled()
+		}, s.commit)
+}
+
+func (s *saves) tell() {
+	if currentStatus.SaveIssue(s.issue(time.Now())) && s.changed != nil {
+		s.changed()
+	}
+}
+
+func (s *saves) issue(now time.Time) string {
+	if s.record != nil {
+		if err := s.record.trouble(); err != nil {
+			return fmt.Sprintf("the container's disk takes no note of what is saved (%v); after a crash the agent may start from its last save", err)
+		}
+	}
+	if !s.agent.HasChanges() {
+		commitRetry.NothingWaits()
+	}
+	waited := commitRetry.Waited(now)
+	switch {
+	case waited >= 2*time.Hour:
+		return fmt.Sprintf("the agent's latest changes have been waiting to be saved for %d hours: the attestor takes no more saves for now", int(waited.Hours()))
+	case waited >= waitsLong:
+		return "the agent's latest changes have been waiting to be saved for more than 30 minutes: the attestor takes no more saves for now"
+	default:
+		return ""
+	}
 }
 
 func (s *saves) stop(ctx context.Context, mgr stopManager) {
 	s.once.Do(func() { close(s.hurry) })
-	last := s.upload.ThroughAttestor() && (dataplane.ActiveV2() != nil || s.upload.HeldBack())
+	last := s.upload.ThroughAttestor() && (dataplane.ActiveV2() != nil || s.upload.HeldBack()) && !diskStays.Load()
 	graceful := time.Duration(0)
 	if last {
 		graceful = stopBeforeSave
@@ -95,11 +188,52 @@ func (s *saves) stop(ctx context.Context, mgr stopManager) {
 	if s.sold() {
 		return
 	}
-	if last {
-		handInLast(ctx, s.watch, s.upload.HandInLast)
+	switch {
+	case last:
+		s.lastSave(ctx)
+	case s.upload.ThroughAttestor() && ctx.Err() == nil:
+		s.watch.Exclusive(func() {
+			if s.watch.Read(ctx); s.upload.Unsaved(ctx) {
+				s.upload.SetLeft("it was not saved yet when the container stopped")
+			}
+		})
 	}
 	if err := s.upload.NoMore(ctx); err != nil {
 		logger.Logf("stop: the attestor does not know that nothing more is saved: %v", err)
+	}
+}
+
+func (s *saves) lastSave(ctx context.Context) {
+	if until, ok := ctx.Deadline(); ok {
+		var enough context.CancelFunc
+		ctx, enough = context.WithDeadline(ctx, until.Add(-min(time.Until(until)/10, saysWithin)))
+		defer enough()
+	}
+	left := ""
+	handInLast(ctx, s.watch, func(ctx context.Context, read func() map[string][]byte) error {
+		err := s.upload.HandInLast(ctx, read)
+		left = leftBehind(err, s.upload.LastIsTaken(), left)
+		s.upload.SetLeft(left)
+		return err
+	})
+}
+
+func leftBehind(err error, taken bool, before string) string {
+	var later *uploader.Later
+	outOfTime := errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
+	switch {
+	case err == nil || taken:
+		return ""
+	case errors.As(err, &later):
+		return "the attestor took no more saves"
+	case before != "" && outOfTime:
+		return before
+	case errors.Is(err, uploader.ErrUnsettled):
+		return "the attestor did not say that it took the last save"
+	case outOfTime:
+		return "there was no time left"
+	default:
+		return storageOr(err, summarizeError(err))
 	}
 }
 
@@ -119,19 +253,22 @@ func lastSeenBlock(sealID string) uint64 {
 	return 0
 }
 
-func startRecord(sealID, owner string, agent *state.Agent, roles []framework.RoleSpec, prev syncedRecord, kept []string, client *chain.Client) *syncedStore {
-	record := newSyncedStore(sealID, owner, func() uint64 {
+func startRecord(sealID, owner string, agent *state.Agent, roles []framework.RoleSpec, known syncedRecord, client *chain.Client) *syncedStore {
+	if known.SealID == "" {
+		_ = framework.RemoveState(upstreamNextFile)
+	}
+	record := newSyncedStore(sealID, owner, known, func() uint64 {
 		if client == nil {
 			return 0
 		}
 		return client.Floor()
 	})
-	record.stillHanded(prev, kept)
-	inSync := make(map[string]string, len(roles))
+	inSync := make(map[string]uploader.Version, len(roles))
 	for _, r := range roles {
-		inSync[r.Name] = agent.ChainEntry(r.Name).ContentHash
+		e := agent.ChainEntry(r.Name)
+		inSync[r.Name] = uploader.Version{Data: e.DataHash, Content: e.ContentHash}
 	}
-	record.setAll(inSync)
+	record.allInSync(inSync)
 	return record
 }
 
@@ -194,14 +331,13 @@ func keepChain(ctx context.Context, w *watcher.Watcher, behind func(context.Cont
 	}
 }
 
-func handInLast(ctx context.Context, w *watcher.Watcher, handIn func(context.Context, map[string][]byte) error) {
+func handInLast(ctx context.Context, w *watcher.Watcher, handIn func(context.Context, func() map[string][]byte) error) {
 	if ctx.Err() != nil {
 		return
 	}
 	w.Exclusive(func() {
-		plaintexts := w.Read(ctx)
 		for {
-			err := handIn(ctx, plaintexts)
+			err := handIn(ctx, func() map[string][]byte { return w.Read(ctx) })
 			if err == nil {
 				return
 			}
@@ -220,14 +356,15 @@ func handInLast(ctx context.Context, w *watcher.Watcher, handIn func(context.Con
 
 func worthAnotherTry(ctx context.Context, err error) bool {
 	var closed *uploader.Closed
-	if errors.As(err, &closed) {
+	var waits *uploader.Waiting
+	if errors.As(err, &closed) || errors.As(err, &waits) {
 		return false
 	}
 	if errors.Is(err, uploader.ErrUnsettled) || errors.Is(err, uploader.ErrStale) {
 		return true
 	}
 	var later *uploader.Later
-	if errors.As(err, &later) && later.Why != "commit_running" {
+	if errors.As(err, &later) && later.Why != uploader.Running {
 		until, ok := ctx.Deadline()
 		return ok && time.Now().Add(later.After).Before(until)
 	}

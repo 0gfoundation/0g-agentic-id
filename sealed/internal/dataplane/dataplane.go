@@ -21,7 +21,6 @@ import (
 	"io"
 	"path/filepath"
 	"strings"
-	"time"
 
 	eciesgo "github.com/ecies/go/v2"
 
@@ -207,14 +206,8 @@ func downloadTo(ctx context.Context, root, indexer, outPath string, attempts int
 	var lastErr error
 	for i := 0; i < attempts; i++ {
 		if i > 0 {
-			delay := 1 << uint(i)
-			if delay > 60 {
-				delay = 60
-			}
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(time.Duration(delay) * time.Second):
+			if err := backoff(ctx, i); err != nil {
+				return err
 			}
 		}
 		_ = privsep.Remove(outPath)

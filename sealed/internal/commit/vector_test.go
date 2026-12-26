@@ -27,6 +27,7 @@ type vector struct {
 	Loose       []uploader.File `json:"loose"`
 	Last        bool            `json:"last"`
 	BaseVersion string          `json:"base_version"`
+	Block       uint64          `json:"block"`
 	Version     string          `json:"version"`
 	Payload     string          `json:"payload"`
 	Message     string          `json:"message"`
@@ -73,7 +74,7 @@ func TestTheSharedVector(t *testing.T) {
 	if !ok {
 		t.Fatal(v.AgentID)
 	}
-	c := uploader.Commit{AgentID: id, Base: entries(v.Base), Entries: entries(v.Entries), Files: v.Files, Loose: v.Loose, Last: v.Last}
+	c := uploader.Commit{AgentID: id, Base: entries(v.Base), Block: v.Block, Entries: entries(v.Entries), Files: v.Files, Loose: v.Loose, Last: v.Last}
 	for _, e := range v.Entries {
 		c.SealedKeys = append(c.SealedKeys, bytesOf(e.SealedKey))
 	}

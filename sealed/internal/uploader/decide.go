@@ -57,6 +57,8 @@ type work struct {
 	copies  []manifest.StoragePtr
 	next    *manifest.Manifest
 	build   *building
+	up      *UpstreamCommit
+	waits   error
 }
 
 type building struct {
@@ -109,6 +111,24 @@ func (w *work) outcome() outcome {
 }
 
 func (u *Uploader) decide(ctx context.Context, plaintexts map[string][]byte, up *UpstreamCommit, st chainState, mode applyMode, lost map[string]bool) (*plan, error) {
+	p, err := u.decideAll(ctx, plaintexts, up, st, mode, lost)
+	if err != nil || p.Entries > 0 || len(st.entries) == 0 {
+		return p, err
+	}
+	mode.holder = u.holder()
+	if p, err = u.decideAll(ctx, plaintexts, up, st, mode, lost); err == nil && p.Entries == 0 {
+		err = fmt.Errorf("the chain takes no empty list, and %s cannot be read", mode.holder)
+	}
+	return p, err
+}
+
+func (u *Uploader) holder() string {
+	roles := u.adapter.Roles()
+	i := slices.IndexFunc(roles, func(r framework.RoleSpec) bool { return r.Shape == framework.DirectoryManifest })
+	return roles[max(i, 0)].Name
+}
+
+func (u *Uploader) decideAll(ctx context.Context, plaintexts map[string][]byte, up *UpstreamCommit, st chainState, mode applyMode, lost map[string]bool) (*plan, error) {
 	p := &plan{doubts: u.Doubts()}
 	for _, r := range u.adapter.Roles() {
 		plaintext, read := plaintexts[r.Name]
@@ -127,11 +147,26 @@ func (u *Uploader) decide(ctx context.Context, plaintexts map[string][]byte, up 
 	if w != nil {
 		p.works = append(p.works, w)
 	}
-	p.add(st)
+	p.count(st)
 	return p, nil
 }
 
-func (p *plan) add(st chainState) {
+func (p *plan) waits() error {
+	var roles []string
+	var why []error
+	for _, w := range p.works {
+		if w.waits != nil {
+			roles, why = append(roles, w.role), append(why, w.waits)
+		}
+	}
+	if len(why) == 0 {
+		return nil
+	}
+	return fmt.Errorf("uploader.Apply: everything but %s is saved: %w", strings.Join(roles, ", "), errors.Join(why...))
+}
+
+func (p *plan) count(st chainState) {
+	p.CommitPlan, p.copies = CommitPlan{}, 0
 	held := map[string]bool{}
 	for _, k := range st.keys {
 		held[string(k)] = true
@@ -195,7 +230,7 @@ func (u *Uploader) decideRole(ctx context.Context, r framework.RoleSpec, plainte
 	hash := sha256Hex(plaintext)
 	same := u.agent.ChainEntry(r.Name).ContentHash == hash
 	known := u.known(r.Name, onChain)
-	moves := mode.rekey && movable(onChain, st.keys) // LEGACY(ecies-data-key)
+	mode.rekey = mode.rekey && movable(onChain, st.keys) // LEGACY(ecies-data-key)
 	if onChain != nil && !known && same && !lost {
 		logger.Once("uploader.foreign:"+rootHexOf(*onChain), "uploader: %s on chain (%s) was not written or read by this container, which has changed nothing in it; it stays", r.Name, rootHexOf(*onChain))
 		w, err := u.keep(ctx, r.Name, onChain, st)
@@ -206,20 +241,44 @@ func (u *Uploader) decideRole(ctx context.Context, r framework.RoleSpec, plainte
 			return w, err
 		}
 	}
-	if hash == sha256Hex(u.adapter.Defaults(r.Name)) {
-		if onChain == nil && same {
+	if hash == sha256Hex(u.adapter.Defaults(r.Name)) && r.Name != mode.holder {
+		if onChain == nil && same && u.agent.ChainEntry(r.Name).DataHash == "" {
 			return nil, nil
 		}
 		return &work{role: r.Name, hash: hash, records: true, onChain: onChain}, nil
 	}
-	if known && same && !moves && !lost && !u.onV1(onChain) {
+	if known && same && !mode.rekey && !lost && !u.onV1(onChain) {
 		w, err := u.keep(ctx, r.Name, onChain, st)
-		if err == nil || !u.replaceable(ctx, err) {
+		if err == nil || !u.replaceable(ctx, err) || !mode.last && u.isHere(ctx, onChain) && u.mayComeBack(onChain.DataHash, err, readsWait) {
 			return w, err
 		}
 		logger.Logf("uploader.Apply: the files of %s cannot be told (%v); it is written anew", r.Name, err)
 	}
-	return u.rebuild(ctx, r, plaintext, hash, onChain, st, moves)
+	w, err := u.rebuild(ctx, r, plaintext, hash, onChain, st, mode)
+	if err != nil {
+		w = &work{role: r.Name, onChain: onChain}
+		if err := u.staysAsItIs(w, st, err); err != nil {
+			return nil, err
+		}
+	}
+	return w, nil
+}
+
+func (u *Uploader) staysAsItIs(w *work, st chainState, why error) error {
+	var waits *Waiting
+	if !errors.As(why, &waits) {
+		return why
+	}
+	if !u.onV1(w.onChain) {
+		return waits.Err
+	}
+	sk, err := st.sealedKey(w.onChain)
+	if err != nil {
+		return err
+	}
+	logger.Logf("uploader.Apply: %s stays on the old storage for now: %v", w.role, why)
+	*w = work{role: w.role, onChain: w.onChain, entry: w.onChain, sealed: sk, waits: why}
+	return nil
 }
 
 func (u *Uploader) keep(ctx context.Context, role string, e *chain.IntelligentData, st chainState) (*work, error) {
@@ -234,11 +293,11 @@ func (u *Uploader) keep(ctx context.Context, role string, e *chain.IntelligentDa
 	return &work{role: role, onChain: e, entry: e, sealed: sk, copies: missing}, nil
 }
 
-func (u *Uploader) rebuild(ctx context.Context, r framework.RoleSpec, plaintext []byte, hash string, onChain *chain.IntelligentData, st chainState, moves bool) (*work, error) {
+func (u *Uploader) rebuild(ctx context.Context, r framework.RoleSpec, plaintext []byte, hash string, onChain *chain.IntelligentData, st chainState, mode applyMode) (*work, error) {
 	w := &work{role: r.Name, hash: hash, records: true, onChain: onChain}
 	b := &building{plaintext: plaintext, basis: basisOf(onChain)}
 	var err error
-	if moves { // LEGACY(ecies-data-key)
+	if mode.rekey { // LEGACY(ecies-data-key)
 		var k pendingKey
 		k, b.oldKey, b.basis, err = u.rekeyOf(onChain, st.keys)
 		b.dataKey, w.sealed = k.dataKey, k.sealedKey
@@ -260,7 +319,7 @@ func (u *Uploader) rebuild(ctx context.Context, r framework.RoleSpec, plaintext 
 		}
 	}
 	if r.Shape == framework.DirectoryManifest {
-		return w, u.sortFiles(ctx, w, b)
+		return w, u.sortFiles(ctx, w, b, mode.last)
 	}
 	if e, ok := u.uploaded.whole(r.Name, b.kid, hash); ok {
 		if ok, err = u.here(ctx, &e); err != nil {
@@ -276,7 +335,7 @@ func (u *Uploader) rebuild(ctx context.Context, r framework.RoleSpec, plaintext 
 	return w, nil
 }
 
-func (u *Uploader) sortFiles(ctx context.Context, w *work, b *building) error {
+func (u *Uploader) sortFiles(ctx context.Context, w *work, b *building, last bool) error {
 	next, err := manifest.Unmarshal(b.plaintext)
 	if err != nil {
 		return fmt.Errorf("parse new manifest for %s: %w", w.role, err)
@@ -293,9 +352,14 @@ func (u *Uploader) sortFiles(ctx context.Context, w *work, b *building) error {
 			openWith = b.oldKey
 		}
 		if old, err = u.fetchOldManifest(ctx, w.onChain, openWith); err != nil {
-			err = fmt.Errorf("fetch prior manifest for %s: %w", w.role, err)
-			if u.home == nil || !u.replaceable(ctx, unreadable{err}) || holdsBack(next) && u.tryAgain(w.onChain.DataHash) {
+			err = unreadable{fmt.Errorf("fetch prior manifest for %s: %w", w.role, err)}
+			if u.home == nil || !u.replaceable(ctx, err) {
 				return err
+			}
+			switch held := holdsBack(next); {
+			case held && u.mayComeBack(w.onChain.DataHash, err, heldWait),
+				!held && !last && u.isHere(ctx, w.onChain) && u.mayComeBack(w.onChain.DataHash, err, readsWait):
+				return &Waiting{err}
 			}
 			logger.Logf("uploader.Apply: %v; every file of the role is written anew", err)
 			old, named = nil, false
@@ -315,32 +379,34 @@ func (u *Uploader) sortFiles(ctx context.Context, w *work, b *building) error {
 		}
 	}
 
-	counted := map[string]bool{}
-	for i := range next.Entries {
-		e := &next.Entries[i]
-		var known []manifest.StoragePtr
+	known := make([][]manifest.StoragePtr, len(next.Entries))
+	for i, e := range next.Entries {
 		if named {
 			if held[e.Path] {
-				known = append(known, e.StoragePtr)
+				known[i] = append(known[i], e.StoragePtr)
 			} else if o := old.EntryByPath(e.Path); o != nil && o.ContentHash == e.ContentHash {
-				known = append(known, o.StoragePtr)
+				known[i] = append(known[i], o.StoragePtr)
 			}
 		}
 		if p, ok := u.pending.blob(w.role, e.Path, b.basis, e.ContentHash); ok {
-			known = append(known, p)
+			known[i] = append(known[i], p)
 		}
 		if p, ok := committed[e.ContentHash]; ok {
-			known = append(known, p)
+			known[i] = append(known[i], p)
 		}
 		if p, ok := u.uploaded.entry(w.role, b.kid, e.ContentHash); ok {
-			known = append(known, p)
+			known[i] = append(known[i], p)
 		}
-		at, err := u.firstAtHome(ctx, known)
-		if err != nil {
-			return err
-		}
-		if at != nil {
-			e.StoragePtr = *at
+	}
+	there, err := u.whichAreHere(ctx, slices.Concat(known...))
+	if err != nil {
+		return err
+	}
+	counted := map[string]bool{}
+	for i := range next.Entries {
+		e := &next.Entries[i]
+		if at := slices.IndexFunc(known[i], func(p manifest.StoragePtr) bool { return there[p.RootHash] }); at >= 0 {
+			e.StoragePtr = known[i][at]
 			continue
 		}
 		f.fresh = append(f.fresh, i)
@@ -400,23 +466,6 @@ func holdsBack(m *manifest.Manifest) bool {
 	return false
 }
 
-func (u *Uploader) firstAtHome(ctx context.Context, known []manifest.StoragePtr) (*manifest.StoragePtr, error) {
-	for i := range known {
-		hash, err := hashOf(known[i].RootHash)
-		if err != nil {
-			continue
-		}
-		ok, err := u.atHome(ctx, hash)
-		if err != nil {
-			return nil, err
-		}
-		if ok {
-			return &known[i], nil
-		}
-	}
-	return nil, nil
-}
-
 func (u *Uploader) decideUpstream(ctx context.Context, up *UpstreamCommit, st chainState, mode applyMode, lost bool) (*work, error) {
 	onChain := findChainEntry(st.entries, UpstreamRole)
 	w := &work{role: UpstreamRole, onChain: onChain}
@@ -463,12 +512,15 @@ func (u *Uploader) decideUpstream(ctx context.Context, up *UpstreamCommit, st ch
 		if err != nil {
 			return nil, fmt.Errorf("where %s is stored: %w", UpstreamRole, err)
 		}
-		if len(missing) > 0 && lost {
+		if len(missing) == 0 || !lost && u.recordCopy(onChain) == nil {
+			w.entry, w.copies = onChain, missing
+			return w, nil
+		}
+		if up = u.recordCopy(onChain); up == nil {
 			return &work{role: UpstreamRole, onChain: onChain}, nil
 		}
-		w.entry, w.copies = onChain, missing
-		return w, nil
 	}
+	w.up = up
 	if len(up.Plaintext) == 0 || up.Source == "" || up.Digest == "" {
 		return nil, errors.New("incomplete upstream record")
 	}

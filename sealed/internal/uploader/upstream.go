@@ -1,9 +1,12 @@
 package uploader
 
 import (
+	"context"
 	"encoding/json"
 
 	"seal-verify/internal/chain"
+	"seal-verify/internal/dataplane"
+	"seal-verify/internal/logger"
 )
 
 // UpstreamRole is the iData role of a clone's upstream record
@@ -46,15 +49,118 @@ type upstreamRef struct {
 	Deferred int    `json:"deferred,omitempty"`
 }
 
+type keptRecord struct {
+	Data      string       `json:"data"`
+	Plaintext []byte       `json:"plaintext"`
+	Upstream  *upstreamRef `json:"upstream"`
+}
+
+func recordOf(entry chain.IntelligentData, up *UpstreamCommit) *keptRecord {
+	return &keptRecord{Data: rootHexOf(entry), Plaintext: up.Plaintext,
+		Upstream: &upstreamRef{Source: up.Source, Digest: up.Digest, Merge: up.Merge, Deferred: up.Deferred}}
+}
+
+func (u *Uploader) KeepUpstreamIn(load func() ([]byte, error), save func([]byte) error) {
+	u.saveRecord = save
+	b, err := load()
+	if err != nil {
+		return
+	}
+	var r keptRecord
+	if json.Unmarshal(b, &r) == nil && r.Upstream != nil && len(r.Plaintext) > 0 {
+		u.kept = &r
+	}
+}
+
+func (u *Uploader) CarryUpstreamIn(load func() ([]byte, error), save func([]byte) error) {
+	u.saveCarried = save
+	b, err := load()
+	if err != nil {
+		return
+	}
+	var r keptRecord
+	if json.Unmarshal(b, &r) == nil && r.Upstream != nil && len(r.Plaintext) > 0 {
+		u.carry = r.commit()
+	}
+}
+
+func (r *keptRecord) commit() *UpstreamCommit {
+	ref := r.Upstream
+	return &UpstreamCommit{Plaintext: r.Plaintext, Source: ref.Source, Digest: ref.Digest, Merge: ref.Merge, Deferred: ref.Deferred}
+}
+
+func (u *Uploader) keepRecord(r *keptRecord) {
+	if r == nil || u.saveRecord == nil {
+		return
+	}
+	u.kept = r
+	b, err := json.Marshal(r)
+	if err == nil {
+		err = u.saveRecord(b)
+	}
+	if err != nil {
+		logger.Logf("uploader: keep a copy of the upstream record: %v", err)
+	}
+}
+
+func (u *Uploader) recordCopy(e *chain.IntelligentData) *UpstreamCommit {
+	if e == nil || u.kept == nil || u.kept.Data != rootHexOf(*e) {
+		return nil
+	}
+	return u.kept.commit()
+}
+
+func (u *Uploader) fetchRecord(ctx context.Context, st chainState) {
+	e := findChainEntry(st.entries, UpstreamRole)
+	if u.home == nil || u.saveRecord == nil || e == nil || !pointerOf(e.DataDescription).V2() || u.recordCopy(e) != nil {
+		return
+	}
+	sealedKey, err := st.sealedKey(e)
+	if err == nil {
+		var dataKey []byte
+		if dataKey, err = dataplane.OpenDataKey(sealedKey, u.agentSealPriv, u.agentKEM); err == nil {
+			var up *UpstreamCommit
+			if up, err = u.recordOnChain(ctx, e, dataKey); err == nil {
+				u.keepRecord(recordOf(*e, up))
+				return
+			}
+		}
+	}
+	logger.Logf("uploader: the upstream record cannot be read for a copy on the disk: %v", err)
+}
+
 // CarryUpstream has every commit without a record of its own carry up until
 // the chain names it (its merge id and digest): a merge whose commit's
 // outcome is unknown (its transaction still pending) leaves its merged files
 // on disk, and a drift commit made from them must not name the record before
-// the merge. A commit with a record of its own (the next merge) drops it.
+// the merge. It is kept on the disk (CarryUpstreamIn), so the next boot of
+// this container carries it too. nil drops it: the merge was taken back.
 func (u *Uploader) CarryUpstream(up *UpstreamCommit) {
 	u.carryMu.Lock()
 	defer u.carryMu.Unlock()
+	u.setCarry(up)
+}
+
+func (u *Uploader) setCarry(up *UpstreamCommit) {
+	if u.carry == up {
+		return
+	}
 	u.carry = up
+	if u.saveCarried == nil {
+		return
+	}
+	var b []byte
+	var err error
+	if up != nil {
+		b, err = json.Marshal(&keptRecord{Plaintext: up.Plaintext,
+			Upstream: &upstreamRef{Source: up.Source, Digest: up.Digest, Merge: up.Merge, Deferred: up.Deferred}})
+	}
+	if err == nil {
+		err = u.saveCarried(b)
+	}
+	if err != nil {
+		logger.Logf("uploader: keep the upstream record of a merge that is not on chain: %v", err)
+	}
 }
 
 // carried is the record CarryUpstream set, nil once the chain's upstream
@@ -71,7 +177,7 @@ func (u *Uploader) carried(onChain *chain.IntelligentData) *UpstreamCommit {
 		}
 		if json.Unmarshal([]byte(onChain.DataDescription), &d) == nil && d.Upstream != nil &&
 			d.Upstream.Merge == u.carry.Merge && d.Upstream.Digest == u.carry.Digest {
-			u.carry = nil
+			u.setCarry(nil)
 			return nil
 		}
 	}

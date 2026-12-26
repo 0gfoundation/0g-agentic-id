@@ -138,6 +138,16 @@ func TestHTTPAttestor(t *testing.T) {
 	if _, has := got["block"]; has {
 		t.Fatalf("a request for the current keys names a block: %v", got)
 	}
+	for _, token := range []string{"", "the boot's token"} {
+		a.Token = func() string { return token }
+		got = nil
+		if _, err := a.MergeKeys(context.Background(), 0); err != nil {
+			t.Fatal(err)
+		}
+		if named, has := got["status_binding"]; has != (token != "") || has && named != token {
+			t.Fatalf("token %q: request %v", token, got)
+		}
+	}
 	if _, err := a.MergeKeys(context.Background(), 77); err != nil || got["block"] != float64(77) {
 		t.Fatalf("request at a block: %v, %v", got, err)
 	}

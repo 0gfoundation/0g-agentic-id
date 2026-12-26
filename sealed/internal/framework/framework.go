@@ -219,8 +219,8 @@ type SubprocessLogProvider interface {
 // can end the container before the watcher commits a change; on the next
 // boot of the same container bootstrap leaves such a role's disk content in
 // place instead of restoring the chain version over it, and the watcher
-// commits it. Bootstrap does that only while the chain still holds the
-// version the container last had in sync (main.go, synced.go); after any
+// commits it. Bootstrap does that only while the chain holds a version this
+// container's disk has taken in (restore.go, synced.go); after any
 // other change on chain, the chain version is restored as usual.
 //
 // KeepsUncommitted names the roles this applies to: content the agent
@@ -458,8 +458,13 @@ var ErrCompactUnsupported = fmt.Errorf("framework: on-demand compaction not supp
 // Returns ok=false when nothing was recovered, which is the normal case for
 // any agent minted after the channel shipped. Purely transitional: once no
 // live agent carries the old role, every implementation can be deleted.
+//
+// SeedFromLegacy recovers only that document from a retired role, and leaves
+// the disk alone: for a container that has taken the role in at an earlier
+// boot. It calls read when the role can hold one.
 type LegacySettingsSeeder interface {
 	SeededSettings() (settings.Doc, bool)
+	SeedFromLegacy(role string, read func() ([]byte, error)) error
 }
 
 // ErrUnsupportedDim is returned by EvolutionFor / Restore when an adapter

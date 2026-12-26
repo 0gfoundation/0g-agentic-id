@@ -267,24 +267,24 @@ func (b *box) boot(ctx context.Context) error {
 		return err
 	}
 	b.res.hybridDataKeys = prov.HybridDataKeys
-	prev, kept, err := restoreRoles(ctx, b.disk, b.disk, b.agent, b.res, sealID)
+	known, own, err := restoreRoles(ctx, b.disk, b.disk, b.agent, b.res, sealID)
 	if err != nil {
 		return err
 	}
-	record := startRecord(sealID, b.res.owner, b.agent, boxRoles, prev, kept, b.res.client)
+	record := startRecord(sealID, b.res.owner, b.agent, boxRoles, known, b.res.client)
 	b.saving, err = newSaves(b.cfg, b.disk, false, b.agent, b.res, b.priv, prov.Commits, record, func() bool { return false })
 	if err != nil {
 		return err
 	}
 	b.saving.watchFor(b.disk, b.agent, func(ctx context.Context, plaintexts map[string][]byte) {
 		b.say("saved by itself", map[string]any{"error": b.saving.upload.Apply(ctx, plaintexts), "open": b.saving.upload.Unsettled()})
-	})
+	}, nil)
 	if os.Getenv("BOX_AUTO") == "1" {
 		go b.saving.watch.Run(ctx)
 		go b.saving.keep(ctx)
 	}
 	go b.heartbeat(ctx)
-	b.say("running", map[string]any{"agent_id": b.res.agentID.String(), "kept": kept, "files": b.disk.hashes()})
+	b.say("running", map[string]any{"agent_id": b.res.agentID.String(), "own_record": own, "files": b.disk.hashes()})
 	return nil
 }
 
@@ -335,8 +335,8 @@ func (b *box) stop() {
 		return
 	}
 	last := errors.New("not handed in")
-	handInLast(ctx, b.saving.watch, func(ctx context.Context, plaintexts map[string][]byte) error {
-		last = b.saving.upload.HandInLast(ctx, plaintexts)
+	handInLast(ctx, b.saving.watch, func(ctx context.Context, read func() map[string][]byte) error {
+		last = b.saving.upload.HandInLast(ctx, read)
 		return last
 	})
 	said := "handed in"

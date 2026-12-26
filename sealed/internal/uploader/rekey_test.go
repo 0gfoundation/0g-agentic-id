@@ -94,6 +94,42 @@ func (h *uploadHarness) checkMemory(t *testing.T, want map[string]string) {
 	}
 }
 
+func TestRekey_AMoveTakesTheNewKeysAlong(t *testing.T) {
+	for _, from := range []string{"v1", "another account"} {
+		var h *uploadHarness
+		var hs *houses
+		c := &taken{}
+		if from == "v1" {
+			h = onV1(t)
+			hs = newHouses(h.storage, "mine")
+			h.nextBoot(t, hs, hs)
+		} else {
+			h, hs, _ = ofAnotherAccount(t)
+		}
+		c.chain = h.chain
+		h.up.SetCommitter(c)
+		h.hybrid(t)
+		hs.uploads = 0
+		apply(t, h)
+		for _, e := range h.chain.entries {
+			if !hybridkem.IsHybrid(h.chain.keys[e.DataHash]) || !pointerOf(e.DataDescription).V2() {
+				t.Fatalf("from %s: %s", from, e.DataDescription)
+			}
+		}
+		if hs.uploads != 4 || len(hs.accounts["mine"]) != 4 || len(c.commits) != 1 || string(h.plaintextOf(t, "APPEND_SYSTEM.md")) != "persona" {
+			t.Fatalf("from %s: %d uploads, %d files, %d commits", from, hs.uploads, len(hs.accounts["mine"]), len(c.commits))
+		}
+		if left, err := h.rekey(t); left != 0 || err != nil || hs.uploads != 4 || away(t, h) {
+			t.Fatalf("from %s: then %d left, %v, %d uploads", from, left, err, hs.uploads)
+		}
+		h.stubLeafRole("APPEND_SYSTEM.md", []byte("persona 2"))
+		apply(t, h)
+		if hs.uploads != 5 || string(h.plaintextOf(t, "APPEND_SYSTEM.md")) != "persona 2" {
+			t.Fatalf("from %s: an edit takes %d uploads", from, hs.uploads-4)
+		}
+	}
+}
+
 func TestRekey_MovesEveryEntryInOneUpdate(t *testing.T) {
 	h := rekeyHarness(t)
 	old := map[string]chain.IntelligentData{}
