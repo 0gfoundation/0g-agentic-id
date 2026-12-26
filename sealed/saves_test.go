@@ -274,7 +274,7 @@ func TestSaves_AStopHandsInWhatIsThere(t *testing.T) {
 				t.Fatalf("it has said that nothing more is saved: %v", said)
 			}
 			tried := asked > 0 || w.att.lastAsks > 0
-			if tried != c.last || (mgr.graceful == stopBeforeSave) != (c.last || c.sold) {
+			if tried != c.last || (mgr.graceful == stopBeforeSave) == c.wallet {
 				t.Fatalf("a last save: %v, want %v; the framework had %s", tried, c.last, mgr.graceful)
 			}
 			if c.last && !c.v1 && !strings.Contains(w.onChain()["APPEND_SYSTEM.md"], "while it stops") {
@@ -291,6 +291,41 @@ func TestSaves_AStopHandsInWhatIsThere(t *testing.T) {
 				t.Fatal("a commit under way is waited for")
 			}
 		})
+	}
+}
+
+func TestSaves_TheRecordSaysWhatMayBeOpen(t *testing.T) {
+	w := savedWorld(t, false)
+	w.proc.saving.once.Do(func() { close(w.proc.saving.hurry) })
+	for _, stuck := range []bool{false, true} {
+		w.att.stuck = stuck
+		w.writes("APPEND_SYSTEM.md", fmt.Sprintf("written while the attestor is stuck: %v", stuck))
+		err := w.save(w.proc, false)
+		rec, ok := loadSynced()
+		if (err != nil) != stuck || !ok || rec.Open != stuck || (len(rec.HandedIn) == 1) != stuck {
+			t.Fatalf("stuck %v: %v, the record says open %v, %v", stuck, err, rec.Open, rec.HandedIn)
+		}
+	}
+}
+
+func TestSaves_WhatIsSaidToBeLeft(t *testing.T) {
+	late := fmt.Errorf("commit: %w", context.DeadlineExceeded)
+	for _, c := range []struct {
+		err          error
+		taken        bool
+		before, want string
+	}{
+		{nil, false, "before", ""},
+		{fmt.Errorf("%w: no answer", uploader.ErrUnsettled), true, "", ""},
+		{&uploader.Answered{Err: &uploader.Later{Why: "commit_pace"}}, false, "", "the attestor took no more saves"},
+		{late, false, "storage refused: full", "storage refused: full"},
+		{late, false, "", "there was no time left"},
+		{fmt.Errorf("%w: no answer", uploader.ErrUnsettled), false, "", "the attestor did not say that it took the last save"},
+		{&dataplane.Refused{Reason: "no_funds"}, false, "before", "storage refused: no_funds"},
+	} {
+		if got := leftBehind(c.err, c.taken, c.before); got != c.want {
+			t.Errorf("%v (taken %v, before %q): %q, want %q", c.err, c.taken, c.before, got, c.want)
+		}
 	}
 }
 

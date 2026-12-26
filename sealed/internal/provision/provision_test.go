@@ -346,13 +346,13 @@ func TestProvisionHandsOutTheStorageKeys(t *testing.T) {
 		return FromAttestor(testBoot(t, server.URL, f.now))
 	}
 	result := provisioned(func(m *mockAttestor) {
-		m.payload["encrypted_storage"], m.payload["commits"] = m.encrypt([]byte(`{"version":1}`)), "attestor"
+		m.payload["encrypted_storage"], m.payload["commits"], m.payload["lost"] = m.encrypt([]byte(`{"version":1}`)), "attestor", "it was given up"
 	})
-	if string(result.Storage) != `{"version":1}` || result.Commits != "attestor" || result.AgentSealPriv == nil {
+	if string(result.Storage) != `{"version":1}` || result.Commits != "attestor" || result.Lost != "it was given up" || result.AgentSealPriv == nil {
 		t.Fatalf("provisioned %+v", result)
 	}
 	result = provisioned(func(*mockAttestor) {})
-	if result.Storage != nil || result.Commits != "" || result.AgentSealPriv == nil {
+	if result.Storage != nil || result.Commits != "" || result.Lost != "" || result.AgentSealPriv == nil {
 		t.Fatalf("without the fields: %+v", result)
 	}
 	result = provisioned(func(m *mockAttestor) { m.payload["encrypted_storage"] = "0x0102" })

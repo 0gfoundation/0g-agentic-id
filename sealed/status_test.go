@@ -322,6 +322,23 @@ func TestRuntimeStatus_AStartThatIsTriedAgainAndASaveThatWaits(t *testing.T) {
 	want("running", "")
 }
 
+func TestRuntimeStatus_WhatIsLostIsShownForAWhile(t *testing.T) {
+	s := &runtimeStatus{level: "running"}
+	s.Lost("the last save did not get on chain", time.Now().Add(time.Hour))
+	if level, msg := s.Get(); level != "warning" || msg != "the last save did not get on chain" {
+		t.Fatalf("%s %q", level, msg)
+	}
+	s.SaveIssue("waits")
+	if _, msg := s.Get(); msg != "waits" {
+		t.Fatalf("%q hides what is wrong now", msg)
+	}
+	s.SaveIssue("")
+	s.Lost("the last save did not get on chain", time.Now().Add(-time.Second))
+	if level, msg := s.Get(); level != "running" || msg != "" {
+		t.Fatalf("still %s %q", level, msg)
+	}
+}
+
 func TestOwnerChangedStatus(t *testing.T) {
 	s := &runtimeStatus{level: "running"}
 	s.Pin("pinned warning")

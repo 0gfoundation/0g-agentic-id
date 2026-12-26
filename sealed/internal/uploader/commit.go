@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ethereum/go-ethereum/crypto"
+
 	"seal-verify/internal/chain"
 	"seal-verify/internal/dataplane"
 	"seal-verify/internal/logger"
@@ -35,7 +37,15 @@ type Commit struct {
 type Standing struct {
 	Room Room
 	Wait time.Duration
-	Open bool
+	Open string
+}
+
+func VersionOf(entries []chain.IntelligentData) string {
+	all := make([]byte, 0, 32*len(entries))
+	for _, e := range entries {
+		all = append(all, e.DataHash[:]...)
+	}
+	return "0x" + hex.EncodeToString(crypto.Keccak256(all))
 }
 
 type Committer interface {
@@ -92,45 +102,52 @@ func (u *Uploader) LastIsTaken() bool {
 }
 
 func (u *Uploader) Unsaved(ctx context.Context) bool {
-	onItsWay := u.onItsWay(ctx)
+	then := map[string]string{}
+	for _, o := range u.newestSave(ctx) {
+		then[o.role] = o.contentHash
+	}
 	for _, r := range u.adapter.Roles() {
-		now := u.agent.CurrentEntry(r.Name).ContentHash
-		if now != "" && now != u.agent.ChainEntry(r.Name).ContentHash && now != onItsWay[r.Name] {
+		content, changes := then[r.Name]
+		if !changes {
+			content = u.agent.ChainEntry(r.Name).ContentHash
+		}
+		if now := u.agent.CurrentEntry(r.Name).ContentHash; now != "" && now != content {
 			return true
 		}
 	}
 	return false
 }
 
-func (u *Uploader) onItsWay(ctx context.Context) map[string]string {
-	contents := map[string]string{}
-	if u.open == nil && !u.earlier {
-		return contents
+func (u *Uploader) newestSave(ctx context.Context) []outcome {
+	if !u.Unsettled() {
+		return nil
 	}
-	if u.open == nil || !u.open.taken {
-		s, err := u.ask(ctx, false)
-		var later *Later
-		switch open := s.Open || errors.As(err, &later) && later.Why == Running; {
-		case !open && err != nil:
-			return contents
-		case !open:
-			if st, err := u.readChain(ctx); err == nil {
-				u.catchUp(st.entries)
-			}
-			return contents
+	s, err := u.ask(ctx, true)
+	for _, h := range u.mayBeOpen() {
+		if h.version == s.Open {
+			return h.outcomes
 		}
 	}
-	for role, known := range u.versions {
-		if len(known) > 0 {
-			contents[role] = known[len(known)-1].contentHash
+	if err != nil && s.Open == "" && u.open != nil && u.open.taken {
+		return u.open.outcomes
+	}
+	st, err := u.readChain(ctx)
+	if err != nil {
+		return nil
+	}
+	for _, h := range u.mayBeOpen() {
+		if h.version == VersionOf(st.entries) {
+			return h.outcomes
 		}
 	}
-	if u.open != nil {
-		for _, o := range u.open.outcomes {
-			contents[o.role] = o.contentHash
-		}
+	return nil
+}
+
+func (u *Uploader) mayBeOpen() []*handedIn {
+	if u.open == nil {
+		return u.before
 	}
-	return contents
+	return append(slices.Clone(u.before), u.open)
 }
 
 func (u *Uploader) NoMore(ctx context.Context) error {
@@ -147,12 +164,26 @@ func (u *Uploader) Doubts() int {
 	return u.home.Doubts()
 }
 
+type HandedIn struct {
+	Version string             `json:"version"`
+	Changes map[string]Version `json:"changes,omitempty"`
+}
+
 type handedIn struct {
 	commit   Commit
+	version  string
 	taken    bool
 	outcomes []outcome
 	doubts   int
 	record   *keptRecord
+}
+
+func (h *handedIn) said() HandedIn {
+	changes := make(map[string]Version, len(h.outcomes))
+	for _, o := range h.outcomes {
+		changes[o.role] = o.version()
+	}
+	return HandedIn{Version: h.version, Changes: changes}
 }
 
 func (u *Uploader) mustTell() bool { return u.committer != nil && (u.untold || u.aside) }
@@ -181,7 +212,7 @@ func (u *Uploader) mayHandIn(ctx context.Context, last bool) (open bool, err err
 		u.heldBack.Store(true)
 		err = fmt.Errorf("%s%w", commitFailed, &Later{After: s.Wait, Why: "commit_pace"})
 	}
-	return s.Open, err
+	return s.Open != "", err
 }
 
 func (u *Uploader) handIn(ctx context.Context, h *handedIn) error {
@@ -192,12 +223,9 @@ func (u *Uploader) handIn(ctx context.Context, h *handedIn) error {
 			return fmt.Errorf("uploader.Apply: the files of the commit: %w", err)
 		}
 	}
+	h.version = VersionOf(c.Entries)
 	if u.handingIn != nil {
-		versions := make(map[string]Version, len(h.outcomes))
-		for _, o := range h.outcomes {
-			versions[o.role] = o.version()
-		}
-		u.handingIn(versions)
+		u.handingIn(h.said())
 	}
 	if u.committer == nil {
 		if _, err := u.chain.Update(ctx, u.tokenID, c.Entries, c.SealedKeys, u.agentSealPriv); err != nil {
@@ -212,7 +240,7 @@ func (u *Uploader) handIn(ctx context.Context, h *handedIn) error {
 	case err == nil:
 		u.landed(h)
 	case errors.Is(err, ErrUnsettled):
-		h.taken = errors.Is(err, ErrTaken)
+		u.nowTaken(h, err)
 		u.setOpen(h)
 	default:
 		u.noteOpen()
@@ -248,11 +276,26 @@ func (u *Uploader) setOpen(h *handedIn) {
 	u.noteOpen()
 }
 
+func (u *Uploader) nowTaken(h *handedIn, err error) bool {
+	if h.taken || !errors.Is(err, ErrTaken) {
+		return false
+	}
+	h.taken, u.earlier, u.before = true, false, nil
+	return true
+}
+
 func (u *Uploader) noteOpen() {
 	open := u.open != nil || u.earlier || u.aside
+	if !open {
+		u.before = nil
+	}
 	u.unsettled.Store(open)
 	if u.onOpen != nil {
-		u.onOpen(open)
+		var may []HandedIn
+		for _, h := range u.mayBeOpen() {
+			may = append(may, h.said())
+		}
+		u.onOpen(open, may)
 	}
 }
 
@@ -260,7 +303,7 @@ func (u *Uploader) askAboutEarlier(ctx context.Context) error {
 	if u.committer != nil {
 		s, err := u.ask(ctx, false)
 		var later *Later
-		if s.Open || errors.As(err, &later) {
+		if s.Open != "" || errors.As(err, &later) {
 			return nil
 		}
 		if err != nil {
@@ -280,7 +323,9 @@ func (u *Uploader) settle(ctx context.Context) error {
 		u.landed(h)
 		return nil
 	}
-	h.taken = h.taken || errors.Is(err, ErrTaken)
+	if u.nowTaken(h, err) {
+		u.noteOpen()
+	}
 	var answered *Answered
 	if !errors.As(err, &answered) || !answered.Over {
 		return err

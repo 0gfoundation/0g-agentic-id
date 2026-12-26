@@ -72,21 +72,28 @@ type Version struct {
 	Content string `json:"content"`
 }
 
-func (u *Uploader) OnHandIn(f func(versions map[string]Version)) { u.handingIn = f }
+func (u *Uploader) OnHandIn(f func(h HandedIn)) { u.handingIn = f }
 
 func (u *Uploader) OnLanded(f func(role string, v Version)) { u.onLanded = f }
 
-func (u *Uploader) OnOpen(f func(open bool)) { u.onOpen = f }
+func (u *Uploader) OnOpen(f func(open bool, may []HandedIn)) { u.onOpen = f }
 
-func (u *Uploader) EarlierMayBeOpen() {
+func (u *Uploader) EarlierMayBeOpen(may []HandedIn) {
 	u.earlier = true
+	for _, said := range may {
+		h := &handedIn{version: said.Version}
+		for role, v := range said.Changes {
+			h.outcomes = append(h.outcomes, v.outcomeOf(role))
+		}
+		u.before = append(u.before, h)
+	}
 	u.noteOpen()
 }
 
 func (u *Uploader) Remember(versions map[string][]Version) {
 	for role, list := range versions {
 		for _, v := range list {
-			u.own(outcome{role: role, contentHash: v.Content, onChain: v.Content, dataHash: v.Data})
+			u.own(v.outcomeOf(role))
 		}
 	}
 }
@@ -109,6 +116,10 @@ type outcome struct {
 }
 
 func (o outcome) version() Version { return Version{Data: o.dataHash, Content: o.onChain} }
+
+func (v Version) outcomeOf(role string) outcome {
+	return outcome{role: role, contentHash: v.Content, onChain: v.Content, dataHash: v.Data}
+}
 
 func (u *Uploader) readChain(ctx context.Context) (st chainState, err error) {
 	for range 3 {
@@ -186,6 +197,7 @@ func (u *Uploader) apply(ctx context.Context, read func() map[string][]byte, up 
 		if err != nil {
 			return err
 		}
+		u.before = u.mayBeOpen()
 		asked, u.aside, u.earlier = true, open, false
 		u.setOpen(nil)
 	}

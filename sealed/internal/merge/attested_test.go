@@ -3,8 +3,11 @@ package merge
 import (
 	"context"
 	"errors"
+	"math/big"
+	"os"
 	"testing"
 
+	"seal-verify/internal/framework"
 	"seal-verify/internal/uploader"
 )
 
@@ -55,11 +58,40 @@ func TestAttested_AMergeThatIsRefusedIsPutBackAndNotCarried(t *testing.T) {
 	var carried []*uploader.UpstreamCommit
 	deps.Carry = func(up *uploader.UpstreamCommit) { carried = append(carried, up) }
 	deps.Commit = func(context.Context, *uploader.UpstreamCommit) error { return errors.New("storage refused: no_funds") }
+	w.pendingForever = true
 	if st := w.runWith(deps); st.State != StateFailed || !equalMaps(w.files.snapshot(), before) {
 		t.Fatalf("%s %q", st.State, st.Reason)
 	}
 	if n := len(carried); n < 2 || carried[0] == nil || carried[n-1] != nil {
 		t.Fatalf("carried %v", carried)
+	}
+}
+
+func TestAttested_TheAgentsWalletNeedsNoMoney(t *testing.T) {
+	base, theirs, ours := scenario(t)
+	w := newWorld(t, base, theirs, ours)
+	deps := w.deps()
+	deps.Attested = true
+	deps.PlanFunds = func(context.Context, *uploader.UpstreamCommit) (uploader.WalletFunds, uploader.CommitPlan, error) {
+		return uploader.WalletFunds{Balance: big.NewInt(0), Need: big.NewInt(9e18)}, uploader.CommitPlan{Entries: 6, Send: true}, nil
+	}
+	if st := w.runWith(deps); st.State != StateCommitted || w.commitN != 1 {
+		t.Fatalf("%s %q, %d commits", st.State, st.Reason, w.commitN)
+	}
+}
+
+func TestAttested_AMergeKilledBeforeItWroteAnythingIsNotCarried(t *testing.T) {
+	base, theirs, ours := scenario(t)
+	w := newWorld(t, base, theirs, ours)
+	if err := os.MkdirAll(framework.StatePath(journalDir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	carried := []*uploader.UpstreamCommit{{Merge: "m1"}}
+	deps := w.deps()
+	deps.Attested = true
+	deps.Carry = func(up *uploader.UpstreamCommit) { carried = append(carried, up) }
+	if New(deps).Last(); carried[len(carried)-1] != nil || journalLeft() {
+		t.Fatalf("carried %v, the journal is left %v", carried, journalLeft())
 	}
 }
 

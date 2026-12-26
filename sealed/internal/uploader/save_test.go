@@ -3,9 +3,12 @@ package uploader
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"math/big"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -344,7 +347,7 @@ func TestLast_IsHandedInWhenOnlyAnOpenCommitDiffersFromTheDisk(t *testing.T) {
 	c.fail = unsettled()
 	_ = h.up.Apply(context.Background(), h.plaintexts())
 	h.stubLeafRole("APPEND_SYSTEM.md", []byte("persona"))
-	c.fail, c.commits, hs.uploads, c.standing.Open = nil, nil, 0, true
+	c.fail, c.commits, hs.uploads, c.standing.Open = nil, nil, 0, "0x01"
 	for i := range 2 {
 		if err := h.up.HandInLast(context.Background(), h.plaintexts); err != nil || h.up.Unsettled() {
 			t.Fatalf("%v, unsettled %v", err, h.up.Unsettled())
@@ -364,12 +367,12 @@ func (c chainWithFloor) Floor() uint64 { return c.floor }
 
 func TestEarlier_ALastSaveIsHandedInThoughTheChainHasWhatIsOnTheDisk(t *testing.T) {
 	h, hs, c := moved(t)
-	h.up.EarlierMayBeOpen()
+	h.up.EarlierMayBeOpen(nil)
 	if err := h.up.HandInLast(context.Background(), h.plaintexts); err != nil || len(c.commits) != 0 || h.up.Unsettled() {
 		t.Fatalf("nothing is open, and nothing has changed: %v, %d commits", err, len(c.commits))
 	}
-	h.up.EarlierMayBeOpen()
-	c.asked, c.standing.Open, c.fail = 0, true, unsettled()
+	h.up.EarlierMayBeOpen(nil)
+	c.asked, c.standing.Open, c.fail = 0, "0x01", unsettled()
 	if err := h.up.HandInLast(context.Background(), h.plaintexts); !errors.Is(err, ErrUnsettled) || !h.up.Unsettled() {
 		t.Fatalf("err = %v", err)
 	}
@@ -384,21 +387,26 @@ func TestEarlier_ALastSaveIsHandedInThoughTheChainHasWhatIsOnTheDisk(t *testing.
 
 func TestEarlier_IsAskedAboutUntilItIsOver(t *testing.T) {
 	h, _, c := moved(t)
-	h.up.EarlierMayBeOpen()
-	for _, open := range []taken{{askFail: &Answered{Err: &Later{After: time.Second, Why: "commit_running"}, Over: true}}, {standing: Standing{Open: true}}} {
+	var said []HandedIn
+	h.up.OnOpen(func(_ bool, may []HandedIn) { said = may })
+	h.up.EarlierMayBeOpen([]HandedIn{{Version: "0x01"}})
+	for _, open := range []taken{{askFail: &Answered{Err: &Later{After: time.Second, Why: "commit_running"}, Over: true}}, {standing: Standing{Open: "0x01"}}} {
 		c.askFail, c.standing = open.askFail, open.standing
 		if !away(t, h) || !h.up.Unsettled() {
 			t.Fatal("it is over though the attestor says that one is open")
 		}
 		apply(t, h)
+		if len(said) != 1 || said[0].Version != "0x01" {
+			t.Fatalf("it says that %v may be open", said)
+		}
 	}
 	c.standing, c.askFail = Standing{}, errors.New("connection refused")
 	if why, err := h.up.Behind(context.Background()); err == nil || !h.up.Unsettled() {
 		t.Fatalf("%q, %v", why, err)
 	}
 	c.askFail = nil
-	if away(t, h) || h.up.Unsettled() || len(c.commits) != 0 {
-		t.Fatalf("not over; %d commits", len(c.commits))
+	if away(t, h) || h.up.Unsettled() || len(c.commits) != 0 || len(said) != 0 {
+		t.Fatalf("not over; %d commits, %v may be open", len(c.commits), said)
 	}
 	asked := c.asked
 	if away(t, h) || c.asked != asked {
@@ -406,16 +414,72 @@ func TestEarlier_IsAskedAboutUntilItIsOver(t *testing.T) {
 	}
 }
 
+func TestEarlier_ASaveThatLandsEndsIt(t *testing.T) {
+	h, _, c := moved(t)
+	h.up.EarlierMayBeOpen(nil)
+	h.stubLeafRole("APPEND_SYSTEM.md", []byte("persona 2"))
+	if apply(t, h); h.up.Unsettled() || len(c.commits) != 1 {
+		t.Fatalf("unsettled %v, %d commits", h.up.Unsettled(), len(c.commits))
+	}
+}
+
 func TestOpen_WhetherOneMayBeOpenIsSaidEachTime(t *testing.T) {
 	h, _, c := moved(t)
 	var said []bool
-	h.up.OnOpen(func(open bool) { said = append(said, open) })
+	h.up.OnOpen(func(open bool, _ []HandedIn) { said = append(said, open) })
 	for i, answer := range []error{&Answered{Err: errors.New("no"), Over: true}, unsettled(), nil} {
 		c.fail = answer
 		h.stubLeafRole("APPEND_SYSTEM.md", []byte("persona 2"))
 		_ = h.up.Apply(context.Background(), h.plaintexts())
 		if len(said) == 0 || said[len(said)-1] != (i == 1) {
 			t.Fatalf("save %d: %v", i, said)
+		}
+	}
+}
+
+func TestOpen_SaysWhichOnesMayBeOpen(t *testing.T) {
+	h, _, c := moved(t)
+	var said []HandedIn
+	h.up.OnOpen(func(_ bool, may []HandedIn) { said = may })
+	h.up.EarlierMayBeOpen([]HandedIn{{Version: "0xe", Changes: map[string]Version{"APPEND_SYSTEM.md": {Data: "0x0a", Content: "a"}}}})
+	c.standing.Open = "0xe"
+	refused, silent, accepted := &Answered{Err: errors.New("no"), Over: true}, unsettled(), fmt.Errorf("%w: %w", ErrUnsettled, ErrTaken)
+	const earlier = -1
+	for i, step := range []struct {
+		answer error
+		last   bool
+		writes string
+		names  []int
+	}{
+		{refused, false, "persona 2", []int{earlier}},
+		{silent, false, "persona 3", []int{earlier, 1}},
+		{accepted, false, "", []int{1}},
+		{refused, true, "persona 4", []int{1}},
+		{silent, true, "", []int{1, 4}},
+		{accepted, true, "", []int{4}},
+		{nil, true, "", nil},
+	} {
+		if step.writes != "" {
+			h.stubLeafRole("APPEND_SYSTEM.md", []byte(step.writes))
+		}
+		c.fail = step.answer
+		if step.last {
+			_ = h.up.HandInLast(context.Background(), h.plaintexts)
+		} else {
+			_ = h.up.Apply(context.Background(), h.plaintexts())
+		}
+		var want []HandedIn
+		for _, n := range step.names {
+			version, data, content := "0xe", "0x0a", "a"
+			if n != earlier {
+				entries := c.commits[n].Entries
+				version, data = VersionOf(entries), rootHexOf(*findChainEntry(entries, "APPEND_SYSTEM.md"))
+				content = sha256Hex([]byte(map[int]string{1: "persona 3", 4: "persona 4"}[n]))
+			}
+			want = append(want, HandedIn{Version: version, Changes: map[string]Version{"APPEND_SYSTEM.md": {Data: data, Content: content}}})
+		}
+		if len(c.commits) != i+1 || !reflect.DeepEqual(said, want) {
+			t.Fatalf("step %d: %d commits, it says %v, want %v", i, len(c.commits), said, want)
 		}
 	}
 }
@@ -928,7 +992,7 @@ func TestHeld_TheRecordNamesWhatTheNextBootReads(t *testing.T) {
 	h, _, _ := moved(t)
 	var said map[string]Version
 	landed := map[string]Version{}
-	h.up.OnHandIn(func(m map[string]Version) { said = m })
+	h.up.OnHandIn(func(h HandedIn) { said = h.Changes })
 	h.up.OnLanded(func(role string, v Version) { landed[role] = v })
 	withHeld(t, h, "b.md")
 	m, _ := manifest.Unmarshal(h.adapter.evo["skills/"])
@@ -1024,18 +1088,74 @@ func TestErased_WhatGoesWhileASaveIsOnItsWayIsNoticed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	noted := "?"
+	h.up.OnHome(func(account string) { noted = account })
 	c.during = func() {
 		delete(hs.accounts["mine"], child)
 		hs.Forget()
 	}
 	h.stubLeafRole("APPEND_SYSTEM.md", []byte("persona 2"))
 	apply(t, h)
+	if noted != "?" {
+		t.Fatalf("it is noted that all is in %q", noted)
+	}
 	c.during = nil
-	if !away(t, h) {
-		t.Fatal("nobody notices")
+	if !away(t, h) || noted != "" {
+		t.Fatalf("nobody notices, noted %q", noted)
 	}
 	apply(t, h)
 	h.skillsIn(t, hs, "mine")
+	if noted != "mine" {
+		t.Fatalf("all is there again, noted %q", noted)
+	}
+}
+
+func TestErased_WhatIsOnlyNotedIsLookedAt(t *testing.T) {
+	for _, saves := range []bool{false, true} {
+		h, hs, c := moved(t)
+		child, err := hashOf(h.skillsIn(t, hs, "mine").EntryByPath("b.md").StoragePtr.RootHash)
+		if err != nil {
+			t.Fatal(err)
+		}
+		delete(hs.accounts["mine"], child)
+		hs.served = map[[32]byte]string{}
+		h.nextBoot(t, hs, hs)
+		h.up.SetCommitter(c)
+		h.up.EverythingWasIn("mine")
+		if saves {
+			h.stubLeafRole("APPEND_SYSTEM.md", []byte("persona 2"))
+			apply(t, h)
+		}
+		if !away(t, h) {
+			t.Fatalf("after a save %v: nobody notices", saves)
+		}
+	}
+}
+
+func TestHeld_WhatIsSureIsNotReadAgain(t *testing.T) {
+	h, hs, _ := moved(t)
+	if away(t, h) {
+		t.Fatal("it is all there")
+	}
+	h.up.manifests, h.up.lists, hs.readErr = map[[32]byte]*manifest.Manifest{}, nil, errors.New("the storage is away")
+	if away(t, h) {
+		t.Fatal("it reads again what it is sure of")
+	}
+}
+
+func TestLists_OnlyThoseOfTheVersionOnChainAreKept(t *testing.T) {
+	h, _, _ := moved(t)
+	var kept []byte
+	h.up.KeepListsIn(func() ([]byte, error) { return nil, fs.ErrNotExist }, func(b []byte) error { kept = b; return nil })
+	for _, a := range []string{"a2", "a3"} {
+		h.stubManifestRole(t, "skills/", map[string][]byte{"a.md": []byte(a)})
+		apply(t, h)
+		var lists map[string][]manifest.StoragePtr
+		err := json.Unmarshal(kept, &lists)
+		if now := h.findRoleOnChain(t, "skills/"); err != nil || len(lists) != 1 || len(lists[rootHexOf(now)]) != 1 {
+			t.Fatalf("%v, %v", err, lists)
+		}
+	}
 }
 
 func TestErased_AFileThatWentWhileItSleptIsNoticedAtTheFirstLook(t *testing.T) {
@@ -1264,6 +1384,20 @@ func TestUpstream_AMergeThatIsOnChainAlreadyIsNotWrittenAgain(t *testing.T) {
 	again.Merge = "m2"
 	if err := h.up.ApplyWith(context.Background(), h.plaintexts(), &again); err != nil || h.findRoleOnChain(t, UpstreamRole) == record {
 		t.Fatalf("the next merge of the same version: %v", err)
+	}
+}
+
+func TestUpstream_AMergeThatIsOnChainIsNoLongerCarried(t *testing.T) {
+	h, _, _ := moved(t)
+	var kept []byte
+	h.up.CarryUpstreamIn(func() ([]byte, error) { return nil, fs.ErrNotExist }, func(b []byte) error { kept = b; return nil })
+	up := &UpstreamCommit{Plaintext: []byte(`{"v":1}`), Source: "7", Digest: "0x" + strings.Repeat("ab", 32), Merge: "m1"}
+	if err := h.up.ApplyWith(context.Background(), h.plaintexts(), up); err != nil || kept == nil {
+		t.Fatalf("%v, kept %s", err, kept)
+	}
+	h.stubLeafRole("APPEND_SYSTEM.md", []byte("persona 2"))
+	if apply(t, h); kept != nil {
+		t.Fatalf("still kept: %s", kept)
 	}
 }
 

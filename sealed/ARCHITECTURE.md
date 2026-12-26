@@ -664,8 +664,9 @@ One commit goes like this (`internal/uploader/apply.go`):
 4. The attestor is asked: how long to wait (the pace), and what the account holds.
    Nothing is uploaded for a commit that would not be taken, or not fit.
 5. The files are copied and uploaded, children before their manifest.
-6. What is handed in is written down (`versions` in `synced.json`, and `open` until
-   its outcome is known), then handed in.
+6. What is handed in is written down (`versions` in `synced.json`, and until its outcome
+   is known `open` and `handed_in`: the version it leads to and what it changes), then
+   handed in.
 
 Beside `synced.json`, `/var/lib/sealed` holds `stored-lists.json` (the manifests of the
 agent's own account, so that the first commit after a start reads none of them),
@@ -698,7 +699,7 @@ every minute whether one is open, and hands in its last commit whatever the chai
 **Told to stop**, a sealed whose commits go through the attestor ends the one it is
 working on (`untilStop`) and hands in one last commit with what changed since
 (`handInLast`), if the agent is on v2 (a v1 upload can outlast the container) or had
-been told to wait. The framework gets 4 s to stop first. It does not wait for one that
+been told to wait. It does not wait for one that
 is still open, for it holds everything that one has: the attestor puts it in its place
 or behind it. It is handed in even when the disk is back at what the chain has, because
 the open one may land after all. The attestor takes it up to ten ahead of its pace,
@@ -708,11 +709,14 @@ same text in again every 2 s, hears what became of it, and makes it anew when th
 had moved on. When the owner restarts sealed there is none: the disk stays.
 
 At the end sealed says that it saves nothing more (`"over": true`), and with `left` why
-something could not be saved. Only a commit that the attestor has said it took counts as
-handed in; without a last commit sealed asks about an earlier one whose answer it never
-got. After a reset the new container waits for that word, or for the last commit to be
-on chain. What did not get there, also because a commit failed later, is in the answer to
-its `/provision` (`lost`), and sealed shows it to the owner as a `warning` for 30 minutes.
+something could not be saved. The framework gets 4 s to stop, so that there is time for
+this word. Without a last commit sealed asks which version a commit that is still open
+leads to. When it is one of its own, or of the boot before, it compares the disk with what
+that one changes and with the chain for the rest, otherwise with the chain alone: what
+differs is not saved. After a reset the new container waits for that word, or for the last
+commit to be on chain. What did not get there, also because a commit failed later, is in
+the answer to its `/provision` (`lost`), and sealed shows it to the owner as a `warning`
+for 30 minutes.
 
 ### Upstream merge
 

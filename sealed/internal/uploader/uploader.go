@@ -150,9 +150,10 @@ type Uploader struct {
 	untold          bool
 	aside           bool
 	earlier         bool
+	before          []*handedIn
 	left            string
-	onOpen          func(bool)
-	handingIn       func(map[string]Version)
+	onOpen          func(open bool, may []HandedIn)
+	handingIn       func(HandedIn)
 	onLanded        func(role string, v Version)
 	kept            *keptRecord
 	saveRecord      func([]byte) error

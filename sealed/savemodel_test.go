@@ -52,6 +52,7 @@ var (
 	modelFirst  = flag.Int64("model.first", 1, "the first world")
 	modelSteps  = flag.Int("model.steps", 40, "steps of a world")
 	modelBeside = flag.Int("model.beside", 40, "worlds whose attestor works beside the requests")
+	modelLives  = flag.Int("model.lives", 60, "lives of a container on v1 that end with a reset")
 )
 
 const (
@@ -315,6 +316,7 @@ type modelAttestor struct {
 	refuses  string
 
 	turnsAway string
+	isCut     func() bool
 }
 
 func (a *modelAttestor) held(more ...[]uploader.File) int64 {
@@ -496,6 +498,14 @@ func (a *modelAttestor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	raw, _ := io.ReadAll(r.Body)
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.isCut = func() bool {
+		select {
+		case <-r.Context().Done():
+			return true
+		case <-time.After(time.Second):
+			return false
+		}
+	}
 	fault := a.fault
 	a.fault = ""
 	if fault == "away" {
@@ -560,23 +570,27 @@ func (a *modelAttestor) take(raw []byte) (int, string, int) {
 	case p.Over:
 		a.over, a.left = body["status_binding"], p.Left
 		return 200, `{"next_in":0}`, 0
-	case !p.Ask && a.over == body["status_binding"]:
+	case !p.Ask && a.over == body["status_binding"] && !a.isCut():
 		a.w.fail("a save comes after it has said that nothing more is saved")
 	}
 	if p.Ask {
 		if p.Last {
 			a.lastAsks++
 		}
+		open := ""
+		if all := a.opens(); len(all) > 0 {
+			open = commit.Digest(all[len(all)-1].wire.entries())
+		}
 		if !ok {
 			a.workNow()
-			return 409, `{"error":{"code":"commit_running","message":"m"}}`, 10
+			return 409, fmt.Sprintf(`{"error":{"code":"commit_running","message":"m"},"open":%q}`, open), 10
 		}
 		wait := 0
 		if a.pace > 0 && !p.Last {
 			a.pace--
 			wait = 1
 		}
-		return 200, fmt.Sprintf(`{"next_in":%d,"block":%d,"held_bytes":%d,"max_bytes":%d,"open":%v}`, wait, a.lastBlock(), a.held(), a.max, len(a.opens()) > 0), 0
+		return 200, fmt.Sprintf(`{"next_in":%d,"block":%d,"held_bytes":%d,"max_bytes":%d,"open":%q}`, wait, a.lastBlock(), a.held(), a.max, open), 0
 	}
 	a.from(p)
 	var row *modelRow
@@ -1571,7 +1585,9 @@ func (w *modelWorld) edit() {
 	case k < 2:
 		content = ""
 	case k < 4 && len(w.history[name]) > 0:
-		content = w.history[name][w.rnd.Intn(len(w.history[name]))]
+		if content = w.history[name][w.rnd.Intn(len(w.history[name]))]; strings.HasPrefix(content, "merged ") {
+			content += " by hand"
+		}
 	case k == 4 && strings.Contains(name, "/"):
 		content = fmt.Sprintf("%s %d %s", name, w.counter, strings.Repeat("y", modelTooLarge))
 	case k == 5 && strings.HasPrefix(name, "memory/"):

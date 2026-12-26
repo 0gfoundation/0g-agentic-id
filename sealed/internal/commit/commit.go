@@ -16,8 +16,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/ethereum/go-ethereum/crypto"
-
 	"seal-verify/internal/attestorhttp"
 	"seal-verify/internal/chain"
 	"seal-verify/internal/dataplane"
@@ -81,13 +79,7 @@ type question struct {
 	Left    string `json:"left,omitempty"`
 }
 
-func Digest(entries []chain.IntelligentData) string {
-	all := make([]byte, 0, 32*len(entries))
-	for _, e := range entries {
-		all = append(all, e.DataHash[:]...)
-	}
-	return "0x" + hex.EncodeToString(crypto.Keccak256(all))
-}
+func Digest(entries []chain.IntelligentData) string { return uploader.VersionOf(entries) }
 
 func Message(sealID, token string, body []byte) string {
 	t, b := sha256.Sum256([]byte(token)), sha256.Sum256(body)
@@ -138,7 +130,7 @@ type answer struct {
 	TxHash string `json:"tx_hash"`
 	Block  uint64 `json:"block"`
 	NextIn int64  `json:"next_in"`
-	Open   bool   `json:"open"`
+	Open   string `json:"open"`
 	Held   int64  `json:"held_bytes"`
 	Max    int64  `json:"max_bytes"`
 	Error  struct {

@@ -169,9 +169,11 @@ func TestAsk(t *testing.T) {
 	if err != nil || s.Wait != 7*time.Minute || s.Room != (uploader.Room{Held: 12, Max: 34}) || fc.floor != 77 || fc.reads != 0 {
 		t.Fatalf("%+v, %v, not before block %d", s, err, fc.floor)
 	}
-	busy, _, _ := world(t, &desk{status: 200, body: `{"next_in":0,"open":true}`})
-	if later, err := busy.Ask(context.Background(), big.NewInt(42), true, ""); err != nil || !later.Open || s.Open {
-		t.Fatalf("%+v, %v", later, err)
+	for status, running := range map[int]string{200: "", 409: `,"error":{"code":"commit_running","message":"m"}`} {
+		busy, _, _ := world(t, &desk{status: status, body: `{"next_in":0,"open":"0xab"` + running + `}`})
+		if later, err := busy.Ask(context.Background(), big.NewInt(42), true, ""); (err != nil) != (status == 409) || later.Open != "0xab" || s.Open != "" {
+			t.Fatalf("%+v, %v", later, err)
+		}
 	}
 	seal := "0x" + strings.Repeat("ab", 32)
 	if want := `{"v":1,"seal_id":"` + seal + `","agent_id":"42","ask":true}`; d.got[0]["payload"] != want || len(d.got[0]) != 3 {
@@ -180,10 +182,15 @@ func TestAsk(t *testing.T) {
 	if _, err = a.Ask(context.Background(), big.NewInt(42), true, "no_funds"); err != nil || !strings.HasSuffix(d.got[1]["payload"], `"ask":true,"last":true,"left":"no_funds"}`) {
 		t.Fatalf("asked %v, %v", d.got[1], err)
 	}
+	long, cut := "x"+strings.Repeat("没存上", 100), "x"+strings.Repeat("没存上", 33)
+	if _, err = a.Ask(context.Background(), big.NewInt(42), true, long); err != nil || !strings.HasSuffix(d.got[2]["payload"], `"last":true,"left":"`+cut+`"}`) {
+		t.Fatalf("asked %v, %v", d.got[2], err)
+	}
+	d.got = d.got[:2]
 	if err = a.NoMore(context.Background(), big.NewInt(42), ""); err != nil || !strings.HasSuffix(d.got[2]["payload"], `"ask":true,"last":true,"over":true}`) {
 		t.Fatalf("said %v, %v", d.got[2], err)
 	}
-	if err = a.NoMore(context.Background(), big.NewInt(42), strings.Repeat("没存上", 100)); err != nil || !strings.HasSuffix(d.got[3]["payload"], `"over":true,"left":"`+strings.Repeat("没存上", 33)+`没"}`) {
+	if err = a.NoMore(context.Background(), big.NewInt(42), long); err != nil || !strings.HasSuffix(d.got[3]["payload"], `"over":true,"left":"`+cut+`"}`) {
 		t.Fatalf("said %v, %v", d.got[3], err)
 	}
 
@@ -226,7 +233,7 @@ func TestCommit_TakenIsWaitedForOnChain(t *testing.T) {
 	a, fc, c = world(t, d)
 	stop := make(chan struct{})
 	close(stop)
-	a.Hurry, a.watchFor = stop, time.Hour
+	a.Hurry, a.watchFor = stop, 20*time.Second
 	if _, err := a.Commit(context.Background(), c); !errors.Is(err, uploader.ErrUnsettled) || fc.reads > 2 {
 		t.Fatalf("a stop does not end the wait: %v after %d reads", err, fc.reads)
 	}
@@ -375,7 +382,7 @@ func TestCommit_AFullAccountSaysSoAndHowFull(t *testing.T) {
 func TestCommit_TheLastOneThatIsOnlyTakenIsNotSettled(t *testing.T) {
 	d := &desk{status: 202, body: `{"commit":3}`}
 	a, fc, c := world(t, d)
-	c.Last, a.watchFor = true, time.Hour
+	c.Last, a.watchFor = true, 20*time.Second
 	if _, err := a.Commit(context.Background(), c); !errors.Is(err, uploader.ErrUnsettled) || fc.reads > 1 {
 		t.Fatalf("Commit = %v after %d reads", err, fc.reads)
 	}

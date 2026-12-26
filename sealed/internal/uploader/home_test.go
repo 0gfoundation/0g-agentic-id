@@ -617,9 +617,9 @@ func TestApply_SaysWhatItHandsInBeforeItDoes(t *testing.T) {
 	h.up.SetCommitter(c)
 	var said []map[string]Version
 	at := 0
-	h.up.OnHandIn(func(m map[string]Version) {
+	h.up.OnHandIn(func(h HandedIn) {
 		at = len(c.commits)
-		said = append(said, m)
+		said = append(said, h.Changes)
 	})
 	for _, fail := range []error{&Answered{Err: errors.New("no")}, errors.New("no token"), ErrUnsettled} {
 		c.fail = fail
@@ -662,7 +662,7 @@ func TestApply_ATransactionIsWrittenDownBeforeItIsSent(t *testing.T) {
 	h.stubManifestRole(t, "skills/", map[string][]byte{"a.md": []byte("a1")})
 	h.up.chain = deafChain{h.chain, fail}
 	said := 0
-	h.up.OnHandIn(func(map[string]Version) { said++ })
+	h.up.OnHandIn(func(HandedIn) { said++ })
 	if err := h.up.Apply(context.Background(), h.plaintexts()); !errors.Is(err, fail) || said != 1 {
 		t.Fatalf("err = %v, written down %d times", err, said)
 	}

@@ -61,8 +61,8 @@ func newSaves(cfg *config.Bootstrap, idata framework.Framework, commitments bool
 		upload.OnHandIn(record.handIn)
 		upload.OnLanded(record.inSync)
 		upload.OnOpen(record.setOpen)
-		if record.isOpen() {
-			upload.EarlierMayBeOpen()
+		if open, may := record.isOpen(); open {
+			upload.EarlierMayBeOpen(may)
 		}
 		upload.EverythingWasIn(record.home())
 		upload.OnHome(record.setHome)
@@ -179,9 +179,10 @@ func (s *saves) issue(now time.Time) string {
 
 func (s *saves) stop(ctx context.Context, mgr stopManager) {
 	s.once.Do(func() { close(s.hurry) })
-	last := s.upload.ThroughAttestor() && (dataplane.ActiveV2() != nil || s.upload.HeldBack()) && !diskStays.Load()
+	mustSay := s.upload.ThroughAttestor() && !diskStays.Load()
+	last := mustSay && (dataplane.ActiveV2() != nil || s.upload.HeldBack())
 	graceful := time.Duration(0)
-	if last {
+	if mustSay {
 		graceful = stopBeforeSave
 	}
 	stopAgent(ctx, s.watch, mgr, graceful)
