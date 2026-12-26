@@ -11,7 +11,7 @@ use crate::account_service::{
     StorageMoney,
 };
 use crate::account_service::{AccountError as _, AddedKey};
-use crate::agent_storage::mocks::MockAgentFiles;
+use crate::agent_storage::mocks::{MockAgentFiles, MockAgentOwners};
 use crate::agent_storage::{
     AgentFiles, AgentStorage as _, CardStanding, ListedStorage, OwnAccount, StorageError,
     StorageView, Whose,
@@ -214,6 +214,7 @@ async fn the_store_protects_its_writers(
     let guest = GuestRow {
         account_id: "00000000-0000-7000-8000-000000000002".into(),
         guest: SealId::repeat_byte(0x61),
+        owner: owner(0x62),
         key_number: 1,
         key_id: "key-1".into(),
         key_address: owner(0x71),
@@ -519,8 +520,8 @@ pub(super) const KEYS: settle::KeySource = settle::KeySource {
     contract: Address::repeat_byte(0x5b),
 };
 
-const WANG: Address = Address::repeat_byte(0x21);
-const LI: Address = Address::repeat_byte(0x22);
+pub(super) const WANG: Address = Address::repeat_byte(0x21);
+pub(super) const LI: Address = Address::repeat_byte(0x22);
 
 pub(super) async fn put_row(
     store: &dyn StorageStore,
@@ -674,6 +675,7 @@ async fn a_settle_of_a_sold_agent_takes_the_new_owners_card_and_key() {
             KEYS.contract,
             &account,
             SealId::repeat_byte(0x11),
+            LI,
             2,
         ))
         .await
@@ -973,6 +975,7 @@ async fn a_number_that_is_taken_already_goes_up() {
             KEYS.contract,
             &account,
             agent,
+            LI,
             2,
         ))
         .await
@@ -1007,6 +1010,7 @@ async fn a_number_that_is_taken_already_goes_up() {
             KEYS.contract,
             &account,
             agent,
+            LI,
             3,
         ))
         .await
@@ -1037,6 +1041,7 @@ pub(super) fn world(
         Some(service as Arc<dyn AccountService>),
         Arc::new(MockKmsClient::dev()),
         files,
+        MockAgentOwners::all(LI),
     )
     .with_clock(|| 1_798_190_000)
 }
@@ -1811,6 +1816,7 @@ impl KillWorld {
             Some(self.service.clone() as Arc<dyn AccountService>),
             self.kms.clone(),
             self.files.clone(),
+            MockAgentOwners::all(LI),
         )
         .with_clock(|| 1_798_190_000)
     }
@@ -1828,6 +1834,7 @@ impl KillWorld {
             Some(service),
             self.kms.clone(),
             self.files.clone(),
+            MockAgentOwners::all(LI),
         )
         .with_clock(|| 1_798_190_000)
     }
@@ -1887,6 +1894,7 @@ impl KillWorld {
                 KEYS.contract,
                 &self.account,
                 agent,
+                LI,
                 2,
             ))
             .await
@@ -2108,6 +2116,7 @@ async fn a_guest_key_lasts_a_month_and_grows_with_the_list() {
         kms_for_tests().as_ref(),
         &KEYS,
         reader,
+        LI,
         &account,
         5_000_000,
         now,
@@ -2126,6 +2135,7 @@ async fn a_guest_key_lasts_a_month_and_grows_with_the_list() {
         kms_for_tests().as_ref(),
         &KEYS,
         reader,
+        LI,
         &account,
         5_000 * 2,
         now,
@@ -2144,6 +2154,7 @@ async fn a_guest_key_lasts_a_month_and_grows_with_the_list() {
         kms_for_tests().as_ref(),
         &KEYS,
         reader,
+        LI,
         &account,
         5_000_000,
         now,
@@ -2174,6 +2185,7 @@ async fn a_guest_key_that_ends_its_number_starts_the_next_one() {
         kms_for_tests().as_ref(),
         &KEYS,
         reader,
+        LI,
         &account,
         5_000_000,
         now,
@@ -2189,6 +2201,7 @@ async fn a_guest_key_that_ends_its_number_starts_the_next_one() {
         kms_for_tests().as_ref(),
         &KEYS,
         reader,
+        LI,
         &account,
         5_000_000,
         now,
@@ -2215,6 +2228,7 @@ async fn a_guest_key_with_less_than_a_week_is_made_to_last_a_month_again() {
         kms_for_tests().as_ref(),
         &KEYS,
         reader,
+        LI,
         &account,
         5_000_000,
         now,
@@ -2230,6 +2244,7 @@ async fn a_guest_key_with_less_than_a_week_is_made_to_last_a_month_again() {
         kms_for_tests().as_ref(),
         &KEYS,
         reader,
+        LI,
         &account,
         5_000_000,
         now,
@@ -2259,6 +2274,7 @@ async fn two_guest_keys_at_once_are_one_and_the_same() {
             kms.as_ref(),
             &KEYS,
             reader,
+            LI,
             &account,
             5_000_000,
             now
@@ -2269,6 +2285,7 @@ async fn two_guest_keys_at_once_are_one_and_the_same() {
             kms.as_ref(),
             &KEYS,
             reader,
+            LI,
             &account,
             5_000_000,
             now
@@ -2302,6 +2319,7 @@ async fn a_guest_key_whose_answer_was_lost_is_made_the_same_again() {
         kms_for_tests().as_ref(),
         &KEYS,
         reader,
+        LI,
         &account,
         5_000_000,
         now,
@@ -2325,6 +2343,7 @@ async fn a_guest_key_whose_answer_was_lost_is_made_the_same_again() {
         kms_for_tests().as_ref(),
         &KEYS,
         reader,
+        LI,
         &account,
         5_000_000,
         now,
@@ -2357,6 +2376,7 @@ async fn a_guest_key_of_an_account_that_cannot_be_asked_is_unavailable() {
         kms_for_tests().as_ref(),
         &KEYS,
         reader,
+        LI,
         &world.account,
         5_000_000,
         1_798_190_000,
@@ -2447,6 +2467,7 @@ pub(super) async fn an_agent_in_order(
             KEYS.contract,
             &account,
             agent,
+            owner,
             1,
         ))
         .await
@@ -2592,6 +2613,7 @@ async fn a_start_without_the_settings_is_unavailable_to_an_agent_on_the_new_stor
         None,
         Arc::new(MockKmsClient::dev()),
         files,
+        MockAgentOwners::all(LI),
     );
     assert_eq!(
         storage.ready(agent, LI).await.unwrap_err(),
@@ -2837,6 +2859,7 @@ async fn for_boot_gives_the_key_of_an_agent_in_order() {
         Some(service as Arc<dyn AccountService>),
         kms.clone(),
         files,
+        MockAgentOwners::all(LI),
     )
     .with_clock(|| 1_798_190_000);
 
@@ -2851,6 +2874,7 @@ async fn for_boot_gives_the_key_of_an_agent_in_order() {
             KEYS.contract,
             &account,
             agent,
+            LI,
             1,
         ))
         .await
@@ -3085,6 +3109,7 @@ async fn for_merge_without_a_key_or_settings_is_unavailable() {
         None,
         Arc::new(MockKmsClient::dev()),
         files,
+        MockAgentOwners::all(LI),
     );
     assert_eq!(
         storage
@@ -3166,6 +3191,7 @@ async fn a_short_guest_key_with_a_longer_list_is_extended_and_raised_at_once() {
         kms_for_tests().as_ref(),
         &KEYS,
         reader,
+        LI,
         &account,
         5_000_000,
         now,
@@ -3182,6 +3208,7 @@ async fn a_short_guest_key_with_a_longer_list_is_extended_and_raised_at_once() {
         kms_for_tests().as_ref(),
         &KEYS,
         reader,
+        LI,
         &account,
         50_000_000,
         later,
@@ -3498,6 +3525,7 @@ async fn without_settings_an_empty_table_gives_no_storage_and_a_row_a_start() {
         Arc::new(MockKmsClient::dev()),
         PostgresStorageStore::new(pool.clone()),
         files.clone() as Arc<dyn AgentFiles>,
+        MockAgentOwners::all(LI),
     )
     .await
     .unwrap();
@@ -3523,6 +3551,7 @@ async fn without_settings_an_empty_table_gives_no_storage_and_a_row_a_start() {
         Arc::new(MockKmsClient::dev()),
         PostgresStorageStore::new(pool.clone()),
         files as Arc<dyn AgentFiles>,
+        MockAgentOwners::all(LI),
     )
     .await
     .unwrap();
@@ -3692,6 +3721,7 @@ async fn a_lost_answer_never_tells_the_owner_that_the_card_is_missing() {
             Some(Losing::wrap(service.clone(), n)),
             Arc::new(MockKmsClient::dev()),
             files.clone(),
+            MockAgentOwners::all(LI),
         )
         .with_clock(|| 1_798_190_000);
         let said = storage.ready(agent, LI).await;
@@ -3782,6 +3812,7 @@ async fn a_guest_key_the_service_no_longer_knows_starts_the_next_number() {
         kms_for_tests().as_ref(),
         &KEYS,
         reader,
+        LI,
         &account,
         5_000_000,
         now,
@@ -3797,6 +3828,7 @@ async fn a_guest_key_the_service_no_longer_knows_starts_the_next_number() {
         kms_for_tests().as_ref(),
         &KEYS,
         reader,
+        LI,
         &account,
         50_000,
         now + 24 * 86_400,

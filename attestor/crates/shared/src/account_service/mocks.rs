@@ -3,14 +3,14 @@
 //! account has one live card, a giver without money is not taken, and a key
 //! whose account nobody pays for neither stores nor reads.
 
+pub use super::address_of;
 use super::{
     AccountError, AccountService, AddedKey, Card, CardState, KeyRole, NewKey, Standing,
     StorageMoney,
 };
 use crate::types::SealId;
-use alloy::primitives::{keccak256, Address};
+use alloy::primitives::Address;
 use async_trait::async_trait;
-use k256::ecdsa::SigningKey;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -73,6 +73,19 @@ struct State {
     made: u32,
 }
 
+impl State {
+    fn only_own_key(&mut self, asked: &NewKey, live: &AddedKey) {
+        if asked.role != KeyRole::Own {
+            return;
+        }
+        for (id, key) in self.keys.iter_mut() {
+            if *id != live.key_id && key.principal_id == live.principal_id {
+                key.revoked = true;
+            }
+        }
+    }
+}
+
 pub struct MockAccountService {
     state: Mutex<State>,
     calls: Mutex<Vec<AccountCall>>,
@@ -85,12 +98,6 @@ pub struct MockAccountService {
     /// Runs with every call before it is answered; its error is the answer.
     #[allow(clippy::type_complexity)]
     pub meanwhile: Mutex<Option<Box<dyn Fn(&AccountCall) -> Result<(), AccountError> + Send>>>,
-}
-
-pub fn address_of(private_key: &[u8; 32]) -> Address {
-    let key = SigningKey::from_bytes(private_key.into()).expect("a usable private key");
-    let point = key.verifying_key().to_encoded_point(false);
-    Address::from_slice(&keccak256(&point.as_bytes()[1..])[12..])
 }
 
 fn refused(op: &'static str, code: &str) -> AccountError {
@@ -314,12 +321,14 @@ impl AccountService for MockAccountService {
                 return Err(AccountError::KeyTaken);
             }
             known.role = key.role;
-            return Ok(AddedKey {
+            let added = AddedKey {
                 key_id: id.clone(),
                 principal_id: known.principal_id.clone(),
                 address,
                 expires_at: known.expires_at,
-            });
+            };
+            state.only_own_key(key, &added);
+            return Ok(added);
         }
         let expires_at = match key.role {
             KeyRole::Own => None,
@@ -346,6 +355,7 @@ impl AccountService for MockAccountService {
                 revoked: false,
             },
         );
+        state.only_own_key(key, &added);
         Ok(added)
     }
 

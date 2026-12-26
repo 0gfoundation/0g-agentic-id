@@ -600,7 +600,7 @@ CREATE TABLE IF NOT EXISTS storage_accounts (
 );
 CREATE INDEX IF NOT EXISTS storage_accounts_read_at ON storage_accounts (read_at);
 CREATE TABLE IF NOT EXISTS storage_guests (
-    account_id text not null, seal_id bytea not null,
+    account_id text not null, seal_id bytea not null, owner text not null,
     key_number integer not null, key_id text not null, key_address text not null, key_principal text not null,
     expires_at bigint not null, month_micros bigint not null,
     primary key (account_id, seal_id)

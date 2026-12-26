@@ -231,3 +231,45 @@ impl AgentFiles for MockAgentFiles {
             .unwrap_or_default())
     }
 }
+
+/// Whom each agent belongs to, as the test says.
+#[derive(Default)]
+pub struct MockAgentOwners {
+    /// Whoever is not named in `owners` belongs to this one.
+    pub anyone: Option<Address>,
+    pub owners: Mutex<HashMap<SealId, Address>>,
+    /// While it is set nobody can say whom an agent belongs to.
+    pub down: std::sync::atomic::AtomicBool,
+    pub asked: Mutex<Vec<SealId>>,
+}
+
+impl MockAgentOwners {
+    pub fn new(owners: impl IntoIterator<Item = (SealId, Address)>) -> Arc<Self> {
+        let mock = Self::default();
+        *mock.owners.lock().unwrap() = owners.into_iter().collect();
+        Arc::new(mock)
+    }
+
+    pub fn all(owner: Address) -> Arc<Self> {
+        Arc::new(Self {
+            anyone: Some(owner),
+            ..Self::default()
+        })
+    }
+
+    pub fn sold(&self, agent: SealId, to: Address) {
+        self.owners.lock().unwrap().insert(agent, to);
+    }
+}
+
+#[async_trait]
+impl AgentOwners for MockAgentOwners {
+    async fn owner_now(&self, agent: SealId) -> anyhow::Result<Option<Address>> {
+        self.asked.lock().unwrap().push(agent);
+        if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+            anyhow::bail!("the chain cannot be read");
+        }
+        let named = self.owners.lock().unwrap().get(&agent).copied();
+        Ok(named.or(self.anyone))
+    }
+}

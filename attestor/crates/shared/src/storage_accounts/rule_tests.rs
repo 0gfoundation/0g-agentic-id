@@ -1,13 +1,13 @@
 use super::rows::{GuestRow, MemoryStorageStore, RowWrite, Seen, SeenState, StorageStore};
 use super::settle::{self, guest_month_micros};
-use super::tests::{an_agent_in_order, put_row, settings, world, KEYS};
+use super::tests::{an_agent_in_order, put_row, settings, world, KEYS, LI};
 use super::{AccountStorage, Limits};
 use crate::account_service::mocks::{address_of, AccountCall, MockAccountService, GRACE_SECS};
 use crate::account_service::{
     storage_key_material, AccountError, AccountService, AddedKey, Card, KeyRole, NewKey, Standing,
     StorageMoney,
 };
-use crate::agent_storage::mocks::MockAgentFiles;
+use crate::agent_storage::mocks::{MockAgentFiles, MockAgentOwners};
 use crate::agent_storage::{AgentStorage as _, CardStanding, ListedStorage, StorageError, Whose};
 use crate::kms::{KmsClient, MockKmsClient};
 use crate::types::SealId;
@@ -279,6 +279,7 @@ fn world_over(
         Some(service),
         Arc::new(MockKmsClient::dev()),
         files,
+        MockAgentOwners::all(LI),
     );
     match at {
         None => built.with_clock(|| 1_798_190_000),
@@ -560,6 +561,7 @@ async fn a_guest_key_is_given_out_only_while_it_lives_and_only_from_its_own_addr
         .put_guest(&GuestRow {
             account_id: other_source_account.clone(),
             guest: other,
+            owner: other_owner,
             key_number: 1,
             key_id: "guest-key-of-nobody".into(),
             key_address: Address::repeat_byte(0x87),
@@ -651,6 +653,7 @@ async fn a_merge_reads_the_reader_s_own_account_with_the_reader_s_own_key() {
             KEYS.contract,
             &reader_account,
             reader,
+            reader_owner,
             1,
         ))
         .await
@@ -1099,6 +1102,7 @@ async fn a_number_that_turned_out_to_be_taken_is_remembered_for_the_next_settle(
             KEYS.contract,
             &account,
             agent,
+            buyer,
             2,
         ))
         .await
@@ -1163,6 +1167,7 @@ async fn a_number_that_turned_out_to_be_taken_is_remembered_for_the_next_settle(
             KEYS.contract,
             &account,
             agent,
+            buyer,
             4,
         ))
         .await
@@ -1236,6 +1241,7 @@ async fn a_longer_list_raises_the_guest_key_s_month() {
         &kms,
         &KEYS,
         reader,
+        LI,
         &host_account,
         5_000_000,
         now,
@@ -1250,6 +1256,7 @@ async fn a_longer_list_raises_the_guest_key_s_month() {
         &kms,
         &KEYS,
         reader,
+        LI,
         &host_account,
         50_000_000,
         now,
@@ -1288,6 +1295,7 @@ async fn a_guest_key_is_worth_its_list_from_the_first_day() {
         &kms,
         &KEYS,
         reader,
+        LI,
         &host_account,
         50_000_000,
         1_798_190_000,
@@ -1320,6 +1328,7 @@ async fn a_guest_key_that_was_revoked_is_followed_by_the_next_number() {
         &kms,
         &KEYS,
         reader,
+        LI,
         &host_account,
         5_000_000,
         now,
@@ -1337,6 +1346,7 @@ async fn a_guest_key_that_was_revoked_is_followed_by_the_next_number() {
         &kms,
         &KEYS,
         reader,
+        LI,
         &host_account,
         5_000_000,
         now + 24 * 86_400,
@@ -1365,6 +1375,7 @@ async fn after_an_extension_the_row_says_the_new_end() {
         &kms,
         &KEYS,
         reader,
+        LI,
         &host_account,
         5_000_000,
         now,
@@ -1380,6 +1391,7 @@ async fn after_an_extension_the_row_says_the_new_end() {
         &kms,
         &KEYS,
         reader,
+        LI,
         &host_account,
         5_000_000,
         later,

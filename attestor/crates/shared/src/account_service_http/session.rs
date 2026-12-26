@@ -1,6 +1,7 @@
+pub(crate) use crate::account_service::address_of;
 use crate::account_service::AccountError;
 use alloy::primitives::{keccak256, Address};
-use k256::ecdsa::{SigningKey, VerifyingKey};
+use k256::ecdsa::SigningKey;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -88,15 +89,6 @@ impl User {
             sessions: SessionStore::new(),
         }
     }
-}
-
-pub(crate) fn address_of(key: &[u8; 32]) -> Address {
-    let verifying: VerifyingKey = *SigningKey::from_bytes(key.into()).unwrap().verifying_key();
-    let uncompressed = verifying.to_encoded_point(false);
-    let hash = keccak256(&uncompressed.as_bytes()[1..]);
-    let mut bytes = [0u8; 20];
-    bytes.copy_from_slice(&hash[12..]);
-    Address::from(bytes)
 }
 
 pub(crate) fn eip191(key: &[u8; 32], text: &str) -> String {

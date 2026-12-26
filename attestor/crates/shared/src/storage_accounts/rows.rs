@@ -101,6 +101,8 @@ impl StorageRow {
 pub struct GuestRow {
     pub account_id: String,
     pub guest: SealId,
+    /// Whom the guest belonged to when its key was made.
+    pub owner: Address,
     pub key_number: u32,
     pub key_id: String,
     pub key_address: Address,
@@ -501,6 +503,7 @@ impl TryFrom<RawAccount> for StorageRow {
 struct RawGuest {
     account_id: String,
     seal_id: Vec<u8>,
+    owner: String,
     key_number: i32,
     key_id: String,
     key_address: String,
@@ -516,6 +519,7 @@ impl TryFrom<RawGuest> for GuestRow {
         Ok(Self {
             account_id: raw.account_id,
             guest: SealId::try_from(raw.seal_id.as_slice())?,
+            owner: raw.owner.parse()?,
             key_number: raw.key_number.max(0) as u32,
             key_id: raw.key_id,
             key_address: raw.key_address.parse()?,
@@ -727,7 +731,7 @@ impl StorageStore for PostgresStorageStore {
 
     async fn guest(&self, account_id: &str, guest: SealId) -> anyhow::Result<Option<GuestRow>> {
         Ok(sqlx::query_as::<_, RawGuest>(
-            "SELECT account_id,seal_id,key_number,key_id,key_address,key_principal,expires_at,month_micros \
+            "SELECT account_id,seal_id,owner,key_number,key_id,key_address,key_principal,expires_at,month_micros \
              FROM storage_guests WHERE account_id=$1 AND seal_id=$2",
         )
         .bind(account_id)
@@ -740,16 +744,17 @@ impl StorageStore for PostgresStorageStore {
 
     async fn put_guest(&self, row: &GuestRow) -> anyhow::Result<()> {
         sqlx::query(
-            "INSERT INTO storage_guests(account_id,seal_id,key_number,key_id,key_address,key_principal,expires_at,month_micros) \
-             VALUES($1,$2,$3,$4,$5,$6,$7,$8) \
+            "INSERT INTO storage_guests(account_id,seal_id,owner,key_number,key_id,key_address,key_principal,expires_at,month_micros) \
+             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) \
              ON CONFLICT (account_id,seal_id) DO UPDATE SET \
-               key_number=EXCLUDED.key_number, key_id=EXCLUDED.key_id, key_address=EXCLUDED.key_address, \
+               owner=EXCLUDED.owner, key_number=EXCLUDED.key_number, key_id=EXCLUDED.key_id, key_address=EXCLUDED.key_address, \
                key_principal=EXCLUDED.key_principal, expires_at=EXCLUDED.expires_at, month_micros=EXCLUDED.month_micros \
              WHERE (EXCLUDED.key_number, EXCLUDED.expires_at, EXCLUDED.month_micros) \
                    > (storage_guests.key_number, storage_guests.expires_at, storage_guests.month_micros)",
         )
         .bind(&row.account_id)
         .bind(row.guest.as_slice())
+        .bind(format!("{:#x}", row.owner))
         .bind(row.key_number as i32)
         .bind(&row.key_id)
         .bind(format!("{:#x}", row.key_address))

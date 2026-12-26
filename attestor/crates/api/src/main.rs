@@ -167,6 +167,10 @@ async fn main() -> anyhow::Result<()> {
             chain: chain.clone(),
             deployments: deployments.clone(),
         }),
+        Arc::new(attestor_shared::agent_storage::OwnersOnChain {
+            chain: chain.clone(),
+            deployments: deployments.clone(),
+        }),
     )
     .await?;
 

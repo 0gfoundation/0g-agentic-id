@@ -2,7 +2,7 @@
 //! the account service, with two tables of their own.
 
 use crate::account_service::AccountService;
-use crate::agent_storage::{AgentFiles, AgentStorage, NoStorage};
+use crate::agent_storage::{AgentFiles, AgentOwners, AgentStorage, NoStorage};
 use crate::config::{Config, StorageAccounts};
 use crate::kms::KmsClient;
 use crate::storage_accounts::rows::StorageStore;
@@ -15,6 +15,8 @@ mod rows;
 mod settle;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod owner_tests;
 #[cfg(test)]
 mod rule_tests;
 
@@ -66,6 +68,7 @@ pub async fn from_config(
     kms: Arc<dyn KmsClient>,
     pool: &PgPool,
     files: Arc<dyn AgentFiles>,
+    owners: Arc<dyn AgentOwners>,
 ) -> anyhow::Result<Arc<dyn AgentStorage>> {
     let service = match crate::account_service_http::from_config(cfg, kms.as_ref()).await {
         Ok(service) => service,
@@ -80,6 +83,7 @@ pub async fn from_config(
         kms,
         rows::PostgresStorageStore::new(pool.clone()),
         files,
+        owners,
     )
     .await
 }
@@ -96,11 +100,12 @@ pub(crate) async fn build(
     kms: Arc<dyn KmsClient>,
     store: Arc<dyn StorageStore>,
     files: Arc<dyn AgentFiles>,
+    owners: Arc<dyn AgentOwners>,
 ) -> anyhow::Result<Arc<dyn AgentStorage>> {
     if settings.is_none() && store.is_empty().await? {
         return Ok(Arc::new(NoStorage));
     }
     Ok(AccountStorage::over(
-        settings, chain_id, contract, store, service, kms, files,
+        settings, chain_id, contract, store, service, kms, files, owners,
     ))
 }

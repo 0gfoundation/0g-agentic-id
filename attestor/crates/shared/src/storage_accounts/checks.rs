@@ -5,8 +5,8 @@ use super::settle::{self, brought_by, max_bytes, month_window, sight, standing_f
 use super::Limits;
 use crate::account_service::{AccountError, AccountService, Card, CardState, Standing};
 use crate::agent_storage::{
-    AgentFile, AgentFiles, AgentStorage, CardStanding, ListedStorage, Offer, OwnAccount,
-    OwnStorage, ReadKey, StorageAccess, StorageError, StorageView, Tended, Whose,
+    AgentFile, AgentFiles, AgentOwners, AgentStorage, CardStanding, ListedStorage, Offer,
+    OwnAccount, OwnStorage, ReadKey, StorageAccess, StorageError, StorageView, Tended, Whose,
 };
 use crate::config::StorageAccounts;
 use crate::kms::KmsClient;
@@ -88,6 +88,7 @@ pub struct AccountStorage {
     pub(crate) service: Option<Arc<dyn AccountService>>,
     pub(crate) kms: Arc<dyn KmsClient>,
     pub(crate) files: Arc<dyn AgentFiles>,
+    pub(crate) owners: Arc<dyn AgentOwners>,
     pub(crate) limits: Limits,
     pub(crate) chain_id: u64,
     pub(crate) contract: Address,
@@ -103,6 +104,7 @@ impl AccountStorage {
         service: Option<Arc<dyn AccountService>>,
         kms: Arc<dyn KmsClient>,
         files: Arc<dyn AgentFiles>,
+        owners: Arc<dyn AgentOwners>,
     ) -> Arc<Self> {
         Arc::new(Self {
             settings,
@@ -110,6 +112,7 @@ impl AccountStorage {
             service,
             kms,
             files,
+            owners,
             limits: Limits::default(),
             chain_id,
             contract,
@@ -360,7 +363,7 @@ impl AgentStorage for AccountStorage {
             };
             let mut read = Vec::new();
             for other in other_accounts(&files, Some(&account)) {
-                read.push(self.living_guest_key(agent, &other).await?);
+                read.push(self.living_guest_key(agent, owner, &other).await?);
             }
             let held = self
                 .files
@@ -438,6 +441,10 @@ impl AgentStorage for AccountStorage {
         let Some(settings) = self.settings.as_ref() else {
             return Err(StorageError::Unavailable(AWAY.into()));
         };
+        let owner = match self.owners.owner_now(reader).await {
+            Ok(Some(owner)) => owner,
+            Ok(None) | Err(_) => return Err(StorageError::Unavailable(NOT_READ.into())),
+        };
         let reader_row = self.store.get(reader).await.map_err(records)?;
         let own = reader_row.as_ref().and_then(|row| row.account_id.clone());
         let mut read = Vec::new();
@@ -455,7 +462,7 @@ impl AgentStorage for AccountStorage {
                 });
             } else {
                 let guest = self
-                    .guest_for(reader, &account, account_bytes(&files, &account))
+                    .guest_for(reader, owner, &account, account_bytes(&files, &account))
                     .await
                     .map_err(guest_said)?;
                 read.push(ReadKey {
@@ -759,14 +766,15 @@ impl AccountStorage {
         row: &StorageRow,
         account: &str,
     ) -> Result<Option<[u8; 32]>, StorageError> {
-        if row.key_number == 0 {
+        let Some(owner) = row.key_owner.filter(|_| row.key_number > 0) else {
             return Ok(None);
-        }
+        };
         let material = crate::account_service::storage_key_material(
             self.chain_id,
             self.contract,
             account,
             row.agent,
+            owner,
             row.key_number,
         );
         let secret = self
@@ -774,7 +782,7 @@ impl AccountStorage {
             .derive(&material)
             .await
             .map_err(|_| StorageError::Unavailable(KEYMAKER.into()))?;
-        let address = crate::account_service::mocks::address_of(&secret);
+        let address = crate::account_service::address_of(&secret);
         if row.key_address != Some(address) {
             tracing::error!("storage: the key of a row is not the one it says");
             return Err(StorageError::Unavailable(AWAY.into()));
@@ -782,10 +790,12 @@ impl AccountStorage {
         Ok(Some(secret))
     }
 
-    /// A living guest key of `agent` for `account`, derived by its number.
+    /// The living key that `agent`, who belongs to `owner`, has as a guest of
+    /// `account`, derived by its number.
     async fn living_guest_key(
         &self,
         agent: SealId,
+        owner: Address,
         account: &str,
     ) -> Result<ReadKey, StorageError> {
         let row = self
@@ -794,7 +804,7 @@ impl AccountStorage {
             .await
             .map_err(records)?
             .ok_or_else(|| StorageError::Unavailable(AWAY.into()))?;
-        if row.expires_at <= (self.now)() {
+        if row.owner != owner || row.expires_at <= (self.now)() {
             return Err(StorageError::Unavailable(AWAY.into()));
         }
         let material = crate::account_service::storage_key_material(
@@ -802,6 +812,7 @@ impl AccountStorage {
             self.contract,
             account,
             agent,
+            owner,
             row.key_number,
         );
         let secret = self
@@ -809,7 +820,7 @@ impl AccountStorage {
             .derive(&material)
             .await
             .map_err(|_| StorageError::Unavailable(KEYMAKER.into()))?;
-        if crate::account_service::mocks::address_of(&secret) != row.key_address {
+        if crate::account_service::address_of(&secret) != row.key_address {
             tracing::error!("storage: a guest key of a row is not the one it says");
             return Err(StorageError::Unavailable(AWAY.into()));
         }
@@ -822,6 +833,7 @@ impl AccountStorage {
     async fn guest_for(
         &self,
         reader: SealId,
+        owner: Address,
         account: &str,
         bytes: u64,
     ) -> Result<settle::Guest, settle::SettleError> {
@@ -832,6 +844,7 @@ impl AccountStorage {
             self.kms.as_ref(),
             &self.keys(),
             reader,
+            owner,
             account,
             bytes,
             (self.now)(),
@@ -861,7 +874,7 @@ impl AccountStorage {
         let others = other_accounts(files, Some(&account));
         let guest_futures: Vec<_> = others
             .iter()
-            .map(|other| self.guest_for(agent, other, account_bytes(files, other)))
+            .map(|other| self.guest_for(agent, owner, other, account_bytes(files, other)))
             .collect();
         let heard = self.heard_cards(&account).await;
         let away = matches!(heard, Heard::Nothing);
@@ -916,7 +929,11 @@ impl AccountStorage {
         }
         let (own_standing, guest_standings) = tokio::join!(
             self.asked_standing(&secret),
-            futures::future::join_all(guests.iter().map(|guest| self.asked_standing(&guest.secret))),
+            futures::future::join_all(
+                guests
+                    .iter()
+                    .map(|guest| self.asked_standing(&guest.secret))
+            ),
         );
         let whose = self
             .store

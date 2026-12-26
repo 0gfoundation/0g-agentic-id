@@ -342,7 +342,7 @@ pub(crate) async fn settle(
             let mut taken = 0;
             loop {
                 let material =
-                    storage_key_material(keys.chain_id, keys.contract, &account, agent, number);
+                    storage_key_material(keys.chain_id, keys.contract, &account, agent, by, number);
                 let secret = kms.derive(&material).await.map_err(|error| {
                     SettleError::Unavailable(
                         "kms",
@@ -449,15 +449,17 @@ pub(crate) struct Guest {
     pub secret: [u8; 32],
 }
 
-/// The key that `reader` reads with in `account`: its number when there is
-/// one, a new one when there is not. It lasts thirty days; with seven of them
-/// left nothing is asked.
+/// The key that `reader`, who belongs to `owner` now, reads with in `account`:
+/// its number when there is one, a new one when there is not or when it was made
+/// for another owner. It lasts thirty days; with seven of them left nothing is
+/// asked.
 pub(crate) async fn guest_key(
     store: &dyn StorageStore,
     service: &dyn AccountService,
     kms: &dyn KmsClient,
     keys: &KeySource,
     reader: SealId,
+    owner: Address,
     account_id: &str,
     bytes: u64,
     now: i64,
@@ -467,12 +469,15 @@ pub(crate) async fn guest_key(
         .guest(account_id, reader)
         .await
         .map_err(|error| SettleError::Unavailable("store", format!("{error}")))?;
-    let left = old.as_ref().map_or(0, |row| row.expires_at - now);
+    let left = old
+        .as_ref()
+        .filter(|row| row.owner == owner)
+        .map_or(0, |row| row.expires_at - now);
     let kept = left >= GUEST_LEFT && old.as_ref().is_some_and(|row| row.month_micros >= budget);
     let mut used_number = false;
     if let Some(old) = old.as_ref() {
         if left > 0 && kept {
-            let secret = derive_guest(kms, keys, account_id, reader, old.key_number).await?;
+            let secret = derive_guest(kms, keys, account_id, reader, owner, old.key_number).await?;
             return Ok(Guest {
                 row: old.clone(),
                 secret,
@@ -504,7 +509,8 @@ pub(crate) async fn guest_key(
                     .put_guest(&row)
                     .await
                     .map_err(|error| SettleError::Unavailable("store", format!("{error}")))?;
-                let secret = derive_guest(kms, keys, account_id, reader, old.key_number).await?;
+                let secret =
+                    derive_guest(kms, keys, account_id, reader, owner, old.key_number).await?;
                 return Ok(Guest { row, secret });
             }
         }
@@ -519,7 +525,7 @@ pub(crate) async fn guest_key(
     };
     let mut number = first;
     for _ in 0..KEY_TRIES {
-        let secret = derive_guest(kms, keys, account_id, reader, number).await?;
+        let secret = derive_guest(kms, keys, account_id, reader, owner, number).await?;
         let asked = NewKey {
             account_id: account_id.to_string(),
             holder: reader,
@@ -534,6 +540,7 @@ pub(crate) async fn guest_key(
                 let row = GuestRow {
                     account_id: account_id.to_string(),
                     guest: reader,
+                    owner,
                     key_number: number,
                     key_id: added.key_id,
                     key_address: added.address,
@@ -571,9 +578,17 @@ async fn derive_guest(
     keys: &KeySource,
     account_id: &str,
     reader: SealId,
+    owner: Address,
     number: u32,
 ) -> Result<[u8; 32], SettleError> {
-    let material = storage_key_material(keys.chain_id, keys.contract, account_id, reader, number);
+    let material = storage_key_material(
+        keys.chain_id,
+        keys.contract,
+        account_id,
+        reader,
+        owner,
+        number,
+    );
     kms.derive(&material).await.map_err(|error| {
         SettleError::Unavailable("kms", format!("the key maker cannot be reached: {error}"))
     })
