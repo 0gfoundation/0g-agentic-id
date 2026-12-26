@@ -311,7 +311,16 @@ impl tracing::Subscriber for Capture {
 #[tokio::test]
 async fn a_session_refused_twice_is_one_line_a_minute_for_each_user() {
     let said = Arc::new(Mutex::new(Vec::new()));
+    let _other = tracing::Dispatch::new(Capture(Arc::new(Mutex::new(Vec::new()))));
     let _guard = tracing::subscriber::set_default(Capture(said.clone()));
+    let refused_rig = rig(&[(
+        ("POST", "/v1/auth/wallet/verify"),
+        vec![(401, DEAD_SESSION.into())],
+    )]);
+    let no_answer_rig = rig(&[(
+        ("POST", "/v1/auth/wallet/verify"),
+        vec![(500, String::new())],
+    )]);
     let rig = rig(&[(("GET", "/v1/me"), vec![(401, DEAD_SESSION.into())])]);
     let service = service(&rig);
     assert!(matches!(
@@ -352,6 +361,52 @@ async fn a_session_refused_twice_is_one_line_a_minute_for_each_user() {
     let lines = said.lock().unwrap().clone();
     assert_eq!(lines.len(), 3, "a line again after the pause: {lines:?}");
     assert!(lines[2].contains(r#"user="notices""#), "{lines:?}");
+
+    let refused_service = HttpAccountService::new(
+        &settings(&refused_rig.server.url),
+        16602,
+        OWNER_KEY,
+        NOTICES_KEY,
+    )
+    .unwrap()
+    .with_limits(quick_limits())
+    .unwrap();
+    assert!(matches!(
+        refused_service.inner.notices_ready().await,
+        Err(AccountError::Unavailable { .. })
+    ));
+    let lines = said.lock().unwrap().clone();
+    assert_eq!(
+        lines.len(),
+        4,
+        "a refused sign-in writes the line: {lines:?}"
+    );
+    assert!(
+        lines[3].contains(r#"operation="notices_ready""#),
+        "{lines:?}"
+    );
+    assert!(lines[3].contains(r#"user="notices""#), "{lines:?}");
+    assert!(lines[3].contains("sign-in is refused"), "{lines:?}");
+
+    let no_answer_service = HttpAccountService::new(
+        &settings(&no_answer_rig.server.url),
+        16602,
+        OWNER_KEY,
+        NOTICES_KEY,
+    )
+    .unwrap()
+    .with_limits(quick_limits())
+    .unwrap();
+    assert!(matches!(
+        no_answer_service.inner.notices_ready().await,
+        Err(AccountError::Unavailable { .. })
+    ));
+    let lines = said.lock().unwrap().clone();
+    assert_eq!(
+        lines.len(),
+        4,
+        "a sign-in without an answer writes no line: {lines:?}"
+    );
 }
 
 #[tokio::test]
@@ -2792,33 +2847,67 @@ async fn only_the_services_own_shape_is_a_refusal_for_an_e_mail_call() {
 }
 
 #[tokio::test]
-async fn only_the_services_own_shape_is_a_refusal_for_the_first_call_of_the_sign_in() {
+async fn nothing_the_sign_in_is_told_is_an_answer_to_the_call_nonce_end() {
     for (variant, status, body) in answer_matrix() {
         let rig = rig(&[(("POST", "/v1/auth/wallet/nonce"), vec![(status, body)])]);
         let service = service(&rig);
         let result = service.inner.notices_ready().await.map(|_| ());
-        let expected = matrix_said(variant, status, false);
         assert_eq!(
             said_of(result),
-            expected,
+            matrix_said_of_sign_in(variant, status),
             "sign-in nonce / {variant} / {status}"
         );
     }
 }
 
 #[tokio::test]
-async fn only_the_services_own_shape_is_a_refusal_for_the_second_call_of_the_sign_in() {
+async fn nothing_the_sign_in_is_told_is_an_answer_to_the_call_verify_end() {
     for (variant, status, body) in answer_matrix() {
         let rig = rig(&[(("POST", "/v1/auth/wallet/verify"), vec![(status, body)])]);
         let service = service(&rig);
         let result = service.inner.notices_ready().await.map(|_| ());
-        let expected = matrix_said(variant, status, false);
         assert_eq!(
             said_of(result),
-            expected,
+            matrix_said_of_sign_in(variant, status),
             "sign-in verify / {variant} / {status}"
         );
     }
+}
+
+fn matrix_said_of_sign_in(variant: &str, status: u16) -> Said {
+    let shape = [
+        "the services own shape",
+        "a code of one character",
+        "a code of 64 characters",
+    ]
+    .contains(&variant);
+    if shape && status != 429 {
+        return Said::Unavailable("our own sign-in is refused".into());
+    }
+    Said::Unavailable(format!("status {status}"))
+}
+
+#[tokio::test]
+async fn a_refused_sign_in_is_no_answer_to_the_call() {
+    let rig = rig(&[(
+        ("POST", "/v1/auth/wallet/verify"),
+        vec![(401, DEAD_SESSION.into())],
+    )]);
+    let service = service(&rig);
+    let result = service.inner.send_notices_code(MAIL).await;
+    match result {
+        Err(AccountError::Unavailable { op, why }) => {
+            assert_eq!(
+                (op, why.as_str()),
+                ("send_notices_code", "our own sign-in is refused")
+            );
+        }
+        other => panic!("expected our own trouble, got {other:?}"),
+    }
+    assert_eq!(count(&rig, "POST", "/v1/auth/wallet/verify"), 1);
+    let again = service.inner.send_notices_code(MAIL).await;
+    assert!(matches!(again, Err(AccountError::Unavailable { .. })));
+    assert_eq!(count(&rig, "POST", "/v1/auth/wallet/verify"), 1);
 }
 
 #[tokio::test]
