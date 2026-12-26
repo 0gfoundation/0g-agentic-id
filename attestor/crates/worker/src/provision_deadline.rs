@@ -122,6 +122,22 @@ async fn extend(deployments: &dyn DeploymentRepo, e: &ExpiredProvision, now: Dat
     }
 }
 
+/// Whether the sandbox was made for this very boot and the agent never came up
+/// in it. Any other sandbox stays where it is when a start, reset or retry
+/// fails: its disk is the only copy of what the agent has not saved.
+async fn nobody_ran_in(deployments: &dyn DeploymentRepo, e: &ExpiredProvision, sandbox: &str) -> bool {
+    if e.timeout_reason.is_some() || e.provisioned {
+        return false;
+    }
+    let Ok(Some(boot)) = deployments.boot_authorization(e.seal_id).await else {
+        return false;
+    };
+    let has_reported = e
+        .last_heartbeat
+        .is_some_and(|at| boot.ticket_issued_at.is_some_and(|issued| at.timestamp() >= issued));
+    boot.enabled && boot.holds_current_ticket(Some(sandbox)) && !has_reported
+}
+
 async fn reconcile_one(
     deployments: &dyn DeploymentRepo,
     sandbox: &dyn SandboxClient,
@@ -273,6 +289,7 @@ async fn reconcile_one(
         && broken_state
             .as_deref()
             .is_some_and(|state| matches!(state, "error" | "build_failed"))
+        && nobody_ran_in(deployments, &e, &sb).await
     {
         if let Err(err) = sandbox.admin_delete(&sb).await {
             tracing::warn!(?e.seal_id, sandbox_id = %sb, error = %err, "provision deadline: admin_delete failed (non-fatal)");
@@ -336,6 +353,25 @@ mod tests {
         fn set_state(&self, state: Option<&str>, desired: Option<&str>) {
             *self.sandbox.sandbox_state.lock().unwrap() = state.map(str::to_string);
             *self.sandbox.sandbox_desired_state.lock().unwrap() = desired.map(str::to_string);
+        }
+
+        /// The boot as a create leaves it, with the sandbox that came of it.
+        fn boot_made(&self, sandbox: Option<&str>, issued: DateTime<Utc>) {
+            self.repo.boot_authorizations.lock().unwrap().insert(
+                B256::from(SEAL),
+                attestor_shared::auth::status::BootAuthorization {
+                    generation: 1,
+                    ticket_hash: [7; 32],
+                    ticket_issued_at: Some(issued.timestamp()),
+                    enabled: true,
+                    started_at: 0,
+                    owner: None,
+                    sandbox_id: sandbox.map(str::to_string),
+                    container_pubkey: None,
+                    operator: None,
+                    operator_version: None,
+                },
+            );
         }
 
         async fn run(&self, now: DateTime<Utc>) {
@@ -691,22 +727,103 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_broken_sandbox_is_failed_and_only_error_and_build_failed_are_deleted() {
+    async fn a_start_that_ends_in_an_error_leaves_the_agents_disk_alone() {
         let now = Utc::now();
-        for (state, reaped) in [("error", 1), ("build_failed", 1), ("destroyed", 0)] {
-            let w = World::new(None, None);
-            w.set_state(Some(state), None);
+        for state in ["error", "build_failed", "destroyed"] {
+            let w = World::new(Some(attestor_shared::traits::RESUME_NOT_STARTED), None);
+            w.set_state(Some(state), Some("started"));
             w.run(now).await;
-            assert!(
-                matches!(w.stage(), StageStatus::Failed { .. }),
-                "{state}: {:?}",
-                w.stage()
-            );
+            match w.stage() {
+                StageStatus::Failed { reason, .. } => {
+                    assert_eq!(reason, format!("sandbox {state}"));
+                }
+                other => panic!("{state}: expected Failed, got {other:?}"),
+            }
+            assert_eq!(w.row().sandbox_id.as_deref(), Some("sb-1"), "{state}");
             assert_eq!(
                 w.sandbox.admin_delete_calls.load(Ordering::SeqCst),
-                reaped,
+                0,
                 "{state}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_broken_sandbox_made_for_this_boot_is_failed_and_only_error_and_build_failed_are_deleted() {
+        let now = Utc::now();
+        for (state, reaped) in [("error", 1), ("build_failed", 1), ("destroyed", 0)] {
+            for ran_before in [false, true] {
+                let w = World::new(None, None);
+                w.boot_made(Some("sb-1"), now);
+                if ran_before {
+                    let before = now - Duration::hours(1);
+                    w.repo.heartbeats.lock().unwrap().insert(B256::from(SEAL), before);
+                }
+                w.set_state(Some(state), None);
+                w.run(now).await;
+                assert!(
+                    matches!(w.stage(), StageStatus::Failed { .. }),
+                    "{state}: {:?}",
+                    w.stage()
+                );
+                assert_eq!(
+                    w.sandbox.admin_delete_calls.load(Ordering::SeqCst),
+                    reaped,
+                    "{state}, the agent ran in another sandbox before: {ran_before}"
+                );
+            }
+        }
+    }
+
+    // In each of these the sandbox may hold what the agent wrote.
+    #[tokio::test]
+    async fn a_sandbox_in_which_the_agent_may_have_run_is_never_deleted() {
+        type Case = (&'static str, Option<&'static str>, fn(&World, DateTime<Utc>));
+        let seal = || B256::from(SEAL);
+        let cases: [Case; 7] = [
+            ("a sandbox that is started again, its agent has not reported yet", Some(attestor_shared::traits::RESUME_NOT_STARTED), |w, now| {
+                w.boot_made(Some("sb-1"), now - Duration::hours(1));
+            }),
+            ("a reset or retry was cut off, the row still has the old sandbox", None, |w, now| {
+                w.boot_made(None, now);
+            }),
+            ("the new sandbox is another one", None, |w, now| {
+                w.boot_made(Some("sb-2"), now);
+            }),
+            ("the agent has got its keys", None, |w, now| {
+                w.boot_made(Some("sb-1"), now);
+                w.repo.status_bindings.lock().unwrap().insert(B256::from(SEAL), [9; 32]);
+            }),
+            ("the agent has reported from it", None, |w, now| {
+                w.boot_made(Some("sb-1"), now - Duration::hours(1));
+                w.repo.heartbeats.lock().unwrap().insert(B256::from(SEAL), now - Duration::minutes(30));
+            }),
+            ("the boot is over", None, |w, now| {
+                w.boot_made(Some("sb-1"), now);
+                w.repo.boot_authorizations.lock().unwrap().get_mut(&B256::from(SEAL)).unwrap().enabled = false;
+            }),
+            ("nobody knows what it was made for", None, |_, _| {}),
+        ];
+        let now = Utc::now();
+        for (case, reason, set_up) in cases {
+            for state in ["error", "build_failed"] {
+                let w = World::new(reason, None);
+                set_up(&w, now);
+                w.set_state(Some(state), None);
+                w.run(now).await;
+                match w.stage() {
+                    StageStatus::Failed { reason, .. } => {
+                        assert_eq!(reason, format!("sandbox {state}"), "{case}");
+                    }
+                    other => panic!("{case}: expected Failed, got {other:?}"),
+                }
+                assert_eq!(w.repo.by_seal.lock().unwrap()[&seal()].sandbox_id.as_deref(), Some("sb-1"), "{case}");
+                assert_eq!(
+                    w.sandbox.admin_delete_calls.load(Ordering::SeqCst),
+                    0,
+                    "{case}"
+                );
+            }
         }
     }
 

@@ -136,7 +136,7 @@ enum Act {
     Hold,
     Keep,
     Stop(String, bool),
-    Fail(String, bool, bool),
+    Fail(String),
 }
 
 enum Probe {
@@ -380,15 +380,13 @@ pub async fn reconcile_stale_runners<H, F>(
             Err(_) => crate::jobs::ProviderView::Unknown,
         };
         let act = match lookup {
-            Ok(None) => Act::Fail("the sandbox is gone".to_string(), false, false),
+            Ok(None) => Act::Fail("the sandbox is gone".to_string()),
             Ok(Some(ref i)) => {
                 match seen {
                     crate::jobs::ProviderView::Missing => unreachable!("Missing comes from the lookup"),
-                    crate::jobs::ProviderView::Broken => Act::Fail(
-                        format!("sandbox {}", i.state),
-                        matches!(i.state.as_str(), "error" | "build_failed"),
-                        false,
-                    ),
+                    crate::jobs::ProviderView::Broken => {
+                        Act::Fail(format!("sandbox {}", i.state))
+                    }
                     crate::jobs::ProviderView::Draining
                     | crate::jobs::ProviderView::Down => Act::Stop(
                         attestor_shared::broker::stop_reason_in_words(i.stop_reason.as_deref())
@@ -503,11 +501,12 @@ pub async fn reconcile_stale_runners<H, F>(
         // A lifecycle job (a reset onto a new sandbox, a resume) may have
         // moved this row on while the sandbox was being inspected. The
         // verdict lands only while the row still names this sandbox, is
-        // running and is still stale, and a sandbox is reaped only after
-        // that write landed.
+        // running and is still stale. No verdict deletes the sandbox: the
+        // agent ran in it, and its disk is the only copy of what the agent
+        // has not saved.
         let cutoff = now - window();
         let slow_start_stop = matches!(act, Act::Stop(_, true));
-        let (stage, event, reap, stop) = match act {
+        let (stage, event, stop) = match act {
             Act::Skip => {
                 tracing::warn!(?seal_id, sandbox_id = %sb, "sweep: heartbeat stale but /healthz answers — leaving alone");
                 continue;
@@ -524,17 +523,15 @@ pub async fn reconcile_stale_runners<H, F>(
                     reason: reason.clone(),
                 },
                 WsEvent::ContainerStopped { seal_id, reason },
-                false,
                 stop,
             ),
-            Act::Fail(reason, reap, stop) => (
+            Act::Fail(reason) => (
                 StageStatus::Failed {
                     at: now,
                     reason: reason.clone(),
                 },
                 WsEvent::ContainerFailed { seal_id, reason },
-                reap,
-                stop,
+                false,
             ),
         };
         let target = stage.state_tag();
@@ -581,13 +578,8 @@ pub async fn reconcile_stale_runners<H, F>(
         if slow_start_stop {
             let _ = deployments.set_start_seen_at(seal_id, &sb, None).await;
         }
-        if reap {
-            if let Err(e) = sandbox.admin_delete(&sb).await {
-                tracing::warn!(?seal_id, sandbox_id = %sb, error = %e, "sweep: admin_delete failed (non-fatal)");
-            }
-        }
         let _ = events.publish(event).await;
-        tracing::info!(?seal_id, sandbox_id = %sb, reaped = reap, stage = target, "sweep: stale runner reconciled");
+        tracing::info!(?seal_id, sandbox_id = %sb, stage = target, "sweep: stale runner reconciled");
     }
     if held > 0 {
         tracing::info!(
@@ -1376,12 +1368,12 @@ mod tests {
 
     #[tokio::test]
     async fn the_providers_own_verdicts_do_not_wait_for_the_report_path() {
-        let cases: [(Option<&str>, bool, bool); 3] = [
-            (None, true, false),
-            (Some("error"), true, true),
-            (Some("stopped"), false, false),
+        let cases: [(Option<&str>, bool); 3] = [
+            (None, true),
+            (Some("error"), true),
+            (Some("stopped"), false),
         ];
-        for (state, failed, reaped) in cases {
+        for (state, failed) in cases {
             let now = Utc::now();
             let mut w = World::new(now);
             // The statement is unavailable (say, it does not pin this
@@ -1403,7 +1395,7 @@ mod tests {
             }
             assert_eq!(
                 w.sandbox.admin_delete_calls.load(Ordering::SeqCst),
-                reaped as u64,
+                0,
                 "{state:?}"
             );
         }
@@ -1649,13 +1641,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_broken_sandbox_fails_even_with_a_start_requested() {
-        for (state, desired, reaped) in [
-            ("build_failed", Some("started"), true),
-            ("error", Some("started"), true),
-            ("destroyed", Some("started"), false),
-            ("destroying", Some("started"), false),
-            ("started", Some("destroyed"), false),
+    async fn a_broken_sandbox_fails_even_with_a_start_requested_and_keeps_the_agents_disk() {
+        for (state, desired) in [
+            ("build_failed", Some("started")),
+            ("error", Some("started")),
+            ("error", None),
+            ("destroyed", Some("started")),
+            ("destroying", Some("started")),
+            ("started", Some("destroyed")),
         ] {
             let now = Utc::now();
             let mut w = World::new(now);
@@ -1669,7 +1662,7 @@ mod tests {
             );
             assert_eq!(
                 w.sandbox.admin_delete_calls.load(Ordering::SeqCst),
-                reaped as u64,
+                0,
                 "{state}"
             );
         }

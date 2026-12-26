@@ -23,7 +23,7 @@ All six follow one rule. The first three follow the table below; the last three 
   - for the deadline, the row is still Submitted past its deadline.
 
   The write after the stop carries the same condition.
-- **These paths delete only `error` and `build_failed` sandboxes.** Sandboxes that no row holds any more are deleted by the reaper (under "The other paths").
+- **None of these paths deletes a sandbox in which the agent ran.** Its disk is the only copy of what the agent has not saved, also when the provider reports `error`. It goes when a reset or a retry replaces it, or with a transfer. Only the deadline deletes one, and only an `error` or `build_failed` sandbox that was made for the very boot that failed and in which the agent never came up: the row has no `provision_timeout_reason`, the sandbox holds the boot's current ticket, and the agent has neither fetched its keys nor reported from it. After a reset or a retry that was cut off the row still names the old sandbox, which holds a ticket of before: it stays. Sandboxes that no row holds any more are deleted by the reaper (under "The other paths").
 
 ## The provider's view
 There is one classifier, `ProviderView::of(state, desired_state)`, used by all three paths.
@@ -84,7 +84,7 @@ The start states are `starting`, `restoring`, `creating`, `pulling_snapshot`, `p
 | Draining | Stopped "stopped by the provider", no call. | As Down. | Stopped, no call. |
 | Down | Stopped "stopped by the provider", no call. | For a start of an existing sandbox, Stopped `resume_not_started`; for a new deploy, Failed "provision timeout". | Stopped, no call. |
 | Missing | Failed "the sandbox is gone". | Failed "the sandbox is gone". | Failed "the sandbox is gone", no call. |
-| Broken | Failed; delete it if `error` or `build_failed`. | Failed; delete it if `error` or `build_failed`. | Failed, no call. |
+| Broken | Failed. The sandbox stays. | Failed. The sandbox stays, unless it was made for this boot and the agent never came up in it: then it is deleted if `error` or `build_failed`. | Failed, no call. |
 | Unknown | Keep, with a warning. | Keep Submitted; set the deadline 5 minutes ahead, with a warning. | Call stop. If the call succeeds, Stopped. If it fails, the job fails with its reason. |
 
 - **An owner's stop on the account way is sent at once**, whatever the view is: the last column is the deposit way's. The broker takes every stop on (200 and 202 both count), and the row is Stopped. Only after a refusal is the state read, and the outcome is then as for a failed call below: a stop that nobody took on is not recorded as Stopped. A 404 gives Failed "the sandbox is gone".
@@ -175,8 +175,13 @@ An agent's identity is complete when its data is stored and its mint is confirme
   - 对截止期，该行仍然是超过截止期的 Submitted。
 
   停止之后的写入携带相同的条件。
-- **这些路径只删除 `error` 和 `build_failed` 的沙箱。** 不再被任何行持有的沙箱
-  由回收器删除（见"其他路径"）。
+- **这些路径都不删除 agent 运行过的沙箱。** 它的磁盘是 agent 尚未保存的内容的
+  唯一副本，provider 报告 `error` 时也一样。重置或重试用新沙箱替换它时才会删除
+  它，转移时也会。只有截止期会删除沙箱，而且只删除 `error` 或 `build_failed`、
+  为失败的这次启动新建、agent 从未在其中起来过的沙箱：该行没有
+  `provision_timeout_reason`，沙箱持有这次启动的当前票据，agent 既没有取过密钥，
+  也没有从中上报过。重置或重试中途断掉时，该行仍然指向旧沙箱，旧沙箱持有的是
+  之前的票据，因此保留。不再被任何行持有的沙箱由回收器删除（见"其他路径"）。
 
 ## provider 的视图
 
@@ -274,7 +279,7 @@ An agent's identity is complete when its data is stored and its mint is confirme
 | Draining | 记录 Stopped "stopped by the provider"，不调用。 | 按 Down 处理。 | 记录 Stopped，不调用。 |
 | Down | 记录 Stopped "stopped by the provider"，不调用。 | 对已有沙箱的启动，记录 Stopped `resume_not_started`；对新部署，记录 Failed "provision timeout"。 | 记录 Stopped，不调用。 |
 | Missing | 记录 Failed "the sandbox is gone"。 | 记录 Failed "the sandbox is gone"。 | 记录 Failed "the sandbox is gone"，不调用。 |
-| Broken | 记录 Failed；若为 `error` 或 `build_failed` 则删除。 | 记录 Failed；若为 `error` 或 `build_failed` 则删除。 | 记录 Failed，不调用。 |
+| Broken | 记录 Failed。沙箱保留。 | 记录 Failed。沙箱保留；只有为这次启动新建、agent 从未在其中起来过的，若为 `error` 或 `build_failed` 则删除。 | 记录 Failed，不调用。 |
 | Unknown | 保留，并给出警告。 | 保持 Submitted；截止时间顺延 5 分钟，并给出警告。 | 调用停止。成功则记录 Stopped；失败则该作业以其原因失败。 |
 
 - **账户路径上，所有者的停止立即发出**，无论视图是什么：表的最后一列只适用于

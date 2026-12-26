@@ -54,7 +54,8 @@ worker 会从下一次 heartbeat 得知自己的 job 已被 reap，随即放弃�
 
 sweep 还会把容器已经 15 min 没有发 `/status` 的 running deployment 与它的 sandbox
 对账。provider 给出答复时以它为准：sandbox 已删除则把 agent 标为 failed；sandbox 处于
-`error` 则标为 failed 并删除 sandbox；其他非运行状态标为 stopped，owner 可以 resume。
+`error` 也标为 failed，但不删除 sandbox：它的磁盘是 agent 尚未保存的内容的唯一
+副本；其他非运行状态标为 stopped，owner 可以 resume。
 sandbox 处于 started，或 provider 查不到它的状态时，由 agent 的 `/healthz` 决定：
 没有应答时，sweep 停掉它的 sandbox，并把 agent 标为 stopped；不删除 sandbox，计费就此
 结束、磁盘保留。provider 让 sandbox 一直停在起始状态且没有期望状态时，心跳过期满半小时同样
