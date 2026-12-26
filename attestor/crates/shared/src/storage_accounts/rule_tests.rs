@@ -606,7 +606,7 @@ async fn a_guest_key_of_a_merge_costs_what_there_is_to_read() {
     assert_eq!(told.read.len(), 1);
     assert_eq!(told.read[0].account, host_account);
     let row = store.guest(&host_account, reader).await.unwrap().unwrap();
-    let budget = guest_month_micros(5_000_000);
+    let budget = guest_month_micros(&[5_000_000]);
     assert_eq!(
         row.month_micros, budget,
         "its month is worth the bytes it has to read"
@@ -1244,7 +1244,7 @@ async fn a_longer_list_raises_the_guest_key_s_month() {
         reader,
         LI,
         &host_account,
-        5_000_000,
+        &[5_000_000],
         now,
     )
     .await
@@ -1259,7 +1259,7 @@ async fn a_longer_list_raises_the_guest_key_s_month() {
         reader,
         LI,
         &host_account,
-        50_000_000,
+        &[50_000_000],
         now,
     )
     .await
@@ -1268,7 +1268,7 @@ async fn a_longer_list_raises_the_guest_key_s_month() {
     assert_eq!(grown.secret, first.secret);
     assert_eq!(
         grown.row.month_micros,
-        guest_month_micros(50_000_000),
+        guest_month_micros(&[50_000_000]),
         "the month is worth the bigger list"
     );
     assert_eq!(
@@ -1278,7 +1278,7 @@ async fn a_longer_list_raises_the_guest_key_s_month() {
             .unwrap()
             .unwrap()
             .month_micros,
-        guest_month_micros(50_000_000)
+        guest_month_micros(&[50_000_000])
     );
 }
 
@@ -1298,7 +1298,7 @@ async fn a_guest_key_is_worth_its_list_from_the_first_day() {
         reader,
         LI,
         &host_account,
-        50_000_000,
+        &[50_000_000],
         1_798_190_000,
     )
     .await
@@ -1309,7 +1309,7 @@ async fn a_guest_key_is_worth_its_list_from_the_first_day() {
         .find(|key| key.holder == reader)
         .unwrap();
     assert!(
-        matches!(made.role, KeyRole::Guest { month_micros, .. } if month_micros == guest_month_micros(50_000_000)),
+        matches!(made.role, KeyRole::Guest { month_micros, .. } if month_micros == guest_month_micros(&[50_000_000])),
         "the account service knows what the key may cost from its first day"
     );
 }
@@ -1331,7 +1331,7 @@ async fn a_guest_key_that_was_revoked_is_followed_by_the_next_number() {
         reader,
         LI,
         &host_account,
-        5_000_000,
+        &[5_000_000],
         now,
     )
     .await
@@ -1349,7 +1349,7 @@ async fn a_guest_key_that_was_revoked_is_followed_by_the_next_number() {
         reader,
         LI,
         &host_account,
-        5_000_000,
+        &[5_000_000],
         now + 24 * 86_400,
     )
     .await
@@ -1378,7 +1378,7 @@ async fn after_an_extension_the_row_says_the_new_end() {
         reader,
         LI,
         &host_account,
-        5_000_000,
+        &[5_000_000],
         now,
     )
     .await
@@ -1394,7 +1394,7 @@ async fn after_an_extension_the_row_says_the_new_end() {
         reader,
         LI,
         &host_account,
-        5_000_000,
+        &[5_000_000],
         later,
     )
     .await

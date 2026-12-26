@@ -504,7 +504,7 @@ impl AgentStorage for AccountStorage {
                 });
             } else {
                 let guest = self
-                    .guest_for(reader, owner, &account, account_bytes(&files, &account))
+                    .guest_for(reader, owner, &account, account_sizes(&files, &account))
                     .await
                     .map_err(guest_said)?;
                 read.push(ReadKey {
@@ -791,12 +791,12 @@ fn row_alone_standing(row: &StorageRow, owner: Address) -> CardStanding {
     standing_for(row, owner, None)
 }
 
-fn account_bytes(files: &[AgentFile], account: &str) -> u64 {
+fn account_sizes(files: &[AgentFile], account: &str) -> Vec<u64> {
     files
         .iter()
         .filter(|file| file.account == account)
         .map(|file| file.size)
-        .sum()
+        .collect()
 }
 
 impl AccountStorage {
@@ -883,7 +883,7 @@ impl AccountStorage {
         reader: SealId,
         owner: Address,
         account: &str,
-        bytes: u64,
+        sizes: Vec<u64>,
     ) -> Result<settle::Guest, settle::SettleError> {
         let service = self.service.as_deref().expect("asked with settings");
         settle::guest_key(
@@ -894,7 +894,7 @@ impl AccountStorage {
             reader,
             owner,
             account,
-            bytes,
+            &sizes,
             (self.now)(),
         )
         .await
@@ -922,7 +922,7 @@ impl AccountStorage {
         let others = other_accounts(files, Some(&account));
         let guest_futures: Vec<_> = others
             .iter()
-            .map(|other| self.guest_for(agent, owner, other, account_bytes(files, other)))
+            .map(|other| self.guest_for(agent, owner, other, account_sizes(files, other)))
             .collect();
         let (guests, (looked, fresh)) = tokio::join!(
             futures::future::join_all(guest_futures),

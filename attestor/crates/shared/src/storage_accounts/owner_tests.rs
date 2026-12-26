@@ -33,7 +33,7 @@ async fn asked_by(
         reader,
         owner,
         account,
-        5_000_000,
+        &[5_000_000],
         NOW,
     )
     .await

@@ -2117,9 +2117,9 @@ async fn wherever_it_dies_the_next_accept_start_or_pass_finishes_it_the_same_way
 
 #[test]
 fn a_guest_pays_little_and_only_by_what_there_is_to_read() {
-    assert_eq!(guest_month_micros(0), 10_000);
-    assert_eq!(guest_month_micros(2_u64.pow(30)), 260_000);
-    assert_eq!(guest_month_micros(100), 10_005);
+    assert_eq!(guest_month_micros(&[0]), 10_000);
+    assert_eq!(guest_month_micros(&[2_u64.pow(30)]), 260_000);
+    assert_eq!(guest_month_micros(&[100]), 10_005);
 }
 
 #[tokio::test]
@@ -2141,7 +2141,7 @@ async fn a_guest_key_lasts_a_month_and_grows_with_the_list() {
         reader,
         LI,
         &account,
-        5_000_000,
+        &[5_000_000],
         now,
     )
     .await
@@ -2160,7 +2160,7 @@ async fn a_guest_key_lasts_a_month_and_grows_with_the_list() {
         reader,
         LI,
         &account,
-        5_000 * 2,
+        &[5_000 * 2],
         now,
     )
     .await
@@ -2179,7 +2179,7 @@ async fn a_guest_key_lasts_a_month_and_grows_with_the_list() {
         reader,
         LI,
         &account,
-        5_000_000,
+        &[5_000_000],
         now,
     )
     .await
@@ -2210,7 +2210,7 @@ async fn a_guest_key_that_ends_its_number_starts_the_next_one() {
         reader,
         LI,
         &account,
-        5_000_000,
+        &[5_000_000],
         now,
     )
     .await
@@ -2226,7 +2226,7 @@ async fn a_guest_key_that_ends_its_number_starts_the_next_one() {
         reader,
         LI,
         &account,
-        5_000_000,
+        &[5_000_000],
         now,
     )
     .await
@@ -2253,7 +2253,7 @@ async fn a_guest_key_with_less_than_a_week_is_made_to_last_a_month_again() {
         reader,
         LI,
         &account,
-        5_000_000,
+        &[5_000_000],
         now,
     )
     .await
@@ -2269,7 +2269,7 @@ async fn a_guest_key_with_less_than_a_week_is_made_to_last_a_month_again() {
         reader,
         LI,
         &account,
-        5_000_000,
+        &[5_000_000],
         now,
     )
     .await
@@ -2299,7 +2299,7 @@ async fn two_guest_keys_at_once_are_one_and_the_same() {
             reader,
             LI,
             &account,
-            5_000_000,
+            &[5_000_000],
             now
         ),
         settle::guest_key(
@@ -2310,7 +2310,7 @@ async fn two_guest_keys_at_once_are_one_and_the_same() {
             reader,
             LI,
             &account,
-            5_000_000,
+            &[5_000_000],
             now
         )
     );
@@ -2344,7 +2344,7 @@ async fn a_guest_key_whose_answer_was_lost_is_made_the_same_again() {
         reader,
         LI,
         &account,
-        5_000_000,
+        &[5_000_000],
         now,
     )
     .await
@@ -2368,7 +2368,7 @@ async fn a_guest_key_whose_answer_was_lost_is_made_the_same_again() {
         reader,
         LI,
         &account,
-        5_000_000,
+        &[5_000_000],
         now,
     )
     .await
@@ -2401,7 +2401,7 @@ async fn a_guest_key_of_an_account_that_cannot_be_asked_is_unavailable() {
         reader,
         LI,
         &world.account,
-        5_000_000,
+        &[5_000_000],
         1_798_190_000,
     )
     .await
@@ -3219,7 +3219,7 @@ async fn a_short_guest_key_with_a_longer_list_is_extended_and_raised_at_once() {
         reader,
         LI,
         &account,
-        5_000_000,
+        &[5_000_000],
         now,
     )
     .await
@@ -3236,7 +3236,7 @@ async fn a_short_guest_key_with_a_longer_list_is_extended_and_raised_at_once() {
         reader,
         LI,
         &account,
-        50_000_000,
+        &[50_000_000],
         later,
     )
     .await
@@ -3245,7 +3245,7 @@ async fn a_short_guest_key_with_a_longer_list_is_extended_and_raised_at_once() {
         again.row.key_number, 1,
         "the same key is raised, not replaced"
     );
-    assert_eq!(again.row.month_micros, guest_month_micros(50_000_000));
+    assert_eq!(again.row.month_micros, guest_month_micros(&[50_000_000]));
     assert_eq!(
         again.row.expires_at,
         later + 30 * 86_400,
@@ -3253,7 +3253,7 @@ async fn a_short_guest_key_with_a_longer_list_is_extended_and_raised_at_once() {
     );
     assert_eq!(again.secret, first.secret);
     let kept = store.guest(&account, reader).await.unwrap().unwrap();
-    assert_eq!(kept.month_micros, guest_month_micros(50_000_000));
+    assert_eq!(kept.month_micros, guest_month_micros(&[50_000_000]));
     let said = service
         .calls()
         .iter()
@@ -3841,7 +3841,7 @@ async fn a_guest_key_the_service_no_longer_knows_starts_the_next_number() {
         reader,
         LI,
         &account,
-        5_000_000,
+        &[5_000_000],
         now,
     )
     .await
@@ -3857,7 +3857,7 @@ async fn a_guest_key_the_service_no_longer_knows_starts_the_next_number() {
         reader,
         LI,
         &account,
-        50_000,
+        &[50_000],
         now + 24 * 86_400,
     )
     .await

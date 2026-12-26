@@ -333,7 +333,7 @@ async fn a_guest_is_shown_by_its_row_and_never_by_its_secret() {
         AGENT,
         S,
         &account,
-        5_000_000,
+        &[5_000_000],
         1_798_190_000,
     )
     .await

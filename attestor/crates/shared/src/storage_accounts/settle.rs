@@ -441,8 +441,9 @@ const GUEST_LEFT: i64 = 7 * 86_400;
 
 /// What a guest may cost its host a month: a little, and five times what one
 /// download of everything the list names costs.
-pub(crate) fn guest_month_micros(bytes: u64) -> i64 {
-    let cost = ((bytes as u128) * 50_000).div_ceil(1 << 30);
+pub(crate) fn guest_month_micros(sizes: &[u64]) -> i64 {
+    let bytes = sizes.iter().map(|size| *size as u128).sum::<u128>();
+    let cost = (bytes * 50_000).div_ceil(1 << 30);
     10_000 + 5 * cost.min(i64::MAX as u128) as i64
 }
 
@@ -465,10 +466,10 @@ pub(crate) async fn guest_key(
     reader: SealId,
     owner: Address,
     account_id: &str,
-    bytes: u64,
+    sizes: &[u64],
     now: i64,
 ) -> Result<Guest, SettleError> {
-    let budget = guest_month_micros(bytes);
+    let budget = guest_month_micros(sizes);
     let old = store
         .guest(account_id, reader)
         .await
