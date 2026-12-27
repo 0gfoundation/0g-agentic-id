@@ -40,7 +40,6 @@ type modelChoice struct {
 	credential inference.ProviderCredential
 	source     string // "credentials", "deploy" (LEGACY(model-key)) or "none"
 	valueHash  string
-	holder     string
 	issue      string
 	// deployProvider is the create/reset key's provider when it is usable.
 	// LEGACY(model-key).
@@ -70,7 +69,7 @@ func (m *modelKeys) chooseKey(doc settings.Doc) modelChoice {
 		}
 		if eff.Provider != "" {
 			if k, ok := m.store.ModelKey(eff.Provider); ok {
-				return modelChoice{doc: eff, source: "credentials", valueHash: k.ValueHash, holder: strings.ToLower(k.Holder.Hex()), credential: inference.ProviderCredential{
+				return modelChoice{doc: eff, source: "credentials", valueHash: k.ValueHash, credential: inference.ProviderCredential{
 					Provider: k.Provider, APIKey: string(k.Value), RouteHash: k.RouteHash, Registry: k.Registry, Bound: true}}
 			}
 		}
@@ -137,7 +136,7 @@ func (m *modelKeys) registry(ctx context.Context, c inference.ProviderCredential
 
 // inUse is what the owner reads about the choice.
 func (c modelChoice) inUse() credentials.ModelInUse {
-	return credentials.ModelInUse{Provider: c.doc.Provider, Source: c.source, ValueHash: c.valueHash, Issue: c.issue, DeployProvider: c.deployProvider, Holder: c.holder}
+	return credentials.ModelInUse{Provider: c.doc.Provider, Source: c.source, ValueHash: c.valueHash, Issue: c.issue, DeployProvider: c.deployProvider}
 }
 
 // sameRoute reports whether a and b differ in the key alone: the same
@@ -188,7 +187,7 @@ var stoppedChoice = modelChoice{source: "stopped"}
 func (a modelApply) apply(ctx context.Context) string {
 	choice := a.keys.choose(a.current())
 	prev := a.applied()
-	same := choice.source == prev.source && choice.holder == prev.holder && choice.issue == prev.issue && choice.doc.Provider == prev.doc.Provider &&
+	same := choice.source == prev.source && choice.issue == prev.issue && choice.doc.Provider == prev.doc.Provider &&
 		choice.credential.APIKey == prev.credential.APIKey && sameRoute(choice.credential, prev.credential)
 	// A (re)start under way renders what it read before this change, and a
 	// reload asked for meanwhile is skipped; even with the choice rendered,

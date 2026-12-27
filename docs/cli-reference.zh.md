@@ -19,7 +19,7 @@ npx @0gfoundation/0g-agentdna --help
 | 交互 shell | 不带参数的 `npx @0gfoundation/0g-agentdna` 打开 manager 提示符（`0g-agentdna>`）；带上 agent 引用（`npx @0gfoundation/0g-agentdna 286`，或 `… use 286`）则直接进入该 agent 的会话 | 部署、对话、评分：日常人工使用 |
 | 一次性命令 | `npx @0gfoundation/0g-agentdna <command>` | 诊断与自动化：都支持 `--json` |
 
-要点：**一次性命令是 `doctor` / `status` / `list` / `settings` / `cred` / `providers` / `releases` / `update`。** 十进制的位置参数是 agentId，`0x…` 开头的是 sealId：两者都打开该 agent 的会话，所以命令名和 agent 引用不会冲突。`help` 打印帮助（同 `--help`）。shell 自己的命令词（`login`、`whoami`、`deploy`、`balance`、`start`……）会被拒绝，退出码 2（`UNKNOWN_COMMAND`），修复办法是运行 `0g-agentdna`，在里面输入；其他词都是未知命令（退出码 2，`UNKNOWN_COMMAND`），看起来像拼写错误时会给出最接近的命令（`doctr` → `0g-agentdna doctor`）。
+要点：**一次性命令是 `doctor` / `status` / `list` / `settings` / `cred` / `operator` / `providers` / `releases` / `update`。** 十进制的位置参数是 agentId，`0x…` 开头的是 sealId：两者都打开该 agent 的会话，所以命令名和 agent 引用不会冲突。`help` 打印帮助（同 `--help`）。shell 自己的命令词（`login`、`whoami`、`deploy`、`balance`、`start`……）会被拒绝，退出码 2（`UNKNOWN_COMMAND`），修复办法是运行 `0g-agentdna`，在里面输入；其他词都是未知命令（退出码 2，`UNKNOWN_COMMAND`），看起来像拼写错误时会给出最接近的命令（`doctr` → `0g-agentdna doctor`）。
 
 前提：**Node.js ≥ 22**（推荐：`nvm install 22 && nvm use 22`）。
 
@@ -30,6 +30,9 @@ npx @0gfoundation/0g-agentdna --help
 | `--json` | 机器输出：stdout 只输出一个 `{ok, data \| error}` envelope；所有进度信息写到 stderr。不带它时，错误是 stderr 上的一到两行纯文本（`error (<CODE>): …` 和 `fix: …`），给出 owner 在当前所在位置就能运行的命令 |
 | `--mine` | （仅 list）只列 `AGENTIC_PRIVATE_KEY` 名下的部署；需要 owner 签名，额外给出只有 owner 能看的字段（失败原因、sandboxId） |
 | `--phase <p>` | （仅 list）按 phase 过滤：`deploying` `running` `stopped` `offline` `failed` |
+| `--agents <id,…>` | （仅 operator issue）记录覆盖的 agent：十进制 agentId 或 `0x…` sealId，逗号分隔 |
+| `--permissions <name,…>` | （仅 operator issue）平台可以做的事，取自 `start` `stop` `status` `session` `logs` `settings` `merge` |
+| `--expires <days>` | （仅 operator issue）记录何时失效；省略则永不过期 |
 | `--help` | 帮助文本 |
 | `--version` | 包版本（与 SDK 的版本相同）；加 `--json` 时输出信封 `{ok: true, data: {version}}` |
 
@@ -101,7 +104,7 @@ owner 给 agent 的 sealed 凭据代理用的凭据（`sealed/CREDENTIALS.zh.md`
 
 | 子命令 | |
 |---|---|
-| `cred <agent>` / `ls` | 列出已存的条目（从不显示值；凭据集的版本只在 `--json` 里）；登录条目显示运行中的 agent 是否已登录（`logged in <time>`、`not done yet`，agent 没在运行时为 `unknown`）；然后是模型 key，标为 `in use` 或 `kept, not in use`，以及运行中的 agent 用的是哪把 key（`in use: the <provider> key given at create/reset`、`none — add one: …` 或 `unknown`）。owner 运行时，之后还会在 `held by 0x… (read-only: only its holder changes these)` 下列出其他持有人（operator，见 `sealed/CREDENTIALS.zh.md` 持有人）的条目，签名或 hash 对不上时标 `not verified`，与你的条目同名的标 `not used`；operator 运行时，列出它自己的凭据集 |
+| `cred <agent>` / `ls` | 列出已存的条目（从不显示值；凭据集的版本只在 `--json` 里）；登录条目显示运行中的 agent 是否已登录（`logged in <time>`、`not done yet`，agent 没在运行时为 `unknown`）；然后是模型 key，标为 `in use` 或 `kept, not in use`，以及运行中的 agent 用的是哪把 key（`in use: the <provider> key given at create/reset`、`none — add one: …` 或 `unknown`）。|
 | `cred <agent> set <name> [k=v …]` | 新增或修改一条。值在管道输入时从 stdin 读取，否则从不回显的输入提示读取；从不从参数读取。在提示处按 Enter 保留已存的值；如果也没给任何选项，什么都不写（`<name> unchanged`）。键：`preset=<name>`（`cred presets`）、`host=a,b`、`header='Name: … {v} …'`、`basic=<user>`、`query=<param>`、`body=<field>`、`path=yes`、`use=inject\|token_only\|sign`、`signer=<json>`（配合 `use=sign`：`sigv4`、`hmac`、`jwt`、`wallet`）、`token=<json>`（换 token 模板）、`writeback=yes\|no`、`reveal=yes\|no`、`expires=<YYYY-MM-DD\|unix>`、`desc=…`。`host=` 替换域名，任何位置键替换位置，其余保持不变。用预设新建条目时，先打印去哪里创建密钥 |
 | `cred <agent> set <name> preset=oauth2-refresh\|oauth2-client token_url=… client_id=… api_host=… [client_secret=<entry>] [scope=…]` | refresh token（会轮换并写回）或 client secret，由 sealed 换成 access token；agent 对 `<name>` 执行换 token，在 `api_host` 上把 `[[credential:derived:<name>]]` 当作 Bearer token 使用。给了 `scope=` 就固定；不给时，agent 可以申请 scope |
 | `cred <agent> rm <name>` | 删除一条（也去服务商那里吊销）；运行中的 agent 没接收这次删除时会说明（删除在它下次启动时生效） |
@@ -121,6 +124,17 @@ owner 给 agent 的 sealed 凭据代理用的凭据（`sealed/CREDENTIALS.zh.md`
 在 agent 的会话里（`0g-agentdna <agent>`），agent 在等的请求会在提示符处弹出：交出：`[y]` 一次 / `[a]` 总是 / `[n]` 拒绝；新增：`[s]` 现在设置（网页登录：`[s]` 加上它，由 agent 把自己的登录存进去，或 `[c]` 加上它并由你现在登录）；连接：`[c]` 现在连接（打印链接，会话等待连接完成；agent 请求把已有的连接指向另一个服务器时，两者都会显示，只提供 `[n]` 或以后再说：连接的服务器由你自己用 `connect` 修改）；`[Enter]` 留待以后。只有你自己的条目才提供 `[a]` 总是；对已存在条目的新增请求只提供 `[n]` 或以后再说（用 `set` 修改它）。不是会话自己写出的内容，会话都不会带着转义序列或控制字符打印：agent 的回复、活动、错误、任务 id 和结果、日志和参数都以纯文本输出。每个凭据提问都写明它针对哪个条目，并先重置终端（包括颜色）；提问出现之前输入的内容不算作它的回答（一行输入、还没按 Enter 发出的按键，或者提问出现时进来的一行）；会话输出被重定向时，不提供这些提问和输入值的提示（用 `/cred pending` 和 `/cred approve|deny <id>` 应答）；`[c]` 写明连接要用的域名。你回答时会再检查一次定义。回答作为你的下一条消息发给 agent，agent 就能接着做。
 
 写入和 `settings` 一样是比较并交换（退出码 3，`CREDENTIALS_CONFLICT`）。写入存到 attestor，并推给运行中的 agent；agent 没在运行时，在下次启动时生效。
+
+### `operator issue <holder> --agents <id,…> --permissions <name,…> [--expires <days>]`、`operator list`、`operator revoke <id>`、`operator revoke all`
+
+平台代表 owner 在其 agent 上行事所用的委托记录（[delegations.zh.md](./delegations.zh.md)）。三条命令都由 owner 签名（`AGENTIC_PRIVATE_KEY`），都访问 attestor 的 `/delegations` 路由。
+
+| 命令 | 作用 |
+|---|---|
+| `operator issue <holder> --agents <id,…> --permissions <name,…> [--expires <days>]` | 为平台的钱包 `<holder>` 签发一条 `operator` 记录：owner 做一次 EIP-712 签名，随后记录在 attestor 登记。权限不在 `start` `stop` `status` `session` `logs` `settings` `merge` 之内（绝不包含 `credentials`）或 agent 引用格式不对时，在钱包签名之前就拒绝（退出码 2，`BAD_FLAG`）；列出的 agent 的 agentSeal 地址就是 holder、某个 agent attestor 不认识、或 owner 不是每个列出 agent 的链上 owner 时，拒绝并说明原因。随后 stdout 输出一个 JSON 对象 `{record, signature}`（加 `--json` 时在 `data` 下），交给平台；平台以 `<holder>` 的私钥按 `new AgentDNA({ …, delegation: { record, signature, holderKey } })` 使用 |
+| `operator list` | owner 的 `operator` 记录及其状态：`active`、`expired` 或 `revoked`（`--json`：`id`、`holder`、`agents`、`permissions`、`issued_at`、`expires_at`、`state`、`revoked_at`） |
+| `operator revoke <id>` | 按记录 id 撤销一条，由 owner 签名，无论 attestor 是否见过它（`operator list` 只显示已注册的）；attestor 未见过的 id 输出“not registered with the attestor; revoked, so it can never act” |
+| `operator revoke all` | 撤销你签发的每条 `operator` 记录：`POST /delegations/revoke-all`，体为 `{"owner","kind":"operator"}`，owner 签名 `0GDelegationRevokeAll:<chainId>:<contract>:<owner>:operator:<unix>` |
 
 ### `providers`
 

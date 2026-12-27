@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { createWalletClient, getAddress, http, recoverMessageAddress, toHex } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 
@@ -11,6 +13,11 @@ const {
   SandboxGrantUnavailableError, SandboxGrantMissingError,
 } = await import('../dist/index.js');
 const browser = await import('../dist/browser.js');
+
+const SIGNER_VECTORS = JSON.parse(readFileSync(new URL('./assets/0g-sandbox-signer-vectors.json', import.meta.url), 'utf8'));
+const GRANT_VECTORS = JSON.parse(readFileSync(new URL('./assets/sandbox-grant-vectors.json', import.meta.url), 'utf8'));
+const sha256Hex = (text) => `0x${createHash('sha256').update(text, 'utf8').digest('hex')}`;
+const EMPTY_SHA = sha256Hex('');
 
 const OWNER = privateKeyToAccount('0x' + '3c'.repeat(32));
 const HOLDER = '0x' + '55'.repeat(20);
@@ -31,10 +38,11 @@ function mockAttestor({ grant, config, startStopStatus = 200, startStopBody = ''
   const server = createServer((req, res) => {
     const chunks = [];
     req.on('data', (c) => chunks.push(c));
-    req.on('end', () => {
+    req.on('end', async () => {
       const url = new URL(req.url, 'http://x');
-      const body = Buffer.concat(chunks).toString('utf8');
-      seen.push({ method: req.method, url: req.url, body: body ? JSON.parse(body) : null });
+      const text = Buffer.concat(chunks).toString('utf8');
+      const body = text ? JSON.parse(text) : null;
+      seen.push({ method: req.method, url: req.url, body, text });
       const json = (code, o) => {
         res.writeHead(code, { 'content-type': 'application/json' });
         res.end(JSON.stringify(o));
@@ -46,7 +54,9 @@ function mockAttestor({ grant, config, startStopStatus = 200, startStopBody = ''
         return json(200, { grantee: GRANTEE, grant: grant ?? null });
       }
       if ((req.method === 'POST' || req.method === 'DELETE') && url.pathname === '/sandbox-grant') {
-        return json(200, { ok: true });
+        const relay = await relayedGrant(req.method, body);
+        if (relay) return json(401, { error: relay });
+        return json(200, req.method === 'POST' ? { owner: OWNER.address, grantee: GRANTEE, actions: body.body === undefined ? [] : JSON.parse(body.body).actions, valid_until: 0, created_at: FIXED_NOW } : { revoked: true });
       }
       if (req.method === 'GET' && url.pathname === `/deployment/${SEAL}`) {
         return json(200, { seal_id: SEAL, sandbox_id: 'sb-1', settings_version: 2 });
@@ -64,6 +74,22 @@ function mockAttestor({ grant, config, startStopStatus = 200, startStopBody = ''
   return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({
     server, port: server.address().port, seen,
   })));
+}
+
+async function relayedGrant(method, body) {
+  const env = body?.sandbox_envelope;
+  if (!env || typeof env.signed_message_b64 !== 'string') return 'no envelope';
+  if (method === 'DELETE' && 'body' in body) return 'a revoke carries no body';
+  if (method === 'POST' && typeof body.body !== 'string') return 'a grant carries the body it was signed for';
+  const message = Buffer.from(env.signed_message_b64, 'base64').toString('utf8');
+  const signed = JSON.parse(message);
+  if (getAddress(await recoverMessageAddress({ message, signature: env.wallet_signature })) !== getAddress(env.wallet_address)) return 'signer mismatch';
+  if (signed.provider !== PROVIDER) return 'provider mismatch';
+  const expected = method === 'POST' ? 'POST:/api/grants' : `DELETE:/api/grants/${GRANTEE}`;
+  if (signed.action !== expected || signed.resource_id !== GRANTEE || JSON.stringify(signed.payload) !== '{}') return 'signed message does not name this request';
+  const digest = sha256Hex(method === 'POST' ? body.body : '');
+  if (signed.body_sha256 !== digest) return 'signed message must bind the request (action METHOD:path and body_sha256)';
+  return null;
 }
 
 async function withMock(opts, fn) {
@@ -163,13 +189,68 @@ test('allow signs the grant envelope to the /config grantee and POSTs it', async
     assert.equal(env.wallet_address, OWNER.address);
     const message = Buffer.from(env.signed_message_b64, 'base64').toString('utf8');
     const decoded = JSON.parse(message);
-    assert.equal(decoded.action, 'grant');
+    assert.equal(decoded.action, 'POST:/api/grants');
     assert.equal(decoded.resource_id, GRANTEE);
-    assert.deepEqual(decoded.payload, { actions: ['start', 'stop'], valid_until: 0 });
+    assert.deepEqual(decoded.payload, {});
     assert.equal(decoded.provider, PROVIDER);
     assert.ok(decoded.expires_at > Math.floor(Date.now() / 1000));
     assert.equal(getAddress(await recoverMessageAddress({ message, signature: env.wallet_signature })), getAddress(OWNER.address));
+    assert.equal(post.body.body, '{"actions":["start","stop"],"valid_until":0}');
+    assert.equal(decoded.body_sha256, sha256Hex(post.body.body));
+    assert.deepEqual(Object.keys(decoded), ['action', 'body_sha256', 'expires_at', 'nonce', 'payload', 'provider', 'resource_id']);
+    assert.ok(post.text.includes(JSON.stringify(post.body.body).slice(1, -1)), 'the body travels as the exact string');
   });
+});
+
+test('allow signs the actions and validity it is given, as the body the message hashes', async () => {
+  await withMock({}, async (s) => {
+    const ag = agAt(s.port);
+    const until = Math.floor(Date.now() / 1000) + 3600;
+    await ag.sandboxGrant.allow({ actions: ['start'], validUntil: until });
+    const post = s.seen.find((r) => r.method === 'POST' && r.url === '/sandbox-grant');
+    assert.equal(post.body.body, `{"actions":["start"],"valid_until":${until}}`);
+    const decoded = JSON.parse(Buffer.from(post.body.sandbox_envelope.signed_message_b64, 'base64').toString('utf8'));
+    assert.equal(decoded.body_sha256, sha256Hex(post.body.body));
+  });
+});
+
+test('sandboxCanonical signs the 0g-sandbox signer vectors and the grant vectors byte for byte', async () => {
+  const bound = [...SIGNER_VECTORS.filter((v) => v.body !== undefined), ...GRANT_VECTORS.cases];
+  assert.equal(bound.length, 5);
+  for (const v of bound) {
+    assert.equal(getAddress(await recoverMessageAddress({ message: v.message, signature: v.signature })), getAddress(v.address), v.name);
+    const nowSec = v.nowSec ?? v.expiresAt - 180;
+    const message = sandboxCanonical({
+      action: v.action, resourceId: v.resourceId, payload: v.payload, provider: v.provider, ttlSec: 180,
+      now: nowSec, nonce: v.nonce, body: v.body,
+    });
+    assert.equal(message, v.message, v.name);
+    assert.equal(Buffer.from(message, 'utf8').toString('base64'), v.messageB64, v.name);
+    assert.equal(sha256Hex(v.body), v.bodySha256, v.name);
+  }
+  for (const v of SIGNER_VECTORS.filter((x) => x.body === undefined)) {
+    const message = sandboxCanonical({ action: v.action, resourceId: v.resourceId, payload: v.payload, ttlSec: 180, now: v.expiresAt - 180, nonce: v.nonce });
+    assert.equal(message, v.message, v.name);
+    assert.equal(getAddress(await recoverMessageAddress({ message, signature: v.signature })), getAddress(v.address), v.name);
+  }
+  const [create, revoke, list] = GRANT_VECTORS.cases;
+  assert.deepEqual([create.action, revoke.action, list.action], ['POST:/api/grants', `DELETE:/api/grants/${create.resourceId}`, 'GET:/api/grants']);
+  assert.deepEqual([create.path, revoke.path, list.path], ['/api/grants', `/api/grants/${create.resourceId}`, '/api/grants']);
+  assert.deepEqual([create.method, revoke.method, list.method], ['POST', 'DELETE', 'GET']);
+  assert.equal(create.body, '{"actions":["start","stop"],"valid_until":0}');
+  assert.deepEqual([revoke.body, list.body], ['', '']);
+  assert.deepEqual([create.payload, revoke.payload, list.payload], [{}, {}, {}]);
+  assert.equal(list.resourceId, '');
+  assert.equal(revoke.body_sha256 ?? revoke.bodySha256, EMPTY_SHA);
+  assert.equal(list.bodySha256, EMPTY_SHA);
+  assert.deepEqual(GRANT_VECTORS.source, {
+    repository: '0gfoundation/0g-sandbox', commit: 'cf81597d5f3d9d571101271b3e0aa1de5b854e6b', file: 'sdk/ts/src/signer.ts', function: 'buildAuthHeaders',
+  });
+  assert.match(GRANT_VECTORS.about, /^Owner grant messages as 0g-sandbox signs them/);
+  for (const v of GRANT_VECTORS.cases) {
+    assert.equal(v.expiresAt, v.nowSec + 180, v.name);
+    assert.equal(v.bodySha256, sha256Hex(v.body), v.name);
+  }
 });
 
 test('revoke DELETEs a revoke-grant envelope with an empty payload', async () => {
@@ -180,11 +261,27 @@ test('revoke DELETEs a revoke-grant envelope with an empty payload', async () =>
     assert.ok(del, 'no DELETE /sandbox-grant');
     const message = Buffer.from(del.body.sandbox_envelope.signed_message_b64, 'base64').toString('utf8');
     const decoded = JSON.parse(message);
-    assert.equal(decoded.action, 'revoke-grant');
+    assert.equal(decoded.action, `DELETE:/api/grants/${GRANTEE}`);
     assert.equal(decoded.resource_id, GRANTEE);
     assert.deepEqual(decoded.payload, {});
     assert.equal(decoded.provider, PROVIDER);
+    assert.equal(decoded.body_sha256, EMPTY_SHA);
+    assert.equal('body' in del.body, false, 'a revoke carries no body');
+    assert.deepEqual(del.text, JSON.stringify({ sandbox_envelope: del.body.sandbox_envelope }));
+    assert.equal(getAddress(await recoverMessageAddress({ message, signature: del.body.sandbox_envelope.wallet_signature })), getAddress(OWNER.address));
   });
+});
+
+test('a config without sandbox_provider_addr refuses the grant before the wallet is asked', async () => {
+  const s = await mockAttestor({ config: { sandbox_provider_addr: null } });
+  try {
+    const ag = agAt(s.port);
+    await assert.rejects(ag.sandboxGrant.allow(), SandboxGrantUnavailableError);
+    await assert.rejects(ag.sandboxGrant.revoke(), SandboxGrantUnavailableError);
+    assert.equal(s.seen.some((r) => r.method === 'POST' || r.method === 'DELETE'), false);
+  } finally {
+    s.server.close();
+  }
 });
 
 test('allow and revoke refuse before any request on a session delegation', async () => {
@@ -283,12 +380,15 @@ test('ensureSandboxGrant: no grant → one personal_sign of the canonical messag
     const message = Buffer.from(env.signed_message_b64, 'base64').toString('utf8');
     assert.equal(signs[0].params[0], toHex(message));
     const decoded = JSON.parse(message);
-    assert.equal(decoded.action, 'grant');
+    assert.equal(decoded.action, 'POST:/api/grants');
     assert.equal(decoded.resource_id, GRANTEE);
-    assert.deepEqual(decoded.payload, { actions: ['start', 'stop'], valid_until: 0 });
+    assert.deepEqual(decoded.payload, {});
     assert.equal(decoded.provider, PROVIDER);
     assert.equal(getAddress(await recoverMessageAddress({ message, signature: env.wallet_signature })), getAddress(OWNER.address));
     assert.equal(env.wallet_address, OWNER.address);
+    assert.equal(post.body.body, '{"actions":["start","stop"],"valid_until":0}');
+    assert.equal(decoded.body_sha256, sha256Hex(post.body.body));
+    assert.deepEqual(Object.keys(post.body), ['sandbox_envelope', 'body']);
   });
 });
 
@@ -341,7 +441,7 @@ test('ensureSandboxGrant: no sandbox_grantee → SandboxGrantUnavailableError', 
   const s = await mockAttestor({ config: { sandbox_grantee: null } });
   try {
     await assert.rejects(
-      ensureSandboxGrant({ attestorUrl: `http://127.0.0.1:${s.port}`, owner: OWNER.address }),
+      ensureSandboxGrant({ attestorUrl: `http://127.0.0.1:${s.port}`, owner: OWNER.address, provider: eip1193([]) }),
       SandboxGrantUnavailableError,
     );
   } finally {

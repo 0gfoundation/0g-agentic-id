@@ -73,7 +73,7 @@ function mockAttestor(permissionOf) {
           const raw = Buffer.from(recordB64, 'base64').toString('utf8');
           const record = parseDelegationRecord(JSON.parse(raw));
           const verdict = await checkDelegation(
-            record, delegationSig, DOMAIN, signer, SEAL, AGENT_SEAL, OWNER.address, permission, now + 10, () => false,
+            record, delegationSig, DOMAIN, signer, SEAL, AGENT_SEAL, OWNER.address, 0, permission, now + 10, () => false,
           );
           if (!verdict.allow) { json(403, { error: verdict.refusal }); return; }
           findings.check = 'delegated:allow';

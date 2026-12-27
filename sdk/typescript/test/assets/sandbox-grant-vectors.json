@@ -1,0 +1,65 @@
+{
+  "about": "Owner grant messages as 0g-sandbox signs them: each case was produced by running sdk/ts/src/signer.ts buildAuthHeaders of 0gfoundation/0g-sandbox at cf81597d with the inputs named here, so the SDK signs the same bytes for POST /api/grants, DELETE /api/grants/<grantee> and GET /api/grants.",
+  "source": {
+    "repository": "0gfoundation/0g-sandbox",
+    "commit": "cf81597d5f3d9d571101271b3e0aa1de5b854e6b",
+    "file": "sdk/ts/src/signer.ts",
+    "function": "buildAuthHeaders"
+  },
+  "cases": [
+    {
+      "name": "grant-create",
+      "method": "POST",
+      "path": "/api/grants",
+      "body": "{\"actions\":[\"start\",\"stop\"],\"valid_until\":0}",
+      "bodySha256": "0x2979dd985e6fab36445a2a35cc5d79454d37dceb03fcef20020bef91873af3e6",
+      "action": "POST:/api/grants",
+      "resourceId": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+      "payload": {},
+      "provider": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+      "nonce": "000102030405060708090a0b0c0d0e0f",
+      "nowSec": 1893450000,
+      "expiresAt": 1893450180,
+      "message": "{\"action\":\"POST:/api/grants\",\"body_sha256\":\"0x2979dd985e6fab36445a2a35cc5d79454d37dceb03fcef20020bef91873af3e6\",\"expires_at\":1893450180,\"nonce\":\"000102030405060708090a0b0c0d0e0f\",\"payload\":{},\"provider\":\"0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC\",\"resource_id\":\"0x70997970C51812dc3A010C7d01b50e0d17dc79C8\"}",
+      "messageB64": "eyJhY3Rpb24iOiJQT1NUOi9hcGkvZ3JhbnRzIiwiYm9keV9zaGEyNTYiOiIweDI5NzlkZDk4NWU2ZmFiMzY0NDVhMmEzNWNjNWQ3OTQ1NGQzN2RjZWIwM2ZjZWYyMDAyMGJlZjkxODczYWYzZTYiLCJleHBpcmVzX2F0IjoxODkzNDUwMTgwLCJub25jZSI6IjAwMDEwMjAzMDQwNTA2MDcwODA5MGEwYjBjMGQwZTBmIiwicGF5bG9hZCI6e30sInByb3ZpZGVyIjoiMHgzQzQ0Q2REZEI2YTkwMGZhMmI1ODVkZDI5OWUwM2QxMkZBNDI5M0JDIiwicmVzb3VyY2VfaWQiOiIweDcwOTk3OTcwQzUxODEyZGMzQTAxMEM3ZDAxYjUwZTBkMTdkYzc5QzgifQ==",
+      "signature": "0x611f433fc0dce2cb8697f2eb694f55522dfb440bd0ab172b15d5cc221342a95b636e138a47e51259eea14f46d9c788863302fabf105cd13cea392bf41c2b989e1b",
+      "address": "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
+    },
+    {
+      "name": "grant-revoke",
+      "method": "DELETE",
+      "path": "/api/grants/0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+      "body": "",
+      "bodySha256": "0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "action": "DELETE:/api/grants/0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+      "resourceId": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+      "payload": {},
+      "provider": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+      "nonce": "000102030405060708090a0b0c0d0e0f",
+      "nowSec": 1893450000,
+      "expiresAt": 1893450180,
+      "message": "{\"action\":\"DELETE:/api/grants/0x70997970C51812dc3A010C7d01b50e0d17dc79C8\",\"body_sha256\":\"0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\",\"expires_at\":1893450180,\"nonce\":\"000102030405060708090a0b0c0d0e0f\",\"payload\":{},\"provider\":\"0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC\",\"resource_id\":\"0x70997970C51812dc3A010C7d01b50e0d17dc79C8\"}",
+      "messageB64": "eyJhY3Rpb24iOiJERUxFVEU6L2FwaS9ncmFudHMvMHg3MDk5Nzk3MEM1MTgxMmRjM0EwMTBDN2QwMWI1MGUwZDE3ZGM3OUM4IiwiYm9keV9zaGEyNTYiOiIweGUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJleHBpcmVzX2F0IjoxODkzNDUwMTgwLCJub25jZSI6IjAwMDEwMjAzMDQwNTA2MDcwODA5MGEwYjBjMGQwZTBmIiwicGF5bG9hZCI6e30sInByb3ZpZGVyIjoiMHgzQzQ0Q2REZEI2YTkwMGZhMmI1ODVkZDI5OWUwM2QxMkZBNDI5M0JDIiwicmVzb3VyY2VfaWQiOiIweDcwOTk3OTcwQzUxODEyZGMzQTAxMEM3ZDAxYjUwZTBkMTdkYzc5QzgifQ==",
+      "signature": "0x9ed3d6b0442f80fd4d1bfdb7df54136387c07b92f99c7f128b24e62ca9609c076136a26fbd4ba6196b9ff585af095820ee7912d8280a0a9970786239634a07ac1c",
+      "address": "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
+    },
+    {
+      "name": "grant-list",
+      "method": "GET",
+      "path": "/api/grants",
+      "body": "",
+      "bodySha256": "0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "action": "GET:/api/grants",
+      "resourceId": "",
+      "payload": {},
+      "provider": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+      "nonce": "000102030405060708090a0b0c0d0e0f",
+      "nowSec": 1893450000,
+      "expiresAt": 1893450180,
+      "message": "{\"action\":\"GET:/api/grants\",\"body_sha256\":\"0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\",\"expires_at\":1893450180,\"nonce\":\"000102030405060708090a0b0c0d0e0f\",\"payload\":{},\"provider\":\"0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC\",\"resource_id\":\"\"}",
+      "messageB64": "eyJhY3Rpb24iOiJHRVQ6L2FwaS9ncmFudHMiLCJib2R5X3NoYTI1NiI6IjB4ZTNiMGM0NDI5OGZjMWMxNDlhZmJmNGM4OTk2ZmI5MjQyN2FlNDFlNDY0OWI5MzRjYTQ5NTk5MWI3ODUyYjg1NSIsImV4cGlyZXNfYXQiOjE4OTM0NTAxODAsIm5vbmNlIjoiMDAwMTAyMDMwNDA1MDYwNzA4MDkwYTBiMGMwZDBlMGYiLCJwYXlsb2FkIjp7fSwicHJvdmlkZXIiOiIweDNDNDRDZERkQjZhOTAwZmEyYjU4NWRkMjk5ZTAzZDEyRkE0MjkzQkMiLCJyZXNvdXJjZV9pZCI6IiJ9",
+      "signature": "0xaa7fa4a33c5f79570588f803fe35797c0419c2a6310fd36da9f9ffeaf57d2c587873e24a1b78f236da4e8b871962829d173b1cd9db4fa88d8c6359bbb131e1271c",
+      "address": "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
+    }
+  ]
+}

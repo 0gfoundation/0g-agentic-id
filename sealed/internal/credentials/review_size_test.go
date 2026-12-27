@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/crypto"
 )
 
 // Review of #286: a sealed value carries "&", "<" and ">" as they are (they
@@ -49,7 +48,7 @@ func TestWebLoginsTogetherStayWithinTheBootBudget(t *testing.T) {
 	if saved < 15 {
 		t.Fatalf("only %d near-cap logins fit", saved)
 	}
-	if total := s.writebackTotal(crypto.PubkeyToAddress(f.owner.PublicKey), "w0", s.values["w0"]); total > writebackBudget {
+	if total := s.writebackTotal("w0", s.values["w0"]); total > writebackBudget {
 		t.Fatalf("the kept logins take %d, over %d", total, writebackBudget)
 	}
 }

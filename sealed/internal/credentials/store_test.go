@@ -18,36 +18,10 @@ import (
 	"seal-verify/internal/credproxy"
 )
 
-type memPersist struct {
-	v      Mark
-	others map[string]Mark
-}
+type memPersist struct{ v Mark }
 
-func (m *memPersist) LoadHighest(holder string) (Mark, error) {
-	if holder == "" {
-		return m.v, nil
-	}
-	return m.others[holder], nil
-}
-
-func (m *memPersist) SaveHighest(holder string, v Mark) error {
-	if holder == "" {
-		m.v = v
-		return nil
-	}
-	if m.others == nil {
-		m.others = map[string]Mark{}
-	}
-	m.others[holder] = v
-	return nil
-}
-
-func holderHook(wb func(context.Context, string, Writeback) error) func(context.Context, common.Address, string, Writeback) error {
-	if wb == nil {
-		return nil
-	}
-	return func(ctx context.Context, _ common.Address, name string, w Writeback) error { return wb(ctx, name, w) }
-}
+func (m *memPersist) LoadHighest() (Mark, error) { return m.v, nil }
+func (m *memPersist) SaveHighest(v Mark) error   { m.v = v; return nil }
 
 func (f *fixture) store(t *testing.T, wb func(context.Context, string, Writeback) error, client *http.Client) (*Store, *credproxy.Registry, *memPersist) {
 	t.Helper()
@@ -57,7 +31,7 @@ func (f *fixture) store(t *testing.T, wb func(context.Context, string, Writeback
 	s := NewStore(Env{
 		Domain: f.domain, SealID: testSeal, AgentSeal: crypto.PubkeyToAddress(f.seal.PublicKey), AgentSealPriv: crypto.FromECDSA(f.seal),
 		BootID: "boot-1", LiveOwner: func(context.Context) (common.Address, error) { return owner, nil },
-		Persist: p, Writeback: holderHook(wb), HTTPClient: client,
+		Persist: p, Writeback: wb, HTTPClient: client,
 	}, reg)
 	return s, reg, p
 }
@@ -203,10 +177,10 @@ func TestRevealNeedsApproval(t *testing.T) {
 	a := &Approval{SealID: testSeal, BootID: p.BootID, AuthReqID: id, RequestDigest: p.RequestDigest, ExpiresAt: uint64(time.Now().Add(time.Hour).Unix())}
 	digest, _ := a.Digest(f.domain)
 	other, _ := crypto.GenerateKey()
-	if err := s.Decide(context.Background(), id, "once", a, f.sign(t, digest, other)); err != ErrWrongSigner {
+	if err := s.Decide(context.Background(), signerOf(f.owner), id, "once", a, f.sign(t, digest, other)); err != ErrWrongSigner {
 		t.Fatalf("approval by a stranger: %v", err)
 	}
-	if err := s.Decide(context.Background(), id, "once", a, f.sign(t, digest, f.owner)); err != nil {
+	if err := s.Decide(context.Background(), signerOf(f.owner), id, "once", a, f.sign(t, digest, f.owner)); err != nil {
 		t.Fatal(err)
 	}
 	if ev := s.Events(context.Background(), 0, 0); len(ev) == 0 || ev[len(ev)-1].Type != "pending_decided" {
@@ -218,7 +192,7 @@ func TestRevealNeedsApproval(t *testing.T) {
 	}
 	// The same signed approval sent again, right after its use, is refused:
 	// its request is decided.
-	if err := s.Decide(context.Background(), id, "once", a, f.sign(t, digest, f.owner)); err != ErrUnknownRequest {
+	if err := s.Decide(context.Background(), signerOf(f.owner), id, "once", a, f.sign(t, digest, f.owner)); err != ErrUnknownRequest {
 		t.Fatalf("a used approval was accepted again: %v", err)
 	}
 	// The approval is single-use.
@@ -255,7 +229,7 @@ func TestRevealDenied(t *testing.T) {
 	s, _, _ := f.store(t, nil, nil)
 	_, _ = s.Load(context.Background(), f.doc(t, 1, map[string]string{"github": "ghp_x"}), 0)
 	_, cerr := s.Reveal(context.Background(), "github", "")
-	if err := s.Decide(context.Background(), cerr.Message, "deny", nil, ""); err != nil {
+	if err := s.Decide(context.Background(), signerOf(f.owner), cerr.Message, "deny", nil, ""); err != nil {
 		t.Fatal(err)
 	}
 	if _, cerr := s.Reveal(context.Background(), "github", ""); cerr == nil || cerr.Code != CodeDenied {
@@ -294,6 +268,123 @@ func TestAddRequestClosesWhenOwnerAddsEntry(t *testing.T) {
 	for _, q := range s.PendingList() {
 		if q.AuthReqID == p.AuthReqID && q.Status != "approved" {
 			t.Fatalf("status %s", q.Status)
+		}
+	}
+}
+
+func TestAddRequestForAModelKeyClosesWhenTheOwnerSetsThatKey(t *testing.T) {
+	f := newFixture(t)
+	s, _, _ := f.store(t, nil, nil)
+	p, cerr := s.Request("add", ModelKeyPrefix+"0g-compute", nil, "my key ran out")
+	if cerr != nil {
+		t.Fatal(cerr)
+	}
+	status := func() string {
+		for _, q := range s.PendingList() {
+			if q.AuthReqID == p.AuthReqID {
+				return q.Status
+			}
+		}
+		return "gone"
+	}
+	for version, load := range []struct{ provider, want string }{{"openai", "pending"}, {"0g-compute", "approved"}} {
+		if _, err := s.Load(context.Background(), f.defsDoc(t, uint64(version+1), []Definition{modelDef(load.provider)}, []string{"sk-1"}), 0); err != nil {
+			t.Fatal(err)
+		}
+		if got := status(); got != load.want {
+			t.Fatalf("after the key for %s: %s, want %s", load.provider, got, load.want)
+		}
+	}
+	if n := s.PendingCount(); n != 0 {
+		t.Fatalf("%d requests still wait", n)
+	}
+}
+
+func TestAddRequestForWhatIsStoredAlreadyWaitsUntilTheOwnerReplacesIt(t *testing.T) {
+	for _, def := range []Definition{modelDef("0g-compute"), githubDef()} {
+		f := newFixture(t)
+		s, _, _ := f.store(t, nil, nil)
+		load := func(version uint64, defs []Definition, values []string, keep *Document) Document {
+			t.Helper()
+			doc := f.defsDoc(t, version, defs, values)
+			if keep != nil {
+				doc.Defs[def.Name], doc.Values[def.Name] = keep.Defs[def.Name], keep.Values[def.Name]
+				for i, e := range doc.Set.Entries {
+					for _, k := range keep.Set.Entries {
+						if e.Name == k.Name && e.Name == def.Name {
+							doc.Set.Entries[i] = k
+						}
+					}
+				}
+				digest, err := doc.Set.Digest(f.domain)
+				if err != nil {
+					t.Fatal(err)
+				}
+				doc.Signature = f.sign(t, digest, f.owner)
+			}
+			if _, err := s.Load(context.Background(), doc, 0); err != nil {
+				t.Fatal(err)
+			}
+			return doc
+		}
+		stored := load(1, []Definition{def}, []string{"sk-old"}, nil)
+		p, cerr := s.Request("add", def.Name, nil, "it is refused")
+		if cerr != nil {
+			t.Fatal(cerr)
+		}
+		status := func() string {
+			for _, q := range s.PendingList() {
+				if q.AuthReqID == p.AuthReqID {
+					return q.Status
+				}
+			}
+			return "gone"
+		}
+		load(2, []Definition{def, modelDef("openai")}, []string{"sk-old", "sk-other"}, &stored)
+		if got := status(); got != "pending" {
+			t.Fatalf("%s: another credential was added: %s, want pending", def.Name, got)
+		}
+		load(3, []Definition{def, modelDef("openai")}, []string{"sk-new", "sk-other"}, nil)
+		if got := status(); got != "approved" {
+			t.Fatalf("%s: it was replaced: %s, want approved", def.Name, got)
+		}
+	}
+}
+
+func TestAddRequestIsNotAnsweredByWhoMayReadTheStoredValue(t *testing.T) {
+	for _, def := range []Definition{modelDef("0g-compute"), githubDef()} {
+		f := newFixture(t)
+		s, _, _ := f.store(t, nil, nil)
+		doc := f.defsDoc(t, 1, []Definition{def}, []string{"stored"})
+		if _, err := s.Load(context.Background(), doc, 0); err != nil {
+			t.Fatal(err)
+		}
+		p, cerr := s.Request("add", def.Name, nil, "it is refused")
+		if cerr != nil {
+			t.Fatal(cerr)
+		}
+		after := func(edit func(*Definition)) string {
+			t.Helper()
+			doc.Set.Version++
+			f.editDefs(t, &doc, edit)
+			if _, err := s.Load(context.Background(), doc, 0); err != nil {
+				t.Fatal(err)
+			}
+			for _, q := range s.PendingList() {
+				if q.AuthReqID == p.AuthReqID {
+					return q.Status
+				}
+			}
+			return "gone"
+		}
+		if got := after(func(d *Definition) { d.Description = "mine"; d.AllowReveal = def.Inference == nil }); got != "pending" {
+			t.Fatalf("%s: only its description and who may read it changed: %s, want pending", def.Name, got)
+		}
+		if def.Inference != nil {
+			continue
+		}
+		if got := after(func(d *Definition) { d.Hosts = append(d.Hosts, "more.example") }); got != "approved" {
+			t.Fatalf("%s: it may go to one more host: %s, want approved", def.Name, got)
 		}
 	}
 }

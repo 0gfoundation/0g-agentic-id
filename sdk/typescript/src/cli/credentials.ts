@@ -30,7 +30,6 @@ import {
   type CredentialPosition,
   type PendingCredentialRequest,
   type TokenRequestTemplate,
-  type HeldCredentialSet,
 } from '../Credentials';
 import { agentCmd, cancelled, CliError, isCancelled, lifecycleTo } from './errors';
 import { pickModelKey, type KeyPrompt } from './modelkey';
@@ -543,7 +542,7 @@ export type ModelKeyState = ModelKeyInUse | null | 'old';
  * how it may be used), then the model keys, which sealed uses itself. With
  * `model` (what the running agent says), which model key is in use.
  */
-export function renderCredentials(defs: CredentialDefinition[], version: number, logins?: LoginStates, model?: ModelKeyState, others: HeldCredentialSet[] = []): string[] {
+export function renderCredentials(defs: CredentialDefinition[], version: number, logins?: LoginStates, model?: ModelKeyState): string[] {
   const keys = defs.filter((d) => d.inference);
   const forAgent = defs.filter((d) => !d.inference);
   // The set's version is the compare-and-swap counter: --json carries it;
@@ -592,74 +591,6 @@ export function renderCredentials(defs: CredentialDefinition[], version: number,
     }
   }
   if (keys.length || model !== undefined) lines.push(...renderModelKeys(keys, model).slice(lines.length ? 0 : 1));
-  if (others.length && lines[0] === 'no credentials') lines.shift();
-  const mine = new Set(defs.map((d) => d.name));
-  for (const o of others) {
-    try {
-      lines.push(...renderHeldSet(o, mine, model));
-    } catch {
-      lines.push('', 'a set another holder keeps on the agent could not be shown');
-    }
-  }
-  return lines;
-}
-
-function keyInUse(d: CredentialDefinition, model: ModelKeyState | undefined): boolean {
-  return providerKeyInUse(d.inference?.provider, d.value_hash, model);
-}
-
-function providerKeyInUse(provider: unknown, valueHash: unknown, model: ModelKeyState | undefined): boolean {
-  const inUse = model && model !== 'old' ? model : undefined;
-  if (!inUse || inUse.source !== 'credentials' || typeof provider !== 'string' || inUse.provider !== provider) return false;
-  const used = typeof inUse.value_hash === 'string' ? inUse.value_hash : '';
-  const held = typeof valueHash === 'string' ? valueHash : '';
-  return !used || !held || used.toLowerCase() === held.toLowerCase();
-}
-
-const objectOf = (v: unknown): Record<string, unknown> | undefined =>
-  v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : undefined;
-const stringsOf = (v: unknown): string[] | undefined =>
-  Array.isArray(v) && v.every((x) => typeof x === 'string') ? v as string[] : undefined;
-
-function heldEntryLine(raw: unknown, width: number, mine: Set<string>, model: ModelKeyState | undefined): string {
-  const d = objectOf(raw);
-  const name = typeof d?.name === 'string' ? d.name : undefined;
-  const shown = printable(name ?? '?').padEnd(width);
-  const malformed = `  ${shown}  malformed entry: not shown`;
-  if (!d || name === undefined) return malformed;
-  const shadowed = mine.has(name) ? '   not used: your entry of this name stands' : '';
-  if (d.inference !== undefined) {
-    const provider = objectOf(d.inference)?.provider;
-    if (typeof provider !== 'string') return malformed;
-    return `  ${shown}  model key ${printable(provider)}${providerKeyInUse(provider, d.value_hash, model) ? ', in use' : ''}${shadowed}`;
-  }
-  if (d.browser !== undefined) {
-    const sites = stringsOf(objectOf(d.browser)?.sites);
-    if (!sites) return malformed;
-    return `  ${shown}  web login · ${sites.map(printable).join(', ') || '—'}${shadowed}`;
-  }
-  const hosts = stringsOf(d.hosts);
-  if (!hosts) return malformed;
-  return `  ${shown}  [[credential:${printable(name)}]] · ${hosts.map(printable).join(', ') || '—'}${shadowed}`;
-}
-
-function renderHeldSet(o: HeldCredentialSet, mine: Set<string>, model: ModelKeyState | undefined): string[] {
-  const lines = ['', `held by ${printable(o.holder)} (read-only: only its holder changes these)${o.verified ? '' : ` — not verified: ${printable(o.why ?? '')}`}`];
-  const defs: unknown[] = Array.isArray(o.definitions) ? o.definitions : [];
-  if (!defs.length) lines.push('  no credentials');
-  const width = Math.max(0, ...defs.map((d) => {
-    const name = objectOf(d)?.name;
-    return typeof name === 'string' ? printable(name).length : 1;
-  }));
-  for (const d of defs) {
-    let line: string;
-    try {
-      line = heldEntryLine(d, width, mine, model);
-    } catch {
-      line = `  ${'?'.padEnd(width)}  malformed entry: not shown`;
-    }
-    lines.push(line);
-  }
   return lines;
 }
 
@@ -669,7 +600,8 @@ function renderModelKeys(keys: CredentialDefinition[], model: ModelKeyState | un
   const inUse = model && model !== 'old' ? model : undefined;
   const width = Math.max(0, ...keys.map((d) => d.name.length));
   for (const d of keys) {
-    const state = !inUse ? '' : keyInUse(d, model) ? 'in use' : 'kept, not in use';
+    const p = d.inference!.provider;
+    const state = !inUse ? '' : inUse.source === 'credentials' && inUse.provider === p ? 'in use' : 'kept, not in use';
     lines.push(`  ${d.name.padEnd(width)}  ${state}`.trimEnd());
   }
   if (model === null) lines.push('  in use: unknown — the agent is not running');
@@ -776,9 +708,8 @@ async function modelSetOp(ag: AgenticID, sealId: Hash, provider: string, defs: C
   return quietOf(io)(async () => {
     const out = await cred.setModelKey(sealId, provider, value, at).catch(conflict);
     recordModelKeyMark(markKey, { valueHash: out.valueHash, keyMark });
-    if (io.json) return emitOk({ sealId, version: out.version, name, provider, valueHash: out.valueHash, pushWarning: out.pushWarning ?? null, ...(out.notice ? { notice: out.notice } : {}) });
+    if (io.json) return emitOk({ sealId, version: out.version, name, provider, valueHash: out.valueHash, pushWarning: out.pushWarning ?? null });
     io.out(`${stored ? 'changed' : 'added'} ${name}`);
-    if (out.notice) io.out(out.notice);
     if (out.pushWarning) return io.out(`stored, but not applied to the running agent: ${out.pushWarning} — it applies on the next boot`);
     // LEGACY(model-key): the parenthesis goes with the images that read only the request.
     if (state === null) return io.out('the agent is not running: it takes the key when it starts on a current image (an image from before model keys in cred skips it and keeps the key given at create/reset)');
@@ -830,7 +761,6 @@ export async function ensureModelKey(ag: AgenticID, sealId: Hash, provider: stri
   if (!cur) return 'unsupported';
   const name = modelKeyName(provider);
   if (cur.definitions.some((d) => d.name === name)) return 'kept';
-  if ((cur.others ?? []).some((o) => o.verified && o.definitions.some((d) => d.name === name))) return 'kept';
   io.out(`the agent has no ${provider} model key yet`);
   const value = (await pickModelKey(provider, keyPromptOf(io)))!;
   const out = await cred.setModelKey(sealId, provider, value, at).catch(conflict);
@@ -848,16 +778,19 @@ function derivedName(entry: string, t: TokenRequestTemplate['take'][number]): st
 }
 
 /** Pending requests, the agent's own words kept apart from what sealed knows. */
-export function renderPending(list: PendingCredentialRequest[]): string[] {
+export function renderPending(list: PendingCredentialRequest[], stored?: StoredAddresses): string[] {
   const open = list.filter((p) => p.status === 'pending');
   if (!open.length) return ['nothing waiting'];
   const lines: string[] = [];
   for (const p of open) {
     lines.push(`${printable(p.auth_req_id.slice(0, 10))}  ${printable(p.op)} ${printable(p.name)}   (the request lapses ${dateText(p.expires_at)})`);
     lines.push(...factLines(p));
-    if (typeof p.holder === 'string' && p.holder) lines.push(`  held by ${printable(p.holder)}: only its holder answers a reveal or login of it`);
     if (p.reason) lines.push(`  the agent says: ${printable(JSON.stringify(p.reason))}`);
-    lines.push(`  answer: ${answerHint(p)}`);
+    if (isElsewhere(p, stored)) {
+      const now = stored!.get(p.name);
+      lines.push(now ? `  ${p.name} is connected to ${printable(now)}; connecting it to another address replaces that` : `  ${p.name} is a credential already, not a connection; the request does not change it`);
+    }
+    lines.push(`  answer: ${answerHint(p, stored)}`);
   }
   return lines;
 }
@@ -892,11 +825,47 @@ function factLines(p: PendingCredentialRequest): string[] {
   return out;
 }
 
-function answerHint(p: PendingCredentialRequest): string {
-  if (p.op === 'login') return `${agentCmd('cred', `connect ${p.name} ${printable(p.params?.url ?? '<mcp-url>')}`)}   (or deny)`;
+export function urlWord(raw: unknown): string {
+  const href = hrefOf(raw);
+  return href !== undefined && /^https:\/\/[a-z0-9.-]+(:\d+)?\/[a-z0-9\-._~:/?=+,;@]*$/i.test(href) ? `"${href}"` : '<mcp-url>';
+}
+
+function hrefOf(raw: unknown): string | undefined {
+  try {
+    return new URL(String(raw)).href;
+  } catch {
+    return undefined;
+  }
+}
+
+export const isSameUrl = (a: unknown, b: unknown): boolean => a === b || (hrefOf(a) !== undefined && hrefOf(a) === hrefOf(b));
+
+export type StoredAddresses = ReadonlyMap<string, string>;
+
+const isRenewal = (p: PendingCredentialRequest): boolean => p.facts?.source === 'sealed';
+
+const isElsewhere = (p: PendingCredentialRequest, stored?: StoredAddresses): boolean =>
+  p.op === 'login' && !isRenewal(p) && stored?.get(p.name) !== undefined && !isSameUrl(stored.get(p.name), p.params?.url);
+
+const isTaken = (p: PendingCredentialRequest, stored?: StoredAddresses): boolean => !isRenewal(p) && stored?.get(p.name) === '';
+
+async function storedAddresses(cred: AgenticID['credentials'], sealId: Hash, list: PendingCredentialRequest[]): Promise<StoredAddresses | undefined> {
+  if (!list.some((p) => p.op === 'login' && !isRenewal(p))) return undefined;
+  return cred.get(sealId).then(({ definitions }) => new Map(definitions.map((d) => [d.name, d.mcp?.url ?? ''])), () => undefined);
+}
+
+function connectHint(p: PendingCredentialRequest, stored?: StoredAddresses): string {
+  if (isTaken(p, stored)) return `deny ${printable(p.auth_req_id.slice(0, 10))}`;
+  if (isRenewal(p) || (stored?.has(p.name) && !isElsewhere(p, stored))) return `connect ${p.name}`;
+  return `connect ${p.name} ${stored === undefined || stored.has(p.name) ? '<mcp-url>' : urlWord(p.params?.url)}`;
+}
+
+function answerHint(p: PendingCredentialRequest, stored?: StoredAddresses): string {
+  const preset = p.params?.preset;
+  if (p.op === 'login') return `${agentCmd('cred', connectHint(p, stored))}   (${isTaken(p, stored) ? `or rm ${p.name} first, then connect it` : 'or deny'})`;
   // A web login the agent asks for is added by approving it (the agent then saves its own login into it).
   if (p.op === 'add' && p.params?.site) return `${agentCmd('cred', `approve ${printable(p.auth_req_id.slice(0, 10))}`)}   (or deny)`;
-  if (p.op === 'add') return `${agentCmd('cred', `set ${p.name}${p.params?.preset ? ` preset=${printable(p.params.preset)}` : ' …'}`)}   (or deny)`;
+  if (p.op === 'add') return `${agentCmd('cred', `set ${p.name}${Object.keys(CRED_PRESETS).includes(preset ?? '') ? ` preset=${preset}` : ' …'}`)}   (or deny)`;
   return agentCmd('cred', 'approve | deny');
 }
 
@@ -1291,10 +1260,9 @@ export async function credOp(ag: AgenticID, sealId: Hash, args: string[], io: Cr
       const shownLogins = cur.definitions.some((d) => d.mcp || d.browser) ? logins : undefined;
       if (io.json) {
         return emitOk({ sealId, version: cur.version, ownerEpoch: cur.ownerEpoch, credentials: cur.definitions,
-          ...(cur.others?.length ? { others: cur.others } : {}),
           ...(shownLogins !== undefined ? { logins: shownLogins } : {}), modelInUse: state === 'old' ? null : state });
       }
-      for (const l of renderCredentials(cur.definitions, cur.version, shownLogins, state, (cur.others ?? []))) io.out(l);
+      for (const l of renderCredentials(cur.definitions, cur.version, shownLogins, state)) io.out(l);
       return;
     }
     case 'set': {
@@ -1322,13 +1290,14 @@ export async function credOp(ag: AgenticID, sealId: Hash, args: string[], io: Cr
       }
       const others = cur.definitions.filter((d) => d.name !== name).map(inputOf);
       const out = await cred.put(sealId, [...others, entry], { baseVersion: cur.version, ...at }).catch(conflict);
-      if (io.json) return emitOk({ sealId, version: out.version, name, applied: out.applied, pushWarning: out.pushWarning ?? null, ...(out.notice ? { notice: out.notice } : {}) });
-      if (out.notice) io.out(out.notice);
+      if (io.json) return emitOk({ sealId, version: out.version, name, applied: out.applied, skipped: out.skipped ?? {}, pushWarning: out.pushWarning ?? null });
       const gives = (entry.tokenRequest?.take ?? []).map((t) => `[[credential:${derivedName(name, t)}]]`);
       io.out(gives.length && entry.use === 'token_only'
         ? `${stored ? 'changed' : 'added'} ${name}; the agent asks for a token request on ${name} and then uses ${gives.join(', ')}`
         : `${stored ? 'changed' : 'added'} ${name}; the agent writes [[credential:${name}]] where the key goes`);
+      const leftOut = Object.entries(out.skipped ?? {}).find(([n]) => n === name);
       if (out.pushWarning) io.out(`stored, but not applied to the running agent: ${out.pushWarning} — it applies on the next boot`);
+      else if (leftOut) io.out(`stored, but the running agent left it out: ${leftOut[1]}`);
       else io.out(out.applied ? 'applied to the running agent' : 'saved for the next start');
       return;
     }
@@ -1346,9 +1315,8 @@ export async function credOp(ag: AgenticID, sealId: Hash, args: string[], io: Cr
       // a web login is forgotten by the agent's browser first.
       if (def.mcp || def.browser) return disconnectOp(cred, sealId, name, io, at);
       const out = await cred.remove(sealId, name, at).catch(conflict);
-      if (io.json) return emitOk({ sealId, version: out.version, removed: name, pushWarning: out.pushWarning ?? null, ...(out.notice ? { notice: out.notice } : {}) });
+      if (io.json) return emitOk({ sealId, version: out.version, removed: name, pushWarning: out.pushWarning ?? null });
       io.out(`removed ${name}. Revoke it at its provider too: removing it here does not.`);
-      if (out.notice) io.out(out.notice);
       if (out.pushWarning) io.out(`the running agent did not take it: ${out.pushWarning} — the agent can use ${name} until its next boot`);
       return;
     }
@@ -1369,16 +1337,15 @@ export async function credOp(ag: AgenticID, sealId: Hash, args: string[], io: Cr
         }
         return conflict(e);
       });
-      if (io.json) return emitOk({ sealId, version: out.version, name, allowReveal: allow, pushWarning: out.pushWarning ?? null, ...(out.notice ? { notice: out.notice } : {}) });
+      if (io.json) return emitOk({ sealId, version: out.version, name, allowReveal: allow, pushWarning: out.pushWarning ?? null });
       io.out(`${name}: the agent ${allow ? 'may read the value itself' : 'must ask you to read the value'}`);
-      if (out.notice) io.out(out.notice);
       if (out.pushWarning) io.out(`the running agent did not take it: ${out.pushWarning} — it applies on the next boot`);
       return;
     }
     case 'pending': {
       const list = await cred.pending(sealId, at);
       if (io.json) return emitOk({ sealId, pending: list.filter((p) => p.status === 'pending') });
-      for (const l of renderPending(list)) io.out(l);
+      for (const l of renderPending(list, await storedAddresses(cred, sealId, list))) io.out(l);
       return;
     }
     case 'approve':
@@ -1399,7 +1366,7 @@ export async function credOp(ag: AgenticID, sealId: Hash, args: string[], io: Cr
       if (sub === 'approve' && item.op !== 'reveal') {
         // Adding a credential or connecting is done, not approved.
         throw new CliError('BAD_FLAG', `a request to ${item.op} ${item.name} is answered by doing it`, {
-          remedy: item.op === 'login' ? `cred <agent> connect ${item.name} ${printable(item.params?.url ?? '<mcp-url>')}` : `cred <agent> set ${item.name} …`,
+          remedy: item.op === 'login' ? `cred <agent> ${connectHint(item, await storedAddresses(cred, sealId, [item]))}` : `cred <agent> set ${item.name} …`,
         });
       }
       if (sub === 'approve') await cred.approveOnce(sealId, item.auth_req_id, { agentUrl: base });
@@ -1420,7 +1387,7 @@ export async function credOp(ag: AgenticID, sealId: Hash, args: string[], io: Cr
       // An existing connection is connected again as it is defined: with no
       // url, or its own url and no options, its client and scopes are kept.
       const mcpUrl = rest[1] ?? stored?.mcp?.url;
-      const reconnect = !!stored?.mcp && stored.mcp.url === mcpUrl && rest.length <= 2;
+      const reconnect = !!stored?.mcp && isSameUrl(stored.mcp.url, mcpUrl) && rest.length <= 2;
       let parsed: URL | undefined;
       try {
         parsed = mcpUrl ? new URL(mcpUrl) : undefined;
@@ -1643,7 +1610,7 @@ export async function answerPending(
         // An existing connection is the owner's to point elsewhere, with
         // `connect` itself: the agent's request does not change its server.
         const existing = defs.find((d) => d.name === p.name)?.mcp?.url;
-        if (url && existing && existing !== url) {
+        if (url && existing && !isSameUrl(existing, url)) {
           io.out(`  ${p.name} is connected to ${printable(existing)}; the agent asks for ${printable(url)}.`);
           io.out(`  To change it, run: ${agentCmd('cred', `connect ${p.name} <url>`)}`);
           const a = (await io.ask(`  [n] refuse  [Enter] later: `)).trim().toLowerCase();
@@ -1661,7 +1628,7 @@ export async function answerPending(
         const a = host ? (await io.ask(`  connect ${p.name} to ${printable(host)}? [c] connect now  [n] refuse  [Enter] later: `)).trim().toLowerCase() : '';
         const moved = async (): Promise<boolean> => {
           const now = (await cred.get(sealId)).definitions.find((d) => d.name === p.name)?.mcp?.url;
-          return !!now && now !== url;
+          return !!now && !isSameUrl(now, url);
         };
         if (a === 'c' && url && (await moved())) {
           io.out(`  ${p.name} was connected elsewhere meanwhile; to change it, run: ${agentCmd('cred', `connect ${p.name} <url>`)}`);

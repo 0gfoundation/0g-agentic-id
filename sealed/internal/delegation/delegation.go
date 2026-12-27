@@ -2,7 +2,6 @@ package delegation
 
 import (
 	"bytes"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,12 +9,12 @@ import (
 	"math"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 
 	"seal-verify/internal/eip712"
-	"seal-verify/internal/opgrant"
 )
 
 const (
@@ -29,9 +28,44 @@ const MaxSessionSeconds int64 = 604800
 
 const MaxIssuedFutureSeconds int64 = 300
 
+const MaxAgents = 64
+
 const TimestampMax int64 = 9007199254740991
 
+var Permissions = []string{"start", "stop", "status", "session", "logs", "settings", "credentials", "merge"}
+
 var SessionPreset = []string{"status", "session", "logs", "settings", "credentials", "merge", "start", "stop"}
+
+var OperatorAllowed = []string{"start", "stop", "status", "session", "logs", "settings", "merge"}
+
+var SealedTags = map[string]string{
+	"0GSealAuth":           "session",
+	"0GSealClaim":          "session",
+	"0GSealClear":          "session",
+	"0GSealCompact":        "session",
+	"0GSealRestart":        "session",
+	"0GSealSettings":       "settings",
+	"0GSealCredentials":    "credentials",
+	"0GSealCredAudit":      "credentials",
+	"0GSealCredBrowser":    "credentials",
+	"0GSealCredDisconnect": "credentials",
+	"0GSealCredLogin":      "credentials",
+	"0GSealCredPending":    "credentials",
+	"0GSealCredDecide":     "credentials",
+	"0GSealLog":            "logs",
+	"0GSealSignatures":     "logs",
+	"0GSealMerge":          "merge",
+}
+
+func TagPermission(tag string) (permission string, ok bool) {
+	permission, ok = SealedTags[tag]
+	return permission, ok
+}
+
+var SealedSignatures = map[string]string{
+	"CredentialSet": "owner",
+	"Approval":      "credentials",
+}
 
 var recordTypeHash = crypto.Keccak256Hash([]byte(
 	"Delegation(address owner,address holder,string kind,bytes32[] agents,string[] permissions,uint64 expiresAt,uint64 issuedAt,bytes32 id)"))
@@ -67,28 +101,230 @@ type wire struct {
 	ID          string   `json:"id"`
 }
 
+var recordFields = []string{"owner", "holder", "kind", "agents", "permissions", "expires_at", "issued_at", "id"}
+
+const MaxRecordBytes = 8 << 10
+
 func Parse(raw []byte) (*Record, error) {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
+	if len(raw) > MaxRecordBytes {
+		return nil, errors.New("delegation record: over 8 KiB")
+	}
+	fields, err := strictFields(raw)
+	if err != nil {
+		return nil, err
+	}
 	var w wire
-	if err := dec.Decode(&w); err != nil {
+	if err := json.Unmarshal(fields, &w); err != nil {
+		return nil, fmt.Errorf("delegation record: %w", err)
+	}
+	return fromWire(w)
+}
+
+func strictFields(raw []byte) (json.RawMessage, error) {
+	if err := refuseOddRawStrings(raw); err != nil {
+		return nil, err
+	}
+	if err := refuseDuplicateKeys(raw); err != nil {
+		return nil, err
+	}
+	var fields map[string]json.RawMessage
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if err := dec.Decode(&fields); err != nil {
 		return nil, fmt.Errorf("delegation record: %w", err)
 	}
 	if _, err := dec.Token(); err != io.EOF {
 		return nil, errors.New("delegation record: trailing data after the JSON object")
 	}
-	return fromWire(w)
+	if len(fields) != len(recordFields) {
+		return nil, errors.New("delegation record: every field must be present, no more, no less")
+	}
+	for _, name := range recordFields {
+		value, ok := fields[name]
+		if !ok || bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+			return nil, fmt.Errorf("delegation record: %s must be present", name)
+		}
+	}
+	out, err := json.Marshal(fields)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func refuseDuplicateKeys(raw []byte) error {
+	type frame struct {
+		object    bool
+		expectKey bool
+		seen      map[string]bool
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var stack []frame
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("delegation record: %w", err)
+		}
+		switch token := tok.(type) {
+		case json.Number:
+			if !plainDecimalInteger(token.String()) {
+				return fmt.Errorf("delegation record: number %s is not a plain decimal integer", token.String())
+			}
+			if len(stack) > 0 && stack[len(stack)-1].object && !stack[len(stack)-1].expectKey {
+				stack[len(stack)-1].expectKey = true
+			}
+		case json.Delim:
+			switch token {
+			case '{':
+				stack = append(stack, frame{object: true, expectKey: true, seen: map[string]bool{}})
+			case '[':
+				stack = append(stack, frame{})
+			case '}', ']':
+				if len(stack) == 0 {
+					return errors.New("delegation record: unbalanced JSON")
+				}
+				stack = stack[:len(stack)-1]
+				if len(stack) > 0 {
+					if top := &stack[len(stack)-1]; top.object && !top.expectKey {
+						top.expectKey = true
+					}
+				}
+			}
+		case string:
+			if len(stack) > 0 && stack[len(stack)-1].object {
+				top := &stack[len(stack)-1]
+				if top.expectKey {
+					if top.seen[token] {
+						return fmt.Errorf("delegation record: key %q repeated", token)
+					}
+					top.seen[token] = true
+				}
+				top.expectKey = !top.expectKey
+			}
+		default:
+			if tok == nil && len(stack) > 0 && !stack[len(stack)-1].object {
+				return errors.New("delegation record: a string array holds null")
+			}
+			if len(stack) > 0 && stack[len(stack)-1].object && !stack[len(stack)-1].expectKey {
+				stack[len(stack)-1].expectKey = true
+			}
+		}
+	}
+	if len(stack) != 0 {
+		return errors.New("delegation record: unbalanced JSON")
+	}
+	return nil
+}
+
+func refuseOddRawStrings(raw []byte) error {
+	if !utf8.Valid(raw) {
+		return errors.New("delegation record: the bytes are not UTF-8")
+	}
+	return refuseLoneSurrogateEscape(raw)
+}
+
+func refuseLoneSurrogateEscape(raw []byte) error {
+	inString := false
+	for i := 0; i < len(raw); {
+		c := raw[i]
+		if !inString {
+			if c == '"' {
+				inString = true
+			}
+			i++
+			continue
+		}
+		if c == '"' {
+			inString = false
+			i++
+			continue
+		}
+		if c != '\\' {
+			i++
+			continue
+		}
+		if i+1 >= len(raw) {
+			return errors.New("delegation record: an escape runs off the end")
+		}
+		if raw[i+1] != 'u' {
+			i += 2
+			continue
+		}
+		if i+6 > len(raw) {
+			return errors.New("delegation record: an escape runs off the end")
+		}
+		cp, ok := hex4(raw[i+2 : i+6])
+		if !ok {
+			return errors.New("delegation record: an escape runs off the end")
+		}
+		if cp >= 0xd800 && cp <= 0xdbff {
+			if i+12 <= len(raw) && raw[i+6] == '\\' && raw[i+7] == 'u' {
+				if low, ok := hex4(raw[i+8 : i+12]); ok && low >= 0xdc00 && low <= 0xdfff {
+					i += 12
+					continue
+				}
+			}
+			return errors.New("delegation record: a lone surrogate escape")
+		}
+		if cp >= 0xdc00 && cp <= 0xdfff {
+			return errors.New("delegation record: a lone surrogate escape")
+		}
+		i += 6
+	}
+	if inString {
+		return errors.New("delegation record: a string runs off the end")
+	}
+	return nil
+}
+
+func hex4(b []byte) (int, bool) {
+	v := 0
+	for _, c := range b {
+		switch {
+		case c >= '0' && c <= '9':
+			v = v*16 + int(c-'0')
+		case c >= 'a' && c <= 'f':
+			v = v*16 + int(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			v = v*16 + int(c-'A') + 10
+		default:
+			return 0, false
+		}
+	}
+	return v, true
+}
+
+func plainDecimalInteger(literal string) bool {
+	if literal == "0" {
+		return true
+	}
+	digits := strings.TrimPrefix(literal, "-")
+	if digits == "" || digits[0] == '0' {
+		return false
+	}
+	for i := 0; i < len(digits); i++ {
+		if digits[i] < '0' || digits[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func fromWire(w wire) (*Record, error) {
+	if len(w.Agents) > MaxAgents {
+		return nil, fmt.Errorf("delegation record agents: more than %d listed", MaxAgents)
+	}
 	if w.ExpiresAt == nil || w.IssuedAt == nil {
 		return nil, errors.New("delegation record: expires_at and issued_at are required")
 	}
-	owner, err := eip712.Address(w.Owner)
+	owner, err := exactAddress(w.Owner)
 	if err != nil {
 		return nil, errors.New("delegation record owner is not an address")
 	}
-	holder, err := eip712.Address(w.Holder)
+	holder, err := exactAddress(w.Holder)
 	if err != nil {
 		return nil, errors.New("delegation record holder is not an address")
 	}
@@ -97,11 +333,16 @@ func fromWire(w wire) (*Record, error) {
 		return nil, errors.New("delegation record id is not 32-byte hex")
 	}
 	agents := make([]common.Hash, 0, len(w.Agents))
+	seen := make(map[common.Hash]struct{}, len(w.Agents))
 	for _, a := range w.Agents {
 		h, err := exactHash(a)
 		if err != nil {
 			return nil, errors.New("delegation record agents: not 32-byte hex")
 		}
+		if _, listed := seen[h]; listed {
+			return nil, errors.New("delegation record agents: one agent listed twice")
+		}
+		seen[h] = struct{}{}
 		agents = append(agents, h)
 	}
 	if *w.ExpiresAt < 0 || *w.IssuedAt <= 0 || *w.ExpiresAt > TimestampMax || *w.IssuedAt > TimestampMax {
@@ -119,8 +360,16 @@ func fromWire(w wire) (*Record, error) {
 	}, nil
 }
 
+func exactAddress(value string) (common.Address, error) {
+	raw, err := eip712.ExactHex(value, "0x", 20)
+	if err != nil {
+		return common.Address{}, err
+	}
+	return common.BytesToAddress(raw), nil
+}
+
 func exactHash(value string) (common.Hash, error) {
-	raw, err := eip712.ExactHex(strings.ToLower(value), "0x", 32)
+	raw, err := eip712.ExactHex(value, "0x", 32)
 	if err != nil {
 		return common.Hash{}, err
 	}
@@ -169,13 +418,16 @@ const (
 	VerdictAgentOutOfScope
 	VerdictUnknownPermission
 	VerdictOutsideSessionPreset
+	VerdictOutsideOperatorSet
 	VerdictSessionExpiresBeyondSevenDays
 	VerdictIssuedInFuture
 	VerdictOwnerNotLiveOwner
+	VerdictIssuedBeforeOwner
 	VerdictSignerNotHolder
 	VerdictExpired
 	VerdictRevoked
 	VerdictMissingPermission
+	VerdictSessionRecordRequired
 )
 
 func (v Verdict) String() string {
@@ -198,12 +450,16 @@ func (v Verdict) String() string {
 		return "unknown_permission"
 	case VerdictOutsideSessionPreset:
 		return "outside_session_preset"
+	case VerdictOutsideOperatorSet:
+		return "outside_operator_set"
 	case VerdictSessionExpiresBeyondSevenDays:
 		return "session_expires_beyond_seven_days"
 	case VerdictIssuedInFuture:
 		return "issued_in_future"
 	case VerdictOwnerNotLiveOwner:
 		return "owner_not_live_owner"
+	case VerdictIssuedBeforeOwner:
+		return "issued_before_owner"
 	case VerdictSignerNotHolder:
 		return "signer_not_holder"
 	case VerdictExpired:
@@ -212,6 +468,8 @@ func (v Verdict) String() string {
 		return "revoked"
 	case VerdictMissingPermission:
 		return "missing_permission"
+	case VerdictSessionRecordRequired:
+		return "session_record_required"
 	}
 	return "unknown"
 }
@@ -227,6 +485,9 @@ func VerifySignature(
 	digest, err := r.Digest(d)
 	if err != nil {
 		return VerdictMalformedRecord
+	}
+	if eip712.HighS(signature) {
+		return VerdictNotOwnerSigned
 	}
 	signer0, err := eip712.Recover(digest, signature)
 	if err != nil {
@@ -244,6 +505,7 @@ func CheckRules(
 	sealID string,
 	agentSeal common.Address,
 	liveOwner common.Address,
+	ownerSince int64,
 	permission string,
 	now time.Time,
 	revoked func(id string) bool,
@@ -276,34 +538,25 @@ func CheckRules(
 			return VerdictAgentOutOfScope
 		}
 	}
-	known := func(name string) bool {
-		for _, p := range opgrant.Permissions {
-			if p == name {
-				return true
-			}
-		}
-		return false
-	}
 	for _, p := range r.Permissions {
-		if !known(p) {
+		if !lists(Permissions, p) {
 			return VerdictUnknownPermission
 		}
 	}
-	if !known(permission) {
+	if !lists(Permissions, permission) {
 		return VerdictUnknownPermission
 	}
 	if r.Kind == KindSession {
-		preset := func(name string) bool {
-			for _, p := range SessionPreset {
-				if p == name {
-					return true
-				}
-			}
-			return false
-		}
 		for _, p := range r.Permissions {
-			if !preset(p) {
+			if !lists(SessionPreset, p) {
 				return VerdictOutsideSessionPreset
+			}
+		}
+	}
+	if r.Kind == KindOperator {
+		for _, p := range r.Permissions {
+			if !lists(OperatorAllowed, p) {
+				return VerdictOutsideOperatorSet
 			}
 		}
 	}
@@ -315,6 +568,9 @@ func CheckRules(
 	}
 	if r.Owner != liveOwner {
 		return VerdictOwnerNotLiveOwner
+	}
+	if r.IssuedAt < ownerSince {
+		return VerdictIssuedBeforeOwner
 	}
 	if signer != r.Holder {
 		return VerdictSignerNotHolder
@@ -341,6 +597,7 @@ func Check(
 	sealID string,
 	agentSeal common.Address,
 	liveOwner common.Address,
+	ownerSince int64,
 	permission string,
 	now time.Time,
 	revoked func(id string) bool,
@@ -348,40 +605,14 @@ func Check(
 	if v := VerifySignature(r, signature, d); v != VerdictAllow {
 		return v
 	}
-	return CheckRules(r, signer, sealID, agentSeal, liveOwner, permission, now, revoked)
+	return CheckRules(r, signer, sealID, agentSeal, liveOwner, ownerSince, permission, now, revoked)
 }
 
-func FromOperatorGrant(w opgrant.Wire, s opgrant.Scope) (*Record, error) {
-	raw, err := base64.StdEncoding.DecodeString(w.SignedMessageB64)
-	if err != nil || len(raw) == 0 {
-		return nil, errors.New("operator grant signed_message_b64 is not base64")
+func lists(set []string, name string) bool {
+	for _, p := range set {
+		if p == name {
+			return true
+		}
 	}
-	g, err := opgrant.Parse(w, s)
-	if err != nil {
-		return nil, err
-	}
-	if g.Domain != opgrant.DomainV2 {
-		return nil, fmt.Errorf("only a %s directive converts to a delegation record", opgrant.DomainV2)
-	}
-	if len(g.Unknown) > 0 {
-		return nil, fmt.Errorf("operator grant lists unknown permissions: %s", strings.Join(g.Unknown, ","))
-	}
-	return &Record{
-		Owner:       g.Owner,
-		Holder:      g.Operator,
-		Kind:        KindOperator,
-		Agents:      []common.Hash{sealHash(s.SealID)},
-		Permissions: g.Permissions,
-		ExpiresAt:   g.ExpiresAt,
-		IssuedAt:    g.IssuedAt,
-		ID:          crypto.Keccak256Hash(raw),
-	}, nil
-}
-
-func sealHash(sealID string) common.Hash {
-	h, err := exactHash(sealID)
-	if err != nil {
-		return common.Hash{}
-	}
-	return h
+	return false
 }
