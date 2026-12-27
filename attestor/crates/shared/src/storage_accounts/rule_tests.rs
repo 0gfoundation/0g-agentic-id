@@ -1782,3 +1782,31 @@ async fn without_the_settings_the_row_decides_whether_the_list_is_asked() {
     put_row(store.as_ref(), v1, Some(&v1_account), None, None, None).await;
     blind.ready(v1, LI).await.unwrap();
 }
+
+/// A guest key that the start's time in what is left of it does not reach
+/// stops the start inside its limits, so it is not waited out.
+#[tokio::test(start_paused = true)]
+async fn a_guest_key_that_is_not_made_inside_the_start_stops_it() {
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::new();
+    let files = MockAgentFiles::new();
+    let storage = world(store.clone(), service.clone(), files.clone());
+    let host = SealId::repeat_byte(0x4f);
+    let host_account = an_agent_in_order(store.clone(), service.clone(), files.clone(), host, LI).await;
+    let agent = SealId::repeat_byte(0x50);
+    an_agent_in_order(store.clone(), service.clone(), files.clone(), agent, LI).await;
+    files.stores_in(agent, &[&host_account]);
+    service.slow_down("add_key", Duration::from_secs(60));
+    let since = tokio::time::Instant::now();
+    let said = storage.ready(agent, LI).await;
+    assert_eq!(
+        said.unwrap_err(),
+        StorageError::Unavailable(SERVICE_AWAY.into()),
+        "a guest key that cannot be made does not let the start through"
+    );
+    assert!(
+        since.elapsed() <= Duration::from_secs(10),
+        "the guests are made inside what is left of the start: {} s",
+        since.elapsed().as_secs()
+    );
+}
