@@ -1086,6 +1086,9 @@ mod tests {
         async fn is_open(&self, _: B256) -> anyhow::Result<bool> {
             unimplemented!()
         }
+        async fn files_on_their_way(&self, _: B256) -> anyhow::Result<Vec<attestor_shared::agent_storage::AgentFile>> {
+            unimplemented!()
+        }
         async fn holds_up_a_start(&self, _: B256, _: [u8; 32], _: Option<DateTime<Utc>>) -> anyhow::Result<bool> {
             unimplemented!()
         }
