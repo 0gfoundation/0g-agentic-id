@@ -1,4 +1,4 @@
-use super::session::{eip191, refused, signin_message, unavailable, unix_now, Session};
+use super::session::{eip191, refused, signin_message, unavailable, unix_now, user_word, Session};
 use super::Inner;
 use crate::account_service::{AccountError, AccountUser};
 use crate::types::SealId;
@@ -231,13 +231,14 @@ impl Transport {
     }
 }
 
-pub(crate) fn error_code(body: &[u8]) -> Option<String> {
+pub(crate) fn refusal_code(body: &[u8]) -> Option<String> {
     let value = serde_json::from_slice::<serde_json::Value>(body).ok()?;
-    value
-        .get("error")?
-        .get("code")?
-        .as_str()
-        .map(str::to_string)
+    let code = value.get("error")?.get("code")?.as_str()?;
+    let well_made = (1..=64).contains(&code.len())
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    well_made.then(|| code.to_string())
 }
 
 pub(crate) fn classify(status: u16, body: &[u8], expected: u16, due_json: bool) -> Mapped {
@@ -247,19 +248,20 @@ pub(crate) fn classify(status: u16, body: &[u8], expected: u16, due_json: bool) 
         }
         return Mapped::Unavailable("the answer cannot be read".into());
     }
+    let code = refusal_code(body);
     match status {
-        200..=299 | 300..=399 | 429 | 500..=599 => Mapped::Unavailable(format!("status {status}")),
-        401 => Mapped::Unauthorized(error_code(body)),
-        409 => match error_code(body).as_deref() {
+        401 => Mapped::Unauthorized(code),
+        409 => match code.as_deref() {
             Some("key_taken") => Mapped::KeyTaken,
             Some("already_sponsored") => Mapped::OtherCard,
             Some("idempotency_in_progress") => Mapped::InProgress,
             Some(other) => Mapped::Refused(other.to_string()),
-            None => Mapped::Refused("http_409".into()),
+            None => Mapped::Unavailable("status 409".into()),
         },
-        _ => match error_code(body) {
+        200..=299 | 300..=399 | 429 | 500..=599 => Mapped::Unavailable(format!("status {status}")),
+        _ => match code {
             Some(code) => Mapped::Refused(code),
-            None => Mapped::Refused(format!("http_{status}")),
+            None => Mapped::Unavailable(format!("status {status}")),
         },
     }
 }
@@ -359,8 +361,10 @@ impl Inner {
                 Err(transport) => return Err(unavailable(op, transport.why())),
             };
             if email_flow && status == 429 {
-                let code = error_code(&bytes).unwrap_or_else(|| "http_429".into());
-                return Err(refused(op, code));
+                return match refusal_code(&bytes) {
+                    Some(code) => Err(refused(op, code)),
+                    None => Err(unavailable(op, "status 429")),
+                };
             }
             let due_json = expected != 204 && expected != 202;
             match classify(status, &bytes, expected, due_json) {
@@ -380,17 +384,39 @@ impl Inner {
                     if email_flow && code.as_deref() == Some("bad_code") {
                         return Err(refused(op, code.unwrap()));
                     }
+                    let Some(code) = code else {
+                        return Err(unavailable(op, "status 401"));
+                    };
                     if resent {
                         self.users[user as usize]
                             .sessions
                             .hold(self.limits.signin_wait);
-                        return Err(refused(op, code.unwrap_or_else(|| "http_401".into())));
+                        self.note_refused_session(user, op);
+                        return Err(unavailable(op, "our own session is refused"));
                     }
                     resent = true;
                     self.users[user as usize].sessions.forget(&session.token);
                 }
             }
         }
+    }
+
+    pub(crate) fn note_refused_session(&self, user: AccountUser, op: &'static str) {
+        let now = std::time::Instant::now();
+        let mut last = self.session_errors.lock().unwrap();
+        let due = last[user as usize].map_or(true, |at| {
+            now.saturating_duration_since(at) >= self.limits.session_error_pause
+        });
+        if !due {
+            return;
+        }
+        last[user as usize] = Some(now);
+        drop(last);
+        tracing::error!(
+            operation = op,
+            user = user_word(user),
+            "our own sign-in is refused twice"
+        );
     }
 
     pub(crate) async fn session_of(
@@ -416,6 +442,11 @@ impl Inner {
             Ok(session) => {
                 store.put(session.clone());
                 Ok(session)
+            }
+            Err(AccountError::Refused { .. }) => {
+                store.hold(self.limits.signin_wait);
+                self.note_refused_session(user, op);
+                Err(unavailable(op, "our own sign-in is refused"))
             }
             Err(error) => {
                 store.hold(self.limits.signin_wait);
@@ -477,17 +508,19 @@ impl Inner {
                     }
                     Mapped::Refused(code) => Err(refused(OP, code)),
                     Mapped::Unavailable(why) => Err(unavailable(OP, &why)),
-                    Mapped::Unauthorized(code) => {
-                        Err(refused(OP, code.unwrap_or_else(|| "http_401".into())))
-                    }
+                    Mapped::Unauthorized(code) => match code {
+                        Some(code) => Err(refused(OP, code)),
+                        None => Err(unavailable(OP, "status 401")),
+                    },
                     _ => Err(unavailable(OP, "status 409")),
                 }
             }
             Mapped::Refused(code) => Err(refused(OP, code)),
             Mapped::Unavailable(why) => Err(unavailable(OP, &why)),
-            Mapped::Unauthorized(code) => {
-                Err(refused(OP, code.unwrap_or_else(|| "http_401".into())))
-            }
+            Mapped::Unauthorized(code) => match code {
+                Some(code) => Err(refused(OP, code)),
+                None => Err(unavailable(OP, "status 401")),
+            },
             _ => Err(unavailable(OP, "status 409")),
         }
     }
@@ -799,6 +832,7 @@ impl Inner {
         };
         let body = serde_json::to_value(&register)
             .map_err(|_| unavailable(OP, "the answer cannot be read"))?;
+        let own = matches!(key.role, crate::account_service::KeyRole::Own { .. });
         match self
             .send(
                 AccountUser::Owner,
@@ -815,44 +849,92 @@ impl Inner {
             Ok(answer) => {
                 let entry: KeyEntry = serde_json::from_slice(&answer)
                     .map_err(|_| unavailable(OP, "the answer cannot be read"))?;
-                Ok(crate::account_service::AddedKey {
-                    key_id: entry.id,
-                    principal_id,
+                let added = crate::account_service::AddedKey {
+                    key_id: entry.id.clone(),
+                    principal_id: principal_id.clone(),
                     address,
                     expires_at: (entry.expires_at != 0).then_some(entry.expires_at),
-                })
+                };
+                if own {
+                    let list = self.keys_of(&key.account_id).await?;
+                    self.revoke_other_keys(&list, &principal_id, &entry.id, &address)
+                        .await?;
+                }
+                Ok(added)
             }
             Err(AccountError::KeyTaken) => {
-                let list = self
-                    .send(
-                        AccountUser::Owner,
-                        OP,
-                        "GET",
-                        &format!("/v1/accounts/{}/keys", key.account_id),
-                        None,
-                        None,
-                        200,
-                        false,
-                    )
-                    .await?;
-                let list: KeysAnswer = serde_json::from_slice(&list)
-                    .map_err(|_| unavailable(OP, "the answer cannot be read"))?;
+                let list = self.keys_of(&key.account_id).await?;
                 let want = format!("{address:#x}");
-                list.keys
+                let found = list
+                    .keys
                     .iter()
                     .find(|entry| {
                         entry.address.to_ascii_lowercase() == want
                             && entry.principal_id == principal_id
                     })
-                    .map(|entry| crate::account_service::AddedKey {
-                        key_id: entry.id.clone(),
-                        principal_id: entry.principal_id.clone(),
-                        address,
-                        expires_at: (entry.expires_at != 0).then_some(entry.expires_at),
-                    })
-                    .ok_or(AccountError::KeyTaken)
+                    .ok_or(AccountError::KeyTaken)?;
+                let added = crate::account_service::AddedKey {
+                    key_id: found.id.clone(),
+                    principal_id: found.principal_id.clone(),
+                    address,
+                    expires_at: (found.expires_at != 0).then_some(found.expires_at),
+                };
+                if own {
+                    self.revoke_other_keys(&list, &principal_id, &found.id, &address)
+                        .await?;
+                }
+                Ok(added)
             }
             Err(error) => Err(error),
+        }
+    }
+
+    async fn keys_of(&self, account_id: &str) -> Result<KeysAnswer, AccountError> {
+        const OP: &str = "add_key";
+        let answer = self
+            .send(
+                AccountUser::Owner,
+                OP,
+                "GET",
+                &format!("/v1/accounts/{account_id}/keys"),
+                None,
+                None,
+                200,
+                false,
+            )
+            .await?;
+        serde_json::from_slice(&answer).map_err(|_| unavailable(OP, "the answer cannot be read"))
+    }
+
+    async fn revoke_other_keys(
+        &self,
+        list: &KeysAnswer,
+        principal_id: &str,
+        own_id: &str,
+        own_address: &alloy::primitives::Address,
+    ) -> Result<(), AccountError> {
+        let own = format!("{own_address:#x}");
+        let targets: Vec<String> = list
+            .keys
+            .iter()
+            .filter(|entry| {
+                entry.principal_id == principal_id
+                    && entry.id != own_id
+                    && entry.address.to_ascii_lowercase() != own
+            })
+            .map(|entry| entry.id.clone())
+            .collect();
+        futures::future::try_join_all(targets.iter().map(|id| self.revoke_one(id))).await?;
+        Ok(())
+    }
+
+    async fn revoke_one(&self, key_id: &str) -> Result<(), AccountError> {
+        const OP: &str = "add_key";
+        match self.revoke_key(key_id).await {
+            Ok(()) => Ok(()),
+            Err(AccountError::Refused { code, .. }) if code == "not_found" => Ok(()),
+            Err(AccountError::Unavailable { why, .. }) => Err(unavailable(OP, &why)),
+            Err(_) => Err(unavailable(OP, "a key of this agent cannot be revoked")),
         }
     }
 

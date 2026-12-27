@@ -1,3 +1,4 @@
+use super::calls::{self, Mapped};
 use super::session::{unavailable, unix_now};
 use super::Inner;
 use crate::account_service::{AccountError, Standing as StandingAnswer};
@@ -86,9 +87,9 @@ impl Inner {
                 Ok(answer) => answer,
                 Err(transport) => return Err(unavailable(OP, transport.why())),
             };
-            match status {
-                200 => {
-                    let body: StandingBody = serde_json::from_slice(&bytes)
+            match calls::classify(status, &bytes, 200, true) {
+                Mapped::Ok(answer) => {
+                    let body: StandingBody = serde_json::from_slice(&answer)
                         .map_err(|_| unavailable(OP, "the answer cannot be read"))?;
                     return match body.verdict.as_str() {
                         "serve" | "stop" => Ok(StandingAnswer {
@@ -99,7 +100,7 @@ impl Inner {
                         _ => Err(unavailable(OP, "the answer cannot be read")),
                     };
                 }
-                401 => {
+                calls::Mapped::Unauthorized(_) => {
                     let flat: Option<FlatRefusal> = serde_json::from_slice(&bytes).ok();
                     if let Some(flat) = flat {
                         if flat.reason == "ACCOUNT" {
@@ -123,7 +124,8 @@ impl Inner {
                     }
                     return Err(unavailable(OP, "status 401"));
                 }
-                other => return Err(unavailable(OP, &format!("status {other}"))),
+                calls::Mapped::Unavailable(why) => return Err(unavailable(OP, &why)),
+                _ => return Err(unavailable(OP, &format!("status {status}"))),
             }
         }
         Err(unavailable(OP, "status 401"))

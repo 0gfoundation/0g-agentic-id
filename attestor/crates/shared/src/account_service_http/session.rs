@@ -120,6 +120,13 @@ pub(crate) fn signin_message(
     )
 }
 
+pub(crate) fn user_word(user: crate::account_service::AccountUser) -> &'static str {
+    match user {
+        crate::account_service::AccountUser::Owner => "owner",
+        crate::account_service::AccountUser::Notices => "notices",
+    }
+}
+
 pub(crate) fn refused(op: &'static str, code: impl Into<String>) -> AccountError {
     AccountError::Refused {
         op,

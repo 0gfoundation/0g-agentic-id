@@ -33,6 +33,7 @@ fn quick_limits() -> Limits {
         idempotency_tries: 2,
         signin_wait: Duration::from_secs(60),
         session_fresh: 3600,
+        session_error_pause: Duration::from_millis(50),
     }
 }
 
@@ -271,23 +272,141 @@ async fn a_refused_session_signs_in_again_and_sends_once_more() {
     assert_eq!(count(&rig, "GET", "/v1/me"), 2);
 }
 
-#[tokio::test]
-async fn a_second_401_is_refused() {
-    let rig = rig(&[(
-        ("GET", "/v1/me"),
-        vec![(
-            401,
-            r#"{"error":{"code":"invalid_credential","message":"expired"}}"#.into(),
-        )],
-    )]);
-    let service = service(&rig);
-    match service.inner.notices_ready().await {
-        Err(AccountError::Refused { op, code }) => {
-            assert_eq!((op, code.as_str()), ("notices_ready", "invalid_credential"));
-        }
-        other => panic!("expected a refusal, got {other:?}"),
+struct Capture(Arc<Mutex<Vec<String>>>);
+
+impl tracing::Subscriber for Capture {
+    fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+        *meta.level() == tracing::Level::ERROR
     }
-    assert_eq!(count(&rig, "GET", "/v1/me"), 2);
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Fields(Vec<String>);
+        impl tracing::field::Visit for Fields {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0.push(format!("{}={:?}", field.name(), value));
+            }
+        }
+        let mut fields = Fields(Vec::new());
+        event.record(&mut fields);
+        self.0.lock().unwrap().push(format!(
+            "{:?} {}",
+            event.metadata().level(),
+            fields.0.join(" ")
+        ));
+    }
+}
+
+#[tokio::test]
+async fn a_session_refused_twice_is_one_line_a_minute_for_each_user() {
+    let said = Arc::new(Mutex::new(Vec::new()));
+    let _other = tracing::Dispatch::new(Capture(Arc::new(Mutex::new(Vec::new()))));
+    let _guard = tracing::subscriber::set_default(Capture(said.clone()));
+    let refused_rig = rig(&[(
+        ("POST", "/v1/auth/wallet/verify"),
+        vec![(401, DEAD_SESSION.into())],
+    )]);
+    let no_answer_rig = rig(&[(
+        ("POST", "/v1/auth/wallet/verify"),
+        vec![(500, String::new())],
+    )]);
+    let rig = rig(&[(("GET", "/v1/me"), vec![(401, DEAD_SESSION.into())])]);
+    let service = service(&rig);
+    assert!(matches!(
+        service.inner.notices_ready().await,
+        Err(AccountError::Unavailable { .. })
+    ));
+    assert!(matches!(
+        service.inner.notices_ready().await,
+        Err(AccountError::Unavailable { .. })
+    ));
+    let lines = said.lock().unwrap().clone();
+    assert_eq!(lines.len(), 1, "two flows, one line: {lines:?}");
+    assert!(lines[0].contains("Level(Error)"), "{lines:?}");
+    assert!(lines[0].contains(r#"user="notices""#), "{lines:?}");
+    assert!(
+        lines[0].contains(r#"operation="notices_ready""#),
+        "{lines:?}"
+    );
+    service
+        .inner
+        .note_refused_session(AccountUser::Owner, "take_card");
+    let lines = said.lock().unwrap().clone();
+    assert_eq!(lines.len(), 2, "the other user has its own line: {lines:?}");
+    assert!(lines[1].contains(r#"user="owner""#), "{lines:?}");
+    assert!(lines[1].contains(r#"operation="take_card""#), "{lines:?}");
+    service
+        .inner
+        .note_refused_session(AccountUser::Owner, "take_card");
+    service
+        .inner
+        .note_refused_session(AccountUser::Notices, "open");
+    let lines = said.lock().unwrap().clone();
+    assert_eq!(lines.len(), 2, "nothing more within the pause: {lines:?}");
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    service
+        .inner
+        .note_refused_session(AccountUser::Notices, "open");
+    let lines = said.lock().unwrap().clone();
+    assert_eq!(lines.len(), 3, "a line again after the pause: {lines:?}");
+    assert!(lines[2].contains(r#"user="notices""#), "{lines:?}");
+
+    let refused_service = HttpAccountService::new(
+        &settings(&refused_rig.server.url),
+        16602,
+        OWNER_KEY,
+        NOTICES_KEY,
+    )
+    .unwrap()
+    .with_limits(quick_limits())
+    .unwrap();
+    assert!(matches!(
+        refused_service.inner.notices_ready().await,
+        Err(AccountError::Unavailable { .. })
+    ));
+    let lines = said.lock().unwrap().clone();
+    assert_eq!(
+        lines.len(),
+        4,
+        "a refused sign-in writes the line: {lines:?}"
+    );
+    assert!(
+        lines[3].contains(r#"operation="notices_ready""#),
+        "{lines:?}"
+    );
+    assert!(lines[3].contains(r#"user="notices""#), "{lines:?}");
+    assert!(lines[3].contains("sign-in is refused"), "{lines:?}");
+
+    let no_answer_service = HttpAccountService::new(
+        &settings(&no_answer_rig.server.url),
+        16602,
+        OWNER_KEY,
+        NOTICES_KEY,
+    )
+    .unwrap()
+    .with_limits(quick_limits())
+    .unwrap();
+    assert!(matches!(
+        no_answer_service.inner.notices_ready().await,
+        Err(AccountError::Unavailable { .. })
+    ));
+    let lines = said.lock().unwrap().clone();
+    assert_eq!(
+        lines.len(),
+        4,
+        "a sign-in without an answer writes no line: {lines:?}"
+    );
 }
 
 #[tokio::test]
@@ -472,9 +591,9 @@ async fn the_answer_table_is_mapped() {
             Box::new(refused_with("invalid_json")),
         ),
         (
-            "4xx without code",
+            "4xx without the shape",
             vec![(404, String::new())],
-            Box::new(refused_with("http_404")),
+            Box::new(unavailable_with("status 404")),
         ),
     ];
     for (name, answers, check) in rows {
@@ -2417,6 +2536,10 @@ async fn an_answer_without_its_list_cannot_be_read() {
                 ),
             )],
         ),
+        (
+            ("GET", "/v1/accounts/*/keys"),
+            vec![(200, keys_list(&[own_key_entry()]))],
+        ),
     ]);
     let principals_service = service(&principals);
     let added = principals_service
@@ -2631,4 +2754,685 @@ async fn from_config_is_none_without_the_settings() {
     ] {
         std::env::remove_var(key);
     }
+}
+
+fn shape_body(code: &str) -> String {
+    format!(r#"{{"error":{{"code":"{code}","message":"no"}}}}"#)
+}
+
+#[derive(Debug, PartialEq)]
+enum Said {
+    Refused(String),
+    Unavailable(String),
+}
+
+fn said_of(result: Result<(), AccountError>) -> Said {
+    match result {
+        Err(AccountError::Refused { code, .. }) => Said::Refused(code),
+        Err(AccountError::Unavailable { why, .. }) => Said::Unavailable(why),
+        other => panic!("expected an error, got {other:?}"),
+    }
+}
+
+fn answer_matrix() -> Vec<(&'static str, u16, String)> {
+    let long_code = "l".repeat(65);
+    let edge_code = "e".repeat(64);
+    let mut rows = Vec::new();
+    for status in [400u16, 403, 404, 409, 422, 429] {
+        rows.push(("the services own shape", status, shape_body("later_no")));
+        rows.push(("a code of one character", status, shape_body("x")));
+        rows.push(("a code of 64 characters", status, shape_body(&edge_code)));
+        rows.push((
+            "a page of something in between",
+            status,
+            "<html>Just a moment...</html>".to_string(),
+        ));
+        rows.push(("an empty body", status, String::new()));
+        rows.push((
+            "json of another shape",
+            status,
+            r#"{"error":{"message":"no code"}}"#.to_string(),
+        ));
+        rows.push(("a code of 65 characters", status, shape_body(&long_code)));
+        rows.push(("a code with a space", status, shape_body("no not")));
+    }
+    rows
+}
+
+fn matrix_said(variant: &str, status: u16, email: bool) -> Said {
+    let code = match variant {
+        "the services own shape" => Some("later_no".to_string()),
+        "a code of one character" => Some("x".to_string()),
+        "a code of 64 characters" => Some("e".repeat(64)),
+        _ => None,
+    };
+    match code {
+        Some(code) if email || status != 429 => Said::Refused(code),
+        _ => Said::Unavailable(format!("status {status}")),
+    }
+}
+
+async fn run_matrix(
+    name: &str,
+    route: (&'static str, &'static str),
+    email: bool,
+    call: impl Fn(&HttpAccountService) -> futures::future::BoxFuture<'_, Result<(), AccountError>>,
+) {
+    for (variant, status, body) in answer_matrix() {
+        let rig = rig(&[((route.0, route.1), vec![(status, body)])]);
+        let service = service(&rig);
+        let result = call(&service).await;
+        let expected = matrix_said(variant, status, email);
+        assert_eq!(said_of(result), expected, "{name} / {variant} / {status}");
+    }
+}
+
+#[tokio::test]
+async fn only_the_services_own_shape_is_a_refusal_for_an_ordinary_call() {
+    run_matrix("ordinary", ("GET", "/v1/me"), false, |service| {
+        Box::pin(async move { service.inner.notices_ready().await.map(|_| ()) })
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn only_the_services_own_shape_is_a_refusal_for_an_e_mail_call() {
+    run_matrix(
+        "e-mail",
+        ("POST", "/v1/me/logins/email/start"),
+        true,
+        |service| Box::pin(async move { service.inner.send_notices_code(MAIL).await }),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn nothing_the_sign_in_is_told_is_an_answer_to_the_call_nonce_end() {
+    for (variant, status, body) in answer_matrix() {
+        let rig = rig(&[(("POST", "/v1/auth/wallet/nonce"), vec![(status, body)])]);
+        let service = service(&rig);
+        let result = service.inner.notices_ready().await.map(|_| ());
+        assert_eq!(
+            said_of(result),
+            matrix_said_of_sign_in(variant, status),
+            "sign-in nonce / {variant} / {status}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn nothing_the_sign_in_is_told_is_an_answer_to_the_call_verify_end() {
+    for (variant, status, body) in answer_matrix() {
+        let rig = rig(&[(("POST", "/v1/auth/wallet/verify"), vec![(status, body)])]);
+        let service = service(&rig);
+        let result = service.inner.notices_ready().await.map(|_| ());
+        assert_eq!(
+            said_of(result),
+            matrix_said_of_sign_in(variant, status),
+            "sign-in verify / {variant} / {status}"
+        );
+    }
+}
+
+fn matrix_said_of_sign_in(variant: &str, status: u16) -> Said {
+    let shape = [
+        "the services own shape",
+        "a code of one character",
+        "a code of 64 characters",
+    ]
+    .contains(&variant);
+    if shape && status != 429 {
+        return Said::Unavailable("our own sign-in is refused".into());
+    }
+    Said::Unavailable(format!("status {status}"))
+}
+
+#[tokio::test]
+async fn a_refused_sign_in_is_no_answer_to_the_call() {
+    let rig = rig(&[(
+        ("POST", "/v1/auth/wallet/verify"),
+        vec![(401, DEAD_SESSION.into())],
+    )]);
+    let service = service(&rig);
+    let result = service.inner.send_notices_code(MAIL).await;
+    match result {
+        Err(AccountError::Unavailable { op, why }) => {
+            assert_eq!(
+                (op, why.as_str()),
+                ("send_notices_code", "our own sign-in is refused")
+            );
+        }
+        other => panic!("expected our own trouble, got {other:?}"),
+    }
+    assert_eq!(count(&rig, "POST", "/v1/auth/wallet/verify"), 1);
+    let again = service.inner.send_notices_code(MAIL).await;
+    assert!(matches!(again, Err(AccountError::Unavailable { .. })));
+    assert_eq!(count(&rig, "POST", "/v1/auth/wallet/verify"), 1);
+}
+
+#[tokio::test]
+async fn take_card_takes_a_page_in_between_for_our_own_trouble() {
+    let now = unix_now();
+    let offered = format!(
+        r#"{{"sponsorships":[{}]}}"#,
+        sponsorship(CARD_ID, ORG_ID, r#"["storage"]"#, "offered", 0, now + 3600)
+    );
+    for (status, body) in [
+        (403u16, "<html>Just a moment...</html>".to_string()),
+        (409, String::new()),
+        (429, String::new()),
+    ] {
+        let rig = rig(&[
+            (
+                ("GET", "/v1/accounts/*/sponsorships"),
+                vec![(200, offered.clone())],
+            ),
+            (("POST", "/v1/sponsorships/*/accept"), vec![(status, body)]),
+        ]);
+        let service = service(&rig);
+        let result = service.inner.take_card(ORG_ID, CARD_ID).await;
+        assert_eq!(
+            said_of(result.map(|_| ())),
+            Said::Unavailable(format!("status {status}")),
+            "{status}"
+        );
+    }
+}
+
+const DEAD_SESSION: &str = r#"{"error":{"code":"invalid_credential","message":"expired"}}"#;
+
+#[tokio::test]
+async fn a_session_refused_twice_is_our_own_trouble() {
+    let rig = rig(&[(("GET", "/v1/me"), vec![(401, DEAD_SESSION.into())])]);
+    let service = service(&rig);
+    let result = service.inner.notices_ready().await;
+    assert!(matches!(
+        result,
+        Err(AccountError::Unavailable { why, .. }) if why == "our own session is refused"
+    ));
+    assert_eq!(count(&rig, "GET", "/v1/me"), 2);
+    assert_eq!(count(&rig, "POST", "/v1/auth/wallet/verify"), 2);
+}
+
+#[tokio::test]
+async fn take_card_with_our_own_session_refused_twice_is_our_own_trouble() {
+    let now = unix_now();
+    let offered = format!(
+        r#"{{"sponsorships":[{}]}}"#,
+        sponsorship(CARD_ID, ORG_ID, r#"["storage"]"#, "offered", 0, now + 3600)
+    );
+    let rig = rig(&[
+        (("GET", "/v1/accounts/*/sponsorships"), vec![(200, offered)]),
+        (
+            ("POST", "/v1/sponsorships/*/accept"),
+            vec![(401, DEAD_SESSION.into())],
+        ),
+    ]);
+    let service = service(&rig);
+    let result = service.inner.take_card(ORG_ID, CARD_ID).await;
+    assert!(matches!(
+        result,
+        Err(AccountError::Unavailable { why, .. }) if why == "our own session is refused"
+    ));
+}
+
+#[tokio::test]
+async fn a_refused_session_of_one_user_stops_no_call_of_the_other() {
+    let rig = rig(&[
+        (("GET", "/v1/me"), vec![(401, DEAD_SESSION.into())]),
+        (
+            ("GET", "/v1/accounts"),
+            vec![(200, r#"{"accounts":[]}"#.into())],
+        ),
+    ]);
+    let service = service(&rig);
+    let notices = service.inner.notices_ready().await;
+    assert!(matches!(notices, Err(AccountError::Unavailable { .. })));
+    let owner = service
+        .inner
+        .send(
+            AccountUser::Owner,
+            "open",
+            "GET",
+            "/v1/accounts",
+            None,
+            None,
+            200,
+            false,
+        )
+        .await;
+    assert!(owner.is_ok());
+    let notices_again = service.inner.notices_ready().await;
+    assert!(matches!(
+        notices_again,
+        Err(AccountError::Unavailable { .. })
+    ));
+    let owner_again = service
+        .inner
+        .send(
+            AccountUser::Owner,
+            "open",
+            "GET",
+            "/v1/accounts",
+            None,
+            None,
+            200,
+            false,
+        )
+        .await;
+    assert!(owner_again.is_ok());
+}
+
+#[tokio::test]
+async fn forty_calls_with_a_refused_session_make_one_sign_in_and_say_unavailable() {
+    let rig = rig(&[(("GET", "/v1/me"), vec![(401, DEAD_SESSION.into())])]);
+    let service = Arc::new(service(&rig));
+    service.inner.users[1].sessions.put(session::Session {
+        token: "session-dead".into(),
+        expires_at: unix_now() + 7 * 86400,
+    });
+    let mut calls = Vec::new();
+    for _ in 0..40 {
+        let one = service.clone();
+        calls.push(tokio::spawn(async move { one.inner.notices_ready().await }));
+    }
+    for call in calls {
+        let said = call.await.unwrap();
+        assert!(
+            matches!(said, Err(AccountError::Unavailable { .. })),
+            "every call says unavailable, got {said:?}"
+        );
+    }
+    let sign_ins = count(&rig, "POST", "/v1/auth/wallet/verify");
+    assert!(
+        (1..=2).contains(&sign_ins),
+        "one sign-in for the whole pass, got {sign_ins}"
+    );
+}
+
+const OLD_KEY_ID: &str = "01a2aca3-60a1-74e2-8a1b-1f0e2d3c4d01";
+const OLD_KEY_ADDRESS: &str = "0x2100000000000000000000000000000000000001";
+const SECOND_OLD_KEY_ID: &str = "01a2aca3-60a2-74e2-8a1b-1f0e2d3c4d02";
+const SECOND_OLD_KEY_ADDRESS: &str = "0x2100000000000000000000000000000000000002";
+const THIRD_OLD_KEY_ID: &str = "01a2aca3-60a3-74e2-8a1b-1f0e2d3c4d03";
+const THIRD_OLD_KEY_ADDRESS: &str = "0x2100000000000000000000000000000000000003";
+const OTHER_PRINCIPAL: &str = "01a2aca3-62bb-74e2-8a1b-1f0e2d3c4d0b";
+const OTHER_PRINCIPAL_KEY_ID: &str = "01a2aca3-62bc-74e2-8a1b-1f0e2d3c4d0c";
+const OTHER_PRINCIPAL_KEY_ADDRESS: &str = "0x6200000000000000000000000000000000000001";
+
+fn key_entry(id: &str, address: &str, principal: &str, expires_at: i64) -> String {
+    format!(
+        r#"{{"id":"{id}","address":"{address}","principal_id":"{principal}","expires_at":{expires_at}}}"#
+    )
+}
+
+fn own_key_entry() -> String {
+    key_entry(
+        KEY_ID,
+        &format!("{:#x}", session::address_of(&[0x42; 32])),
+        SERVICE_ID,
+        0,
+    )
+}
+
+fn keys_list(entries: &[String]) -> String {
+    format!(r#"{{"keys":[{}]}}"#, entries.join(","))
+}
+
+fn deletes(rig: &Rig) -> Vec<String> {
+    rig.server
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.method == "DELETE")
+        .map(|r| r.path.clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn an_own_key_revokes_one_other_key_of_the_same_principal() {
+    let mut routes = add_key_routes();
+    routes.push((
+        ("GET", "/v1/accounts/*/keys"),
+        vec![(
+            200,
+            keys_list(&[
+                own_key_entry(),
+                key_entry(OLD_KEY_ID, OLD_KEY_ADDRESS, SERVICE_ID, 0),
+            ]),
+        )],
+    ));
+    routes.push((("DELETE", "/v1/keys/*"), vec![(204, String::new())]));
+    let rig = rig(&routes);
+    let service = service(&rig);
+    let added = service.inner.add_key(&registered_key()).await.unwrap();
+    assert_eq!(added.key_id, KEY_ID);
+    assert_eq!(
+        deletes(&rig),
+        vec![format!("/v1/keys/{OLD_KEY_ID}")],
+        "the seller's key is revoked before the answer"
+    );
+}
+
+#[tokio::test]
+async fn an_own_key_revokes_three_other_keys_of_the_same_principal() {
+    let mut routes = add_key_routes();
+    routes.push((
+        ("GET", "/v1/accounts/*/keys"),
+        vec![(
+            200,
+            keys_list(&[
+                key_entry(OLD_KEY_ID, OLD_KEY_ADDRESS, SERVICE_ID, 0),
+                key_entry(SECOND_OLD_KEY_ID, SECOND_OLD_KEY_ADDRESS, SERVICE_ID, 0),
+                key_entry(THIRD_OLD_KEY_ID, THIRD_OLD_KEY_ADDRESS, SERVICE_ID, 0),
+                own_key_entry(),
+            ]),
+        )],
+    ));
+    routes.push((("DELETE", "/v1/keys/*"), vec![(204, String::new())]));
+    let rig = rig(&routes);
+    let service = service(&rig);
+    let added = service.inner.add_key(&registered_key()).await.unwrap();
+    assert_eq!(added.key_id, KEY_ID);
+    let mut gone = deletes(&rig);
+    gone.sort();
+    let mut wanted = vec![
+        format!("/v1/keys/{OLD_KEY_ID}"),
+        format!("/v1/keys/{SECOND_OLD_KEY_ID}"),
+        format!("/v1/keys/{THIRD_OLD_KEY_ID}"),
+    ];
+    wanted.sort();
+    assert_eq!(gone, wanted);
+}
+
+#[tokio::test]
+async fn only_keys_of_the_same_principal_are_revoked() {
+    let mut routes = add_key_routes();
+    routes.push((
+        ("GET", "/v1/accounts/*/keys"),
+        vec![(
+            200,
+            keys_list(&[
+                own_key_entry(),
+                key_entry(OLD_KEY_ID, OLD_KEY_ADDRESS, SERVICE_ID, 0),
+                key_entry(
+                    OTHER_PRINCIPAL_KEY_ID,
+                    OTHER_PRINCIPAL_KEY_ADDRESS,
+                    OTHER_PRINCIPAL,
+                    1800784714,
+                ),
+            ]),
+        )],
+    ));
+    routes.push((("DELETE", "/v1/keys/*"), vec![(204, String::new())]));
+    let rig = rig(&routes);
+    let service = service(&rig);
+    service.inner.add_key(&registered_key()).await.unwrap();
+    assert_eq!(
+        deletes(&rig),
+        vec![format!("/v1/keys/{OLD_KEY_ID}")],
+        "the guest of another agent keeps its key"
+    );
+}
+
+#[tokio::test]
+async fn a_guests_key_touches_no_other_key() {
+    let mut routes = add_key_routes();
+    routes.push((
+        ("POST", "/v1/accounts/*/keys"),
+        vec![(
+            201,
+            key_answer(
+                &format!("{:#x}", session::address_of(&[0x42; 32])),
+                SERVICE_ID,
+                1800784714,
+            ),
+        )],
+    ));
+    routes.push((
+        ("GET", "/v1/accounts/*/keys"),
+        vec![(
+            200,
+            keys_list(&[key_entry(OLD_KEY_ID, OLD_KEY_ADDRESS, SERVICE_ID, 0)]),
+        )],
+    ));
+    routes.push((("DELETE", "/v1/keys/*"), vec![(204, String::new())]));
+    let rig = rig(&routes);
+    let service = service(&rig);
+    let added = service.inner.add_key(&guest_key()).await.unwrap();
+    assert_eq!(added.expires_at, Some(1800784714));
+    assert_eq!(count_prefix(&rig, "GET", "/v1/accounts/"), 1);
+    assert_eq!(deletes(&rig), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_key_that_is_gone_already_is_fine() {
+    let mut routes = add_key_routes();
+    routes.push((
+        ("GET", "/v1/accounts/*/keys"),
+        vec![(
+            200,
+            keys_list(&[
+                own_key_entry(),
+                key_entry(OLD_KEY_ID, OLD_KEY_ADDRESS, SERVICE_ID, 0),
+            ]),
+        )],
+    ));
+    routes.push((
+        ("DELETE", "/v1/keys/*"),
+        vec![(
+            404,
+            r#"{"error":{"code":"not_found","message":"gone already"}}"#.into(),
+        )],
+    ));
+    let rig = rig(&routes);
+    let service = service(&rig);
+    let added = service.inner.add_key(&registered_key()).await.unwrap();
+    assert_eq!(added.key_id, KEY_ID);
+    assert_eq!(deletes(&rig), vec![format!("/v1/keys/{OLD_KEY_ID}")]);
+}
+
+#[tokio::test]
+async fn a_revoke_without_an_answer_is_unavailable_and_the_second_try_ends_well() {
+    let cut_once = Arc::new(AtomicUsize::new(0));
+    let list = keys_list(&[
+        own_key_entry(),
+        key_entry(OLD_KEY_ID, OLD_KEY_ADDRESS, SERVICE_ID, 0),
+    ]);
+    let mut map: HashMap<String, std::collections::VecDeque<(u16, String)>> = HashMap::new();
+    for ((method, path), answers) in add_key_routes() {
+        map.insert(format!("{method} {path}"), answers.clone().into());
+    }
+    map.insert(
+        "POST /v1/accounts/*/keys".to_string(),
+        vec![
+            (201, own_key_entry()),
+            (
+                409,
+                r#"{"error":{"code":"key_taken","message":"taken"}}"#.to_string(),
+            ),
+        ]
+        .into(),
+    );
+    map.insert(
+        "GET /v1/accounts/*/keys".to_string(),
+        vec![(200, list.clone()), (200, list)].into(),
+    );
+    map.insert(
+        "DELETE /v1/keys/*".to_string(),
+        vec![(204, String::new())].into(),
+    );
+    let rig = rig_with(Arc::new(Fake {
+        routes: Mutex::new(map),
+        over: Some(Box::new(move |recorded: &Recorded| {
+            if recorded.method == "DELETE" && cut_once.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Some(Reaction::Cut);
+            }
+            None
+        })),
+        verifies: AtomicUsize::new(0),
+    }));
+    let service = service(&rig);
+    let first = service.inner.add_key(&registered_key()).await;
+    assert!(
+        matches!(first, Err(AccountError::Unavailable { .. })),
+        "{first:?}"
+    );
+    let second = service.inner.add_key(&registered_key()).await.unwrap();
+    assert_eq!(second.key_id, KEY_ID);
+    assert_eq!(second.address, session::address_of(&[0x42; 32]));
+    assert_eq!(deletes(&rig).len(), 2);
+}
+
+// The former owner's key goes on spending from the account until it is revoked: whoever may not revoke it
+// hears that, not that all is well.
+#[tokio::test]
+async fn a_revoke_that_is_refused_is_never_a_success() {
+    for (status, code) in [(403, "forbidden"), (409, "key_conflict"), (422, "never_seen")] {
+        let mut routes = add_key_routes();
+        routes.push((
+            ("GET", "/v1/accounts/*/keys"),
+            vec![(
+                200,
+                keys_list(&[
+                    own_key_entry(),
+                    key_entry(OLD_KEY_ID, OLD_KEY_ADDRESS, SERVICE_ID, 0),
+                ]),
+            )],
+        ));
+        routes.push((
+            ("DELETE", "/v1/keys/*"),
+            vec![(
+                status,
+                format!(r#"{{"error":{{"code":"{code}","message":"no"}}}}"#),
+            )],
+        ));
+        let rig = rig(&routes);
+        let service = service(&rig);
+        let answer = service.inner.add_key(&registered_key()).await;
+        assert!(
+            matches!(answer, Err(AccountError::Unavailable { .. })),
+            "{code}: {answer:?}"
+        );
+        assert_eq!(deletes(&rig).len(), 1, "{code}");
+    }
+}
+
+#[tokio::test]
+async fn the_list_is_read_once_in_the_case_of_key_taken() {
+    let mut routes = add_key_routes();
+    routes.push((
+        ("POST", "/v1/accounts/*/keys"),
+        vec![(
+            409,
+            r#"{"error":{"code":"key_taken","message":"taken"}}"#.into(),
+        )],
+    ));
+    routes.push((
+        ("GET", "/v1/accounts/*/keys"),
+        vec![(
+            200,
+            keys_list(&[
+                own_key_entry(),
+                key_entry(OLD_KEY_ID, OLD_KEY_ADDRESS, SERVICE_ID, 0),
+            ]),
+        )],
+    ));
+    routes.push((("DELETE", "/v1/keys/*"), vec![(204, String::new())]));
+    let rig = rig(&routes);
+    let service = service(&rig);
+    let added = service.inner.add_key(&registered_key()).await.unwrap();
+    assert_eq!(added.key_id, KEY_ID);
+    assert_eq!(
+        count(&rig, "GET", &format!("/v1/accounts/{ORG_ID}/keys")),
+        1
+    );
+    assert_eq!(deletes(&rig), vec![format!("/v1/keys/{OLD_KEY_ID}")]);
+}
+
+#[tokio::test]
+async fn an_own_key_that_is_alone_makes_one_call_more_and_no_other() {
+    let mut routes = add_key_routes();
+    routes.push((
+        ("GET", "/v1/accounts/*/keys"),
+        vec![(200, keys_list(&[own_key_entry()]))],
+    ));
+    let rig = rig(&routes);
+    let service = service(&rig);
+    let added = service.inner.add_key(&registered_key()).await.unwrap();
+    assert_eq!(added.key_id, KEY_ID);
+    assert_eq!(
+        count(&rig, "GET", &format!("/v1/accounts/{ORG_ID}/keys")),
+        1
+    );
+    assert_eq!(deletes(&rig), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn two_add_keys_at_once_end_with_the_same_key_and_the_old_one_gone() {
+    let list = keys_list(&[
+        own_key_entry(),
+        key_entry(OLD_KEY_ID, OLD_KEY_ADDRESS, SERVICE_ID, 0),
+    ]);
+    let mut map: HashMap<String, std::collections::VecDeque<(u16, String)>> = HashMap::new();
+    for ((method, path), answers) in add_key_routes() {
+        map.insert(format!("{method} {path}"), answers.clone().into());
+    }
+    map.insert(
+        "POST /v1/accounts/*/keys".to_string(),
+        vec![
+            (201, own_key_entry()),
+            (
+                409,
+                r#"{"error":{"code":"key_taken","message":"taken"}}"#.to_string(),
+            ),
+        ]
+        .into(),
+    );
+    map.insert(
+        "GET /v1/accounts/*/keys".to_string(),
+        vec![(200, list)].into(),
+    );
+    map.insert(
+        "DELETE /v1/keys/*".to_string(),
+        vec![(204, String::new())].into(),
+    );
+    let rig = rig_with(Arc::new(Fake {
+        routes: Mutex::new(map),
+        over: None,
+        verifies: AtomicUsize::new(0),
+    }));
+    let service = Arc::new(service(&rig));
+    let mut calls = Vec::new();
+    for _ in 0..2 {
+        let one = service.clone();
+        calls.push(tokio::spawn(async move {
+            one.inner.add_key(&registered_key()).await
+        }));
+    }
+    for call in calls {
+        let added = call.await.unwrap().unwrap();
+        assert_eq!(added.key_id, KEY_ID);
+        assert_eq!(added.address, session::address_of(&[0x42; 32]));
+    }
+    assert!(
+        deletes(&rig)
+            .iter()
+            .any(|path| path == &format!("/v1/keys/{OLD_KEY_ID}")),
+        "the old key is revoked whatever order the two arrive in"
+    );
+}
+
+#[tokio::test]
+async fn a_list_that_cannot_be_read_makes_the_whole_call_unavailable() {
+    let mut routes = add_key_routes();
+    routes.push((("GET", "/v1/accounts/*/keys"), vec![(500, String::new())]));
+    let rig = rig(&routes);
+    let service = service(&rig);
+    let result = service.inner.add_key(&registered_key()).await;
+    assert!(
+        matches!(result, Err(AccountError::Unavailable { .. })),
+        "{result:?}"
+    );
 }
