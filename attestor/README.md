@@ -172,7 +172,8 @@ into `tip` and `most` of the row first.
 `/provision` answers a new boot of the agent only when no commit from another disk is
 open, and after a reset it waits for the old container's last one, until that
 container has said that it saves nothing more, or 20 s after its end. A container
-that starts again does not wait for what is on its own disk.
+that starts again does not wait for what is on its own disk. The replaced sandbox is
+deleted once it has stopped, 20 s after it was told to at the latest.
 
 When the last container whose agent ran, on another disk and for the same owner, may not
 have got everything on chain, `/provision` says why in `lost`, until the new agent runs:
