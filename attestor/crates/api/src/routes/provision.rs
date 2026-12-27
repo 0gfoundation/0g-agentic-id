@@ -28,6 +28,7 @@
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use attestor_shared::auth::status::{self, ServedSettings};
+use attestor_shared::commits::Loss;
 use attestor_shared::{
     hybrid_kem, image_attestation, ContainerRecord, ProvisionRequest, ProvisionResponse, SealId, WsEvent,
 };
@@ -540,16 +541,17 @@ async fn provision(
         None
     };
     let commit_block = state.commits.last_block(req.seal_id).await?;
-    let mut lost = None;
+    let mut loss = None;
     if commits {
-        lost = state.commits.lost_before(req.seal_id, claim.ticket_hash).await?;
+        loss = state.commits.lost_before(req.seal_id, claim.ticket_hash).await?;
         if req.kem_key().is_some() {
             state.commits.may_save(req.seal_id, bound).await?;
         }
     }
-    if let Some(words) = &lost {
+    if let Some(Loss { words, last_word: None }) = &loss {
         tracing::warn!(seal_id = ?req.seal_id, %words, "provision: the container before did not get everything saved");
     }
+    let (lost, last_word) = loss.map_or((None, None), |loss| (Some(loss.words), loss.last_word));
     if !state
         .deployments
         .status_token_is_current(req.seal_id, bound)
@@ -568,6 +570,7 @@ async fn provision(
         commits: commits.then(|| "attestor".to_string()),
         commit_block: (commit_block > 0).then_some(commit_block),
         lost,
+        last_word,
         encrypted_status_binding,
         hybrid_data_keys: state.cfg.pq_data_keys_enabled && encrypted_pq_root.is_some(),
         encrypted_pq_root,
@@ -805,7 +808,7 @@ pub(crate) mod tests {
     use attestor_shared::agent_storage::StorageAccess;
     use attestor_shared::broker::{InMemoryPlacementRepo, Placement, PlacementRepo};
     use attestor_shared::broker_mocks::{account_way, MockBroker, MockProviders, BROKER_APP};
-    use attestor_shared::commits::{AgentCommit, CommitStore, InMemoryCommitStore, KnownBoot, LastWord, Outcome};
+    use attestor_shared::commits::{AgentCommit, CommitStore, InMemoryCommitStore, KnownBoot, Outcome};
     use attestor_shared::crypto::RealCrypto;
     use attestor_shared::identity::SandboxServiceIdentity;
     use attestor_shared::sandbox_ways::{InMemorySpentEnvelopes, SandboxWays};
@@ -1368,7 +1371,7 @@ pub(crate) mod tests {
         let (mut state, repo, seal) = setup(None).await;
         let s = saving(&mut state, seal);
         s.boots(other_disk, 1);
-        s.commits.no_more(seal, THEN, &LastWord::default()).await.unwrap();
+        s.commits.no_more(seal, THEN, &serde_json::json!({"stored": {}})).await.unwrap();
         let started = tokio::time::Instant::now();
         call(&state, first(&repo, seal).await).await.unwrap();
         assert_eq!(started.elapsed(), Duration::ZERO, "it has said that it saves nothing more");
@@ -1413,19 +1416,22 @@ pub(crate) mod tests {
     async fn a_new_container_is_told_what_the_one_before_did_not_get_saved() {
         use attestor_shared::commits::{did_not_get_on_chain, ENDED_WITHOUT_A_WORD};
         let this_disk = binding_hash(&ticket());
+        let word = serde_json::json!({"stored": {"memory/": [B256::repeat_byte(1)]}});
+        let refused = did_not_get_on_chain("no_funds", false);
         for (disk, left, says) in [
-            ([0xd0; 32], None, Some(ENDED_WITHOUT_A_WORD.to_string())),
-            ([0xd0; 32], Some("no_funds"), Some(did_not_get_on_chain("no_funds", false))),
-            (this_disk, Some("no_funds"), None),
+            ([0xd0; 32], None, (Some(ENDED_WITHOUT_A_WORD.to_string()), None)),
+            ([0xd0; 32], Some("no_funds"), (Some(refused), Some(word.clone()))),
+            (this_disk, Some("no_funds"), (None, None)),
         ] {
             let (mut state, repo, seal) = setup(None).await;
             let s = saving(&mut state, seal);
             s.boots(Some(disk), 40);
             if left.is_some() {
                 s.commits.leave_word(seal, THEN, left).await.unwrap();
-                s.commits.no_more(seal, THEN, &LastWord::default()).await.unwrap();
+                s.commits.no_more(seal, THEN, &word).await.unwrap();
             }
-            assert_eq!(call(&state, first(&repo, seal).await).await.unwrap().lost, says);
+            let resp = call(&state, first(&repo, seal).await).await.unwrap();
+            assert_eq!((resp.lost, resp.last_word), says);
         }
     }
 

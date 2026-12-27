@@ -1,7 +1,7 @@
 use attestor_shared::chain::UpdateRefused;
 use attestor_shared::clock;
 use attestor_shared::commits::{
-    did_not_get_on_chain, version_of, CommitStore, OpenCommit, Outcome, CHANGED_BY_ANOTHER,
+    did_not_get_on_chain, version_of, CommitStore, OpenCommit, Outcome, CHANGED_MEANWHILE,
     MOST_FILES_HELD, REVERTS,
 };
 use attestor_shared::{
@@ -150,7 +150,7 @@ pub(crate) async fn carry_out(
     }
     match &outcome {
         Outcome::Done { .. } => None,
-        Outcome::Stale => Some(CHANGED_BY_ANOTHER.to_string()),
+        Outcome::Stale => Some(CHANGED_MEANWHILE.to_string()),
         Outcome::Failed(reason) => Some(did_not_get_on_chain(reason, disk_is_there)),
     }
 }
@@ -802,7 +802,7 @@ mod tests {
                 w.hand_in(&AgentCommit::parse(&last.to_string()).unwrap(), clock::now()).await;
             }
             let said = carry_out(w.chain.as_ref(), w.store.as_ref(), open).await;
-            assert_eq!(said.as_deref(), told.then_some(CHANGED_BY_ANOTHER));
+            assert_eq!(said.as_deref(), told.then_some(CHANGED_MEANWHILE));
         }
         for (disk_is_there, rest) in [(true, anew), (false, gone)] {
             let w = world("a");
@@ -1099,13 +1099,13 @@ mod tests {
             self.works()?;
             Ok(vec![("acc".into(), from)])
         }
-        async fn no_more(&self, _: B256, _: [u8; 32], _: &attestor_shared::commits::LastWord) -> anyhow::Result<()> {
+        async fn no_more(&self, _: B256, _: [u8; 32], _: &serde_json::Value) -> anyhow::Result<()> {
             unimplemented!()
         }
         async fn leave_word(&self, _: B256, _: [u8; 32], _: Option<&str>) -> anyhow::Result<()> {
             unimplemented!()
         }
-        async fn lost_before(&self, _: B256, _: [u8; 32]) -> anyhow::Result<Option<String>> {
+        async fn lost_before(&self, _: B256, _: [u8; 32]) -> anyhow::Result<Option<attestor_shared::commits::Loss>> {
             unimplemented!()
         }
         async fn last_save_expected(&self, _: B256, _: Age) -> anyhow::Result<bool> {
