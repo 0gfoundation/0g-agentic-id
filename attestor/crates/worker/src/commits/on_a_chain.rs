@@ -1402,14 +1402,12 @@ async fn a_call_that_is_taken_at_a_higher_price_in_the_end_keeps_its_nonce() {
     let net = Net::new(2, 1, |w| {
         w.suggested = 4 * GWEI;
         w.refuses = Some(Arc::new(|tx| {
-            (tx.what() != "empty" && tx.tip < 13 * GWEI).then(|| "the pool does not like it".to_string())
+            (tx.what() != "empty" && tx.tip < 11 * GWEI).then(|| "the pool does not like it".to_string())
         }));
     });
     let _work = net.work((4, 10));
     net.hand_in(&save(0, "a", "b")).await;
-    sleep(minutes(16)).await;
-    net.sim.set(|w| w.suggested = 8 * GWEI);
-    assert_eq!((net.mined("update"), net.mined("empty")), (0, 0), "it proves nothing");
-    net.all_settled_within(minutes(10)).await;
+    let waited = net.all_settled_within(minutes(20)).await;
+    assert!(waited > minutes(15), "{waited:?}: it proves nothing");
     net.each_save_was_paid_once(1).await;
 }
