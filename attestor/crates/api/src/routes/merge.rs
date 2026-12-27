@@ -18,7 +18,9 @@ use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use alloy::primitives::Bytes;
 use attestor_shared::{
-    auth::merge::verify_merge_keys_request, data_key, AgentId, IntelligentData, MergeKeyEntry,
+    auth::merge::verify_merge_keys_request,
+    auth::status::binding_hash,
+    data_key, AgentId, IntelligentData, MergeKeyEntry,
     MergeKeysRequest, MergeKeysResponse,
 };
 use axum::extract::State;
@@ -54,6 +56,21 @@ pub async fn handle_keys(
             return Err(ApiError::forbidden("the clone's boot was revoked"))
         }
     }
+    let may_read = match req.status_binding.as_deref() {
+        None => false,
+        Some(token) => {
+            let current = state
+                .deployments
+                .status_token_is_current(req.seal_id, binding_hash(token))
+                .await?;
+            if !current {
+                return Err(ApiError::forbidden(
+                    "another boot of the clone is the current one",
+                ));
+            }
+            true
+        }
+    };
     let clone_agent_id = clone
         .agent_id
         .ok_or_else(|| ApiError::bad_request("clone is not minted yet"))?;
@@ -121,6 +138,33 @@ pub async fn handle_keys(
             sealed_key,
         })
         .collect();
+    // What the clone needs to read the source's files: what it merged from
+    // and may therefore read. It goes to the boot that has said which one it
+    // is. A refusal keeps the source's keys back too.
+    let asked = match may_read {
+        true => state.storage.for_merge(source.seal_id, req.seal_id).await,
+        false => Ok(None),
+    };
+    let read = match asked {
+        Ok(access) => match access {
+            None => None,
+            Some(access) => {
+                let told = serde_json::to_vec(&access)
+                    .map_err(|e| ApiError::internal(format!("serialize the read access: {e}")))?;
+                Some(Bytes::from(
+                    state
+                        .crypto
+                        .ecies_encrypt(&told, &clone_kp.pub_key)
+                        .map_err(|e| {
+                            ApiError::internal(format!("seal the read access: {e}"))
+                        })?,
+                ))
+            }
+        },
+        Err(error) => {
+            return Err(super::storage::refused(error));
+        }
+    };
     tracing::info!(
         clone = %clone_agent_id,
         source = %source_agent_id,
@@ -130,7 +174,7 @@ pub async fn handle_keys(
     Ok(Json(MergeKeysResponse {
         source_agent_id,
         entries,
-        encrypted_read: None,
+        encrypted_read: read,
     }))
 }
 
@@ -247,8 +291,12 @@ mod tests {
     struct Setup {
         state: AppState,
         chain: Arc<MockChain>,
+        deployments: Arc<InMemoryDeploymentRepo>,
         clone_kp: AgentSealKeyPair,
     }
+
+    const BOOT: &str = "b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0";
+    const FORMER_BOOT: &str = "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0";
 
     /// Source agent 5 (one iData entry whose key is DATA_KEY) and its clone,
     /// agent 6.
@@ -268,6 +316,11 @@ mod tests {
         clone.agent_id = Some(U256::from(6u64));
         clone.sandbox_id = Some("sbx-clone".into());
         deployments.seed(clone);
+        deployments
+            .status_bindings
+            .lock()
+            .unwrap()
+            .insert(CLONE_SEAL, binding_hash(BOOT));
 
         let sealed = crypto.ecies_encrypt(&DATA_KEY, &source_kp.pub_key).unwrap();
         chain.seed_idata(
@@ -292,7 +345,7 @@ mod tests {
             crypto,
             chain: chain.clone(),
             sandbox: Arc::new(MockSandbox),
-            deployments,
+            deployments: deployments.clone(),
             credentials: attestor_shared::credentials_repo::in_memory(),
             notify: None,
             idempotency: Arc::new(InMemoryIdempotencyStore::new()),
@@ -307,6 +360,7 @@ mod tests {
         Setup {
             state,
             chain,
+            deployments,
             clone_kp,
         }
     }
@@ -318,11 +372,19 @@ mod tests {
             timestamp: Utc::now().timestamp(),
             agent_seal_signature: Bytes::new(),
             block: None,
+            status_binding: None,
         };
         let digest = alloy::primitives::keccak256(canonical_message(&req).as_bytes());
         req.agent_seal_signature =
             Bytes::from(signer.sign_hash_sync(&digest).unwrap().as_bytes().to_vec());
         req
+    }
+
+    fn of_boot(s: &Setup, boot: &str) -> MergeKeysRequest {
+        MergeKeysRequest {
+            status_binding: Some(boot.into()),
+            ..request(&s.clone_kp.priv_key)
+        }
     }
 
     async fn call(s: &Setup, req: MergeKeysRequest) -> ApiResult<Json<MergeKeysResponse>> {
@@ -355,9 +417,9 @@ mod tests {
     async fn a_hybrid_source_key_reaches_the_clone_hybrid() {
         let s = setup().await;
         *s.chain.clone_gate.merge_verdict.lock().unwrap() = Some((U256::from(5u64), true));
-        let crypto = s.state.crypto.as_ref();
+        let crypto = s.state.crypto.clone();
         let source_kp = crypto.derive_agent_seal(SOURCE_SEAL).await.unwrap();
-        let sealed = data_key::seal(crypto, SOURCE_SEAL, &source_kp, &DATA_KEY)
+        let sealed = data_key::seal(crypto.as_ref(), SOURCE_SEAL, &source_kp, &DATA_KEY)
             .await
             .unwrap();
         s.chain.seed_idata(
@@ -437,6 +499,193 @@ mod tests {
         // Allowed then, not now.
         *s.chain.clone_gate.merge_verdict.lock().unwrap() = Some((five, false));
         assert_eq!(at(100).await.unwrap_err().status, StatusCode::FORBIDDEN);
+    }
+
+    fn merge_access() -> attestor_shared::agent_storage::StorageAccess {
+        attestor_shared::agent_storage::StorageAccess {
+            version: 1,
+            relayer: "https://storage.test".into(),
+            chain_id: 1,
+            payouts: "0xcc1C3838D7E0DD987780fff7f28EAC7c70C5489b".into(),
+            write: None,
+            read: vec![attestor_shared::agent_storage::ReadKey {
+                account: "01a2aca3-50b1-7315-952e-6da267aba852".into(),
+                key: alloy::primitives::B256::with_last_byte(2),
+            }],
+        }
+    }
+
+    fn storage_state(
+        s: &mut Setup,
+        access: Option<attestor_shared::agent_storage::StorageAccess>,
+    ) -> Arc<attestor_shared::agent_storage::mocks::MockAgentStorage> {
+        let storage = attestor_shared::agent_storage::mocks::MockAgentStorage::new();
+        *storage.merge.lock().unwrap() = access;
+        let mut state = s.state.clone();
+        state.storage = storage.clone();
+        s.state = state;
+        storage
+    }
+
+    #[tokio::test]
+    async fn the_clone_opens_the_sources_read_with_its_own_seal() {
+        let mut s = setup().await;
+        *s.chain.clone_gate.merge_verdict.lock().unwrap() = Some((U256::from(5u64), true));
+        let access = merge_access();
+        let storage = storage_state(&mut s, Some(access.clone()));
+        let Json(resp) = call(&s, of_boot(&s, BOOT)).await.unwrap();
+        let bytes = resp.encrypted_read.expect("the clone is told how to read the source");
+        let opened = s
+            .state
+            .crypto
+            .ecies_decrypt(&bytes, &s.clone_kp.priv_key)
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&opened).unwrap(),
+            serde_json::to_value(&access).unwrap(),
+            "the clone's seal opens the field and finds exactly what the stand-in gave"
+        );
+        assert!(
+            matches!(
+                storage.calls().as_slice(),
+                [attestor_shared::agent_storage::mocks::StorageCall::ForMerge {
+                    source: SOURCE_SEAL,
+                    reader: CLONE_SEAL,
+                }]
+            ),
+            "{:?}",
+            storage.calls()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_read_goes_to_the_clone_even_when_the_entries_keys_are_hybrid() {
+        let mut s = setup().await;
+        *s.chain.clone_gate.merge_verdict.lock().unwrap() = Some((U256::from(5u64), true));
+        let crypto = s.state.crypto.clone();
+        let source_kp = crypto.derive_agent_seal(SOURCE_SEAL).await.unwrap();
+        let sealed = data_key::seal(crypto.as_ref(), SOURCE_SEAL, &source_kp, &DATA_KEY)
+            .await
+            .unwrap();
+        s.chain.seed_idata(
+            vec![IntelligentData {
+                description: r#"{"role":"skills/"}"#.into(),
+                data_hash: B256::repeat_byte(0x33),
+            }],
+            vec![sealed],
+        );
+        storage_state(&mut s, Some(merge_access()));
+        let Json(resp) = call(&s, of_boot(&s, BOOT)).await.unwrap();
+        let bytes = resp.encrypted_read.expect("hybrid entries still tell how to read");
+        s.state
+            .crypto
+            .ecies_decrypt(&bytes, &s.clone_kp.priv_key)
+            .unwrap();
+        assert!(
+            hybrid_kem::open(
+                &s.clone_kp.priv_key,
+                &hybrid_kem::agent_kem_key(&s.state.crypto.derive_pq_root(CLONE_SEAL).await.unwrap()),
+                hybrid_kem::CONTEXT_DATA_KEY,
+                &resp.entries[0].sealed_key
+            )
+            .unwrap()
+                == DATA_KEY,
+            "the entries go the hybrid way, the read field the ECIES way"
+        );
+    }
+
+    #[tokio::test]
+    async fn nothing_read_is_said_when_the_source_stores_as_before() {
+        let mut s = setup().await;
+        *s.chain.clone_gate.merge_verdict.lock().unwrap() = Some((U256::from(5u64), true));
+        storage_state(&mut s, None);
+        let Json(resp) = call(&s, of_boot(&s, BOOT)).await.unwrap();
+        assert_eq!(resp.encrypted_read, None);
+    }
+
+    #[tokio::test]
+    async fn an_unavailable_read_keeps_the_source_keys_too() {
+        let mut s = setup().await;
+        *s.chain.clone_gate.merge_verdict.lock().unwrap() = Some((U256::from(5u64), true));
+        let storage = storage_state(&mut s, Some(merge_access()));
+        storage.refuse("for_merge", attestor_shared::agent_storage::StorageError::Unavailable("not at the moment".into()));
+        let err = call(&s, of_boot(&s, BOOT)).await.unwrap_err();
+        assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE, "{}", err.message);
+        assert_eq!(err.code, "storage_unavailable", "{}", err.message);
+        assert!(
+            serde_json::to_string(&err.details).unwrap().find("entries").is_none(),
+            "no key of the source went out: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_merge_never_asks_for_a_read() {
+        let mut s = setup().await;
+        let storage = storage_state(&mut s, Some(merge_access()));
+        *s.chain.clone_gate.merge_verdict.lock().unwrap() = Some((U256::from(5u64), false));
+        let e = call(&s, of_boot(&s, BOOT)).await.unwrap_err();
+        assert_eq!(e.status, StatusCode::FORBIDDEN);
+        assert!(storage.calls().is_empty(), "{:?}", storage.calls());
+    }
+
+    #[tokio::test]
+    async fn the_read_field_survives_a_blocked_request_too() {
+        let mut s = setup().await;
+        *s.chain.clone_gate.merge_verdict.lock().unwrap() = Some((U256::from(5u64), true));
+        let access = merge_access();
+        let storage = storage_state(&mut s, Some(access));
+        let mut at_100 = of_boot(&s, BOOT);
+        at_100.block = Some(100);
+        let source_kp = s
+            .state
+            .crypto
+            .derive_agent_seal(SOURCE_SEAL)
+            .await
+            .unwrap();
+        let old = s
+            .state
+            .crypto
+            .ecies_encrypt(&[0x7u8; 32], &source_kp.pub_key)
+            .unwrap();
+        s.chain.past.lock().unwrap().insert(
+            100,
+            ((
+                U256::from(5u64),
+                true
+            ), vec![IntelligentData {
+                description: r#"{"role":"skills/"}"#.into(),
+                data_hash: B256::repeat_byte(0x11),
+            }], vec![Bytes::from(old)]),
+        );
+        let Json(resp) = call(&s, at_100).await.unwrap();
+        assert!(resp.encrypted_read.is_some(), "a merge from a past block reads the same storage");
+        assert_eq!(storage.calls().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_boot_that_is_not_the_current_one_gets_nothing() {
+        let mut s = setup().await;
+        *s.chain.clone_gate.merge_verdict.lock().unwrap() = Some((U256::from(5u64), true));
+        let storage = storage_state(&mut s, Some(merge_access()));
+        for boot in [FORMER_BOOT, "no token", ""] {
+            let e = call(&s, of_boot(&s, boot)).await.unwrap_err();
+            assert_eq!(e.status, StatusCode::FORBIDDEN, "{boot:?}: {}", e.message);
+        }
+        s.deployments.status_bindings.lock().unwrap().clear();
+        let e = call(&s, of_boot(&s, BOOT)).await.unwrap_err();
+        assert_eq!(e.status, StatusCode::FORBIDDEN, "no boot is bound");
+        assert!(storage.calls().is_empty(), "{:?}", storage.calls());
+    }
+
+    #[tokio::test]
+    async fn a_sealed_that_names_no_boot_gets_the_keys_as_before_and_no_read() {
+        let mut s = setup().await;
+        *s.chain.clone_gate.merge_verdict.lock().unwrap() = Some((U256::from(5u64), true));
+        let storage = storage_state(&mut s, Some(merge_access()));
+        let Json(resp) = call(&s, request(&s.clone_kp.priv_key)).await.unwrap();
+        assert_eq!(resp.entries.len(), 1);
+        assert_eq!(resp.encrypted_read, None);
+        assert!(storage.calls().is_empty(), "{:?}", storage.calls());
     }
 
     #[tokio::test]

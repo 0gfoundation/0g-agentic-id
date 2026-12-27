@@ -149,13 +149,12 @@ pub trait AccountService: Send + Sync {
 
     /// Registers a key, its principal and what it may not do first. A key that
     /// is there already in this account, live and with this address, is the
-    /// answer too; what it may cost is then set anew.
+    /// answer too; what it may cost is then set anew. An agent has one key of
+    /// its own: when a [`KeyRole::Own`] one is the answer, every other live key
+    /// of its principal in this account is revoked.
     async fn add_key(&self, key: &NewKey) -> Result<AddedKey, AccountError>;
 
     async fn extend_key(&self, key_id: &str, expires_at: i64) -> Result<(), AccountError>;
-
-    /// Ok when it is revoked already.
-    async fn revoke_key(&self, key_id: &str) -> Result<(), AccountError>;
 
     /// Every card this storage account ever had or is offered, newest first.
     /// An offer whose time is over is [`CardState::Over`], whatever it is
@@ -197,21 +196,33 @@ pub fn storage_account_name(agent: SealId) -> String {
 
 /// What a storage key is derived from: `kms(material)`. Longer than a seal's
 /// material and led by its own name, so that no agentSeal is ever one of them.
+/// `owner`: whom the agent belonged to when the key was made. The next owner's
+/// keys are others, whatever their numbers.
 pub fn storage_key_material(
     chain_id: u64,
     contract: Address,
     account_id: &str,
     holder: SealId,
+    owner: Address,
     number: u32,
 ) -> Vec<u8> {
-    let mut m = Vec::with_capacity(14 + 8 + 20 + 36 + 32 + 4);
+    let mut m = Vec::with_capacity(14 + 8 + 20 + 36 + 32 + 20 + 4);
     m.extend_from_slice(b"0g-storage-key");
     m.extend_from_slice(&chain_id.to_be_bytes());
     m.extend_from_slice(contract.as_slice());
     m.extend_from_slice(account_id.as_bytes());
     m.extend_from_slice(holder.as_slice());
+    m.extend_from_slice(owner.as_slice());
     m.extend_from_slice(&number.to_be_bytes());
     m
+}
+
+/// The address of a private key.
+pub fn address_of(private_key: &[u8; 32]) -> Address {
+    let key =
+        k256::ecdsa::SigningKey::from_bytes(private_key.into()).expect("a usable private key");
+    let point = key.verifying_key().to_encoded_point(false);
+    Address::from_slice(&alloy::primitives::keccak256(&point.as_bytes()[1..])[12..])
 }
 
 /// Which of the two users of AgentDNA at the account service.
@@ -257,13 +268,15 @@ mod tests {
             "01a2ac8f-287b-7c44-b6fa-a0d04c6bd7ed",
         );
         let seal = SealId::repeat_byte(0x11);
+        let (wang, li) = (Address::repeat_byte(0x21), Address::repeat_byte(0x22));
         let all = [
-            storage_key_material(16602, contract, a, seal, 1),
-            storage_key_material(16602, contract, a, seal, 2),
-            storage_key_material(16602, contract, b, seal, 1),
-            storage_key_material(16602, contract, a, SealId::repeat_byte(0x12), 1),
-            storage_key_material(16661, contract, a, seal, 1),
-            storage_key_material(16602, Address::repeat_byte(0x5c), a, seal, 1),
+            storage_key_material(16602, contract, a, seal, wang, 1),
+            storage_key_material(16602, contract, a, seal, wang, 2),
+            storage_key_material(16602, contract, a, seal, li, 1),
+            storage_key_material(16602, contract, b, seal, wang, 1),
+            storage_key_material(16602, contract, a, SealId::repeat_byte(0x12), wang, 1),
+            storage_key_material(16661, contract, a, seal, wang, 1),
+            storage_key_material(16602, Address::repeat_byte(0x5c), a, seal, wang, 1),
             account_user_material(AccountUser::Owner, 16602, contract),
             account_user_material(AccountUser::Notices, 16602, contract),
             seal_material(16602, contract, seal),
@@ -273,10 +286,11 @@ mod tests {
                 assert_ne!(one, other);
             }
         }
-        assert_eq!(all[0].len(), 114);
+        assert_eq!(all[0].len(), 134);
         assert_eq!(&all[0][..14], b"0g-storage-key");
-        assert_eq!(&all[0][110..], [0, 0, 0, 1]);
-        assert!(all[..8].iter().all(|m| m.len() != all[8].len()));
+        assert_eq!(&all[0][110..130], wang.as_slice());
+        assert_eq!(&all[0][130..], [0, 0, 0, 1]);
+        assert!(all[..9].iter().all(|m| m.len() != all[9].len()));
     }
 
     #[test]

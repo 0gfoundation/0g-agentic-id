@@ -125,7 +125,12 @@ pub async fn handle(
             .check_create(&req.sandbox_envelope, &canonical)
             .await
             .map_err(refused)?;
-        super::preflight::check_payer_ready(&state, principal.actor, way).await?;
+        let (payer, storage) = tokio::join!(
+            super::preflight::check_payer_ready(&state, principal.actor, way),
+            state.storage.ready(req.seal_id, principal.owner)
+        );
+        payer?;
+        storage.map_err(super::storage::refused)?;
     }
 
     // First-provision (action="create") may carry a framework, same contract
@@ -167,8 +172,20 @@ pub async fn handle(
             attestor_shared::auth::status::NOT_RESUMABLE,
         ));
     }
-    if let Some(placement) = &placement {
-        check_start_allowed(&state, placement, delegated).await?;
+    if action == "start" {
+        let (payer, storage) = tokio::join!(
+            async {
+                match &placement {
+                    Some(placement) => {
+                        check_start_allowed(&state, placement, delegated).await
+                    }
+                    None => Ok(()),
+                }
+            },
+            state.storage.ready(req.seal_id, principal.owner)
+        );
+        payer?;
+        storage.map_err(super::storage::refused)?;
     }
     let delegation = if delegated {
         super::lifecycle_auth::presented_delegation(&headers)?

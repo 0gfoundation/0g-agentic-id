@@ -92,12 +92,15 @@ pub mod route {
     pub const CREDENTIALS: Permission = Permission::Credentials;
     pub const CREDENTIALS_PENDING: Permission = Permission::Credentials;
 
-    pub const TABLE: [(&str, Permission); 8] = [
+    pub const TABLE: [(&str, Permission); 11] = [
         ("POST /start", START),
         ("POST /stop", STOP),
         ("GET /delegations", DEPLOYMENTS),
         ("GET /settings", SETTINGS),
         ("POST /settings", SETTINGS),
+        ("GET /storage/account", SETTINGS),
+        ("POST /storage/account", SETTINGS),
+        ("POST /storage/account/accept", SETTINGS),
         ("GET /credentials", CREDENTIALS),
         ("POST /credentials", CREDENTIALS),
         ("GET /credentials/pending", CREDENTIALS_PENDING),
