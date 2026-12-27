@@ -216,7 +216,7 @@ impl AgentStorage for AccountStorage {
             Heard::Yes((cards, read_at)) => {
                 self.note_once(&row_after, &cards, read_at, money.clone())
                     .await;
-                let seen = sight(&row_after, &cards, money.clone());
+                let seen = sight(&cards, money.clone());
                 let noted = settle::noted(&row_after, &cards, money.clone());
                 view.state = standing_of(noted.state, &row_after, owner, seen.live.as_deref());
                 view.cap_micros = seen.cap_micros;
@@ -708,7 +708,7 @@ impl AccountStorage {
             return Err(StorageError::NoSuchOffer);
         }
         if !wallet_signed {
-            let seen = sight(&row, &cards, None);
+            let seen = sight(&cards, None);
             if seen.state == SeenState::Active
                 && seen.live.as_deref() != Some(offer)
                 && !matches!(brought_by(&row, seen.live.as_deref()), Some(by) if by != owner)
@@ -969,7 +969,7 @@ impl AccountStorage {
         }
         let active_by_owner = match fresh.as_ref() {
             Some(cards) => {
-                let seen = sight(&row, cards, None);
+                let seen = sight(cards, None);
                 seen.state == SeenState::Active
                     && brought_by(&row, seen.live.as_deref()) == Some(owner)
             }
@@ -981,7 +981,7 @@ impl AccountStorage {
             }
             return match fresh.as_ref() {
                 Some(cards) => {
-                    let seen = sight(&row, cards, None);
+                    let seen = sight(cards, None);
                     let state = settle::noted(&row, cards, None).state;
                     Err(StorageError::CardMissing(standing_of(
                         state,

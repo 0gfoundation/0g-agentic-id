@@ -343,7 +343,6 @@ fn card(id: &str, state: CardState, cap_micros: i64) -> Card {
 
 #[test]
 fn what_a_list_of_cards_says() {
-    let row = StorageRow::fresh(SealId::repeat_byte(0x11));
     let money = |used: i64, unpaid_since: Option<i64>, kept_until: Option<i64>| StorageMoney {
         used_micros: used,
         unpaid_since,
@@ -425,12 +424,12 @@ fn what_a_list_of_cards_says() {
         ),
     ];
     for (cards, money, want) in cases {
-        assert_eq!(sight(&row, &cards, money), want, "for {cards:?}");
+        assert_eq!(sight(&cards, money), want, "for {cards:?}");
     }
     let handing_back = card("c-back", CardState::HandingBack, 1_000_000);
     let mut handing_back = handing_back;
     handing_back.ends_at = Some(1_234_567_890);
-    let seen = sight(&row, &[handing_back], None);
+    let seen = sight(&[handing_back], None);
     assert_eq!(
         (seen.state, seen.ends_at),
         (SeenState::Ending, Some(1_234_567_890))
@@ -4318,6 +4317,44 @@ async fn a_card_that_was_left_is_not_noted_as_active() {
         row.state,
         SeenState::Active,
         "no card pays any more; at the boot it gets {boot:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_card_taken_by_a_start_is_noted_as_in_force_a_second_later_too() {
+    let store = MemoryStorageStore::new();
+    let service = MockAccountService::new();
+    let agent = SealId::repeat_byte(0x11);
+    let account = service.open(agent).await.unwrap();
+    let card = service.offer(&account, "li", 1_000_000);
+    put_row(
+        store.as_ref(),
+        agent,
+        Some(&account),
+        None,
+        None,
+        Some((&card, LI)),
+    )
+    .await;
+    let second = std::sync::atomic::AtomicI64::new(1_798_190_000);
+    let storage = AccountStorage::over(
+        Some(settings()),
+        16602,
+        KEYS.contract,
+        store.clone(),
+        Some(service.clone()),
+        Arc::new(MockKmsClient::dev()),
+        MockAgentFiles::new(),
+        MockAgentOwners::all(LI),
+    )
+    .with_clock(move || second.fetch_add(1, Ordering::SeqCst));
+    storage.ready(agent, LI).await.unwrap();
+    let row = store.get(agent).await.unwrap().unwrap();
+    assert_eq!(row.card_id.as_deref(), Some(card.as_str()));
+    assert_eq!(row.state, SeenState::Active);
+    assert!(
+        storage.for_boot(agent, LI).await.unwrap().is_some(),
+        "the boot right after it moves the agent"
     );
 }
 

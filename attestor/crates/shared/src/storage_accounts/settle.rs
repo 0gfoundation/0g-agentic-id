@@ -31,7 +31,7 @@ pub(crate) struct Sight {
 /// `unpaid` and its end. The caller dates it with the second in which the
 /// cards it goes by were asked for.
 pub(crate) fn noted(row: &StorageRow, cards: &[Card], money: Option<StorageMoney>) -> Seen {
-    let seen = sight(row, cards, money.clone());
+    let seen = sight(cards, money.clone());
     let cap_micros = if seen.live.as_deref() == row.card_id.as_deref() {
         seen.cap_micros
     } else {
@@ -57,7 +57,7 @@ pub(crate) fn noted(row: &StorageRow, cards: &[Card], money: Option<StorageMoney
 
 /// What the cards as the account service lists them say, with `money` when it
 /// was asked for.
-pub(crate) fn sight(_row: &StorageRow, cards: &[Card], money: Option<StorageMoney>) -> Sight {
+pub(crate) fn sight(cards: &[Card], money: Option<StorageMoney>) -> Sight {
     if let Some(live) = cards.iter().find(|card| card.state == CardState::Active) {
         return Sight {
             state: SeenState::Active,
