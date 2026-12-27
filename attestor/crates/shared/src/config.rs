@@ -522,9 +522,14 @@ impl StorageAccounts {
         );
         let url = |key: &str, raw: String| -> anyhow::Result<String> {
             let parsed = reqwest::Url::parse(&raw).map_err(|e| anyhow::anyhow!("{key}: {e}"))?;
+            let safe = match parsed.scheme() {
+                "https" => true,
+                "http" => names_this_machine(&parsed),
+                _ => false,
+            };
             anyhow::ensure!(
-                parsed.scheme() == "https" && parsed.query().is_none(),
-                "{key} must be an https URL"
+                safe && parsed.query().is_none(),
+                "{key} must be an https URL, or http to a loopback address"
             );
             Ok(raw.trim_end_matches('/').to_string())
         };
@@ -547,6 +552,15 @@ impl StorageAccounts {
             card_micros,
         }))
     }
+}
+
+/// `localhost` or a loopback address: nobody else reads what goes there.
+fn names_this_machine(url: &reqwest::Url) -> bool {
+    let host = url.host_str().unwrap_or_default().trim_matches(['[', ']']);
+    host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Canonical ERC-8004 IdentityRegistry address, keyed by chainId. ERC-8004 is
@@ -805,8 +819,20 @@ mod tests {
         let got = with("ATTESTOR_STORAGE_CARD_MICROS", "250000").unwrap();
         assert_eq!(got.unwrap().card_micros, 250_000);
 
+        for here in ["http://127.0.0.1:18710", "http://localhost:18710", "http://[::1]:18710"] {
+            let got = with("ATTESTOR_ACCOUNT_URL", here).unwrap().unwrap();
+            assert_eq!(got.account_url, here);
+            let got = with("ATTESTOR_STORAGE_V2_RELAYER", here).unwrap().unwrap();
+            assert_eq!(got.relayer, here);
+        }
+
         for (key, bad) in [
             ("ATTESTOR_ACCOUNT_URL", "http://account.test"),
+            ("ATTESTOR_ACCOUNT_URL", "http://127.0.0.1.account.test"),
+            ("ATTESTOR_ACCOUNT_URL", "http://127.0.0.1@account.test"),
+            ("ATTESTOR_ACCOUNT_URL", "http://10.0.0.1"),
+            ("ATTESTOR_ACCOUNT_URL", "ftp://127.0.0.1"),
+            ("ATTESTOR_STORAGE_V2_RELAYER", "http://localhost.storage.test"),
             ("ATTESTOR_ACCOUNT_URL", "https://account.test/?a=1"),
             ("ATTESTOR_ACCOUNT_SIGNIN_DOMAIN", "https://console.account.test"),
             ("ATTESTOR_STORAGE_V2_RELAYER", "storage.test"),
