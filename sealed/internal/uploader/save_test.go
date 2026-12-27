@@ -484,6 +484,27 @@ func TestOpen_SaysWhichOnesMayBeOpen(t *testing.T) {
 	}
 }
 
+func TestOpen_OneThatIsTakenEndsTheEarlierOne(t *testing.T) {
+	h, _, c := moved(t)
+	open := false
+	h.up.OnOpen(func(now bool, _ []HandedIn) { open = now })
+	h.up.EarlierMayBeOpen(nil)
+	h.stubLeafRole("APPEND_SYSTEM.md", []byte("persona 2"))
+	for _, step := range []struct {
+		answer error
+		open   bool
+	}{
+		{unsettled(), true},
+		{fmt.Errorf("%w: %w", ErrUnsettled, ErrTaken), true},
+		{&Answered{Err: errors.New("it was given up"), Over: true}, false},
+	} {
+		c.fail = step.answer
+		if err := h.up.Apply(context.Background(), h.plaintexts()); err == nil || open != step.open {
+			t.Fatalf("after %v: %v, something may be open: %v", step.answer, err, open)
+		}
+	}
+}
+
 func TestCommit_SaysFromWhichBlockItsBaseWasRead(t *testing.T) {
 	h, _, c := moved(t)
 	h.up.chain = chainWithFloor{h.chain, 77}
