@@ -367,11 +367,11 @@ func (c chainWithFloor) Floor() uint64 { return c.floor }
 
 func TestEarlier_ALastSaveIsHandedInThoughTheChainHasWhatIsOnTheDisk(t *testing.T) {
 	h, hs, c := moved(t)
-	h.up.EarlierMayBeOpen(nil)
+	h.up.EarlierMayBeOpen()
 	if err := h.up.HandInLast(context.Background(), h.plaintexts); err != nil || len(c.commits) != 0 || h.up.Unsettled() {
 		t.Fatalf("nothing is open, and nothing has changed: %v, %d commits", err, len(c.commits))
 	}
-	h.up.EarlierMayBeOpen(nil)
+	h.up.EarlierMayBeOpen()
 	c.asked, c.standing.Open, c.fail = 0, true, unsettled()
 	if err := h.up.HandInLast(context.Background(), h.plaintexts); !errors.Is(err, ErrUnsettled) || !h.up.Unsettled() {
 		t.Fatalf("err = %v", err)
@@ -387,17 +387,16 @@ func TestEarlier_ALastSaveIsHandedInThoughTheChainHasWhatIsOnTheDisk(t *testing.
 
 func TestEarlier_IsAskedAboutUntilItIsOver(t *testing.T) {
 	h, _, c := moved(t)
-	var said []HandedIn
-	h.up.OnOpen(func(_ bool, may []HandedIn) { said = may })
-	h.up.EarlierMayBeOpen([]HandedIn{{Version: "0x01"}})
+	said := false
+	h.up.OnOpen(func(open bool) { said = open })
+	h.up.EarlierMayBeOpen()
 	for _, open := range []taken{{askFail: &Answered{Err: &Later{After: time.Second, Why: "commit_running"}, Over: true}}, {standing: Standing{Open: true}}} {
 		c.askFail, c.standing = open.askFail, open.standing
 		if !away(t, h) || !h.up.Unsettled() {
 			t.Fatal("it is over though the attestor says that one is open")
 		}
-		apply(t, h)
-		if len(said) != 1 || said[0].Version != "0x01" {
-			t.Fatalf("it says that %v may be open", said)
+		if apply(t, h); !said {
+			t.Fatal("it says that none may be open")
 		}
 	}
 	c.standing, c.askFail = Standing{}, errors.New("connection refused")
@@ -405,8 +404,8 @@ func TestEarlier_IsAskedAboutUntilItIsOver(t *testing.T) {
 		t.Fatalf("%q, %v", why, err)
 	}
 	c.askFail = nil
-	if away(t, h) || h.up.Unsettled() || len(c.commits) != 0 || len(said) != 0 {
-		t.Fatalf("not over; %d commits, %v may be open", len(c.commits), said)
+	if away(t, h) || h.up.Unsettled() || len(c.commits) != 0 || said {
+		t.Fatalf("not over; %d commits, one may be open: %v", len(c.commits), said)
 	}
 	asked := c.asked
 	if away(t, h) || c.asked != asked {
@@ -416,17 +415,95 @@ func TestEarlier_IsAskedAboutUntilItIsOver(t *testing.T) {
 
 func TestEarlier_ASaveThatLandsEndsIt(t *testing.T) {
 	h, _, c := moved(t)
-	h.up.EarlierMayBeOpen(nil)
+	h.up.EarlierMayBeOpen()
 	h.stubLeafRole("APPEND_SYSTEM.md", []byte("persona 2"))
 	if apply(t, h); h.up.Unsettled() || len(c.commits) != 1 {
 		t.Fatalf("unsettled %v, %d commits", h.up.Unsettled(), len(c.commits))
 	}
 }
 
+func hashesOf(entries []chain.IntelligentData) map[string]string {
+	hashes := map[string]string{}
+	for _, e := range entries {
+		hashes[roleOf(e.DataDescription)] = rootHexOf(e)
+	}
+	return hashes
+}
+
+func (h *uploadHarness) onChain(t *testing.T) map[string]string {
+	t.Helper()
+	entries, err := h.chain.IntelligentDatasOf(context.Background(), h.up.tokenID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return hashesOf(entries)
+}
+
+func TestLastWord_SaysUnderWhichHashesTheDiskIsStored(t *testing.T) {
+	h, _, c := moved(t)
+	h.adapter.defaults["skills/"] = []byte("no skills")
+	first := h.onChain(t)
+	is := func(what, want string, onChain map[string]string) {
+		t.Helper()
+		if got := strings.Join(h.up.LastWord(h.plaintexts()).NotIn(onChain), " "); got != want {
+			t.Fatalf("%s: %q is not on chain, want %q", what, got, want)
+		}
+	}
+	noSkills := map[string]string{"APPEND_SYSTEM.md": first["APPEND_SYSTEM.md"]}
+	is("nothing has changed", "", first)
+	is("a role is gone from the chain", "skills/", noSkills)
+	is("nothing is on chain", "APPEND_SYSTEM.md skills/", nil)
+
+	h.stubLeafRole("APPEND_SYSTEM.md", []byte("persona 2"))
+	is("a change", "APPEND_SYSTEM.md", first)
+	c.fail = unsettled()
+	_ = h.up.Apply(context.Background(), h.plaintexts())
+	second := hashesOf(c.commits[0].Entries)
+	is("the save that was handed in did not land", "APPEND_SYSTEM.md", first)
+	is("it landed, and nobody has heard of it", "", second)
+	h.stubLeafRole("APPEND_SYSTEM.md", []byte("persona"))
+	is("the change was taken back", "", first)
+	is("the change was taken back, and its save landed", "APPEND_SYSTEM.md", second)
+
+	h.adapter.evo["skills/"] = []byte("no skills")
+	is("the skills are deleted", "skills/", first)
+	is("the skills are deleted, and the chain has none", "", noSkills)
+
+	read := h.plaintexts()
+	delete(read, "skills/")
+	if got := h.up.LastWord(read).NotIn(noSkills); !reflect.DeepEqual(got, []string{"skills/"}) {
+		t.Fatalf("what could not be read is said to be on chain: %v", got)
+	}
+}
+
+func TestLastWord_NamesTheNewestHashes(t *testing.T) {
+	h, _, _ := moved(t)
+	content := sha256Hex([]byte("persona"))
+	for i := range 3 * mostNamed {
+		h.up.own(outcome{role: "APPEND_SYSTEM.md", contentHash: content, onChain: content, dataHash: fmt.Sprint(i)})
+	}
+	under := h.up.LastWord(h.plaintexts()).Stored["APPEND_SYSTEM.md"]
+	if len(under) != mostNamed || under[0] != fmt.Sprint(3*mostNamed-1) {
+		t.Fatalf("%v", under)
+	}
+}
+
+func TestLastWord_OfAFileOverItsLimit(t *testing.T) {
+	h, _, _ := moved(t)
+	entry := h.findRoleOnChain(t, "APPEND_SYSTEM.md")
+	h.up.own(outcome{role: "APPEND_SYSTEM.md", contentHash: sha256Hex([]byte("with the large file")), onChain: sha256Hex([]byte("persona")), dataHash: rootHexOf(entry)})
+	for content, missing := range map[string]int{"with the large file": 0, "persona": 0, "another": 1} {
+		h.stubLeafRole("APPEND_SYSTEM.md", []byte(content))
+		if got := h.up.LastWord(h.plaintexts()).NotIn(h.onChain(t)); len(got) != missing {
+			t.Fatalf("%s: %v", content, got)
+		}
+	}
+}
+
 func TestOpen_WhetherOneMayBeOpenIsSaidEachTime(t *testing.T) {
 	h, _, c := moved(t)
 	var said []bool
-	h.up.OnOpen(func(open bool, _ []HandedIn) { said = append(said, open) })
+	h.up.OnOpen(func(open bool) { said = append(said, open) })
 	for i, answer := range []error{&Answered{Err: errors.New("no"), Over: true}, unsettled(), nil} {
 		c.fail = answer
 		h.stubLeafRole("APPEND_SYSTEM.md", []byte("persona 2"))
@@ -437,58 +514,11 @@ func TestOpen_WhetherOneMayBeOpenIsSaidEachTime(t *testing.T) {
 	}
 }
 
-func TestOpen_SaysWhichOnesMayBeOpen(t *testing.T) {
-	h, _, c := moved(t)
-	var said []HandedIn
-	h.up.OnOpen(func(_ bool, may []HandedIn) { said = may })
-	h.up.EarlierMayBeOpen([]HandedIn{{Version: "0xe", Changes: map[string]Version{"APPEND_SYSTEM.md": {Data: "0x0a", Content: "a"}}}})
-	c.standing.Open = true
-	refused, silent, accepted := &Answered{Err: errors.New("no"), Over: true}, unsettled(), fmt.Errorf("%w: %w", ErrUnsettled, ErrTaken)
-	const earlier = -1
-	for i, step := range []struct {
-		answer error
-		last   bool
-		writes string
-		names  []int
-	}{
-		{refused, false, "persona 2", []int{earlier}},
-		{silent, false, "persona 3", []int{earlier, 1}},
-		{accepted, false, "", []int{1}},
-		{refused, true, "persona 4", []int{1}},
-		{silent, true, "", []int{1, 4}},
-		{accepted, true, "", []int{1, 4}},
-		{nil, true, "", nil},
-	} {
-		if step.writes != "" {
-			h.stubLeafRole("APPEND_SYSTEM.md", []byte(step.writes))
-		}
-		c.fail = step.answer
-		if step.last {
-			_ = h.up.HandInLast(context.Background(), h.plaintexts)
-		} else {
-			_ = h.up.Apply(context.Background(), h.plaintexts())
-		}
-		var want []HandedIn
-		for _, n := range step.names {
-			version, data, content := "0xe", "0x0a", "a"
-			if n != earlier {
-				entries := c.commits[n].Entries
-				version, data = VersionOf(entries), rootHexOf(*findChainEntry(entries, "APPEND_SYSTEM.md"))
-				content = sha256Hex([]byte(map[int]string{1: "persona 3", 4: "persona 4"}[n]))
-			}
-			want = append(want, HandedIn{Version: version, Changes: map[string]Version{"APPEND_SYSTEM.md": {Data: data, Content: content}}})
-		}
-		if len(c.commits) != i+1 || !reflect.DeepEqual(said, want) {
-			t.Fatalf("step %d: %d commits, it says %v, want %v", i, len(c.commits), said, want)
-		}
-	}
-}
-
 func TestOpen_OneThatIsTakenEndsTheEarlierOne(t *testing.T) {
 	h, _, c := moved(t)
 	open := false
-	h.up.OnOpen(func(now bool, _ []HandedIn) { open = now })
-	h.up.EarlierMayBeOpen(nil)
+	h.up.OnOpen(func(now bool) { open = now })
+	h.up.EarlierMayBeOpen()
 	h.stubLeafRole("APPEND_SYSTEM.md", []byte("persona 2"))
 	for _, step := range []struct {
 		answer error
@@ -1013,7 +1043,7 @@ func TestHeld_TheRecordNamesWhatTheNextBootReads(t *testing.T) {
 	h, _, _ := moved(t)
 	var said map[string]Version
 	landed := map[string]Version{}
-	h.up.OnHandIn(func(h HandedIn) { said = h.Changes })
+	h.up.OnHandIn(func(changes map[string]Version) { said = changes })
 	h.up.OnLanded(func(role string, v Version) { landed[role] = v })
 	withHeld(t, h, "b.md")
 	m, _ := manifest.Unmarshal(h.adapter.evo["skills/"])

@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -231,6 +232,41 @@ func savedWorld(t *testing.T, wallet bool) *modelWorld {
 	return w
 }
 
+func TestTheFirstReportIsSentUntilItIsHeard(t *testing.T) {
+	was := reportAgain
+	reportAgain = time.Millisecond
+	t.Cleanup(func() { reportAgain = was })
+	var said atomic.Int32
+	untilHeard(func() bool { return said.Add(1) == 1 })
+	if time.Sleep(20 * time.Millisecond); said.Load() != 1 {
+		t.Fatalf("heard at once, and said %d times", said.Load())
+	}
+	said.Store(0)
+	untilHeard(func() bool { return said.Add(1) == 3 })
+	waitFor(t, "it is heard", func() bool { return said.Load() == 3 })
+	if time.Sleep(20 * time.Millisecond); said.Load() != 3 {
+		t.Fatalf("heard the third time, and said %d times", said.Load())
+	}
+}
+
+func TestWhatIsLost(t *testing.T) {
+	on := decryptedEntry{Role: "memory/", DataHash: [32]byte{1}}
+	hash := fmt.Sprintf("0x%x", on.DataHash)
+	for _, c := range []struct{ name, words, lastWord, want string }{
+		{"nothing to tell", "", `{"stored":{"memory/":[]}}`, ""},
+		{"it was killed before it said a word", "it ended", "", "it ended"},
+		{"its word cannot be read", "it ended", `[]`, "it ended"},
+		{"its word is of another kind", "it ended", `{"kept":{"memory/":["` + hash + `"]}}`, "it ended"},
+		{"all is on chain", "it ended", `{"stored":{"memory/":["0x02","` + hash + `"],"skills/":[""]}}`, ""},
+		{"one is not", "it ended", `{"stored":{"memory/":["0x02"],"skills/":[""]}}`, "memory/: it ended"},
+		{"two are not", "it ended", `{"stored":{"skills/":["0x03"],"memory/":[""]}}`, "memory/, skills/: it ended"},
+	} {
+		if got := whatIsLost(c.words, json.RawMessage(c.lastWord), []decryptedEntry{on, {Role: "memory/", DataHash: [32]byte{9}}}); got != c.want {
+			t.Errorf("%s: %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
 func TestSaves_AStopHandsInWhatIsThere(t *testing.T) {
 	for _, c := range []struct {
 		name             string
@@ -302,8 +338,8 @@ func TestSaves_TheRecordSaysWhatMayBeOpen(t *testing.T) {
 		w.writes("APPEND_SYSTEM.md", fmt.Sprintf("written while the attestor is stuck: %v", stuck))
 		err := w.save(w.proc, false)
 		rec, ok := loadSynced()
-		if (err != nil) != stuck || !ok || rec.Open != stuck || (len(rec.HandedIn) == 1) != stuck {
-			t.Fatalf("stuck %v: %v, the record says open %v, %v", stuck, err, rec.Open, rec.HandedIn)
+		if (err != nil) != stuck || !ok || rec.Open != stuck {
+			t.Fatalf("stuck %v: %v, the record says open %v", stuck, err, rec.Open)
 		}
 	}
 }

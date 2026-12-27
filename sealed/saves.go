@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -31,6 +33,7 @@ const (
 	waitsLong         = 30 * time.Minute
 	saysWithin        = 3 * time.Second
 	lossShows         = 30 * time.Minute
+	reportsAgain      = 30
 	storedListsLimit  = 32 << 20
 )
 
@@ -61,8 +64,8 @@ func newSaves(cfg *config.Bootstrap, idata framework.Framework, commitments bool
 		upload.OnHandIn(record.handIn)
 		upload.OnLanded(record.inSync)
 		upload.OnOpen(record.setOpen)
-		if open, may := record.isOpen(); open {
-			upload.EarlierMayBeOpen(may)
+		if record.isOpen() {
+			upload.EarlierMayBeOpen()
 		}
 		upload.EverythingWasIn(record.home())
 		upload.OnHome(record.setHome)
@@ -243,6 +246,36 @@ func (s *saves) lastSave(ctx context.Context) (disk map[string][]byte) {
 	return disk
 }
 
+func untilHeard(report func() bool) {
+	if report() {
+		return
+	}
+	go func() {
+		for range reportsAgain {
+			time.Sleep(reportAgain)
+			if report() {
+				return
+			}
+		}
+	}()
+}
+
+func whatIsLost(words string, lastWord json.RawMessage, onChain []decryptedEntry) string {
+	var word uploader.LastWord
+	if words == "" || json.Unmarshal(lastWord, &word) != nil || len(word.Stored) == 0 {
+		return words
+	}
+	hashes := map[string]string{}
+	for _, e := range slices.Backward(onChain) {
+		hashes[e.Role] = fmt.Sprintf("0x%x", e.DataHash)
+	}
+	roles := word.NotIn(hashes)
+	if len(roles) == 0 {
+		return ""
+	}
+	return strings.Join(roles, ", ") + ": " + words
+}
+
 func leftBehind(err error, before string) string {
 	var later *uploader.Later
 	outOfTime := errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
@@ -325,6 +358,7 @@ var (
 	checkAtMost = 30 * time.Minute
 	checkOpen   = time.Minute
 	lastAgain   = 2 * time.Second
+	reportAgain = 10 * time.Second
 )
 
 func keepChain(ctx context.Context, w *watcher.Watcher, behind func(context.Context) (string, error), unsettled func() bool, commit func(context.Context, map[string][]byte)) {

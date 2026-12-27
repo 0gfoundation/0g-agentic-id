@@ -268,10 +268,6 @@ func runMainPipeline(cfg *config.Bootstrap, adapter manager.Adapter, agent *stat
 		cfg.VerifiedFeedbackAddr = anchorValidator(ctx, c.IdentityRegistryOf, c.ContractAddr(),
 			cfg.VerifiedFeedbackAddr, validatorAnchorAttempts, validatorAnchorBackoff)
 	}
-	if prov.Lost != "" {
-		logger.Logf("WARN %s", prov.Lost)
-		currentStatus.Lost(prov.Lost, time.Now().Add(lossShows))
-	}
 	notBefore := max(prov.CommitBlock, lastSeenBlock(cfg.Attestation.SealID))
 	res, err := chainBootstrap(cfg.ChainRPC, cfg.ContractAddr, cfg.Attestation.SealID, agentSealPriv, prov.AgentKEM, cfg.FallbackIndexer, notBefore, onDial)
 	if err != nil {
@@ -285,6 +281,10 @@ func runMainPipeline(cfg *config.Bootstrap, adapter manager.Adapter, agent *stat
 		return
 	}
 	res.hybridDataKeys = prov.HybridDataKeys
+	if lost := whatIsLost(prov.Lost, prov.LastWord, res.entries); lost != "" {
+		logger.Logf("WARN %s", lost)
+		currentStatus.Lost(lost, time.Now().Add(lossShows))
+	}
 
 	// The owner's sealed secret env needs both agentSeal_priv (Phase 1) and
 	// the on-chain owner (Phase 2), so it opens here, before any adapter
@@ -405,8 +405,10 @@ func runMainPipeline(cfg *config.Bootstrap, adapter manager.Adapter, agent *stat
 
 	// "running" unless something is already wrong, e.g. a pinned
 	// secret_env_not_applied warning (applySecretEnv).
-	level, msg := currentStatus.Get()
-	report.Status(cfg.AttestorURL, agentSealPriv, cfg.Attestation.SealID, level, msg, cfg.StatusBinding)
+	untilHeard(func() bool {
+		level, msg := currentStatus.Get()
+		return report.Status(cfg.AttestorURL, agentSealPriv, cfg.Attestation.SealID, level, msg, cfg.StatusBinding)
+	})
 	confirmTrial(cfg)
 	sealedSettled.Store(true)
 	if lr != nil {

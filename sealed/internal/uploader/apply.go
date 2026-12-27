@@ -72,21 +72,14 @@ type Version struct {
 	Content string `json:"content"`
 }
 
-func (u *Uploader) OnHandIn(f func(h HandedIn)) { u.handingIn = f }
+func (u *Uploader) OnHandIn(f func(changes map[string]Version)) { u.handingIn = f }
 
 func (u *Uploader) OnLanded(f func(role string, v Version)) { u.onLanded = f }
 
-func (u *Uploader) OnOpen(f func(open bool, may []HandedIn)) { u.onOpen = f }
+func (u *Uploader) OnOpen(f func(open bool)) { u.onOpen = f }
 
-func (u *Uploader) EarlierMayBeOpen(may []HandedIn) {
+func (u *Uploader) EarlierMayBeOpen() {
 	u.earlier = true
-	for _, said := range may {
-		h := &handedIn{version: said.Version}
-		for role, v := range said.Changes {
-			h.outcomes = append(h.outcomes, v.outcomeOf(role))
-		}
-		u.before = append(u.before, h)
-	}
 	u.noteOpen()
 }
 
@@ -197,7 +190,6 @@ func (u *Uploader) apply(ctx context.Context, read func() map[string][]byte, up 
 		if err != nil {
 			return err
 		}
-		u.before = u.mayBeOpen()
 		asked, over, u.aside, u.earlier = true, !open, open, !open
 		u.setOpen(nil)
 	}
