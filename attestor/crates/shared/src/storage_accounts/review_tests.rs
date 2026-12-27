@@ -270,6 +270,44 @@ async fn cards_that_were_read_once_more_carry_the_date_of_the_second_reading() {
     assert_eq!(what_the_card_pays_for(&storage).await, max_bytes(2_000_000));
 }
 
+#[tokio::test(start_paused = true)]
+async fn an_older_list_says_nothing_about_a_card_that_was_taken_after_it() {
+    let (over, storage) = at_the_pace_of_a_network(0).await;
+    let account = over.inner.account_of(AGENT).unwrap();
+    over.late.store(500, Ordering::SeqCst);
+    let slow = tokio::spawn({
+        let storage = storage.clone();
+        async move { storage.look(AGENT, WANG).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let ending = over.inner.offer(&account, "company", 1_000_000);
+    storage.accept(AGENT, WANG, &ending, true).await.unwrap();
+    over.inner.hand_back(&ending);
+    over.late.store(900, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let taken = over.inner.offer(&account, "company", 2_000_000);
+    over.late.store(200, Ordering::SeqCst);
+    let accept = tokio::spawn({
+        let storage = storage.clone();
+        async move { storage.accept(AGENT, WANG, &taken, true).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    over.inner.refuse("cards", no_answer("cards"));
+    let _ = accept.await.unwrap();
+    let told = slow.await.unwrap();
+    assert!(told.is_ok(), "the slow look had its answer: {told:?}");
+
+    assert_eq!(
+        storage.listed(&[(AGENT, WANG)]).await.unwrap()[&AGENT],
+        ListedStorage {
+            state: CardStanding::Active,
+            cap_micros: Some(2_000_000),
+            ends_at: None,
+        }
+    );
+}
+
 #[tokio::test]
 async fn of_two_readings_of_one_moment_the_one_noted_later_counts() {
     let service = MockAccountService::new();
