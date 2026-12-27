@@ -1204,6 +1204,48 @@ async fn a_pass_drops_a_wish_of_a_former_owner_and_leaves_the_buyers_card_alone(
 }
 
 #[tokio::test]
+async fn an_offer_that_only_a_former_owner_wished_for_is_not_taken() {
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::new();
+    let (agent, account, lis) = a_former_owners_wish(&service, &store).await;
+    let wangs = service.offer(&account, "wang", 2_000_000);
+    put_row(
+        store.as_ref(),
+        agent,
+        None,
+        None,
+        None,
+        Some((&wangs, WANG)),
+    )
+    .await;
+    let storage = storage_with_owners(
+        store.clone(),
+        service.clone(),
+        MockAgentFiles::new(),
+        MockAgentOwners::all(LI),
+    );
+
+    storage.tend().await.unwrap();
+
+    let cards = service.cards(&account).await.unwrap();
+    let state_of = |id: &str| cards.iter().find(|card| card.id == id).unwrap().state;
+    assert_eq!(
+        state_of(&lis),
+        CardState::Active,
+        "the buyer's card stays in force"
+    );
+    assert_eq!(
+        state_of(&wangs),
+        CardState::Offered,
+        "the offer of the former owner's giver stays an offer"
+    );
+    let row = store.get(agent).await.unwrap().unwrap();
+    assert_eq!(row.card_id.as_deref(), Some(lis.as_str()));
+    assert_eq!(row.card_owner, Some(LI));
+    assert_eq!(row.wanted_card, None, "and the wish is over");
+}
+
+#[tokio::test]
 async fn the_pass_that_drops_a_former_owners_wish_makes_the_buyers_key_too() {
     let service = MockAccountService::new();
     let store = MemoryStorageStore::new();
