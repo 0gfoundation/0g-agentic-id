@@ -603,7 +603,10 @@ async fn the_pass_takes_what_is_open_first_in_memory() {
 #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
 async fn the_pass_takes_what_is_open_first_in_postgres() {
     let pool = crate::repo::connect(&test_database_url()).await.unwrap();
-    the_pass_takes_what_is_open_first(PostgresStorageStore::new(pool), 1_000).await;
+    let empty = "TRUNCATE storage_accounts, storage_guests";
+    sqlx::query(empty).execute(&pool).await.unwrap();
+    the_pass_takes_what_is_open_first(PostgresStorageStore::new(pool.clone()), 1_000).await;
+    sqlx::query(empty).execute(&pool).await.unwrap();
 }
 
 #[test]
