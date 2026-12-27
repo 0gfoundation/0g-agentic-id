@@ -405,6 +405,7 @@ pub trait CommitStore: Send + Sync {
         now: DateTime<Utc>,
     ) -> anyhow::Result<bool>;
     async fn is_open(&self, seal_id: SealId) -> anyhow::Result<bool>;
+    async fn files_on_their_way(&self, seal_id: SealId) -> anyhow::Result<Vec<AgentFile>>;
     async fn has_open(&self, commit: &AgentCommit) -> anyhow::Result<bool>;
     async fn holds_up_a_start(
         &self,
@@ -477,10 +478,11 @@ impl AgentFiles for FilesOnChain {
         let Some(agent_id) = holder.agent_id else {
             return Ok(Vec::new());
         };
+        let on_their_way = self.commits.files_on_their_way(holder.seal_id).await?;
         let seen = self.commits.last_block(holder.seal_id).await?;
         let (entries, _) = self.chain.entries_since(agent_id, seen).await?;
         if !entries.iter().any(|e| is_on_v2(&e.description)) {
-            return Ok(Vec::new());
+            return Ok(on_their_way);
         }
         let version = version_of(&entries);
         for _ in 0..CLONES_OF_CLONES {
@@ -1228,6 +1230,22 @@ impl CommitStore for PostgresCommitStore {
         .bind(seal_id.as_slice())
         .fetch_one(&self.pool)
         .await?)
+    }
+
+    async fn files_on_their_way(&self, seal_id: SealId) -> anyhow::Result<Vec<AgentFile>> {
+        let payload = sqlx::query_scalar::<_, Option<String>>(
+            r#"SELECT payload FROM agent_commits
+               WHERE seal_id = $1 AND state IN ('queued', 'sending')
+               ORDER BY number DESC LIMIT 1"#,
+        )
+        .bind(seal_id.as_slice())
+        .fetch_optional(&self.pool)
+        .await?
+        .flatten();
+        Ok(match payload {
+            Some(payload) => AgentCommit::parse(&payload)?.files,
+            None => Vec::new(),
+        })
     }
 
     async fn has_open(&self, commit: &AgentCommit) -> anyhow::Result<bool> {
@@ -2073,6 +2091,16 @@ impl CommitStore for InMemoryCommitStore {
             .unwrap()
             .get(&seal_id)
             .is_some_and(|rows| rows.iter().any(Kept::is_open)))
+    }
+
+    async fn files_on_their_way(&self, seal_id: SealId) -> anyhow::Result<Vec<AgentFile>> {
+        let agents = self.agents.lock().unwrap();
+        let open = agents
+            .get(&seal_id)
+            .and_then(|rows| rows.iter().rev().find(|r| r.is_open()));
+        Ok(open
+            .and_then(|r| r.commit.as_ref())
+            .map_or_else(Vec::new, |c| c.files.clone()))
     }
 
     async fn has_open(&self, commit: &AgentCommit) -> anyhow::Result<bool> {

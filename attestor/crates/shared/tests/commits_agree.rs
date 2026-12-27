@@ -296,6 +296,7 @@ async fn one_at_a_time(store: &dyn CommitStore, boots: &dyn Boots) {
     boots.boot(seal, ONE).await;
     let first = commit(seal, &["p1", "s1"], &[("p1", 10), ("s1", 20), ("a", 5)]);
     assert!(!store.is_open(seal).await.unwrap());
+    assert_eq!(store.files_on_their_way(seal).await.unwrap(), vec![]);
     assert_eq!(store.boot(seal, ONE).await.unwrap(), BootSeen::Current);
     assert_eq!(store.boot(seal, TWO).await.unwrap(), BootSeen::Other);
     assert_eq!(
@@ -330,6 +331,7 @@ async fn one_at_a_time(store: &dyn CommitStore, boots: &dyn Boots) {
         first.files,
         "a list counts from the moment its commit is taken"
     );
+    assert_eq!(store.files_on_their_way(seal).await.unwrap(), first.files);
 
     boots.reset(seal, TWO).await;
     boots.boot(seal, TWO).await;
@@ -1999,6 +2001,12 @@ async fn postgres_and_the_mock_answer_alike_whatever_happens() {
                     "{}",
                     context()
                 );
+                assert_eq!(
+                    pg_store.files_on_their_way(*seal).await.unwrap(),
+                    mock.files_on_their_way(*seal).await.unwrap(),
+                    "{}",
+                    context()
+                );
                 for name in ["n1", "n2", "n3"] {
                     let version = version(name);
                     assert_eq!(
@@ -2322,6 +2330,11 @@ async fn the_files_are_those_of_the_version_on_chain() {
     );
     assert_eq!(known.current_files(source).await.unwrap(), vec![], "nothing on v2");
     assert_eq!(known.current_files(new_clone).await.unwrap(), vec![], "nor has its clone");
+    let moves = commit(source, &["a4"], &[("a4", 4), ("k", 3)]);
+    let open = take(store.as_ref(), &moves, now()).await;
+    assert_eq!(known.current_files(source).await.unwrap(), moves.files, "its move there is on its way");
+    settle(store.as_ref(), &open, &Outcome::Failed("no".into()), now()).await;
+    assert_eq!(known.current_files(source).await.unwrap(), vec![], "it did not get there");
     assert!(known.current_files(orphan).await.is_err(), "nobody knows where its data is");
     chain.seed_idata(vec![entry("a2")], vec![]);
     head(1);
@@ -2344,6 +2357,6 @@ async fn the_files_are_those_of_the_version_on_chain() {
     done(store.as_ref(), &own, now()).await;
     chain.seed_idata(vec![entry("a1")], vec![]);
     assert_eq!(known.current_files(clone).await.unwrap(), own.files, "its own list goes before its source's");
-    assert_eq!(known.held_bytes(OWN).await.unwrap(), 15);
+    assert_eq!(known.held_bytes(OWN).await.unwrap(), 19);
     assert_eq!(version_of(&[entry("a1")]), own.version());
 }
