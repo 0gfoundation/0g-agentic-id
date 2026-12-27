@@ -561,7 +561,7 @@ async fn many(kind: Kind) -> BTreeMap<&'static str, u64> {
 }
 
 #[tokio::test(start_paused = true)]
-async fn orders_without_the_two_known_causes_break_nothing() {
+async fn orders_whose_passes_and_accepts_take_turns_break_nothing() {
     for on_v2 in [true, false] {
         let found = many(Kind {
             comes_back: false,

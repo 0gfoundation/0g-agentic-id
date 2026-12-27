@@ -40,7 +40,7 @@ An owner confirms a card at the 0G account service itself (`account_url`, signin
 
 ## What changes for a start
 
-For an agent whose data is on this storage (`needed`), every create and start asks for a **live card its present owner brought**, whatever way the sandbox is paid and whoever pays for it: the operator's card is no answer to that. The check runs inside `POST /start`, `POST /reset` and a `POST /retry` that makes a sandbox, beside the payer's own check, and a refusal leaves no job and no framework written. Deploy, clone, stop and a retry that only resume ask nothing. On the deposit way `sandbox` billing is unchanged.
+For an agent whose data is on this storage (`needed`), every create and start asks for a **live card its present owner brought**, whatever way the sandbox is paid and whoever pays for it: the operator's card is no answer to that. The check runs inside `POST /start`, `POST /reset` and a `POST /retry` that makes a sandbox, beside the payer's own check, and a refusal leaves no job and no framework written. Whether an agent's data is on this storage its newest list of files says; when that cannot be read within 5 seconds, the answer is `503 storage_unavailable` for every agent. Deploy, clone, stop and a retry that only resumes ask nothing. On the deposit way `sandbox` billing is unchanged.
 
 ## The operator's route
 
@@ -61,7 +61,7 @@ Beside `error` the body carries what a client can act on. The message is a sente
 | `409 notices_refused` (`reason`) | The account service did not take the address or the code | the code is 4 to 12 digits from the mail it just sent |
 | `409 storage_busy` | Another request about this agent's storage is under way | try again in a moment |
 | `503 storage_not_ready` | The operator has not bound the notices address yet | the operator runs the two steps of `POST /storage/notices` |
-| `503 storage_unavailable` | Not at the moment (the account service did not answer, or a guest key could not be made) | try again later |
+| `503 storage_unavailable` | Not at the moment (the account service did not answer, a guest key could not be made, or the agent's list of files could not be read) | try again later |
 | `404 storage_off` | This attestor has no storage from 0G accounts | nothing; the agent stores as before |
 
 Whoever gave a card sees the results of `sponsor_cap` and the like in their own account first; the attestor's answers are for the agent's owner. `email_required` and anything `key_…` mean AgentDNA has to repair something: an error is in the attestor's log.

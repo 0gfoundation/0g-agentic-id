@@ -292,7 +292,6 @@ pub(crate) async fn settle(
                         if let Err(one) = service.leave_card(&account, &card.id).await {
                             return Err(our_trouble(one, "leave_card"));
                         }
-                        changed = true;
                     }
                 }
                 let asked_at = now();

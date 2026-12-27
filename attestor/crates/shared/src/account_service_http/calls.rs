@@ -384,9 +384,9 @@ impl Inner {
                     if email_flow && code.as_deref() == Some("bad_code") {
                         return Err(refused(op, code.unwrap()));
                     }
-                    let Some(code) = code else {
+                    if code.is_none() {
                         return Err(unavailable(op, "status 401"));
-                    };
+                    }
                     if resent {
                         self.users[user as usize]
                             .sessions
