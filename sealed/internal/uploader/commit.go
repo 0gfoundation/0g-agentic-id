@@ -37,7 +37,7 @@ type Commit struct {
 type Standing struct {
 	Room Room
 	Wait time.Duration
-	Open string
+	Open bool
 }
 
 func VersionOf(entries []chain.IntelligentData) string {
@@ -51,7 +51,7 @@ func VersionOf(entries []chain.IntelligentData) string {
 type Committer interface {
 	Ask(ctx context.Context, agentID *big.Int, last bool, left string) (Standing, error)
 	Commit(ctx context.Context, c Commit) (Room, error)
-	NoMore(ctx context.Context, agentID *big.Int, left string) error
+	NoMore(ctx context.Context, agentID *big.Int, word LastWord, left string) error
 }
 
 var (
@@ -97,50 +97,49 @@ func (u *Uploader) HeldBack() bool { return u.heldBack.Load() }
 
 func (u *Uploader) SetLeft(words string) { u.left = words }
 
-func (u *Uploader) LastIsTaken() bool {
-	return u.open != nil && u.open.taken && u.open.commit.Last
+type LastWord struct {
+	OnChain bool     `json:"on_chain"`
+	In      []string `json:"in,omitempty"`
+	Without []string `json:"without,omitempty"`
 }
 
-func (u *Uploader) Unsaved(ctx context.Context) bool {
-	then := map[string]string{}
-	for _, o := range u.newestSave(ctx) {
-		then[o.role] = o.contentHash
+func (u *Uploader) LastWord(disk map[string][]byte) LastWord {
+	word := LastWord{OnChain: u.hasAll(disk, nil)}
+	for _, h := range u.mayBeOpen() {
+		if u.hasAll(disk, h.outcomes) {
+			word.In = append(word.In, h.version)
+		} else {
+			word.Without = append(word.Without, h.version)
+		}
+	}
+	return word
+}
+
+func (u *Uploader) hasAll(disk map[string][]byte, changes []outcome) bool {
+	then := make(map[string]outcome, len(changes))
+	for _, o := range changes {
+		then[o.role] = o
 	}
 	for _, r := range u.adapter.Roles() {
-		content, changes := then[r.Name]
-		if !changes {
-			content = u.agent.ChainEntry(r.Name).ContentHash
+		now, onChain := u.agent.CurrentEntry(r.Name).ContentHash, u.agent.ChainEntry(r.Name)
+		if _, read := disk[r.Name]; !read {
+			if now != "" || onChain.DataHash != "" {
+				return false
+			}
+			continue
 		}
-		if now := u.agent.CurrentEntry(r.Name).ContentHash; now != "" && now != content {
-			return true
+		o, changed := then[r.Name]
+		if !changed {
+			o = outcome{contentHash: onChain.ContentHash, onChain: onChain.ContentHash}
+			if i := u.owned(r.Name, onChain.DataHash); i >= 0 {
+				o.onChain = u.versions[r.Name][i].onChain
+			}
 		}
-	}
-	return false
-}
-
-func (u *Uploader) newestSave(ctx context.Context) []outcome {
-	if !u.Unsettled() {
-		return nil
-	}
-	s, err := u.ask(ctx, true)
-	for _, h := range u.mayBeOpen() {
-		if h.version == s.Open {
-			return h.outcomes
+		if now != o.contentHash && now != o.onChain {
+			return false
 		}
 	}
-	if err != nil && s.Open == "" && u.open != nil && u.open.taken {
-		return u.open.outcomes
-	}
-	st, err := u.readChain(ctx)
-	if err != nil {
-		return nil
-	}
-	for _, h := range u.mayBeOpen() {
-		if h.version == VersionOf(st.entries) {
-			return h.outcomes
-		}
-	}
-	return nil
+	return true
 }
 
 func (u *Uploader) mayBeOpen() []*handedIn {
@@ -150,11 +149,11 @@ func (u *Uploader) mayBeOpen() []*handedIn {
 	return append(slices.Clone(u.before), u.open)
 }
 
-func (u *Uploader) NoMore(ctx context.Context) error {
+func (u *Uploader) NoMore(ctx context.Context, word LastWord) error {
 	if u.committer == nil {
 		return nil
 	}
-	return u.committer.NoMore(ctx, u.tokenID, u.left)
+	return u.committer.NoMore(ctx, u.tokenID, word, u.left)
 }
 
 func (u *Uploader) Doubts() int {
@@ -212,7 +211,7 @@ func (u *Uploader) mayHandIn(ctx context.Context, last bool) (open bool, err err
 		u.heldBack.Store(true)
 		err = fmt.Errorf("%s%w", commitFailed, &Later{After: s.Wait, Why: "commit_pace"})
 	}
-	return s.Open != "", err
+	return s.Open, err
 }
 
 func (u *Uploader) handIn(ctx context.Context, h *handedIn) error {
@@ -280,7 +279,10 @@ func (u *Uploader) nowTaken(h *handedIn, err error) bool {
 	if h.taken || !errors.Is(err, ErrTaken) {
 		return false
 	}
-	h.taken, u.earlier, u.before = true, false, nil
+	h.taken, u.earlier = true, false
+	if !u.aside {
+		u.before = nil
+	}
 	return true
 }
 
@@ -299,20 +301,21 @@ func (u *Uploader) noteOpen() {
 	}
 }
 
-func (u *Uploader) askAboutEarlier(ctx context.Context) error {
-	if u.committer != nil {
-		s, err := u.ask(ctx, false)
-		var later *Later
-		if s.Open != "" || errors.As(err, &later) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
+func (u *Uploader) earlierIsOver(ctx context.Context) (bool, error) {
+	if !u.earlier || u.committer == nil {
+		return u.earlier, nil
 	}
+	s, err := u.ask(ctx, false)
+	var later *Later
+	if s.Open || errors.As(err, &later) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func (u *Uploader) forgetEarlier() {
 	u.earlier = false
 	u.noteOpen()
-	return nil
 }
 
 func (u *Uploader) settle(ctx context.Context) error {

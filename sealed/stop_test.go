@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -115,6 +116,15 @@ func TestStop_LearnsWhatBecameOfTheLastSave(t *testing.T) {
 	}
 }
 
+func (w *modelWorld) toldAfter(boot string) (told string) {
+	w.theAttestor(func(a *modelAttestor) bool {
+		a.carryOutAll()
+		told = a.lostBefore(boot)
+		return true
+	})
+	return told
+}
+
 func TestStop_SaysWhatIsLeft(t *testing.T) {
 	for _, c := range []struct {
 		name  string
@@ -130,8 +140,8 @@ func TestStop_SaysWhatIsLeft(t *testing.T) {
 		w.writes("APPEND_SYSTEM.md", "persona 1")
 		c.spoil(w)
 		<-w.stops(time.Second)
-		if w.att.over != w.att.token || c.left == "" && w.att.left != "" || !strings.Contains(w.att.left, c.left) {
-			t.Fatalf("%s: over %v, left %q, want %q", c.name, w.att.over == w.att.token, w.att.left, c.left)
+		if told := w.toldAfter(w.att.token); w.att.over != w.att.token || (told == "") != (c.left == "") || !strings.Contains(told, c.left) {
+			t.Fatalf("%s: over %v, told %q, want %q", c.name, w.att.over == w.att.token, told, c.left)
 		}
 	}
 }
@@ -142,8 +152,8 @@ func TestStop_NoLastSaveWhereTheDiskStays(t *testing.T) {
 	w := savedWorld(t, false)
 	w.writes("APPEND_SYSTEM.md", "written before the owner restarts sealed")
 	<-w.stops(5 * time.Second)
-	if w.att.lastAsks != 0 || len(w.att.rows) != 0 || w.att.over != w.att.token || w.att.left == "" {
-		t.Fatalf("%d questions, %d saves, left %q", w.att.lastAsks, len(w.att.rows), w.att.left)
+	if w.att.lastAsks != 0 || len(w.att.rows) != 0 || w.att.over != w.att.token || w.toldAfter(w.att.token) == "" {
+		t.Fatalf("%d questions, %d saves, it says %+v", w.att.lastAsks, len(w.att.rows), w.att.word)
 	}
 	w.startAgain(t)
 	if err := w.save(w.proc, false); err != nil || w.onChain()["APPEND_SYSTEM.md"] != "written before the owner restarts sealed" {
@@ -175,8 +185,8 @@ func TestStop_ASaveThatNobodyTookIsLeft(t *testing.T) {
 		if len(w.att.rows) != 0 || w.att.over != w.att.token {
 			t.Fatalf("%s: %d saves were taken, it has said that it is over: %v", c.name, len(w.att.rows), w.att.over == w.att.token)
 		}
-		if w.att.left == "" {
-			t.Errorf("%s: the attestor has no save, and the container says that nothing is left", c.name)
+		if w.toldAfter(w.att.token) == "" {
+			t.Errorf("%s: the attestor has no save, and the container says %+v", c.name, w.att.word)
 		}
 	}
 }
@@ -195,11 +205,11 @@ func (w *modelWorld) hasItAllOnChain() bool {
 	return true
 }
 
-func TestStop_OnV1WhatIsOnItsWayIsNotLeft(t *testing.T) {
+func TestStop_OnV1WhatBecomesOfTheSaveOnItsWay(t *testing.T) {
 	inAHurry(t)
-	const awaited, lost, landed, givenUp, takenBack, silent = "the answer is awaited", "the answer got lost", "it has landed", "it was given up", "the change was taken back", "the question gets no answer"
+	const awaited, lost, landed, givenUp, takenBack, silent, unread = "the answer is awaited", "the answer got lost", "it has landed", "it was given up", "the change was taken back", "nobody answers for a moment", "the chain cannot be read"
 	for _, closed := range []bool{false, true} {
-		for _, what := range []string{awaited, lost, landed, givenUp, takenBack, silent} {
+		for _, what := range []string{awaited, lost, landed, givenUp, takenBack, silent, unread} {
 			w := savedWorld(t, false)
 			w.theAttestor(func(a *modelAttestor) bool { a.stuck = true; return true })
 			w.writes("APPEND_SYSTEM.md", "handed in before the reset")
@@ -229,6 +239,8 @@ func TestStop_OnV1WhatIsOnItsWayIsNotLeft(t *testing.T) {
 				w.writes("APPEND_SYSTEM.md", w.onChain()["APPEND_SYSTEM.md"])
 			case silent:
 				w.att.fault = "away"
+			case unread:
+				w.chain.fails = map[string]int{"intelligentDatasOf": 1 << 20}
 			}
 			boot := w.att.token
 			if closed {
@@ -239,9 +251,10 @@ func TestStop_OnV1WhatIsOnItsWayIsNotLeft(t *testing.T) {
 			if ended != nil {
 				<-ended
 			}
-			w.theAttestor(func(a *modelAttestor) bool { a.carryOutAll(); return true })
-			if all := w.hasItAllOnChain(); w.att.over != boot || all != (w.att.left == "") || all != (what != givenUp && what != takenBack) {
-				t.Errorf("%s, the boot is closed %v: over %v, left %q, everything is on chain: %v", what, closed, w.att.over == boot, w.att.left, all)
+			w.chain.fails = nil
+			told, all := w.toldAfter(boot), w.hasItAllOnChain()
+			if w.att.over != boot || all != (told == "") || all != (what != givenUp && what != takenBack) {
+				t.Errorf("%s, the boot is closed %v: it says %+v, told %q, everything is on chain: %v", what, closed, w.att.word, told, all)
 			}
 		}
 	}
@@ -250,42 +263,94 @@ func TestStop_OnV1WhatIsOnItsWayIsNotLeft(t *testing.T) {
 func TestStop_OnV1WhileTheSaveOfTheBootBeforeIsOpen(t *testing.T) {
 	inAHurry(t)
 	for _, c := range []struct {
-		closed, out bool
-		then        string
-		left        bool
+		saved string
+		out   bool
+		then  string
 	}{
-		{false, false, "handed in", false}, {false, true, "handed in", false}, {true, false, "handed in", false}, {true, true, "handed in", false},
-		{true, true, "written after it", true}, {true, true, "the one before", true}, {true, true, "the oldest", true},
+		{"handed in", false, "handed in"}, {"handed in", true, "handed in"}, {"handed in", true, "written after it"},
+		{"handed in", true, "the one before"}, {"handed in", true, "the oldest"},
+		{"the oldest", true, "the oldest"}, {"the oldest", true, "the one before"}, {"the oldest", true, "written after it"},
 	} {
-		w := savedWorld(t, false)
-		for _, persona := range []string{"the oldest", "the one before"} {
-			w.writes("APPEND_SYSTEM.md", persona)
-			if err := w.save(w.proc, true); err != nil {
+		for _, lands := range []bool{true, false} {
+			w := savedWorld(t, false)
+			for _, persona := range []string{"the oldest", "the one before"} {
+				w.writes("APPEND_SYSTEM.md", persona)
+				if err := w.save(w.proc, true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			w.proc.saving.once.Do(func() { close(w.proc.saving.hurry) })
+			w.att.stuck = true
+			w.writes("APPEND_SYSTEM.md", c.saved)
+			if err := w.save(w.proc, false); !errors.Is(err, uploader.ErrTaken) {
 				t.Fatal(err)
 			}
-		}
-		w.proc.saving.once.Do(func() { close(w.proc.saving.hurry) })
-		w.att.stuck = true
-		w.writes("APPEND_SYSTEM.md", "handed in")
-		if err := w.save(w.proc, false); !errors.Is(err, uploader.ErrTaken) {
-			t.Fatal(err)
-		}
-		w.att.opens()[0].out = c.out
-		w.rnd = staysOpen()
-		w.startAgain(t)
-		if len(w.att.opens()) != 1 {
-			t.Fatal("the test proves nothing")
-		}
-		w.writes("APPEND_SYSTEM.md", c.then)
-		boot := w.att.token
-		if c.closed {
+			w.att.opens()[0].out = c.out
+			if again := slices.Equal(w.att.rows[0].wire.entries(), w.att.rows[2].wire.entries()); again != (c.saved == "the oldest") {
+				t.Fatalf("%+v: the version of the first save again: %v; the test proves nothing", c, again)
+			}
+			w.rnd = staysOpen()
+			w.startAgain(t)
+			if len(w.att.opens()) != 1 {
+				t.Fatal("the test proves nothing")
+			}
+			w.writes("APPEND_SYSTEM.md", c.then)
+			boot := w.att.token
 			w.theBootIsClosed()
+			dataplane.UseV2(nil)
+			<-w.stops(5 * time.Second)
+			if !lands {
+				w.att.giveUp(w.att.opens()[0])
+			}
+			told, all := w.toldAfter(boot), w.hasItAllOnChain()
+			if want := c.then == c.saved && lands || c.then == "the one before" && !lands; w.att.over != boot || all != want || all != (told == "") {
+				t.Errorf("%+v, it lands %v: it says %+v, told %q, everything is on chain: %v", c, lands, w.att.word, told, all)
+			}
 		}
-		dataplane.UseV2(nil)
-		<-w.stops(5 * time.Second)
-		w.theAttestor(func(a *modelAttestor) bool { a.carryOutAll(); return true })
-		if w.att.over != boot || (w.att.left != "") != c.left || w.hasItAllOnChain() == c.left {
-			t.Errorf("%+v: over %v, left %q, everything is on chain: %v", c, w.att.over == boot, w.att.left, w.hasItAllOnChain())
+	}
+}
+
+func TestStop_ALastSaveBehindAnotherOne(t *testing.T) {
+	inAHurry(t)
+	for _, then := range []string{"handed in", "written after it", "the one before"} {
+		for _, starts := range []bool{false, true} {
+			for _, lands := range [][]bool{{true, true}, {true, false}, {false, true}, {false, false}} {
+				w := savedWorld(t, false)
+				w.writes("APPEND_SYSTEM.md", "the one before")
+				if err := w.save(w.proc, true); err != nil {
+					t.Fatal(err)
+				}
+				w.proc.saving.once.Do(func() { close(w.proc.saving.hurry) })
+				w.att.stuck = true
+				w.writes("APPEND_SYSTEM.md", "handed in")
+				if err := w.save(w.proc, false); !errors.Is(err, uploader.ErrTaken) {
+					t.Fatal(err)
+				}
+				w.att.opens()[0].out = true
+				if starts {
+					w.rnd = staysOpen()
+					w.startAgain(t)
+				}
+				w.writes("APPEND_SYSTEM.md", then)
+				boot := w.att.token
+				w.theBootIsClosed()
+				<-w.stops(time.Second)
+				open := w.att.opens()
+				if len(open) != 2 {
+					t.Fatalf("%s, a start %v: %d saves are open; the test proves nothing", then, starts, len(open))
+				}
+				for i, r := range open {
+					if lands[i] {
+						w.att.carryOut(r)
+					} else {
+						w.att.giveUp(r)
+					}
+				}
+				told, all := w.toldAfter(boot), w.hasItAllOnChain()
+				if w.att.over != boot || all != (told == "") {
+					t.Errorf("%s, a start %v, they land %v: it says %+v, told %q, everything is on chain: %v", then, starts, lands, w.att.word, told, all)
+				}
+			}
 		}
 	}
 }
@@ -316,13 +381,12 @@ func TestStop_OnV1ASaveNobodyTookIsLeftThoughAnotherIsOpen(t *testing.T) {
 	w.att.turnsAway = ""
 	dataplane.UseV2(nil)
 	<-w.stops(5 * time.Second)
-	w.theAttestor(func(a *modelAttestor) bool { a.carryOutAll(); return true })
-	if w.att.left == "" || w.hasItAllOnChain() {
-		t.Fatalf("left %q, everything is on chain: %v", w.att.left, w.hasItAllOnChain())
+	if told := w.toldAfter(w.att.token); told == "" || w.hasItAllOnChain() {
+		t.Fatalf("it says %+v, told %q, everything is on chain: %v", w.att.word, told, w.hasItAllOnChain())
 	}
 }
 
-func TestStop_OnTheOldStorageSaysWhetherAnythingIsLeft(t *testing.T) {
+func TestStop_OnTheOldStorageAsksNothingAndHandsNothingIn(t *testing.T) {
 	for _, c := range []struct {
 		name          string
 		before, after string
@@ -348,110 +412,177 @@ func TestStop_OnTheOldStorageSaysWhetherAnythingIsLeft(t *testing.T) {
 		saves := len(w.att.rows)
 		dataplane.UseV2(nil)
 		<-w.stops(5 * time.Second)
-		if w.att.lastAsks != saves || len(w.att.rows) != saves || w.att.over != w.att.token || (w.att.left != "") != c.left {
-			t.Fatalf("%s: %d questions, %d saves, left %q", c.name, w.att.lastAsks, len(w.att.rows)-saves, w.att.left)
+		asked, rows := w.att.lastAsks, len(w.att.rows)
+		if told := w.toldAfter(w.att.token); asked != 0 || rows != saves || w.att.over != w.att.token || (told != "") != c.left {
+			t.Fatalf("%s: %d questions, %d saves, told %q", c.name, asked, rows-saves, told)
 		}
 	}
 }
 
-const learnsWithin = 8 * 60
-
-func (a *modelAttestor) lostBefore(boot string, overAt int64, settled map[*modelRow]int64) (words string, itFailed bool) {
-	over, newest := a.over == boot, (*modelRow)(nil)
-	for _, r := range a.rows {
-		if r.disk == a.disks[boot] {
-			newest = r
-		}
+func TestStop_WhatCannotBeReadIsNotSaidToBeSaved(t *testing.T) {
+	w := savedWorld(t, false)
+	w.disk.illegible = "memory/"
+	dataplane.UseV2(nil)
+	<-w.stops(5 * time.Second)
+	if w.att.over != w.att.token || w.att.word.OnChain {
+		t.Fatalf("over %v, it says %+v", w.att.over == w.att.token, w.att.word)
 	}
-	if newest != nil && newest.last && newest.boot == boot && newest.state == "done" {
-		return a.left, false
-	}
-	if newest != nil && (newest.state == "stale" || newest.state == "failed") {
-		if newest.last && newest.boot == boot || over && settled[newest] > overAt-learnsWithin {
-			return newest.state, true
-		}
-	}
-	if a.left == "" && !over {
-		return "it ended without a word", true
-	}
-	return a.left, false
 }
 
-func (w *modelWorld) livesOnV1UntilAReset(t *testing.T, rnd *rand.Rand) (told string, itFailed bool) {
-	names := modelNames[:2+rnd.Intn(2)*(len(modelNames)-2)]
-	clock, settled := int64(0), map[*modelRow]int64{}
-	note := func(what string, args ...any) {
-		w.say("%d s: %s", clock, fmt.Sprintf(what, args...))
-		for _, r := range w.att.rows {
-			if _, known := settled[r]; r.state != "queued" && !known {
-				settled[r] = clock
-				w.say("  save %d of boot %s is %s", r.number, r.boot[62:], r.state)
+type modelLife struct {
+	*modelWorld
+	rnd     *rand.Rand
+	v2      bool
+	oneFile bool
+	faults  string
+}
+
+func (l *modelLife) theChain(f func(c *modelChain)) {
+	l.chain.mu.Lock()
+	defer l.chain.mu.Unlock()
+	f(l.chain)
+}
+
+func (l *modelLife) theWorkerWorks() {
+	l.theAttestor(func(a *modelAttestor) bool {
+		for _, r := range a.opens() {
+			if l.rnd.Intn(3) > 0 || commit.Digest(l.chain.tip().entries) == commit.Digest(r.wire.entries()) {
+				a.carryOut(r)
+			} else {
+				a.giveUp(r)
 			}
+			l.say("save %d of boot %s is %s", r.number, r.boot[62:], r.state)
 		}
+		return true
+	})
+}
+
+func (l *modelLife) writesSomething() {
+	name := modelNames[l.rnd.Intn(len(modelNames))]
+	if l.oneFile {
+		name = modelNames[0]
 	}
-	works := func() {
-		w.theAttestor(func(a *modelAttestor) bool {
-			for _, r := range a.opens() {
-				if rnd.Intn(3) > 0 || commit.Digest(w.chain.tip().entries) == commit.Digest(r.wire.entries()) {
-					a.carryOut(r)
-				} else {
-					a.giveUp(r)
-				}
-			}
-			return true
+	l.counter++
+	content, had := fmt.Sprintf("%s %d", name, l.counter), l.history[name]
+	if l.rnd.Intn(5) < 2 || l.oneFile && len(had) > 1 && l.rnd.Intn(6) > 0 {
+		content = had[l.rnd.Intn(len(had))]
+	}
+	l.writes(name, content)
+	l.say("writes %s: %q", name, content)
+}
+
+func (l *modelLife) ticks() {
+	l.theAttestor(func(a *modelAttestor) bool {
+		a.turnsAway, a.stuck = []string{"answer lost", "no answer", "chain_behind", "", "", "", "", ""}[l.rnd.Intn(8)], l.rnd.Intn(4) > 0
+		if l.rnd.Intn(6) == 0 {
+			a.fault = []string{"away", "answer lost", "gateway"}[l.rnd.Intn(3)]
+		}
+		a.pace = l.rnd.Intn(8) / 7
+		l.say("a tick, turned away %q, fault %q, pace %d, stuck %v", a.turnsAway, a.fault, a.pace, a.stuck)
+		return true
+	})
+	if l.rnd.Intn(8) == 0 {
+		l.theChain(func(c *modelChain) {
+			c.fails = map[string]int{[]string{"eth_blockNumber", "intelligentDatasOf", "sealedKeysOf"}[l.rnd.Intn(3)]: 1 + l.rnd.Intn(6)}
 		})
 	}
-	for range 3 + rnd.Intn(9) {
-		switch k := rnd.Intn(13); {
-		case k < 5:
-			name := names[rnd.Intn(len(names))]
-			w.counter++
-			content, had := fmt.Sprintf("%s %d", name, w.counter), w.history[name]
-			if rnd.Intn(5) < 2 {
-				content = had[rnd.Intn(len(had))]
-			}
-			w.writes(name, content)
-			note("writes %s: %q", name, content)
-		case k < 9:
-			clock += 30 + int64(rnd.Intn(410))
-			way := []string{"answer lost", "no answer", "chain_behind", "", "", "", ""}[rnd.Intn(7)]
-			w.theAttestor(func(a *modelAttestor) bool { a.turnsAway, a.stuck = way, rnd.Intn(4) > 0; return true })
-			err := w.save(w.proc, rnd.Intn(3) == 0)
-			w.att.turnsAway = ""
-			note("a tick (%q): %v", way, err)
-		case k == 9:
-			for _, r := range w.att.opens() {
+	l.act("tick", func(p *modelProc) error { return l.save(p, l.rnd.Intn(3) == 0) })
+	l.theAttestor(func(a *modelAttestor) bool { a.turnsAway, a.fault, a.pace = "", "", 0; return true })
+	l.theChain(func(c *modelChain) { c.fails = nil })
+}
+
+func (l *modelLife) starts(t *testing.T) {
+	if l.boot(0, false); l.proc == nil {
+		t.Fatalf("it does not start:\n  %s", strings.Join(l.log, "\n  "))
+	}
+}
+
+func (l *modelLife) ends(budget time.Duration) (boot string) {
+	boot = l.att.token
+	if l.rnd.Intn(5) > 0 {
+		l.theBootIsClosed()
+	}
+	if !l.v2 {
+		dataplane.UseV2(nil)
+	}
+	<-l.stops(budget)
+	l.say("it has ended (closed %v): over %v, it says %+v, left %q", l.att.closed == boot, l.att.over == boot, l.att.word, l.att.left)
+	return boot
+}
+
+func (l *modelLife) until(t *testing.T) (told string) {
+	for range 3 + l.rnd.Intn(11) {
+		if l.proc == nil {
+			l.starts(t)
+		}
+		switch k := l.rnd.Intn(20); {
+		case k < 7:
+			l.writesSomething()
+		case k < 13:
+			l.ticks()
+		case k == 13:
+			for _, r := range l.att.opens() {
 				r.out = true
 			}
-			note("what is open is sent, and hangs")
-		case k == 10:
-			clock += int64(rnd.Intn(300))
-			works()
-			note("the worker works")
-		case k == 11:
-			clock += 30
-			w.died("and starts again on the same disk")
-			if w.boot(0, false); w.proc == nil {
-				t.Fatalf("it does not start:\n  %s", strings.Join(w.log, "\n  "))
-			}
-			note("it has started")
+			l.say("what is open is sent, and hangs")
+		case k < 16:
+			l.theWorkerWorks()
+		case k == 16:
+			l.died("and starts again on the same disk")
+		case k == 17:
+			l.ends(300 * time.Millisecond)
+			l.died("by order, the disk stays")
+		case k == 18:
+			l.theAttestor(func(a *modelAttestor) bool { a.stuck = l.rnd.Intn(2) > 0; return true })
+			l.merge()
 		default:
-			clock += int64(rnd.Intn(600))
+			l.theChain(func(c *modelChain) { c.lag = uint64(l.rnd.Intn(4)) })
+			l.say("a node may be some blocks behind")
 		}
 	}
-	boot, closed := w.att.token, rnd.Intn(5) > 0
-	if closed {
-		w.theBootIsClosed()
+	if l.proc == nil {
+		l.starts(t)
 	}
-	dataplane.UseV2(nil)
-	w.att.stuck = rnd.Intn(3) > 0
-	<-w.stops(5 * time.Second)
-	note("a reset (closed %v): over %v, left %q", closed, w.att.over == boot, w.att.left)
-	overAt := clock
-	clock += int64(rnd.Intn(400))
-	works()
-	note("the worker works, the container is gone")
-	return w.att.lostBefore(boot, overAt, settled)
+	var ended chan struct{}
+	if l.rnd.Intn(3) == 0 {
+		l.theAttestor(func(a *modelAttestor) bool {
+			a.beside, a.stuck, a.holds = true, false, time.Duration(l.rnd.Intn(60))*time.Millisecond
+			a.turnsAway = []string{"", "", "", "answer lost", "no answer"}[l.rnd.Intn(5)]
+			return true
+		})
+		ended = l.tickUnderWay()
+		time.Sleep(time.Duration(l.rnd.Intn(30)) * time.Millisecond)
+		l.theAttestor(func(a *modelAttestor) bool { a.turnsAway = ""; return true })
+		l.say("a tick is under way")
+	}
+	budget := 5 * time.Second
+	if l.v2 || l.proc.saving.upload.HeldBack() {
+		budget = 400 * time.Millisecond
+	}
+	switch l.rnd.Intn(8) {
+	case 0:
+		l.faults = "nobody answers for a moment"
+		l.theAttestor(func(a *modelAttestor) bool { a.fault = "away"; return true })
+	case 1:
+		l.faults = "the chain cannot be read"
+		l.theChain(func(c *modelChain) { c.fails = map[string]int{"intelligentDatasOf": 1 + l.rnd.Intn(6)} })
+	case 2:
+		l.faults = "the attestor is away"
+		l.theAttestor(func(a *modelAttestor) bool { a.gone = true; return true })
+		budget = 100 * time.Millisecond
+	}
+	l.theAttestor(func(a *modelAttestor) bool { a.stuck = l.rnd.Intn(3) > 0; return true })
+	boot := l.ends(budget)
+	if ended != nil {
+		<-ended
+	}
+	l.theChain(func(c *modelChain) { c.fails, c.lag = nil, 0 })
+	l.theWorkerWorks()
+	l.theAttestor(func(a *modelAttestor) bool { told = a.lostBefore(boot); return true })
+	if silent := told == endedSilently; silent && (l.att.over == boot || budget == 5*time.Second) {
+		l.fail("over %v: a container that has time says a word", l.att.over == boot)
+	}
+	return told
 }
 
 func TestStop_TheOwnerIsToldOfALossAndOfNothingElse(t *testing.T) {
@@ -459,23 +590,32 @@ func TestStop_TheOwnerIsToldOfALossAndOfNothingElse(t *testing.T) {
 	count, bad := map[string]int{}, 0
 	for seed := *modelFirst; seed < *modelFirst+int64(*modelLives) && bad < 3; seed++ {
 		rnd := rand.New(rand.NewSource(seed))
-		w := newModelWorld(t, 1<<22+seed, rnd, false, false)
-		w.att.max = 1 << 20
-		if w.boot(0, false); w.proc == nil {
-			t.Fatal("no start")
+		l := &modelLife{modelWorld: newModelWorld(t, 1<<22+seed, rnd, false, false), rnd: rnd, v2: seed%3 == 0, oneFile: seed%5 < 2}
+		l.att.max = 1 << 20
+		l.starts(t)
+		told := l.until(t)
+		all := l.hasItAllOnChain()
+		kind := "told"
+		switch told {
+		case "":
+			kind = "told nothing"
+		case endedSilently:
+			kind = "told that something may be missing"
 		}
-		told, itFailed := w.livesOnV1UntilAReset(t, rnd)
-		all := w.hasItAllOnChain()
-		count[fmt.Sprintf("all saved %v, told %v", all, told != "")]++
-		if w.failed || !all && told == "" || all && told != "" && !itFailed {
+		count[fmt.Sprintf("v2 %v, all saved %v, %s", l.v2, all, kind)]++
+		if l.failed || told != endedSilently && all != (told == "") {
 			bad++
-			t.Errorf("seed %d: everything is on chain: %v, the owner is told %q\n  %s", seed, all, told, strings.Join(w.log, "\n  "))
+			t.Errorf("seed %d (v2 %v, %s): everything is on chain: %v, the owner is told %q\n  %s", seed, l.v2, l.faults, all, told, strings.Join(l.log, "\n  "))
 		}
-		w.close()
+		l.close()
 	}
 	t.Logf("%v", count)
-	if *modelLives >= 60 && (count["all saved true, told false"] == 0 || count["all saved false, told true"] == 0) {
-		t.Fatalf("%v: the test proves nothing", count)
+	for _, v2 := range []bool{false, true} {
+		for _, kind := range []string{"all saved true, told nothing", "all saved false, told"} {
+			if what := fmt.Sprintf("v2 %v, %s", v2, kind); *modelLives >= 60 && count[what] == 0 {
+				t.Errorf("no life in which: %s", what)
+			}
+		}
 	}
 }
 

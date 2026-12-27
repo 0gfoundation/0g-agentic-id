@@ -708,15 +708,17 @@ on chain whatever becomes of the container; until the container ends sealed hand
 same text in again every 2 s, hears what became of it, and makes it anew when the chain
 had moved on. When the owner restarts sealed there is none: the disk stays.
 
-At the end sealed says that it saves nothing more (`"over": true`), and with `left` why
-something could not be saved. The framework gets 4 s to stop, so that there is time for
-this word. Without a last commit sealed asks which version a commit that is still open
-leads to. When it is one of its own, or of the boot before, it compares the disk with what
-that one changes and with the chain for the rest, otherwise with the chain alone: what
-differs is not saved. After a reset the new container waits for that word, or for the last
-commit to be on chain. What did not get there, also because a commit failed later, is in
-the answer to its `/provision` (`lost`), and sealed shows it to the owner as a `warning`
-for 30 minutes.
+At the end sealed says its last word (`over`, `LastWord`): that it saves nothing more, and
+in which versions everything on the disk is. It compares the disk with the version it last
+had in sync with the chain, and with what each commit would make of it that it handed in
+and has not heard the end of, those of the boot before included. It asks nobody: the
+attestor knows which of them got on chain, and what became of the others. With `left` it
+says why something could not be handed in. The framework gets 4 s to stop, so that there is
+time for this word; it is said again every 2 s until the attestor answers. After a reset
+the new container waits for it, or for the last commit to be on chain. What did not get
+there is in the answer to its `/provision` (`lost`), and sealed shows it to the owner as a
+`warning` for 30 minutes. A file over its size limit does not count: the chain keeps its
+last version within the limit.
 
 ### Upstream merge
 

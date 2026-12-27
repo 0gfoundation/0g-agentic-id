@@ -169,11 +169,9 @@ func TestAsk(t *testing.T) {
 	if err != nil || s.Wait != 7*time.Minute || s.Room != (uploader.Room{Held: 12, Max: 34}) || fc.floor != 77 || fc.reads != 0 {
 		t.Fatalf("%+v, %v, not before block %d", s, err, fc.floor)
 	}
-	for status, running := range map[int]string{200: "", 409: `,"error":{"code":"commit_running","message":"m"}`} {
-		busy, _, _ := world(t, &desk{status: status, body: `{"next_in":0,"open":"0xab"` + running + `}`})
-		if later, err := busy.Ask(context.Background(), big.NewInt(42), true, ""); (err != nil) != (status == 409) || later.Open != "0xab" || s.Open != "" {
-			t.Fatalf("%+v, %v", later, err)
-		}
+	busy, _, _ := world(t, &desk{status: 200, body: `{"next_in":0,"open":true}`})
+	if later, err := busy.Ask(context.Background(), big.NewInt(42), true, ""); err != nil || !later.Open || s.Open {
+		t.Fatalf("%+v, %v", later, err)
 	}
 	seal := "0x" + strings.Repeat("ab", 32)
 	if want := `{"v":1,"seal_id":"` + seal + `","agent_id":"42","ask":true}`; d.got[0]["payload"] != want || len(d.got[0]) != 3 {
@@ -187,10 +185,11 @@ func TestAsk(t *testing.T) {
 		t.Fatalf("asked %v, %v", d.got[2], err)
 	}
 	d.got = d.got[:2]
-	if err = a.NoMore(context.Background(), big.NewInt(42), ""); err != nil || !strings.HasSuffix(d.got[2]["payload"], `"ask":true,"last":true,"over":true}`) {
+	if err = a.NoMore(context.Background(), big.NewInt(42), uploader.LastWord{OnChain: true}, ""); err != nil || !strings.HasSuffix(d.got[2]["payload"], `"ask":true,"last":true,"over":{"on_chain":true}}`) {
 		t.Fatalf("said %v, %v", d.got[2], err)
 	}
-	if err = a.NoMore(context.Background(), big.NewInt(42), long); err != nil || !strings.HasSuffix(d.got[3]["payload"], `"over":true,"left":"`+cut+`"}`) {
+	word := uploader.LastWord{In: []string{"0x01"}, Without: []string{"0x02", "0x03"}}
+	if err = a.NoMore(context.Background(), big.NewInt(42), word, long); err != nil || !strings.HasSuffix(d.got[3]["payload"], `"last":true,"left":"`+cut+`","over":{"on_chain":false,"in":["0x01"],"without":["0x02","0x03"]}}`) {
 		t.Fatalf("said %v, %v", d.got[3], err)
 	}
 
@@ -204,7 +203,7 @@ func TestAsk(t *testing.T) {
 		if s, err := a.Ask(context.Background(), big.NewInt(42), false, ""); !errors.As(err, &closed) || closed.Code != c.code || !errors.As(err, &answered) || s.Room.Max != 2 {
 			t.Fatalf("%s: %+v, %v", c.code, s, err)
 		}
-		if err := a.NoMore(context.Background(), big.NewInt(42), ""); !errors.As(err, &closed) {
+		if err := a.NoMore(context.Background(), big.NewInt(42), uploader.LastWord{}, ""); !errors.As(err, &closed) {
 			t.Fatalf("%s: %v", c.code, err)
 		}
 	}

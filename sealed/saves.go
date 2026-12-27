@@ -180,31 +180,48 @@ func (s *saves) issue(now time.Time) string {
 func (s *saves) stop(ctx context.Context, mgr stopManager) {
 	s.once.Do(func() { close(s.hurry) })
 	mustSay := s.upload.ThroughAttestor() && !diskStays.Load()
-	last := mustSay && (dataplane.ActiveV2() != nil || s.upload.HeldBack())
 	graceful := time.Duration(0)
 	if mustSay {
 		graceful = stopBeforeSave
 	}
 	stopAgent(ctx, s.watch, mgr, graceful)
-	if s.sold() {
+	if s.sold() || !s.upload.ThroughAttestor() {
 		return
 	}
-	switch {
-	case last:
-		s.lastSave(ctx)
-	case s.upload.ThroughAttestor() && ctx.Err() == nil:
-		s.watch.Exclusive(func() {
-			if s.watch.Read(ctx); s.upload.Unsaved(ctx) {
-				s.upload.SetLeft("it was not saved yet when the container stopped")
-			}
-		})
+	var disk map[string][]byte
+	if mustSay && (dataplane.ActiveV2() != nil || s.upload.HeldBack()) {
+		disk = s.lastSave(ctx)
 	}
-	if err := s.upload.NoMore(ctx); err != nil {
+	if ctx.Err() != nil {
+		return
+	}
+	s.watch.Exclusive(func() {
+		if disk == nil {
+			disk = s.watch.Read(ctx)
+		}
+		s.sayNoMore(ctx, s.upload.LastWord(disk))
+	})
+}
+
+func (s *saves) sayNoMore(ctx context.Context, word uploader.LastWord) {
+	for ctx.Err() == nil {
+		err := s.upload.NoMore(ctx, word)
+		if err == nil {
+			return
+		}
 		logger.Logf("stop: the attestor does not know that nothing more is saved: %v", err)
+		var answered *uploader.Answered
+		if errors.As(err, &answered) {
+			return
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(lastAgain):
+		}
 	}
 }
 
-func (s *saves) lastSave(ctx context.Context) {
+func (s *saves) lastSave(ctx context.Context) (disk map[string][]byte) {
 	if until, ok := ctx.Deadline(); ok {
 		var enough context.CancelFunc
 		ctx, enough = context.WithDeadline(ctx, until.Add(-min(time.Until(until)/10, saysWithin)))
@@ -212,18 +229,25 @@ func (s *saves) lastSave(ctx context.Context) {
 	}
 	left := ""
 	handInLast(ctx, s.watch, func(ctx context.Context, read func() map[string][]byte) error {
-		err := s.upload.HandInLast(ctx, read)
-		left = leftBehind(err, s.upload.LastIsTaken(), left)
+		err := s.upload.HandInLast(ctx, func() map[string][]byte {
+			now := read()
+			if ctx.Err() == nil {
+				disk = now
+			}
+			return now
+		})
+		left = leftBehind(err, left)
 		s.upload.SetLeft(left)
 		return err
 	})
+	return disk
 }
 
-func leftBehind(err error, taken bool, before string) string {
+func leftBehind(err error, before string) string {
 	var later *uploader.Later
 	outOfTime := errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
 	switch {
-	case err == nil || taken:
+	case err == nil:
 		return ""
 	case errors.As(err, &later):
 		return "the attestor took no more saves"

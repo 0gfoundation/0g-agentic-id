@@ -395,16 +395,18 @@ func (u *Uploader) keepManifestsOf(entries []chain.IntelligentData) {
 func (u *Uploader) Behind(ctx context.Context) (string, error) {
 	u.looking = true
 	defer func() { u.looking = false }()
-	if u.earlier {
-		if err := u.askAboutEarlier(ctx); err != nil {
-			return "", err
-		}
+	over, err := u.earlierIsOver(ctx)
+	if err != nil {
+		return "", err
 	}
 	st, err := u.readChain(ctx)
 	if err != nil {
 		return "", err
 	}
 	u.catchUp(st.entries)
+	if over {
+		u.forgetEarlier()
+	}
 	if u.open != nil || u.earlier {
 		return "it is not known whether the commit handed in before went through", nil
 	}

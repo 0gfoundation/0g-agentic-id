@@ -347,7 +347,7 @@ func TestLast_IsHandedInWhenOnlyAnOpenCommitDiffersFromTheDisk(t *testing.T) {
 	c.fail = unsettled()
 	_ = h.up.Apply(context.Background(), h.plaintexts())
 	h.stubLeafRole("APPEND_SYSTEM.md", []byte("persona"))
-	c.fail, c.commits, hs.uploads, c.standing.Open = nil, nil, 0, "0x01"
+	c.fail, c.commits, hs.uploads, c.standing.Open = nil, nil, 0, true
 	for i := range 2 {
 		if err := h.up.HandInLast(context.Background(), h.plaintexts); err != nil || h.up.Unsettled() {
 			t.Fatalf("%v, unsettled %v", err, h.up.Unsettled())
@@ -372,7 +372,7 @@ func TestEarlier_ALastSaveIsHandedInThoughTheChainHasWhatIsOnTheDisk(t *testing.
 		t.Fatalf("nothing is open, and nothing has changed: %v, %d commits", err, len(c.commits))
 	}
 	h.up.EarlierMayBeOpen(nil)
-	c.asked, c.standing.Open, c.fail = 0, "0x01", unsettled()
+	c.asked, c.standing.Open, c.fail = 0, true, unsettled()
 	if err := h.up.HandInLast(context.Background(), h.plaintexts); !errors.Is(err, ErrUnsettled) || !h.up.Unsettled() {
 		t.Fatalf("err = %v", err)
 	}
@@ -390,7 +390,7 @@ func TestEarlier_IsAskedAboutUntilItIsOver(t *testing.T) {
 	var said []HandedIn
 	h.up.OnOpen(func(_ bool, may []HandedIn) { said = may })
 	h.up.EarlierMayBeOpen([]HandedIn{{Version: "0x01"}})
-	for _, open := range []taken{{askFail: &Answered{Err: &Later{After: time.Second, Why: "commit_running"}, Over: true}}, {standing: Standing{Open: "0x01"}}} {
+	for _, open := range []taken{{askFail: &Answered{Err: &Later{After: time.Second, Why: "commit_running"}, Over: true}}, {standing: Standing{Open: true}}} {
 		c.askFail, c.standing = open.askFail, open.standing
 		if !away(t, h) || !h.up.Unsettled() {
 			t.Fatal("it is over though the attestor says that one is open")
@@ -442,7 +442,7 @@ func TestOpen_SaysWhichOnesMayBeOpen(t *testing.T) {
 	var said []HandedIn
 	h.up.OnOpen(func(_ bool, may []HandedIn) { said = may })
 	h.up.EarlierMayBeOpen([]HandedIn{{Version: "0xe", Changes: map[string]Version{"APPEND_SYSTEM.md": {Data: "0x0a", Content: "a"}}}})
-	c.standing.Open = "0xe"
+	c.standing.Open = true
 	refused, silent, accepted := &Answered{Err: errors.New("no"), Over: true}, unsettled(), fmt.Errorf("%w: %w", ErrUnsettled, ErrTaken)
 	const earlier = -1
 	for i, step := range []struct {
@@ -456,7 +456,7 @@ func TestOpen_SaysWhichOnesMayBeOpen(t *testing.T) {
 		{accepted, false, "", []int{1}},
 		{refused, true, "persona 4", []int{1}},
 		{silent, true, "", []int{1, 4}},
-		{accepted, true, "", []int{4}},
+		{accepted, true, "", []int{1, 4}},
 		{nil, true, "", nil},
 	} {
 		if step.writes != "" {

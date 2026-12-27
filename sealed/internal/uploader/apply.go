@@ -191,14 +191,14 @@ func (u *Uploader) apply(ctx context.Context, read func() map[string][]byte, up 
 			err = fmt.Errorf("%w; %w", err, ErrUnsettled)
 		}
 	}()
-	asked := false
+	asked, over := false, false
 	if mode.last && (u.earlier || u.open != nil && !u.open.commit.Last) {
 		open, err := u.mayHandIn(ctx, true)
 		if err != nil {
 			return err
 		}
 		u.before = u.mayBeOpen()
-		asked, u.aside, u.earlier = true, open, false
+		asked, over, u.aside, u.earlier = true, !open, open, !open
 		u.setOpen(nil)
 	}
 	if u.open != nil {
@@ -211,6 +211,9 @@ func (u *Uploader) apply(ctx context.Context, read func() map[string][]byte, up 
 		return fmt.Errorf("uploader.Apply: %w", err)
 	}
 	u.catchUp(st.entries)
+	if over {
+		u.forgetEarlier()
+	}
 	if up != nil {
 		u.CarryUpstream(up)
 	} else if up = u.carried(findChainEntry(st.entries, UpstreamRole)); up != nil {

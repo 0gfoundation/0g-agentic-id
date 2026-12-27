@@ -312,19 +312,17 @@ func TestSaves_WhatIsSaidToBeLeft(t *testing.T) {
 	late := fmt.Errorf("commit: %w", context.DeadlineExceeded)
 	for _, c := range []struct {
 		err          error
-		taken        bool
 		before, want string
 	}{
-		{nil, false, "before", ""},
-		{fmt.Errorf("%w: no answer", uploader.ErrUnsettled), true, "", ""},
-		{&uploader.Answered{Err: &uploader.Later{Why: "commit_pace"}}, false, "", "the attestor took no more saves"},
-		{late, false, "storage refused: full", "storage refused: full"},
-		{late, false, "", "there was no time left"},
-		{fmt.Errorf("%w: no answer", uploader.ErrUnsettled), false, "", "the attestor did not say that it took the last save"},
-		{&dataplane.Refused{Reason: "no_funds"}, false, "before", "storage refused: no_funds"},
+		{nil, "before", ""},
+		{&uploader.Answered{Err: &uploader.Later{Why: "commit_pace"}}, "", "the attestor took no more saves"},
+		{late, "storage refused: full", "storage refused: full"},
+		{late, "", "there was no time left"},
+		{fmt.Errorf("%w: no answer", uploader.ErrUnsettled), "", "the attestor did not say that it took the last save"},
+		{&dataplane.Refused{Reason: "no_funds"}, "before", "storage refused: no_funds"},
 	} {
-		if got := leftBehind(c.err, c.taken, c.before); got != c.want {
-			t.Errorf("%v (taken %v, before %q): %q, want %q", c.err, c.taken, c.before, got, c.want)
+		if got := leftBehind(c.err, c.before); got != c.want {
+			t.Errorf("%v (before %q): %q, want %q", c.err, c.before, got, c.want)
 		}
 	}
 }

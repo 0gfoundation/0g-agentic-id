@@ -155,13 +155,14 @@ type taken struct {
 	standing  Standing
 	askFail   error
 	over      int
+	word      LastWord
 	left      string
 	during    func()
 }
 
-func (c *taken) NoMore(_ context.Context, _ *big.Int, left string) error {
+func (c *taken) NoMore(_ context.Context, _ *big.Int, word LastWord, left string) error {
 	c.over++
-	c.left = left
+	c.word, c.left = word, left
 	return c.askFail
 }
 

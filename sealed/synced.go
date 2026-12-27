@@ -37,7 +37,7 @@ const syncedStateFile = "synced.json"
 
 const (
 	recordBlock  = 64 << 10
-	mostHandedIn = 4
+	mostHandedIn = 8
 )
 
 // syncedRecord is the record. SealID and Owner say whose state it describes:

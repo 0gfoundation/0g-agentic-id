@@ -279,8 +279,9 @@ type modelWire struct {
 	Loose      []uploader.File `json:"loose"`
 	Last       bool            `json:"last"`
 	Ask        bool            `json:"ask"`
-	Over       bool            `json:"over"`
 	Left       string          `json:"left"`
+
+	Over *uploader.LastWord `json:"over"`
 }
 
 func (p modelWire) entries() []chain.IntelligentData {
@@ -307,7 +308,9 @@ type modelAttestor struct {
 
 	lastAsks int
 	over     string
+	word     uploader.LastWord
 	left     string
+	leftBy   string
 	said     int
 	lists    map[string][]uploader.File
 	told     map[string]int64
@@ -316,6 +319,7 @@ type modelAttestor struct {
 	refuses  string
 
 	turnsAway string
+	gone      bool
 	isCut     func() bool
 }
 
@@ -372,14 +376,50 @@ func (a *modelAttestor) holdsLast(boot string) bool {
 	})
 }
 
-func (a *modelAttestor) isDoneWith(boot string) bool {
-	newest := "done"
-	for _, r := range a.rows {
-		if r.boot == boot {
-			newest = r.state
+const (
+	endedSilently = "it ended without a word"
+	notSavedYet   = "it was not saved yet"
+)
+
+func (a *modelAttestor) lostBefore(boot string) string {
+	newestFirst := slices.Clone(a.rows)
+	slices.Reverse(newestFirst)
+	if a.over != boot {
+		for _, r := range newestFirst {
+			switch {
+			case !r.last || r.boot != boot:
+			case r.state == "stale" || r.state == "failed":
+				return r.state
+			default:
+				return ""
+			}
+		}
+		if a.left != "" && a.leftBy == boot {
+			return a.left
+		}
+		return endedSilently
+	}
+	hasAll := func(r *modelRow) bool { return slices.Contains(a.word.In, commit.Digest(r.wire.entries())) }
+	hasNot := func(r *modelRow) bool { return slices.Contains(a.word.Without, commit.Digest(r.wire.entries())) }
+	since, saved := newestFirst, a.word.OnChain
+	if i := slices.IndexFunc(newestFirst, func(r *modelRow) bool { return r.state == "done" }); i >= 0 {
+		since = newestFirst[:i]
+		if landed := newestFirst[i]; hasAll(landed) || hasNot(landed) {
+			saved = hasAll(landed)
 		}
 	}
-	return newest == "done" && len(a.opens()) == 0
+	if saved || slices.ContainsFunc(since, func(r *modelRow) bool { return r.state == "queued" && (hasAll(r) || hasNot(r)) }) {
+		return ""
+	}
+	for _, r := range since {
+		if hasAll(r) {
+			return r.state
+		}
+	}
+	if a.left != "" {
+		return a.left
+	}
+	return notSavedYet
 }
 
 func (a *modelAttestor) place(boot string, last bool) (ok bool, instead *modelRow) {
@@ -508,7 +548,7 @@ func (a *modelAttestor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	fault := a.fault
 	a.fault = ""
-	if fault == "away" {
+	if fault == "away" || a.gone {
 		hangUp(w)
 		return
 	}
@@ -566,9 +606,12 @@ func (a *modelAttestor) take(raw []byte) (int, string, int) {
 	}
 	boot := body["status_binding"]
 	ok, instead := a.place(boot, p.Last)
+	if p.Ask && p.Last && (p.Over != nil || p.Left != "") {
+		a.left, a.leftBy = p.Left, boot
+	}
 	switch {
-	case p.Over:
-		a.over, a.left = body["status_binding"], p.Left
+	case p.Over != nil:
+		a.over, a.word = boot, *p.Over
 		return 200, `{"next_in":0}`, 0
 	case !p.Ask && a.over == body["status_binding"] && !a.isCut():
 		a.w.fail("a save comes after it has said that nothing more is saved")
@@ -577,20 +620,16 @@ func (a *modelAttestor) take(raw []byte) (int, string, int) {
 		if p.Last {
 			a.lastAsks++
 		}
-		open := ""
-		if all := a.opens(); len(all) > 0 {
-			open = commit.Digest(all[len(all)-1].wire.entries())
-		}
 		if !ok {
 			a.workNow()
-			return 409, fmt.Sprintf(`{"error":{"code":"commit_running","message":"m"},"open":%q}`, open), 10
+			return 409, `{"error":{"code":"commit_running","message":"m"}}`, 10
 		}
 		wait := 0
 		if a.pace > 0 && !p.Last {
 			a.pace--
 			wait = 1
 		}
-		return 200, fmt.Sprintf(`{"next_in":%d,"block":%d,"held_bytes":%d,"max_bytes":%d,"open":%q}`, wait, a.lastBlock(), a.held(), a.max, open), 0
+		return 200, fmt.Sprintf(`{"next_in":%d,"block":%d,"held_bytes":%d,"max_bytes":%d,"open":%v}`, wait, a.lastBlock(), a.held(), a.max, len(a.opens()) > 0), 0
 	}
 	a.from(p)
 	var row *modelRow
@@ -951,6 +990,12 @@ func (g *modelGate) askedStorage() []string {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return slices.Clone(g.asked)
+}
+
+func (g *modelGate) died() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.dead
 }
 
 func (g *modelGate) arrive() (freeze, carryOut bool) {
@@ -1850,7 +1895,7 @@ func (w *modelWorld) merge() {
 				return nil
 			}
 		}
-		if errors.Is(err, uploader.ErrUnsettled) || errors.Is(err, chain.ErrMayLand) {
+		if p.gate.died() || errors.Is(err, uploader.ErrUnsettled) || errors.Is(err, chain.ErrMayLand) {
 			return err
 		}
 		write(had)
@@ -1968,8 +2013,8 @@ func (w *modelWorld) stop(reset bool) {
 				}
 				return last
 			})
-			p.saving.upload.SetLeft(leftBehind(last, p.saving.upload.LastIsTaken(), ""))
-			_ = p.saving.upload.NoMore(ctx)
+			p.saving.upload.SetLeft(leftBehind(last, ""))
+			_ = p.saving.upload.NoMore(ctx, p.saving.upload.LastWord(p.saving.watch.Read(ctx)))
 			return last
 		})
 		if stuck && w.proc != nil {
@@ -1989,7 +2034,7 @@ func (w *modelWorld) stop(reset bool) {
 			w.lastSaveHasItAll(last, at)
 		}
 		w.att.mu.Lock()
-		saysAllIsSaved := w.att.over == boot && w.att.left == "" && w.att.isDoneWith(boot)
+		saysAllIsSaved := w.att.over == boot && len(w.att.opens()) == 0 && w.att.lostBefore(boot) == ""
 		w.att.mu.Unlock()
 		if saysAllIsSaved && w.proc != nil && !w.changed {
 			w.lastSaveHasItAll(nil, at)

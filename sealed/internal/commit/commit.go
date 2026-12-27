@@ -75,8 +75,9 @@ type question struct {
 	AgentID string `json:"agent_id"`
 	Ask     bool   `json:"ask"`
 	Last    bool   `json:"last,omitempty"`
-	Over    bool   `json:"over,omitempty"`
 	Left    string `json:"left,omitempty"`
+
+	Over *uploader.LastWord `json:"over,omitempty"`
 }
 
 func Digest(entries []chain.IntelligentData) string { return uploader.VersionOf(entries) }
@@ -130,7 +131,7 @@ type answer struct {
 	TxHash string `json:"tx_hash"`
 	Block  uint64 `json:"block"`
 	NextIn int64  `json:"next_in"`
-	Open   string `json:"open"`
+	Open   bool   `json:"open"`
 	Held   int64  `json:"held_bytes"`
 	Max    int64  `json:"max_bytes"`
 	Error  struct {
@@ -168,8 +169,8 @@ func (a *Attestor) Ask(ctx context.Context, agentID *big.Int, last bool, left st
 	return a.ask(ctx, question{AgentID: agentID.String(), Last: last, Left: short(left)})
 }
 
-func (a *Attestor) NoMore(ctx context.Context, agentID *big.Int, left string) error {
-	_, err := a.ask(ctx, question{AgentID: agentID.String(), Last: true, Over: true, Left: short(left)})
+func (a *Attestor) NoMore(ctx context.Context, agentID *big.Int, word uploader.LastWord, left string) error {
+	_, err := a.ask(ctx, question{AgentID: agentID.String(), Last: true, Over: &word, Left: short(left)})
 	return err
 }
 
