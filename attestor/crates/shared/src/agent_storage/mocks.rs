@@ -156,7 +156,9 @@ impl AgentStorage for MockAgentStorage {
     ) -> Result<HashMap<SealId, ListedStorage>, StorageError> {
         self.take("listed", StorageCall::Listed(agents.to_vec()))
             .await?;
-        Ok(self.list.lock().unwrap().clone())
+        let mut list = self.list.lock().unwrap().clone();
+        list.retain(|agent, _| agents.iter().any(|(asked, _)| asked == agent));
+        Ok(list)
     }
 
     async fn send_notices_code(&self, address: &str) -> Result<(), StorageError> {

@@ -548,6 +548,9 @@ async fn the_answer_table_is_mapped() {
     fn unavailable_with(why: &'static str) -> impl Fn(&AccountError) -> bool {
         move |e: &AccountError| matches!(e, AccountError::Unavailable { why: w, .. } if w == why)
     }
+    fn shaped(code: &str) -> String {
+        serde_json::json!({"error": {"code": code, "message": ""}}).to_string()
+    }
     let rows: Vec<(&str, Vec<(u16, String)>, Box<dyn Fn(&AccountError) -> bool>)> = vec![
         (
             "key_taken",
@@ -576,6 +579,26 @@ async fn the_answer_table_is_mapped() {
             "another 2xx",
             vec![(201, String::new())],
             Box::new(unavailable_with("status 201")),
+        ),
+        (
+            "another 2xx in the shape of a refusal",
+            vec![(201, shaped("not_found"))],
+            Box::new(unavailable_with("status 201")),
+        ),
+        (
+            "a redirect in the shape of a refusal",
+            vec![(302, shaped("not_found"))],
+            Box::new(unavailable_with("status 302")),
+        ),
+        (
+            "429 in the shape of a refusal",
+            vec![(429, shaped("rate_limited"))],
+            Box::new(unavailable_with("status 429")),
+        ),
+        (
+            "503 in the shape of a refusal",
+            vec![(503, shaped("unavailable"))],
+            Box::new(unavailable_with("status 503")),
         ),
         (
             "not json",

@@ -1504,6 +1504,12 @@ async fn a_document_the_route_does_not_take_is_refused_without_reading_it() {
     let (status, body) = post_notices(&state, &admin, &extra.to_string()).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 
+    let mut next: serde_json::Value =
+        serde_json::from_str(&notices_document(MAILBOX, None)).unwrap();
+    next["schema"] = serde_json::json!(2);
+    let (status, body) = post_notices(&state, &admin, &next.to_string()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
     let padded = format!(
         "{}{}",
         notices_document(MAILBOX, None),
