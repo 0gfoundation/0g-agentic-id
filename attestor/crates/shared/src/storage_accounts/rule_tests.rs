@@ -360,7 +360,7 @@ async fn the_key_of_the_owner_before_stops_a_start() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_account_that_is_not_active_is_our_trouble_not_the_owner_s() {
     let service = MockAccountService::new();
     let store = MemoryStorageStore::new();
@@ -391,7 +391,7 @@ async fn an_account_that_is_not_active_is_our_trouble_not_the_owner_s() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_refusal_tells_when_the_limit_of_the_card_ends() {
     let service = MockAccountService::new();
     let store = MemoryStorageStore::new();
@@ -423,6 +423,173 @@ async fn a_refusal_tells_when_the_limit_of_the_card_ends() {
             resets_at: Some(1_802_345_678),
         },
         "the owner learns until when the card pays for nothing new"
+    );
+}
+
+/// The storage service hears of a change at the account service a moment after
+/// it was made: until `known` it says that the key may not store.
+fn hears_later(
+    service: Arc<MockAccountService>,
+    known: tokio::time::Instant,
+    reason: &'static str,
+) -> Arc<dyn AccountService> {
+    Arc::new(Rewritten {
+        inner: service,
+        map: Box::new(move |mut told| {
+            if tokio::time::Instant::now() < known {
+                told.serves = false;
+                told.reason = reason.into();
+            }
+            told
+        }),
+    })
+}
+
+fn standings_asked(service: &MockAccountService) -> usize {
+    service
+        .calls()
+        .iter()
+        .filter(|call| matches!(call, AccountCall::Standing(_)))
+        .count()
+}
+
+#[tokio::test(start_paused = true)]
+async fn whoever_brings_another_card_can_start_at_once() {
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::new();
+    let files = MockAgentFiles::new();
+    let agent = SealId::repeat_byte(0x43);
+    let owner = LI;
+    let account =
+        an_agent_in_order(store.clone(), service.clone(), files.clone(), agent, owner).await;
+    let ended = store.get(agent).await.unwrap().unwrap().card_id.unwrap();
+    service.hand_back(&ended);
+    let another = service.offer(&account, "the-owner", 2_000_000);
+    let began = tokio::time::Instant::now();
+    let known = began + Duration::from_millis(1_200);
+    let storage = world_over(
+        store,
+        hears_later(service.clone(), known, "sponsor_ending"),
+        files,
+        None,
+    );
+
+    let told = storage.accept(agent, owner, &another, true).await.unwrap();
+    assert_eq!(told.state, CardStanding::Active);
+    storage
+        .ready(agent, owner)
+        .await
+        .expect("the card is there; the storage service hears of it a moment later");
+    let took = began.elapsed();
+    assert!(
+        took >= Duration::from_millis(1_200) && took <= Duration::from_millis(1_700),
+        "the start goes on as soon as the storage service knows: {took:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_clone_waits_too_until_the_storage_knows_its_source_s_new_amount() {
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::new();
+    let files = MockAgentFiles::new();
+    let (agent, source) = (SealId::repeat_byte(0x44), SealId::repeat_byte(0x45));
+    let owner = LI;
+    let account =
+        an_agent_in_order(store.clone(), service.clone(), files.clone(), agent, owner).await;
+    let theirs =
+        an_agent_in_order(store.clone(), service.clone(), files.clone(), source, owner).await;
+    files.stores_in(agent, &[&account, &theirs]);
+    let known = tokio::time::Instant::now() + Duration::from_millis(700);
+    let storage = world_over(
+        store,
+        hears_later(service.clone(), known, "sponsor_cap"),
+        files,
+        None,
+    );
+    storage.ready(agent, owner).await.unwrap();
+    assert!(
+        standings_asked(&service) <= 6,
+        "each of the two keys is asked until it is served, and no more"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_key_that_stays_refused_is_told_within_three_seconds() {
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::new();
+    let files = MockAgentFiles::new();
+    let agent = SealId::repeat_byte(0x46);
+    let owner = Address::repeat_byte(0x73);
+    an_agent_in_order(store.clone(), service.clone(), files.clone(), agent, owner).await;
+    let never = tokio::time::Instant::now() + Duration::from_secs(3_600);
+    let storage = world_over(
+        store,
+        hears_later(service.clone(), never, "no_funds"),
+        files,
+        None,
+    );
+    service.forget_calls();
+    let began = tokio::time::Instant::now();
+    let refused = storage.ready(agent, owner).await.unwrap_err();
+    let took = began.elapsed();
+    assert!(
+        matches!(&refused, StorageError::Refused { whose: Whose::Own, reason, .. } if reason == "no_funds"),
+        "{refused:?}"
+    );
+    assert!(took <= Duration::from_secs(3), "{took:?}");
+    let asked = standings_asked(&service);
+    assert!((2..=7).contains(&asked), "asked {asked} times");
+}
+
+#[tokio::test(start_paused = true)]
+async fn all_questions_about_a_key_together_end_after_five_seconds() {
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::new();
+    let files = MockAgentFiles::new();
+    let agent = SealId::repeat_byte(0x48);
+    let owner = Address::repeat_byte(0x75);
+    an_agent_in_order(store.clone(), service.clone(), files.clone(), agent, owner).await;
+    let never = tokio::time::Instant::now() + Duration::from_secs(3_600);
+    let storage = world_over(
+        store,
+        hears_later(service.clone(), never, "no_funds"),
+        files,
+        None,
+    );
+    service.slow_down("standing", Duration::from_millis(2_400));
+    let began = tokio::time::Instant::now();
+    let refused = storage.ready(agent, owner).await.unwrap_err();
+    assert!(
+        matches!(&refused, StorageError::Refused { reason, .. } if reason == "no_funds"),
+        "the first answer came in time: {refused:?}"
+    );
+    let took = began.elapsed();
+    assert!(took <= Duration::from_secs(5), "{took:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_answer_after_a_refusal_leaves_the_refusal() {
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::new();
+    let files = MockAgentFiles::new();
+    let agent = SealId::repeat_byte(0x47);
+    let owner = Address::repeat_byte(0x74);
+    an_agent_in_order(store.clone(), service.clone(), files.clone(), agent, owner).await;
+    let away = service.clone();
+    let refused_once = Arc::new(Rewritten {
+        inner: service.clone(),
+        map: Box::new(move |mut told| {
+            told.serves = false;
+            told.reason = "no_funds".into();
+            away.down.store(true, Ordering::SeqCst);
+            told
+        }),
+    });
+    let storage = world_over(store, refused_once as Arc<dyn AccountService>, files, None);
+    let refused = storage.ready(agent, owner).await.unwrap_err();
+    assert!(
+        matches!(&refused, StorageError::Refused { reason, .. } if reason == "no_funds"),
+        "the last answer counts: {refused:?}"
     );
 }
 

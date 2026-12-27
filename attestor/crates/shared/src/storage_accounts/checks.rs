@@ -21,6 +21,9 @@ const AWAY: &str = "the 0G account service cannot be reached at the moment; try 
 const NOT_READ: &str = "the attestor cannot read its records at the moment; try again";
 const KEYMAKER: &str = "the key maker cannot be reached at the moment; try again";
 
+/// How long after a refusal of the storage service the key is asked again.
+const ASKED_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// What a guest key that could not be made says to the owner.
 fn guest_said(error: settle::SettleError) -> StorageError {
     match error {
@@ -1100,11 +1103,21 @@ impl AccountStorage {
         Ok(())
     }
 
+    /// Whether the storage service serves this key. A refusal is asked again
+    /// for a while, and the last answer counts.
     async fn asked_standing(&self, secret: &[u8; 32]) -> Option<Standing> {
-        let Some(service) = self.service.as_deref() else {
-            return None;
-        };
-        asked(service.standing(secret), self.limits.page).await
+        let service = self.service.as_deref()?;
+        let began = tokio::time::Instant::now();
+        let until = began + self.limits.page;
+        let mut told = asked_until(service.standing(secret), until).await?;
+        while !told.serves && began.elapsed() + ASKED_AGAIN_AFTER <= self.limits.not_served {
+            tokio::time::sleep(ASKED_AGAIN_AFTER).await;
+            match asked_until(service.standing(secret), until).await {
+                Some(next) => told = next,
+                None => break,
+            }
+        }
+        Some(told)
     }
 
     /// Reads the cards, settles what is open while the turn is free, and
