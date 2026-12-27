@@ -1185,6 +1185,14 @@ async fn what_a_container_did_not_get_saved(store: &dyn CommitStore, boots: &dyn
         }
     }
 
+    let seal = running().await;
+    boots.reset(seal, OTHER_DISK).await;
+    start(store, boots, seal, next).await;
+    boots.reset(seal, TWO).await;
+    store.no_more(seal, next, &word(3)).await.unwrap();
+    let says = "its word comes when it is closed, and nobody had heard that it ran";
+    assert_eq!(lost(seal).await, told(NOT_SAVED_YET, Some(word(3))), "{says}");
+
     for knows in [false, true] {
         let seal = boots.agent().await;
         boots.boot(seal, ONE).await;
