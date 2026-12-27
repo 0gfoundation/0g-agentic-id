@@ -66,6 +66,7 @@ mod tests {
             timestamp,
             agent_seal_signature: Bytes::new(),
             block: None,
+            status_binding: None,
         };
         let digest = keccak256(canonical_message(&req).as_bytes());
         let sig = signer.sign_hash_sync(&digest).unwrap();
@@ -80,6 +81,7 @@ mod tests {
             timestamp: 1_765_000_000,
             agent_seal_signature: Bytes::new(),
             block: None,
+            status_binding: None,
         };
         assert_eq!(
             canonical_message(&req),

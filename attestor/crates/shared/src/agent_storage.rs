@@ -241,8 +241,9 @@ pub trait AgentStorage: Send + Sync {
         owner: Address,
     ) -> Result<Option<StorageAccess>, StorageError>;
 
-    /// What `reader` needs to read everything that `source` has stored. None
-    /// when nothing of it is on the new storage.
+    /// What `reader` needs to read everything that `source` has stored, with
+    /// keys made for the owner that `reader` has now. None when nothing of it
+    /// is on the new storage.
     async fn for_merge(
         &self,
         source: SealId,
@@ -289,6 +290,33 @@ pub trait AgentFiles: Send + Sync {
     /// The size of all files that any commit has put into this storage account
     /// and nobody has deleted since, each file once.
     async fn held_bytes(&self, account: &str) -> anyhow::Result<u64>;
+}
+
+/// Whom an agent belongs to at the moment.
+#[async_trait]
+pub trait AgentOwners: Send + Sync {
+    /// What the chain says, before the mint the one it is made for. None:
+    /// there is no such agent. An error means that it cannot be said now.
+    async fn owner_now(&self, agent: SealId) -> anyhow::Result<Option<Address>>;
+}
+
+/// [`AgentOwners`] over the attestor's records and the chain.
+pub struct OwnersOnChain {
+    pub chain: std::sync::Arc<dyn crate::traits::ChainClient>,
+    pub deployments: std::sync::Arc<dyn crate::traits::DeploymentRepo>,
+}
+
+#[async_trait]
+impl AgentOwners for OwnersOnChain {
+    async fn owner_now(&self, agent: SealId) -> anyhow::Result<Option<Address>> {
+        let Some(known) = self.deployments.get(agent).await? else {
+            return Ok(None);
+        };
+        match known.agent_id {
+            None => Ok(Some(known.owner)),
+            Some(id) => Ok(Some(self.chain.owner_of(id).await?)),
+        }
+    }
 }
 
 /// Nobody has anything on the new storage.
