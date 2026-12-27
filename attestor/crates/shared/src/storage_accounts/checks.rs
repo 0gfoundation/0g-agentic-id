@@ -975,7 +975,10 @@ impl AccountStorage {
             }
             None => row.card_owner == Some(owner),
         };
-        if !active_by_owner && row.wanted_owner != Some(owner) {
+        if !active_by_owner {
+            if fresh.is_none() && row.wanted_owner == Some(owner) {
+                return Err(StorageError::Unavailable(AWAY.into()));
+            }
             return match fresh.as_ref() {
                 Some(cards) => {
                     let seen = sight(&row, cards, None);

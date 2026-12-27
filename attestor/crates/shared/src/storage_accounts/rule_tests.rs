@@ -1810,3 +1810,49 @@ async fn a_guest_key_that_is_not_made_inside_the_start_stops_it() {
         since.elapsed().as_secs()
     );
 }
+
+/// §5.2: the buyer's key is there and the seller's card is still in force.
+/// While nobody can say what became of the buyer's wish, no start goes on at
+/// the seller's expense.
+#[tokio::test]
+async fn a_wish_that_nobody_answers_about_lets_no_start_through() {
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::new();
+    let files = MockAgentFiles::new();
+    let agent = SealId::repeat_byte(0x53);
+    let storage = world(store.clone(), service.clone(), files.clone());
+    sold_with_an_open_wish(
+        store.clone(),
+        service.clone(),
+        files.clone(),
+        storage.clone(),
+        agent,
+        BUYER,
+    )
+    .await;
+    let row = store.get(agent).await.unwrap().unwrap();
+    assert_eq!(
+        (row.card_owner, row.key_owner, row.wanted_owner),
+        (Some(SELLER), Some(BUYER), Some(BUYER))
+    );
+    for silent in ["cards", "leave_card"] {
+        service.refuse(
+            silent,
+            AccountError::Unavailable {
+                op: "cards",
+                why: "no answer".into(),
+            },
+        );
+        assert_eq!(
+            storage.ready(agent, BUYER).await,
+            Err(StorageError::Unavailable(SERVICE_AWAY.into())),
+            "nobody answers {silent}"
+        );
+        service.accept(silent);
+    }
+    storage.ready(agent, BUYER).await.unwrap();
+    assert_eq!(
+        store.get(agent).await.unwrap().unwrap().card_owner,
+        Some(BUYER)
+    );
+}
