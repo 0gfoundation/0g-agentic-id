@@ -113,10 +113,14 @@ type Uploader struct {
 	carryMu sync.Mutex
 	carry   *UpstreamCommit
 
+	place
+	former  place
+	isMoved bool
+	stays   atomic.Pointer[dataplane.Refused]
+
 	adapter       Adapter
 	agent         *state.Agent
 	chain         ChainClient
-	storage       StorageClient
 	tokenID       *big.Int
 	agentSealPriv []byte
 	agentSealPub  []byte // 33-byte compressed secp256k1 pubkey
@@ -130,17 +134,13 @@ type Uploader struct {
 	// (CommitPlan.keyGas), for FundsFor.
 	keyGas int64
 
-	indexerURL string // recorded into dataDescription.storage_ptr.indexer
-	storageTag string
-
 	fallbackIndexer string
-	home            Home
 	committer       Committer
 	manifests       map[[32]byte]*manifest.Manifest
 	versions        map[string][]outcome
 	madeFrom        map[string]MadeFrom
 	room            Room
-	loose           map[[32]byte]int64
+	unput           map[[32]byte][]byte
 	stuck           map[[32]byte]bool
 	missed          map[[32]byte]time.Time
 	sure            int
@@ -179,13 +179,6 @@ type Uploader struct {
 	// plaintextCommitments puts a salted plaintext commitment into every
 	// entry this uploader writes (commitments.go).
 	plaintextCommitments bool
-
-	// pending keeps what an attempt that did not reach the chain already
-	// uploaded, for the next attempt to reuse (pending.go).
-	pending pendingUploads
-	// uploaded keeps every blob this boot uploaded, by key and content, for
-	// content that comes back (uploaded.go).
-	uploaded uploadedBlobs
 }
 
 // SetCommitGate installs commitGate. Call it before the first Apply.
@@ -224,12 +217,15 @@ func New(
 		return nil, fmt.Errorf("parse agent_seal_priv: %w", err)
 	}
 	pub := crypto.CompressPubkey(&priv.PublicKey)
-	storage := &dataplaneStorage{
+	storage := dataplaneStorage{
 		indexerURL: indexerURL,
 		rpcURL:     rpcURL,
 		signer:     priv,
 	}
-	u := newWith(adapter, agent, chainClient, storage, tokenID, agentSealPriv, pub, indexerURL)
+	former := storage
+	former.former = true
+	u := newWith(adapter, agent, chainClient, &storage, tokenID, agentSealPriv, pub, indexerURL)
+	u.former.storage = &former
 	if v2 := dataplane.ActiveV2(); v2 != nil {
 		u.useV2(*v2)
 	}
@@ -262,20 +258,19 @@ func newWith(
 	indexerURL string,
 ) *Uploader {
 	return &Uploader{
+		place:         newPlace(storage, indexerURL),
+		former:        newPlace(storage, indexerURL),
 		adapter:       adapter,
 		agent:         agent,
 		chain:         chainClient,
-		storage:       storage,
 		tokenID:       tokenID,
 		agentSealPriv: agentSealPriv,
 		agentSealPub:  agentSealPub,
-		indexerURL:    indexerURL,
 		roleLocks:     make(map[string]*sync.Mutex),
 
 		fallbackIndexer: indexerURL,
 		manifests:       map[[32]byte]*manifest.Manifest{},
 		versions:        map[string][]outcome{},
-		loose:           map[[32]byte]int64{},
 		stuck:           map[[32]byte]bool{},
 		missed:          map[[32]byte]time.Time{},
 		sure:            -1,

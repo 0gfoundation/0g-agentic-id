@@ -34,6 +34,7 @@ type houses struct {
 	failAt   int
 	asked    int
 	refuse   error
+	noPut    error
 	gone     map[[32]byte]bool
 	reads    bool
 	mangle   bool
@@ -53,6 +54,9 @@ func newHouses(v1 *mockStorage, accounts ...string) *houses {
 }
 
 func (h *houses) Upload(_ context.Context, ct []byte) ([32]byte, error) {
+	if h.noPut != nil && (h.failAt == 0 || h.uploads+1 >= h.failAt) {
+		return [32]byte{}, h.noPut
+	}
 	h.uploads++
 	if h.uploads == h.failAt {
 		return [32]byte{}, errors.New("0g-storage upload: connection reset")
@@ -205,6 +209,7 @@ func (h *uploadHarness) nextBoot(t *testing.T, storage StorageClient, home Home)
 	if home != nil {
 		h.up.home, h.up.storageTag, h.up.indexerURL = home, dataplane.StorageV2, testRelayer
 		h.up.untold = home.(*houses).reads
+		h.up.former.storage = home.(*houses).v1
 	}
 	return h.up
 }
@@ -556,12 +561,16 @@ func TestApply_MoreThanTheCardPaysForIsNotUploaded(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.up.room = Room{Held: 1000, Max: 1000 + p.Bytes - 1}
-	if err = h.up.Apply(context.Background(), h.plaintexts()); !errors.As(err, &refused) || refused.Error() != "storage refused: full" || hs.uploads != 0 || len(c.commits) != 0 {
-		t.Fatalf("err = %v, %d uploads", err, hs.uploads)
+	apply(t, h)
+	if h.up.Stays() != "storage refused: full" || hs.uploads != 0 || len(c.commits) != 0 {
+		t.Fatalf("stays %q, %d uploads, %d commits", h.up.Stays(), hs.uploads, len(c.commits))
 	}
 	h.up.room.Max++
 	c.room = Room{Held: 2000, Max: 2100}
 	apply(t, h)
+	if h.up.Stays() != "" {
+		t.Fatalf("stays %q", h.up.Stays())
+	}
 	if got := storedIn(hs, "mine"); got != p.Bytes || h.up.room != c.room {
 		t.Fatalf("stored %d bytes, planned %d, room %+v", got, p.Bytes, h.up.room)
 	}

@@ -195,7 +195,7 @@ func NotThere(err error) bool { return errors.Is(err, transfer.ErrNoSuchFile) }
 
 func refusal(err error, account string) error {
 	var e *relayclient.Error
-	if !errors.As(err, &e) || e.AccountReason == "" {
+	if !errors.As(err, &e) || e.AccountReason == "" || e.Transient() {
 		return err
 	}
 	own := ActiveV2()

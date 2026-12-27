@@ -166,15 +166,8 @@ func (u *Uploader) catchUp(entries []chain.IntelligentData) {
 	}
 }
 
-// apply is ApplyWith in one of these modes.
-func (u *Uploader) apply(ctx context.Context, read func() map[string][]byte, up *UpstreamCommit, mode applyMode) (err error) {
-	// Lock every declared role for the duration so a concurrent Apply
-	// (e.g. a future caller besides the watcher tick) can't race.
-	for _, r := range u.adapter.Roles() {
-		lock := u.lockFor(r.Name)
-		lock.Lock()
-		defer lock.Unlock()
-	}
+func (u *Uploader) save(ctx context.Context, read func() map[string][]byte, up *UpstreamCommit, mode applyMode) (err error) {
+	u.isMoved = true
 	defer func() {
 		if err != nil && u.open != nil && !errors.Is(err, ErrUnsettled) {
 			err = fmt.Errorf("%w; %w", err, ErrUnsettled)
@@ -198,6 +191,7 @@ func (u *Uploader) apply(ctx context.Context, read func() map[string][]byte, up 
 	if err != nil {
 		return fmt.Errorf("uploader.Apply: %w", err)
 	}
+	u.isMoved = anyOnV2(st.entries)
 	u.catchUp(st.entries)
 	if over {
 		u.forgetEarlier()

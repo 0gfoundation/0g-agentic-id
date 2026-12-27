@@ -340,7 +340,9 @@ func (u *Uploader) landed(h *handedIn) {
 	u.heldBack.Store(false)
 	u.told(h.commit)
 	u.keepRecord(h.record)
-	u.allIsHere(h.doubts)
+	if anyOnV2(h.commit.Entries) {
+		u.allIsHere(h.doubts)
+	}
 	u.keepManifestsOf(h.commit.Entries)
 	u.keepLists(h.commit.Entries)
 	u.pending.reset()

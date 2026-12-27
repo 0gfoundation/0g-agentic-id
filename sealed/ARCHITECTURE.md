@@ -604,6 +604,9 @@ account; the sign socket refuses to (`internal/proxy/signrules.go`).
   the account's sake (`no_funds`, `sponsor_cap`, …) ends it after two:
   `storage refused: <reason>`, which is also what a start that cannot load its data
   reports. One for the sake of a clone's source ends in `(the source's account)`.
+  An answer that the storage service marks as passing (`account_unavailable`,
+  `lookup_rate`, any 503) is no refusal, whatever word it carries: it is asked again
+  like any other error.
 - **A new container** reads the files of a role eight at a time and leaves out those
   its disk has, so a start that was cut off goes on where it stopped. It ends when
   nothing has come for 5 minutes, the time spent on its own disk not counted, and, while
@@ -618,6 +621,12 @@ account; the sign socket refuses to (`internal/proxy/signrules.go`).
   is written anew into the storage account, its files too (an entry over the
   size limit as the committed blob), and the clone's `upstream` record with it. A role
   with such an entry whose blob v1 no longer gives stays there; the others move.
+- **While the storage card does not pay** and nothing of the agent is on v2 yet, a
+  save that its own account refuses goes to v1 (`internal/uploader/former.go`), paid
+  by agentSeal as without a card. The status is a `warning`, "storage refused:
+  <reason>", until the move succeeds; every save tries it again, and so does the look
+  at least every 30 minutes. The last save at a stop is not repeated on v1. Once any
+  entry is on v2 nothing goes back.
 - **From another account** (a clone's source): the blobs are copied as they are
   (`internal/uploader/home.go`). Equal bytes have equal v2 hashes, so the entries on
   chain stay; what the attestor gets is the new list of files. A boot that was
@@ -1233,6 +1242,7 @@ chat. Apply's outcomes:
 | **success** (drift on chain, or no drift) | `running` | reported on the transition back | cleared; the retry backoff starts over |
 | **failure, owner-recoverable** — typical: agentSeal wallet out of gas | `warning`, "agent data not committed to chain: …" | **immediately** | counted |
 | **the storage account does not take or give data** | `warning`, "storage refused: <reason>" | **immediately** | counted |
+| **the storage account takes nothing, and the save went to v1** (nothing on v2 yet) | `warning`, "storage refused: <reason>" | **immediately** | cleared |
 | **the attestor takes the next commit later** (`commit_running`, `commit_pace`) | unchanged | not reported; every commit is held back until then | not counted |
 | **failure, other** — typical: 0g-storage upload timeout, RPC anomaly, indexer unreachable | `warning`, "agent data not committed to chain (N attempts): …" | after **5 consecutive** failures, so a single network blip does not show | counted |
 

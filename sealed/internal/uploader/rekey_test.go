@@ -370,8 +370,10 @@ func TestRekey_IntoTheStorageAccountThroughTheAttestor(t *testing.T) {
 			h.up.room = Room{Held: before, Max: before + plan.Bytes - 1}
 			uploads := hs.uploads
 			var refused *dataplane.Refused
-			if left, err := h.rekey(t); left != 3 || !errors.As(err, &refused) || refused.Reason != Full || hs.uploads != uploads || len(c.commits) != commits {
-				t.Fatalf("one byte short: Rekey = %d, %v, %d uploads", left, err, hs.uploads-uploads)
+			if movedBefore {
+				if left, err := h.rekey(t); left != 3 || !errors.As(err, &refused) || refused.Reason != Full || hs.uploads != uploads || len(c.commits) != commits {
+					t.Fatalf("one byte short: Rekey = %d, %v, %d uploads", left, err, hs.uploads-uploads)
+				}
 			}
 			h.up.room.Max++
 			if left, err := h.rekey(t); left != 0 || err != nil {

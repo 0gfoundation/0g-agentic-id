@@ -227,6 +227,36 @@ func TestDownloadV2_StopsAtTheFirstAnswerThatIsNotMissing(t *testing.T) {
 	}
 }
 
+func TestDownloadV2_WaitsForAServiceThatCannotSayNow(t *testing.T) {
+	wait := busyWait
+	busyWait = 50 * time.Millisecond
+	t.Cleanup(func() { busyWait = wait })
+	for _, e := range []relaywire.Error{
+		{Code: "Unavailable", Reason: "ACCOUNT", AccountReason: "account_unavailable", Message: "later", Retry: true},
+		{Code: "ResourceExhausted", Reason: "ACCOUNT", AccountReason: "limit_hot_tickets_per_minute", Message: "later", Retry: true},
+		{Code: "Unavailable", Reason: "ACCOUNT", AccountReason: "lookup_rate", Message: "later"},
+	} {
+		r, v := v2World(t, "former")
+		h := r.put("mine", []byte("data"))
+		r.hotStatus, r.hotRefuse = 503, &e
+		pauses := 0
+		got, err := downloadV2(context.Background(), v, v.keys(), h, downloadAttempts, func(context.Context, int) error {
+			if pauses++; pauses == refusedReads+2 {
+				r.hotStatus, r.hotRefuse = 0, nil
+			}
+			return nil
+		})
+		if err != nil || string(got) != "data" {
+			t.Fatalf("%s: %q, %v after %d pauses", e.AccountReason, got, err, pauses)
+		}
+		var refused *Refused
+		r.hotStatus, r.hotRefuse = 503, &e
+		if _, err := v.Holds(context.Background(), common.Hash{8}); err == nil || errors.As(err, &refused) {
+			t.Fatalf("%s: %v", e.AccountReason, err)
+		}
+	}
+}
+
 func TestDownloadV2_TriesAgainWhatIsMissingEverywhere(t *testing.T) {
 	r, v := v2World(t, "former")
 	pauses := 0

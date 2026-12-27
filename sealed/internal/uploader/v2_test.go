@@ -156,6 +156,10 @@ func TestNew_UsesV2WhenTheBootHasItsKeys(t *testing.T) {
 	if up.indexerURL != testRelayer || up.storageTag != dataplane.StorageV2 || up.uploadsPayGas() || up.home == nil || up.home.Account() != "mine" {
 		t.Fatalf("uploader records indexer %q storage %q home %v", up.indexerURL, up.storageTag, up.home)
 	}
+	former, ok := up.former.storage.(*dataplaneStorage)
+	if !ok || !former.former || former.indexerURL != "http://indexer" || up.former.home != nil || up.former.storageTag != "" || up.former.indexerURL != "http://indexer" {
+		t.Fatalf("the old storage: %+v, %+v", up.former, former)
+	}
 	if up.fallbackIndexer != "http://indexer" {
 		t.Fatalf("a v1 pointer without an indexer is read through %q", up.fallbackIndexer)
 	}

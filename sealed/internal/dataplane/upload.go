@@ -295,6 +295,18 @@ func Upload(
 	rpcURL string,
 	signer *ecdsa.PrivateKey,
 ) ([32]byte, error) {
+	return uploadToV1(ctx, ciphertext, indexerURL, rpcURL, signer)
+}
+
+var uploadToV1 = uploadV1
+
+func uploadV1(
+	ctx context.Context,
+	ciphertext []byte,
+	indexerURL string,
+	rpcURL string,
+	signer *ecdsa.PrivateKey,
+) ([32]byte, error) {
 	if signer == nil {
 		return [32]byte{}, errors.New("0g-storage upload: no signing key")
 	}

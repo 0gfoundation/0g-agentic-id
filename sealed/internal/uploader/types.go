@@ -60,10 +60,11 @@ type dataplaneStorage struct {
 	indexerURL string
 	rpcURL     string
 	signer     *ecdsa.PrivateKey
+	former     bool
 }
 
 func (d *dataplaneStorage) Upload(ctx context.Context, ciphertext []byte) ([32]byte, error) {
-	if v2 := dataplane.ActiveV2(); v2 != nil {
+	if v2 := dataplane.ActiveV2(); v2 != nil && !d.former {
 		return dataplane.UploadV2(ctx, ciphertext, *v2)
 	}
 	return dataplane.Upload(ctx, ciphertext, d.indexerURL, d.rpcURL, d.signer)

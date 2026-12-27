@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/ecdsa"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -24,6 +26,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	_ "unsafe"
 
 	"github.com/0gfoundation/0g-storage-v2-sdk/0g-storage-common/datahash"
 	"github.com/0gfoundation/0g-storage-v2-sdk/0g-storage-common/relayauth"
@@ -1090,6 +1093,8 @@ type modelWorld struct {
 	merged  int
 	carried int
 	v1Away  bool
+	broke   bool
+	moved   bool
 	late    []modelTx
 	erased  bool
 
@@ -1132,6 +1137,9 @@ func anyModelWorld(t *testing.T, seed int64) *modelWorld {
 	}
 	if !w.clone && !w.wallet && modelOldStorage != "" && rnd.Intn(2) == 0 {
 		w.mintedOnV1()
+		if rnd.Intn(2) == 0 {
+			w.rel.refuse = "no_funds"
+		}
 	}
 	if rnd.Intn(2) == 0 {
 		root := bytes.Repeat([]byte{byte(seed), byte(seed >> 8), 7, 1}, hybridkem.RootSize/4)
@@ -1145,11 +1153,62 @@ func anyModelWorld(t *testing.T, seed int64) *modelWorld {
 
 var modelOldStorage string
 
+//go:linkname uploadToV1 seal-verify/internal/dataplane.uploadToV1
+var uploadToV1 func(ctx context.Context, ciphertext []byte, indexerURL, rpcURL string, signer *ecdsa.PrivateKey) ([32]byte, error)
+
+func (w *modelWorld) uploadsToV1(_ context.Context, ct []byte, _, _ string, _ *ecdsa.PrivateKey) ([32]byte, error) {
+	switch {
+	case w.v1 == nil:
+		w.fail("a file of an agent that was never on the old storage goes there")
+		return [32]byte{}, errors.New("no")
+	case w.v1Away:
+		return [32]byte{}, errors.New("0g-storage upload: no node answers")
+	case w.broke:
+		return [32]byte{}, errors.New("0g-storage upload: insufficient funds for gas")
+	}
+	root := sha256.Sum256(ct)
+	name := "0x" + hex.EncodeToString(root[:])
+	w.v1[name] = bytes.Clone(ct)
+	return root, os.WriteFile(filepath.Join(modelOldStorage, name), ct, 0o644)
+}
+
+func (w *modelWorld) unmoved() bool {
+	w.chain.mu.Lock()
+	defer w.chain.mu.Unlock()
+	return w.v1 != nil && !w.wallet && !slices.ContainsFunc(w.chain.tip().entries, isOnV2)
+}
+
+func (w *modelWorld) withoutACard() {
+	w.quiet()
+	w.edit()
+	w.rel.mu.Lock()
+	w.rel.refuse = "no_funds"
+	w.rel.mu.Unlock()
+	for range 8 {
+		w.say("the card pays nothing: %v", w.save(w.proc, true))
+	}
+	if !w.unmoved() {
+		return
+	}
+	disk, chain := w.disk.files(), w.onChain()
+	for name := range w.history {
+		if len(disk[name]) <= modelTooLarge && disk[name] != chain[name] {
+			w.fail("the card pays nothing, and %s is %q on the disk and %q on chain", name, short(disk[name]), short(chain[name]))
+		}
+	}
+	if got := w.proc.saving.issue(time.Now()); got != "storage refused: no_funds" && !strings.Contains(got, "takes no note") || w.proc.saving.upload.Unsettled() {
+		w.fail("it saves on the old storage and says %q, unsettled %v", got, w.proc.saving.upload.Unsettled())
+	}
+	w.saved(w.committable())
+}
+
 func oldStorage(t *testing.T) {
 	t.Helper()
 	if os.Geteuid() != 0 {
 		return
 	}
+	real := uploadToV1
+	t.Cleanup(func() { uploadToV1 = real })
 	base, err := os.MkdirTemp("/var/lib", "savemodel-")
 	if err != nil {
 		t.Logf("no agents on v1: %v", err)
@@ -1621,6 +1680,9 @@ func (w *modelWorld) check(what string) {
 	if w.erased {
 		return
 	}
+	if w.moved = w.moved || w.v1 != nil && !w.unmoved(); w.moved && w.unmoved() {
+		w.fail("%s: the agent went back to the old storage", what)
+	}
 	w.newer("the chain after "+what, w.onChain())
 	if got := w.mergeOnChain(); got < w.merged && !w.failed {
 		w.fail("%s: the chain names merge %d, and merge %d was committed", what, got, w.merged)
@@ -1716,6 +1778,8 @@ func (w *modelWorld) step() {
 		w.stop(false)
 	case k < 75:
 		w.stop(true)
+	case k < 79 && w.unmoved():
+		w.withoutACard()
 	case k < 76:
 		w.erase()
 	case k < 80:
@@ -1812,6 +1876,7 @@ func (w *modelWorld) quiet() {
 	w.att.carryOutAll()
 	w.att.max += 1 << 20
 	w.att.mu.Unlock()
+	w.broke = false
 	w.rel.mu.Lock()
 	w.rel.refuse, w.rel.failNext, w.rel.noReads = "", 0, false
 	w.rel.mu.Unlock()
@@ -2129,7 +2194,7 @@ func (w *modelWorld) erase() {
 }
 
 func (w *modelWorld) trouble() {
-	kinds := []string{"away", "answer lost", "answer lost", "gateway", "pace", "upload", "behind", "level", "card ends", "more room", "refused by the chain", "a read fails", "commits_off", "commit_pace", "unauthorized", "full disk", "room on the disk", "no reads", "reads again", "v1 away", "v1 back"}
+	kinds := []string{"away", "answer lost", "answer lost", "gateway", "pace", "upload", "behind", "level", "card ends", "more room", "refused by the chain", "a read fails", "commits_off", "commit_pace", "unauthorized", "full disk", "room on the disk", "no reads", "reads again", "v1 away", "v1 back", "the purse"}
 	k := kinds[w.rnd.Intn(len(kinds))]
 	w.say("trouble: %s", k)
 	w.att.mu.Lock()
@@ -2163,6 +2228,8 @@ func (w *modelWorld) trouble() {
 		w.rel.mu.Lock()
 		w.rel.noReads = k == "no reads"
 		w.rel.mu.Unlock()
+	case "the purse":
+		w.broke = !w.broke
 	case "v1 away", "v1 back":
 		w.setV1Away(k == "v1 away")
 	}
@@ -2263,6 +2330,7 @@ func runModelWorlds(t *testing.T, worlds int, beside bool) {
 	bad := 0
 	for seed := first; seed < first+n && bad < 5; seed++ {
 		w := anyModelWorld(t, seed)
+		uploadToV1 = w.uploadsToV1
 		if beside {
 			w.attestorWorksBeside(20 * time.Millisecond)
 		}
