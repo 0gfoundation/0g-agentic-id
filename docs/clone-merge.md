@@ -80,6 +80,9 @@ Data of the upstream on 0G Storage v2 can be read only with a key of the
 account that holds it. The same answer brings such keys when there is any, as
 `encrypted_read`: one for every account the upstream's current files lie in,
 sealed to the clone's seal like the data keys. They read and do nothing else.
+The request names the boot that asks (`status_binding`, the token of its
+`/provision` as `/agent/commit` has it): the current boot gets them, another one
+is refused, and a sealed that names none gets the data keys only.
 
 ## Merge flow
 
