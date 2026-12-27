@@ -4488,7 +4488,7 @@ async fn a_guest_key_the_service_no_longer_knows_starts_the_next_number() {
 }
 
 #[tokio::test]
-async fn a_start_waits_once_for_a_service_that_says_nothing() {
+async fn a_start_waits_once_for_the_cards_and_once_for_the_standings() {
     let store = MemoryStorageStore::new();
     let service = MockAccountService::new();
     let files = MockAgentFiles::new();
@@ -4518,9 +4518,19 @@ async fn a_start_waits_once_for_a_service_that_says_nothing() {
     let began = std::time::Instant::now();
     storage.ready(agent, LI).await.unwrap();
     let took = began.elapsed();
+    assert_eq!(
+        service
+            .calls()
+            .iter()
+            .filter(|call| matches!(call, AccountCall::Standing(_)))
+            .count(),
+        2,
+        "the own standing and the guest's, asked although nobody answered about the cards: {:?}",
+        service.calls()
+    );
     assert!(
-        took < std::time::Duration::from_millis(700),
-        "one wait of 400 ms: {took:?} {:?}",
+        took < std::time::Duration::from_millis(1200),
+        "one wait of 400 ms for the cards and one for the standings together: {took:?} {:?}",
         service.calls()
     );
 }

@@ -334,25 +334,26 @@ impl AgentStorage for AccountStorage {
     }
 
     async fn ready(&self, agent: SealId, owner: Address) -> Result<(), StorageError> {
-        let files = match self.files.current_files(agent).await {
-            Ok(files) => files,
-            Err(_) => return Err(StorageError::Unavailable(NOT_READ.into())),
-        };
-        if files.is_empty() {
+        if self.settings.is_none() {
             let row = self.store.get(agent).await.map_err(records)?;
-            if row
-                .as_ref()
-                .and_then(|row| row.account_id.as_ref())
-                .is_none()
-            {
+            if row.is_none_or(|row| row.account_id.is_none()) {
                 return Ok(());
             }
-            match self.look_after(agent, false, Some(owner)).await {
-                Looked::Done | Looked::Skipped => {}
-                one => {
-                    tracing::warn!(trouble = ?one, "storage: a card could not be settled");
-                }
+            let Some(files) = asked(self.files.current_files(agent), self.limits.page).await
+            else {
+                return Err(StorageError::Unavailable(NOT_READ.into()));
+            };
+            if files.is_empty() {
+                return Ok(());
             }
+            return Err(StorageError::Unavailable(AWAY.into()));
+        }
+        let Some(files) = asked(self.files.current_files(agent), self.limits.page).await else {
+            return Err(StorageError::Unavailable(NOT_READ.into()));
+        };
+        if files.is_empty() {
+            let until = tokio::time::Instant::now() + self.limits.page;
+            self.look_after_inner(agent, false, Some(owner), Some(until)).await;
             return Ok(());
         }
         self.ready_on_files(agent, owner, &files).await
@@ -628,7 +629,7 @@ impl AgentStorage for AccountStorage {
             .await;
             for outcome in held {
                 match outcome {
-                    Looked::Skipped => {}
+                    Looked::Skipped | Looked::Cut => {}
                     Looked::Done => {
                         counted.agents += 1;
                         away = 0;
@@ -783,6 +784,7 @@ enum Looked {
     /// Whom the agent belongs to could not be said: everything stays, and it
     /// is not the account service's fault.
     Unowned,
+    Cut,
 }
 
 fn went(answer: &Result<bool, settle::SettleError>) -> Looked {
@@ -930,9 +932,6 @@ impl AccountStorage {
         .await
     }
 
-    /// The whole start check for an agent whose data is on the new storage. A
-    /// service that says nothing about the cards is not asked again: what it
-    /// cannot tell stops nobody, and nobody waits for it twice.
     async fn ready_on_files(
         &self,
         agent: SealId,
@@ -950,19 +949,24 @@ impl AccountStorage {
             return Err(StorageError::CardMissing(CardStanding::None));
         };
         let others = other_accounts(files, Some(&account));
-        let guest_futures: Vec<_> = others
-            .iter()
-            .map(|other| self.guest_for(agent, owner, other, account_sizes(files, other)))
-            .collect();
-        let (guests, (looked, fresh)) = tokio::join!(
-            futures::future::join_all(guest_futures),
-            self.look_after_inner(agent, false, Some(owner)),
-        );
-        let away = matches!(looked, Looked::Away);
+        let until = tokio::time::Instant::now() + self.limits.start;
+        let (looked, fresh) = self
+            .look_after_inner(agent, false, Some(owner), Some(until))
+            .await;
         let row = self.store.get(agent).await.map_err(records)?;
         let Some(row) = row else {
             return Err(StorageError::CardMissing(CardStanding::None));
         };
+        match (&fresh, looked) {
+            (_, Looked::Cut) => return Err(StorageError::Unavailable(AWAY.into())),
+            (Some(cards), Looked::Skipped) if Self::something_open(&row, cards) => {
+                return Err(StorageError::Busy)
+            }
+            (Some(cards), _) if Self::something_open(&row, cards) => {
+                return Err(StorageError::Unavailable(AWAY.into()))
+            }
+            _ => {}
+        }
         let active_by_owner = match fresh.as_ref() {
             Some(cards) => {
                 let seen = sight(&row, cards, None);
@@ -990,17 +994,30 @@ impl AccountStorage {
             tracing::warn!("storage: the key of the row was not made for this owner");
             return Err(StorageError::Unavailable(AWAY.into()));
         }
-        let guests: Vec<settle::Guest> = guests
-            .into_iter()
-            .collect::<Result<_, _>>()
-            .map_err(guest_said)?;
+        let guest_futures: Vec<_> = others
+            .iter()
+            .map(|other| self.guest_for(agent, owner, other, account_sizes(files, other)))
+            .collect();
+        let left = until.saturating_duration_since(tokio::time::Instant::now());
+        let guests: Vec<settle::Guest> = match tokio::time::timeout(
+            left,
+            futures::future::join_all(guest_futures),
+        )
+        .await
+        {
+            Ok(guests) => guests
+                .into_iter()
+                .collect::<Result<_, _>>()
+                .map_err(guest_said)?,
+            Err(_) => {
+                tracing::warn!("storage: a guest key was not made inside the start");
+                return Err(StorageError::Unavailable(AWAY.into()));
+            }
+        };
         let secret = self.own_key_of(&row, &account).await?;
         let Some(secret) = secret else {
             return Err(StorageError::Unavailable(AWAY.into()));
         };
-        if away {
-            return Ok(());
-        }
         let (own_standing, guest_standings) = tokio::join!(
             self.asked_standing(&secret),
             futures::future::join_all(
@@ -1063,8 +1080,13 @@ impl AccountStorage {
 
     /// Reads the cards, settles what is open while the turn is free, and
     /// notes what was seen. One agent's trouble stays with that agent.
-    async fn look_after(&self, agent: SealId, with_money: bool, owner: Option<Address>) -> Looked {
-        self.look_after_inner(agent, with_money, owner).await.0
+    async fn look_after(
+        &self,
+        agent: SealId,
+        with_money: bool,
+        owner: Option<Address>,
+    ) -> Looked {
+        self.look_after_inner(agent, with_money, owner, None).await.0
     }
 
     /// One reading of an agent's cards: the row before it and after it, and
@@ -1140,6 +1162,7 @@ impl AccountStorage {
         agent: SealId,
         with_money: bool,
         owner: Option<Address>,
+        until: Option<tokio::time::Instant>,
     ) -> (Looked, Option<Vec<Card>>) {
         let Some(service) = self.service.as_deref() else {
             return (Looked::Skipped, None);
@@ -1153,8 +1176,8 @@ impl AccountStorage {
         if let Err(error) = self.store.tried(agent, (self.now)()).await {
             tracing::warn!(error = %error, "storage: nobody learns that this was tried");
         }
-        let until = tokio::time::Instant::now() + self.limits.page;
-        let (row, heard) = self.read_cards(&row, &account, until).await;
+        let read_until = self.bounded(until);
+        let (row, heard) = self.read_cards(&row, &account, read_until).await;
         let (cards, read_at) = match heard {
             Heard::Yes((cards, read_at)) => (cards, read_at),
             Heard::Refused => return (Looked::Answered, None),
@@ -1163,7 +1186,7 @@ impl AccountStorage {
         let mut money = None;
         if with_money && !cards.iter().any(|card| card.state == CardState::Active) {
             let (from, to) = month_window((self.now)());
-            money = asked_until(service.money(&account, from, to), until).await;
+            money = asked_until(service.money(&account, from, to), read_until).await;
         }
         let open = Self::something_open(&row, &cards);
         if open {
@@ -1189,13 +1212,46 @@ impl AccountStorage {
                 .await;
             match turn {
                 Ok(Some(turn)) => {
-                    let said = self
-                        .settle_under(agent, service, &account, &row, owner, &turn.id, money)
-                        .await;
+                    let said = match until {
+                        Some(at) => {
+                            let left = at.saturating_duration_since(tokio::time::Instant::now());
+                            tokio::time::timeout(
+                                left,
+                                self.settle_under(
+                                    agent,
+                                    service,
+                                    &account,
+                                    &row,
+                                    owner,
+                                    &turn.id,
+                                    money,
+                                    until,
+                                ),
+                            )
+                            .await
+                        }
+                        None => {
+                            Ok(self
+                                .settle_under(
+                                    agent,
+                                    service,
+                                    &account,
+                                    &row,
+                                    owner,
+                                    &turn.id,
+                                    money,
+                                    None,
+                                )
+                                .await)
+                        }
+                    };
                     if let Err(error) = self.store.end_turn(agent, &turn.id).await {
                         tracing::warn!(error = %error, "storage: the turn stays until it runs out");
                     }
-                    return said;
+                    return match said {
+                        Ok(said) => said,
+                        Err(_) => (Looked::Cut, None),
+                    };
                 }
                 _ => {
                     self.note_once(&row, &cards, read_at, money).await;
@@ -1234,8 +1290,9 @@ impl AccountStorage {
         owner: Address,
         turn: &str,
         money: Option<StorageMoney>,
+        bound: Option<tokio::time::Instant>,
     ) -> (Looked, Option<Vec<Card>>) {
-        let until = tokio::time::Instant::now() + self.limits.page;
+        let until = self.bounded(bound);
         let (row_under, heard_under) = self.read_cards(row, account, until).await;
         let (cards_under, read_under) = match heard_under {
             Heard::Yes((cards, read_at)) => (cards, read_at),
@@ -1261,7 +1318,7 @@ impl AccountStorage {
                 if matches!(one, settle::SettleError::Refused(_, _)) {
                     let began = (self.now)();
                     match self
-                        .heard_until(account, tokio::time::Instant::now() + self.limits.page)
+                        .heard_until(account, self.bounded(bound))
                         .await
                     {
                         Heard::Yes(fresh) => {
@@ -1294,7 +1351,7 @@ impl AccountStorage {
         }
         let began = (self.now)();
         match self
-            .heard_until(account, tokio::time::Instant::now() + self.limits.page)
+            .heard_until(account, self.bounded(bound))
             .await
         {
             Heard::Yes(fresh) => {
@@ -1304,6 +1361,11 @@ impl AccountStorage {
             Heard::Refused => (Looked::Answered, None),
             Heard::Nothing => (Looked::Done, None),
         }
+    }
+
+    fn bounded(&self, bound: Option<tokio::time::Instant>) -> tokio::time::Instant {
+        let base = tokio::time::Instant::now() + self.limits.page;
+        bound.map_or(base, |at| base.min(at))
     }
 
     async fn heard_until(&self, account: &str, until: tokio::time::Instant) -> Heard<Vec<Card>> {

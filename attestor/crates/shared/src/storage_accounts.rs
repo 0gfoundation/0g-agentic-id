@@ -36,6 +36,7 @@ pub struct Limits {
     pub request: std::time::Duration,
     /// A turn, 45 s. The request under it ends first.
     pub turn: std::time::Duration,
+    pub start: std::time::Duration,
     /// An agent whose card is not `active` is looked at again after this.
     pub not_active_after: i64,
     /// An agent whose card is `active` is looked at again after this.
@@ -54,6 +55,7 @@ impl Default for Limits {
             page: std::time::Duration::from_secs(5),
             request: std::time::Duration::from_secs(30),
             turn: std::time::Duration::from_secs(45),
+            start: std::time::Duration::from_secs(10),
             not_active_after: 50 * 60,
             seen_after: 23 * 3600,
             batch: 1000,

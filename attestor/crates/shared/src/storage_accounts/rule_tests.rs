@@ -8,13 +8,16 @@ use crate::account_service::{
     StorageMoney,
 };
 use crate::agent_storage::mocks::{MockAgentFiles, MockAgentOwners};
-use crate::agent_storage::{AgentStorage as _, CardStanding, ListedStorage, StorageError, Whose};
+use crate::agent_storage::{
+    AgentFile, AgentFiles, AgentStorage as _, CardStanding, ListedStorage, StorageError, Whose,
+};
 use crate::kms::{KmsClient, MockKmsClient};
 use crate::types::SealId;
 use alloy::primitives::{Address, B256};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 const RECORDS: &str = "the attestor cannot read its records at the moment; try again";
 const SERVICE_AWAY: &str = "the 0G account service cannot be reached at the moment; try again";
@@ -1443,5 +1446,367 @@ async fn after_an_extension_the_row_says_the_new_end() {
             .expires_at,
         later + 30 * 86_400,
         "after an extension the row says the new end"
+    );
+}
+
+const SELLER: Address = Address::repeat_byte(0x51);
+const BUYER: Address = Address::repeat_byte(0x52);
+
+async fn sold_with_an_open_wish(
+    store: Arc<MemoryStorageStore>,
+    service: Arc<MockAccountService>,
+    files: Arc<MockAgentFiles>,
+    storage: Arc<AccountStorage>,
+    agent: SealId,
+    buyer: Address,
+) -> String {
+    let account = an_agent_in_order(store.clone(), service.clone(), files.clone(), agent, SELLER).await;
+    let offer = service.offer(&account, "buyer-sponsor", 1_000_000);
+    service.refuse(
+        "leave_card",
+        AccountError::Unavailable {
+            op: "leave_card",
+            why: "no answer".into(),
+        },
+    );
+    assert!(storage.accept(agent, buyer, &offer, true).await.is_err());
+    service.accept("leave_card");
+    offer
+}
+
+/// The reviewer's 9: every single call answers inside its own limit, and one
+/// start on v2 must still end inside 5 + 10 + 5 s, the turn given back right
+/// after; on v1 it ends inside 5 + 5 s and whatever comes out refuses nobody.
+#[tokio::test(start_paused = true)]
+async fn one_start_with_every_call_slow_ends_inside_its_limits() {
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::new();
+    let files = MockAgentFiles::new();
+    let agent = SealId::repeat_byte(0x41);
+    let storage = world(store.clone(), service.clone(), files.clone());
+    sold_with_an_open_wish(
+        store.clone(),
+        service.clone(),
+        files.clone(),
+        storage.clone(),
+        agent,
+        BUYER,
+    )
+    .await;
+    for (op, secs) in [
+        ("cards", 4),
+        ("leave_card", 9),
+        ("take_card", 9),
+        ("revoke_key", 9),
+        ("add_key", 25),
+        ("standing", 4),
+    ] {
+        service.slow_down(op, Duration::from_secs(secs));
+    }
+    service.forget_calls();
+    let since = tokio::time::Instant::now();
+    let said = storage.ready(agent, BUYER).await;
+    assert_eq!(
+        said.unwrap_err(),
+        StorageError::Unavailable(SERVICE_AWAY.into()),
+        "a wish that the start's ten seconds cannot settle stops the start"
+    );
+    assert!(
+        since.elapsed() <= Duration::from_secs(20),
+        "5 s for the list, 10 s for the reading and the settling, 5 s for the standings: {} s",
+        since.elapsed().as_secs()
+    );
+    assert!(
+        !service
+            .calls()
+            .iter()
+            .any(|call| matches!(call, AccountCall::Standing(_))),
+        "a start that stops at the card asks nobody for standings"
+    );
+    let turn = store.take_turn(agent, 60).await.unwrap().unwrap();
+    store.end_turn(agent, &turn.id).await.unwrap();
+    let row = store.get(agent).await.unwrap().unwrap();
+    assert_eq!(
+        row.card_owner, Some(SELLER),
+        "the seller's card stays in force after a start cut at its limit: {row:?}"
+    );
+    assert!(
+        row.wanted_card.is_some(),
+        "the buyer's wish stays for the next start: {row:?}"
+    );
+
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::new();
+    let files = MockAgentFiles::new();
+    let agent = SealId::repeat_byte(0x42);
+    let storage = world(store.clone(), service.clone(), files.clone());
+    sold_with_an_open_wish(
+        store.clone(),
+        service.clone(),
+        files.clone(),
+        storage.clone(),
+        agent,
+        BUYER,
+    )
+    .await;
+    files.files.lock().unwrap().remove(&agent);
+    storage.ready(agent, BUYER).await.unwrap();
+    service.slow_down("cards", Duration::from_secs(25));
+    let since = tokio::time::Instant::now();
+    let said = storage.ready(agent, BUYER).await;
+    assert!(said.is_ok(), "an agent on v1 is never refused by the check: {said:?}");
+    assert!(
+        since.elapsed() <= Duration::from_secs(5),
+        "the reading and the settling of a v1 start have five seconds together: {} s",
+        since.elapsed().as_secs()
+    );
+}
+
+struct AChainThatSaysNothing;
+
+#[async_trait::async_trait]
+impl AgentFiles for AChainThatSaysNothing {
+    async fn current_files(&self, _agent: SealId) -> anyhow::Result<Vec<AgentFile>> {
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        Ok(Vec::new())
+    }
+    async fn held_bytes(&self, _account: &str) -> anyhow::Result<u64> {
+        Ok(0)
+    }
+}
+
+/// The reviewer's 8: a chain read is five seconds, and a start that never
+/// hears from the chain does not wait for it, not even for an agent that
+/// has no row.
+#[tokio::test(start_paused = true)]
+async fn a_start_does_not_wait_for_a_chain_that_says_nothing() {
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::new();
+    let agent = SealId::repeat_byte(0x43);
+    let storage = AccountStorage::over(
+        Some(settings()),
+        16602,
+        KEYS.contract,
+        store.clone(),
+        Some(service as Arc<dyn AccountService>),
+        Arc::new(MockKmsClient::dev()),
+        Arc::new(AChainThatSaysNothing),
+        MockAgentOwners::all(LI),
+    )
+    .with_clock(|| 1_798_190_000);
+    let since = tokio::time::Instant::now();
+    let said = storage.ready(agent, BUYER).await;
+    assert_eq!(
+        said.unwrap_err(),
+        StorageError::Unavailable(RECORDS.into()),
+        "a list of files that cannot be read stops the start"
+    );
+    assert!(
+        since.elapsed() <= Duration::from_secs(6),
+        "the chain read is cut at its own limit, not waited out: {} s",
+        since.elapsed().as_secs()
+    );
+}
+
+/// The reviewer's 11: a start that is refused for want of a card has made no
+/// guest key in another agent's account.
+#[tokio::test]
+async fn a_start_without_a_card_makes_no_guest_key() {
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::new();
+    let files = MockAgentFiles::new();
+    let storage = world(store.clone(), service.clone(), files.clone());
+    let host = SealId::repeat_byte(0x44);
+    let host_account = an_agent_in_order(store.clone(), service.clone(), files.clone(), host, SELLER).await;
+    let agent = SealId::repeat_byte(0x45);
+    storage.open(agent, BUYER).await.unwrap();
+    files.stores_in(agent, &[&host_account]);
+    let before = service.keys().len();
+    let said = storage.ready(agent, BUYER).await;
+    assert!(
+        matches!(said, Err(StorageError::CardMissing(_))),
+        "an agent whose account has no card is not started: {said:?}"
+    );
+    assert_eq!(
+        service.keys().len(),
+        before,
+        "no guest key is made while the card refuses the start"
+    );
+}
+
+/// The same for a live card that somebody else brought: nothing is made and
+/// nothing more is asked.
+#[tokio::test]
+async fn a_start_with_somebody_else_s_card_makes_no_guest_key_and_asks_nothing() {
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::new();
+    let files = MockAgentFiles::new();
+    let storage = world(store.clone(), service.clone(), files.clone());
+    let host = SealId::repeat_byte(0x46);
+    let host_account = an_agent_in_order(store.clone(), service.clone(), files.clone(), host, SELLER).await;
+    let agent = SealId::repeat_byte(0x47);
+    an_agent_in_order(store.clone(), service.clone(), files.clone(), agent, SELLER).await;
+    files.stores_in(agent, &[&host_account]);
+    let before = service.keys().len();
+    service.forget_calls();
+    let said = storage.ready(agent, BUYER).await;
+    assert!(
+        matches!(said, Err(StorageError::CardMissing(_))),
+        "a live card of the owner before does not start anything: {said:?}"
+    );
+    assert_eq!(
+        service.keys().len(),
+        before,
+        "no guest key is made for a card that somebody else brought"
+    );
+    assert!(
+        service
+            .calls()
+            .iter()
+            .all(|call| matches!(call, AccountCall::Cards(_))),
+        "the start is answered with the reading alone: {:?}",
+        service.calls()
+    );
+}
+
+/// The same without hearing a single card: the row alone refuses, and again
+/// nothing is made and nothing more is asked.
+#[tokio::test]
+async fn a_start_that_hears_nothing_decides_by_the_row_alone() {
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::new();
+    let files = MockAgentFiles::new();
+    let host = SealId::repeat_byte(0x4d);
+    let host_account = an_agent_in_order(store.clone(), service.clone(), files.clone(), host, SELLER).await;
+    let agent = SealId::repeat_byte(0x4e);
+    an_agent_in_order(store.clone(), service.clone(), files.clone(), agent, SELLER).await;
+    files.stores_in(agent, &[&host_account]);
+    service.refuse(
+        "cards",
+        AccountError::Refused {
+            op: "cards",
+            code: "forbidden".into(),
+        },
+    );
+    let before = service.keys().len();
+    service.forget_calls();
+    let storage = world(store.clone(), service.clone(), files.clone());
+    let said = storage.ready(agent, BUYER).await;
+    assert_eq!(
+        said.unwrap_err(),
+        StorageError::CardMissing(CardStanding::Other),
+        "the row says whose card is in force when the account service says nothing"
+    );
+    assert_eq!(
+        service.keys().len(),
+        before,
+        "no guest key is made when the row alone refuses"
+    );
+    assert!(
+        service
+            .calls()
+            .iter()
+            .all(|call| matches!(call, AccountCall::Cards(_))),
+        "after the refused reading nothing else is asked: {:?}",
+        service.calls()
+    );
+}
+
+/// A wish that somebody else's held turn is settling stops the start with
+/// `Busy`, and the start goes on when the turn is given back.
+#[tokio::test]
+async fn a_start_beside_a_held_turn_is_busy_until_it_is_free() {
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::new();
+    let files = MockAgentFiles::new();
+    let agent = SealId::repeat_byte(0x48);
+    let storage = world(store.clone(), service.clone(), files.clone());
+    sold_with_an_open_wish(
+        store.clone(),
+        service.clone(),
+        files.clone(),
+        storage.clone(),
+        agent,
+        BUYER,
+    )
+    .await;
+    let held = store.take_turn(agent, 60).await.unwrap().unwrap();
+    let said = storage.ready(agent, BUYER).await;
+    assert_eq!(
+        said.unwrap_err(),
+        StorageError::Busy,
+        "another request is settling this wish: the owner learns whose turn it is"
+    );
+    store.end_turn(agent, &held.id).await.unwrap();
+    storage.ready(agent, BUYER).await.unwrap();
+}
+
+/// §2: without the settings the row alone decides whether the list of files is
+/// asked for at all; a row with an account is on v2 (nothing starts) or on v1
+/// (everything starts).
+#[tokio::test]
+async fn without_the_settings_the_row_decides_whether_the_list_is_asked() {
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::new();
+    let files = MockAgentFiles::new();
+    let blind = super::build(
+        None,
+        16602,
+        KEYS.contract,
+        None,
+        Arc::new(MockKmsClient::dev()),
+        store.clone(),
+        files.clone(),
+        MockAgentOwners::all(LI),
+    )
+    .await
+    .unwrap();
+    *files.broken.lock().unwrap() = true;
+    let no_row = SealId::repeat_byte(0x49);
+    blind.ready(no_row, LI).await.unwrap();
+    let no_account = SealId::repeat_byte(0x4a);
+    put_row(store.as_ref(), no_account, None, None, None, None).await;
+    blind.ready(no_account, LI).await.unwrap();
+    *files.broken.lock().unwrap() = false;
+    let v2 = SealId::repeat_byte(0x4b);
+    let v2_account = service.open(v2).await.unwrap();
+    put_row(store.as_ref(), v2, Some(&v2_account), None, None, None).await;
+    files.stores_in(v2, &[&v2_account]);
+    assert_eq!(
+        blind.ready(v2, LI).await.unwrap_err(),
+        StorageError::Unavailable(SERVICE_AWAY.into()),
+        "an agent on v2 does not start while the attestor has no settings"
+    );
+    let v1 = SealId::repeat_byte(0x4c);
+    let v1_account = service.open(v1).await.unwrap();
+    put_row(store.as_ref(), v1, Some(&v1_account), None, None, None).await;
+    blind.ready(v1, LI).await.unwrap();
+}
+
+/// A guest key that the start's time in what is left of it does not reach
+/// stops the start inside its limits, so it is not waited out.
+#[tokio::test(start_paused = true)]
+async fn a_guest_key_that_is_not_made_inside_the_start_stops_it() {
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::new();
+    let files = MockAgentFiles::new();
+    let storage = world(store.clone(), service.clone(), files.clone());
+    let host = SealId::repeat_byte(0x4f);
+    let host_account = an_agent_in_order(store.clone(), service.clone(), files.clone(), host, LI).await;
+    let agent = SealId::repeat_byte(0x50);
+    an_agent_in_order(store.clone(), service.clone(), files.clone(), agent, LI).await;
+    files.stores_in(agent, &[&host_account]);
+    service.slow_down("add_key", Duration::from_secs(60));
+    let since = tokio::time::Instant::now();
+    let said = storage.ready(agent, LI).await;
+    assert_eq!(
+        said.unwrap_err(),
+        StorageError::Unavailable(SERVICE_AWAY.into()),
+        "a guest key that cannot be made does not let the start through"
+    );
+    assert!(
+        since.elapsed() <= Duration::from_secs(10),
+        "the guests are made inside what is left of the start: {} s",
+        since.elapsed().as_secs()
     );
 }
