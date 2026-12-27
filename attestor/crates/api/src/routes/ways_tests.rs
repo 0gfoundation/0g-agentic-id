@@ -972,7 +972,7 @@ async fn a_retry_asks_for_money_only_when_it_buys_a_sandbox() {
     assert_eq!(status, StatusCode::PAYMENT_REQUIRED, "{answer}");
     assert_eq!(w.broker.calls(), asked_before_an_order(me));
 
-    for is_minted in [false, true] {
+    for (is_minted, uri) in [(false, "https://uri"), (true, ""), (true, "https://uri")] {
         let w = world();
         lost_its_sandbox(&w);
         {
@@ -986,7 +986,7 @@ async fn a_retry_asks_for_money_only_when_it_buys_a_sandbox() {
                 authorization: Default::default(),
                 owner_signer: None,
             });
-            clone.agent_uri = "https://uri".into();
+            clone.agent_uri = uri.into();
             clone.mint_stage = if is_minted {
                 StageStatus::Confirmed { at: Utc::now() }
             } else {
@@ -997,12 +997,12 @@ async fn a_retry_asks_for_money_only_when_it_buys_a_sandbox() {
             };
         }
         let (status, answer) = w.post("/retry", body()).await;
-        let (expected, calls) = if is_minted {
+        let (expected, calls) = if is_minted && !uri.is_empty() {
             (StatusCode::PAYMENT_REQUIRED, asked_before_an_order(me))
         } else {
             (StatusCode::ACCEPTED, vec![])
         };
-        assert_eq!((status, w.broker.calls()), (expected, calls), "minted {is_minted}: {answer}");
+        assert_eq!((status, w.broker.calls()), (expected, calls), "minted {is_minted}, {uri:?}: {answer}");
     }
 
     // On the deposit way a retry never asked beforehand.
