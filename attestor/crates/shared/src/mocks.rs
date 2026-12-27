@@ -1504,7 +1504,8 @@ impl SandboxClient for ConfigurableSandbox {
         if self.get_sandbox_fails.load(Ordering::SeqCst) {
             anyhow::bail!("configured to fail");
         }
-        if self.stopped.lock().unwrap().contains(sandbox_id) {
+        let is_as_set_up = self.sandbox_state.lock().unwrap().as_deref() == Some("started");
+        if is_as_set_up && self.stopped.lock().unwrap().contains(sandbox_id) {
             return Ok(Some(SandboxInfo {
                 id: sandbox_id.to_string(),
                 state: "stopped".to_string(),
