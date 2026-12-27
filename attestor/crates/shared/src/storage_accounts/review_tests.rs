@@ -251,6 +251,25 @@ async fn an_older_answer_that_comes_later_in_the_same_second_changes_nothing() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn cards_that_were_read_once_more_carry_the_date_of_the_second_reading() {
+    let (over, storage) = at_the_pace_of_a_network(300).await;
+    over.late.store(500, Ordering::SeqCst);
+    let slow = tokio::spawn({
+        let storage = storage.clone();
+        async move { storage.look(AGENT, WANG).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let account = over.inner.account_of(AGENT).unwrap();
+    let another = over.inner.offer(&account, "company", 1_000_000);
+    storage.accept(AGENT, WANG, &another, true).await.unwrap();
+    over.cap.store(2_000_000, Ordering::SeqCst);
+
+    let told = slow.await.unwrap().unwrap();
+    assert_eq!(told.cap_micros, Some(2_000_000), "the cards were read again");
+    assert_eq!(what_the_card_pays_for(&storage).await, max_bytes(2_000_000));
+}
+
 #[tokio::test]
 async fn of_two_readings_of_one_moment_the_one_noted_later_counts() {
     let service = MockAccountService::new();
