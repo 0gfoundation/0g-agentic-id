@@ -1,4 +1,5 @@
 use super::rows::{MemoryStorageStore, StorageStore};
+use super::settle::max_bytes;
 use super::tests::{an_agent_in_order, settings, KEYS};
 use super::{AccountStorage, Limits};
 use crate::account_service::mocks::MockAccountService;
@@ -12,7 +13,7 @@ use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -53,6 +54,8 @@ struct Net {
     given: Given,
     began: Instant,
     shared: Arc<AtomicBool>,
+    /// What the live card pays a month, once its giver has changed it.
+    amount: Arc<AtomicI64>,
 }
 
 impl Net {
@@ -129,8 +132,18 @@ impl AccountService for Net {
     }
     async fn cards(&self, account_id: &str) -> Result<Vec<Card>, AccountError> {
         let (inner, account) = (self.inner.clone(), account_id.to_string());
-        self.call("cards", async move { inner.cards(&account).await })
-            .await
+        let amount = self.amount.clone();
+        self.call("cards", async move {
+            let mut cards = inner.cards(&account).await?;
+            let amount = amount.load(SeqCst);
+            for card in &mut cards {
+                if amount > 0 && card.state == CardState::Active {
+                    card.cap_micros = amount;
+                }
+            }
+            Ok(cards)
+        })
+        .await
     }
     async fn take_card(&self, account_id: &str, card_id: &str) -> Result<Card, AccountError> {
         let (inner, account, card) = (
@@ -348,6 +361,7 @@ async fn one_order(seed: u64, kind: Kind) -> BTreeSet<&'static str> {
         given: given.clone(),
         began,
         shared: Default::default(),
+        amount: Default::default(),
     });
     let processes = (0..2)
         .map(|_| {
@@ -362,7 +376,7 @@ async fn one_order(seed: u64, kind: Kind) -> BTreeSet<&'static str> {
                 owners.clone(),
             )
             .with_limits(Limits::default())
-            .with_clock(move || BASE + began.elapsed().as_secs() as i64)
+            .with_moments(move || BASE * 1000 + began.elapsed().as_millis() as i64)
         })
         .collect();
     let order = Arc::new(Order {
@@ -608,4 +622,96 @@ async fn orders_with_a_slow_list_of_cards_break_nothing() {
     })
     .await;
     assert!(found.is_empty(), "{found:?}");
+}
+
+/// The giver changes the amount while the owner's page, starts and the pass
+/// read the cards, some of them slowly and some without an answer. Gives back
+/// the amount that ought to be in force and the one that is, when a reading
+/// that began after the last change came in and the two are not the same.
+async fn an_order_of_amounts(seed: u64) -> Option<(u64, u64)> {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let service = MockAccountService::new();
+    service.now.store(BASE, SeqCst);
+    let began = Instant::now();
+    let store = MemoryStorageStore::with_now(move || BASE + began.elapsed().as_secs() as i64);
+    let files = MockAgentFiles::new();
+    let owner = Address::repeat_byte(0xa0);
+    an_agent_in_order(store.clone(), service.clone(), files.clone(), AGENT, owner).await;
+    let net = Arc::new(Net {
+        inner: service,
+        rng: Mutex::new(StdRng::seed_from_u64(seed ^ 0x5eed)),
+        trouble: AtomicBool::new(true),
+        slow_cards: rng.gen_bool(0.3),
+        given: Default::default(),
+        began,
+        shared: Default::default(),
+        amount: Default::default(),
+    });
+    let processes: Vec<Arc<AccountStorage>> = (0..2)
+        .map(|_| {
+            AccountStorage::over(
+                Some(settings()),
+                16602,
+                KEYS.contract,
+                store.clone(),
+                Some(net.clone()),
+                Arc::new(MockKmsClient::dev()),
+                files.clone(),
+                MockAgentOwners::all(owner),
+            )
+            .with_moments(move || BASE * 1000 + began.elapsed().as_millis() as i64)
+        })
+        .collect();
+
+    let mut looks = Vec::new();
+    let mut others = Vec::new();
+    for _ in 0..rng.gen_range(4..16) {
+        let storage = processes[rng.gen_range(0..2)].clone();
+        match rng.gen_range(0..10) {
+            0..=2 => {
+                net.amount.store(rng.gen_range(1..200) * 10_000, SeqCst);
+                looks.clear();
+            }
+            3..=7 => looks.push(tokio::spawn(async move {
+                let view = storage.look(AGENT, owner).await.unwrap();
+                view.offers.is_some()
+            })),
+            8 => others.push(tokio::spawn(async move {
+                let _ = storage.ready(AGENT, owner).await;
+            })),
+            _ => others.push(tokio::spawn(async move {
+                let _ = storage.tend().await;
+            })),
+        }
+        tokio::time::sleep(Duration::from_millis(rng.gen_range(0..400))).await;
+    }
+    let mut came_in = false;
+    for look in looks {
+        came_in |= look.await.unwrap();
+    }
+    for other in others {
+        other.await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    let amount = net.amount.load(SeqCst);
+    let own = processes[0].own_account(AGENT).await.unwrap().unwrap();
+    let ought = max_bytes(amount);
+    (came_in && amount > 0 && own.max_bytes != ought).then_some((ought, own.max_bytes))
+}
+
+#[tokio::test(start_paused = true)]
+async fn whoever_has_looked_after_the_last_change_has_the_amount_in_force() {
+    let mut wrong = Vec::new();
+    for seed in 0..ORDERS * 3 {
+        if let Some((ought, is)) = an_order_of_amounts(seed).await {
+            wrong.push((seed, ought, is));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of {} orders: {:?}",
+        wrong.len(),
+        ORDERS * 3,
+        &wrong[..wrong.len().min(5)]
+    );
 }
