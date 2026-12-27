@@ -4,8 +4,11 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"crypto/ecdsa"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -280,7 +283,7 @@ func (b *box) boot(ctx context.Context) error {
 		handleDrift(ctx, plaintexts, b.saving.upload, b.cfg.AttestorURL, b.priv, sealID, b.cfg.StatusBinding)
 		_, message := b.shows()
 		b.say("saved by itself", map[string]any{"shows": message, "open": b.saving.upload.Unsettled()})
-	}, nil)
+	}, b.tell)
 	if os.Getenv("BOX_AUTO") == "1" {
 		go b.saving.watch.Run(ctx)
 		go b.saving.keep(ctx)
@@ -338,6 +341,7 @@ func (b *box) save(ctx context.Context) {
 			currentStatus.Set(level, message)
 			b.tell()
 		}
+		b.saving.tell()
 		b.say("saved", map[string]any{"changed": changed, "why": why, "error": err, "open": b.saving.upload.Unsettled(), "held_back": b.saving.upload.HeldBack()})
 	})
 }
@@ -415,7 +419,27 @@ func (b *box) change(words []string) error {
 	return os.WriteFile(p, content, 0o600)
 }
 
+func putOnV1(ctx context.Context, ct []byte, indexerURL, _ string, _ *ecdsa.PrivateKey) ([32]byte, error) {
+	root := sha256.Sum256(ct)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, indexerURL+"/v1/0x"+hex.EncodeToString(root[:]), bytes.NewReader(ct))
+	if err != nil {
+		return root, err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return root, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return root, fmt.Errorf("0g-storage upload: %s", resp.Status)
+	}
+	return root, nil
+}
+
 func runBox(dir string, in io.Reader, out io.Writer) int {
+	if os.Getenv("BOX_V1") == "1" {
+		uploadToV1 = putOnV1
+	}
 	b := &box{out: out, disk: &folder{dir: filepath.Join(dir, "disk")}, agent: state.New(), began: time.Now()}
 	framework.StateDir = filepath.Join(dir, "state")
 	for _, d := range []string{b.disk.dir, framework.StateDir} {
