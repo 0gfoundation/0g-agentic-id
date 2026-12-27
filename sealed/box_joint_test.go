@@ -277,20 +277,34 @@ func (b *box) boot(ctx context.Context) error {
 		return err
 	}
 	b.saving.watchFor(b.disk, b.agent, func(ctx context.Context, plaintexts map[string][]byte) {
-		b.say("saved by itself", map[string]any{"error": b.saving.upload.Apply(ctx, plaintexts), "open": b.saving.upload.Unsettled()})
+		handleDrift(ctx, plaintexts, b.saving.upload, b.cfg.AttestorURL, b.priv, sealID, b.cfg.StatusBinding)
+		_, message := b.shows()
+		b.say("saved by itself", map[string]any{"shows": message, "open": b.saving.upload.Unsettled()})
 	}, nil)
 	if os.Getenv("BOX_AUTO") == "1" {
 		go b.saving.watch.Run(ctx)
 		go b.saving.keep(ctx)
 	}
+	noteWhatIsLost(prov.Lost, prov.LastWord, b.res.entries)
+	_, lost := b.shows()
 	go b.heartbeat(ctx)
-	b.say("running", map[string]any{"agent_id": b.res.agentID.String(), "own_record": own, "files": b.disk.hashes()})
+	b.say("running", map[string]any{"agent_id": b.res.agentID.String(), "own_record": own, "files": b.disk.hashes(), "lost": lost})
 	return nil
+}
+
+func (b *box) shows() (string, string) {
+	currentStatus.mu.Lock()
+	defer currentStatus.mu.Unlock()
+	return currentStatus.effective()
+}
+
+func (b *box) tell() {
+	tellStatus(b.cfg.AttestorURL, b.priv, b.cfg.Attestation.SealID, b.cfg.StatusBinding)
 }
 
 func (b *box) heartbeat(ctx context.Context) {
 	for {
-		report.Status(b.cfg.AttestorURL, b.priv, b.cfg.Attestation.SealID, "running", "", b.cfg.StatusBinding)
+		b.tell()
 		select {
 		case <-ctx.Done():
 			return
@@ -318,6 +332,12 @@ func (b *box) save(ctx context.Context) {
 			return
 		}
 		err = b.saving.upload.Apply(ctx, plaintexts)
+		if err == nil {
+			commitSucceeded(b.cfg.AttestorURL, b.priv, b.cfg.Attestation.SealID, b.cfg.StatusBinding)
+		} else if level, message := commitFailureStatus(err, failureEscalateAt, ""); !errors.Is(err, uploader.ErrUnsettled) && level != "" {
+			currentStatus.Set(level, message)
+			b.tell()
+		}
 		b.say("saved", map[string]any{"changed": changed, "why": why, "error": err, "open": b.saving.upload.Unsettled(), "held_back": b.saving.upload.HeldBack()})
 	})
 }
@@ -330,8 +350,15 @@ func (b *box) stop() {
 	ctx, cancel := context.WithTimeout(context.Background(), budget)
 	defer cancel()
 	b.saving.once.Do(func() { close(b.saving.hurry) })
+	word := func() uploader.LastWord {
+		w := b.saving.upload.LastWord(b.saving.watch.Read(ctx))
+		if currentStatus.LossUntold() {
+			w.Stored = nil
+		}
+		return w
+	}
 	if !b.saving.upload.ThroughAttestor() || dataplane.ActiveV2() == nil && !b.saving.upload.HeldBack() {
-		b.say("stopped", map[string]any{"last_save": "none", "no_more": b.saving.upload.NoMore(ctx, b.saving.upload.LastWord(b.saving.watch.Read(ctx)))})
+		b.say("stopped", map[string]any{"last_save": "none", "no_more": b.saving.upload.NoMore(ctx, word())})
 		return
 	}
 	last := errors.New("not handed in")
@@ -343,7 +370,7 @@ func (b *box) stop() {
 	if last != nil && !errors.Is(last, uploader.ErrUnsettled) {
 		said = "failed"
 	}
-	b.say("stopped", map[string]any{"last_save": said, "error": last, "open": b.saving.upload.Unsettled(), "no_more": b.saving.upload.NoMore(ctx, b.saving.upload.LastWord(b.saving.watch.Read(ctx)))})
+	b.say("stopped", map[string]any{"last_save": said, "error": last, "open": b.saving.upload.Unsettled(), "no_more": b.saving.upload.NoMore(ctx, word())})
 }
 
 func (b *box) status() {
@@ -480,7 +507,6 @@ func TestBox(t *testing.T) {
 	w := newModelWorld(t, 7, mathrand.New(mathrand.NewSource(7)), false, false)
 	defer w.close()
 	w.att.max = 1 << 20
-	w.att.token = strings.Repeat("ab", 32)
 	mux := http.NewServeMux()
 	mux.Handle("/agent/commit", w.att)
 	mux.HandleFunc("/status", func(http.ResponseWriter, *http.Request) {})
@@ -501,7 +527,10 @@ func TestBox(t *testing.T) {
 		}
 		return p
 	}
+	boots := 0
 	start := func(dir string) *boxRun {
+		boots++
+		w.att.token = fmt.Sprintf("%064x", boots)
 		self, err := os.Executable()
 		if err != nil {
 			t.Fatal(err)
@@ -566,8 +595,8 @@ func TestBox(t *testing.T) {
 	r = start(second)
 	said := r.next("running")
 	want("after a crash", files(said), slices.Insert(slices.Clone(after), 1, "memory/kept.md"))
-	if len(said["kept"].([]any)) != 1 {
-		t.Fatalf("kept %v", said["kept"])
+	if said["own_record"] != true || said["lost"] != "" {
+		t.Fatalf("it does not know its own disk: %v", said)
 	}
 	r.do("save")
 	if got := w.onChain(); got["memory/kept.md"] != "only on the disk" {
