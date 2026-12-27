@@ -1396,3 +1396,18 @@ async fn a_lower_setting_counts_at_once() {
     let paid = net.sim.set(|w| w.mined.last().unwrap().tip / GWEI);
     assert!(paid <= 30, "{paid}");
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_call_that_is_taken_at_a_higher_price_in_the_end_keeps_its_nonce() {
+    let net = Net::new(2, 1, |w| {
+        w.suggested = 4 * GWEI;
+        w.refuses = Some(Arc::new(|tx| {
+            (tx.what() != "empty" && tx.tip < 13 * GWEI).then(|| "the pool does not like it".to_string())
+        }));
+    });
+    let _work = net.work((4, 10));
+    net.hand_in(&save(0, "a", "b")).await;
+    let waited = net.all_settled_within(minutes(40)).await;
+    assert!(waited > minutes(15), "{waited:?}: it proves nothing");
+    net.each_save_was_paid_once(1).await;
+}

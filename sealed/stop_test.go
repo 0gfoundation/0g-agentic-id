@@ -419,6 +419,64 @@ func TestStop_OnTheOldStorageAsksNothingAndHandsNothingIn(t *testing.T) {
 	}
 }
 
+func TestStop_OnV1AFileOverTheLimitThatWasLookedAt(t *testing.T) {
+	for _, goes := range []bool{false, true} {
+		w := savedWorld(t, false)
+		const name = "memory/m0.md"
+		was := w.onChain()[name]
+		w.writes(name, strings.Repeat("x", modelTooLarge+1))
+		if err := w.save(w.proc, false); err != nil || w.onChain()[name] != was {
+			t.Fatalf("%v, on chain %q", err, short(w.onChain()[name]))
+		}
+		if goes {
+			w.writes(name, was)
+		}
+		dataplane.UseV2(nil)
+		<-w.stops(5 * time.Second)
+		if told := w.toldAfter(w.att.token); told != "" || w.att.over != w.att.token {
+			t.Errorf("it went again %v: it says %+v, told %q", goes, w.att.word, told)
+		}
+	}
+}
+
+func TestStop_WhatTheBootBeforeSavedLandsAndTheChainCannotBeRead(t *testing.T) {
+	inAHurry(t)
+	for _, onV1 := range []bool{true, false} {
+		w := savedWorld(t, false)
+		w.proc.saving.once.Do(func() { close(w.proc.saving.hurry) })
+		w.att.stuck = true
+		w.writes("APPEND_SYSTEM.md", "handed in")
+		if err := w.save(w.proc, false); !errors.Is(err, uploader.ErrTaken) {
+			t.Fatal(err)
+		}
+		w.att.opens()[0].out = true
+		w.rnd = staysOpen()
+		w.startAgain(t)
+		w.att.carryOutAll()
+		w.chain.fails = map[string]int{"intelligentDatasOf": 1 << 20}
+		if onV1 {
+			if _, err := w.proc.saving.upload.Behind(w.ctx); err == nil {
+				t.Fatal("the chain was read; the test proves nothing")
+			}
+			dataplane.UseV2(nil)
+		}
+		<-w.stops(time.Second)
+		w.chain.fails = nil
+		if told := w.toldAfter(w.att.token); told != "" || w.att.over != w.att.token || !w.hasItAllOnChain() || len(w.att.rows) != 1 {
+			t.Errorf("on v1 %v: %d saves, it says %+v, told %q, everything is on chain: %v", onV1, len(w.att.rows), w.att.word, told, w.hasItAllOnChain())
+		}
+	}
+}
+
+func TestStop_IsNotHeldUpByARefusal(t *testing.T) {
+	w := savedWorld(t, false)
+	w.theAttestor(func(a *modelAttestor) bool { a.token = "the next boot"; return true })
+	dataplane.UseV2(nil)
+	if took := <-w.stops(5 * time.Second); took > 2*time.Second || w.att.over != "" {
+		t.Fatalf("the stop takes %s, over %q", took, w.att.over)
+	}
+}
+
 func TestStop_WhatCannotBeReadIsNotSaidToBeSaved(t *testing.T) {
 	w := savedWorld(t, false)
 	w.disk.illegible = "memory/"
