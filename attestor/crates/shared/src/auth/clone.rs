@@ -307,6 +307,32 @@ mod tests {
         assert!(err.to_string().contains("domain"), "got: {err}");
     }
 
+    #[test]
+    fn an_array_form_clone_canonical_is_refused() {
+        let signer = PrivateKeySigner::random();
+        let target = Address::from([0xbb; 20]);
+        let bytes = serde_json::to_vec(&serde_json::json!([
+            CanonicalClone::DOMAIN,
+            "idem-1",
+            U256::from(7u64),
+            target,
+        ]))
+        .unwrap();
+        let digest = eip191_digest(&bytes);
+        let sig = signer.sign_hash_sync(&B256::from(digest)).unwrap();
+        let sig_bytes: Vec<u8> = sig.into();
+        let req = CloneRequest {
+            idempotency_key: "idem-1".to_string(),
+            source_agent_id: U256::from(7u64),
+            target_owner: target,
+            owner_signature: Some(Bytes::from(sig_bytes)),
+            owner_signed_message_b64: Some(B64.encode(&bytes)),
+            authorization: None,
+        };
+        let err = verify_clone_signature(&req, signer.address(), crypto().as_ref()).unwrap_err();
+        assert!(err.to_string().contains("JSON object"), "got: {err}");
+    }
+
     // ── contract mode (buyer intent) ──────────────────────────────────────
 
     #[test]

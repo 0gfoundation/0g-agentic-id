@@ -386,7 +386,7 @@ func TestApprovalExpiryBeyondInt64Refused(t *testing.T) {
 	p := s.PendingList()[0]
 	a := &Approval{SealID: testSeal, BootID: p.BootID, AuthReqID: p.AuthReqID, RequestDigest: p.RequestDigest, ExpiresAt: ^uint64(0)}
 	dg, _ := a.Digest(f.domain)
-	if err := s.Decide(context.Background(), p.AuthReqID, "once", a, f.sign(t, dg, f.owner)); err == nil {
+	if err := s.Decide(context.Background(), signerOf(f.owner), p.AuthReqID, "once", a, f.sign(t, dg, f.owner)); err == nil {
 		s.now = func() time.Time { return time.Now().Add(10 * 365 * 24 * time.Hour) }
 		_, cerr := s.Reveal(context.Background(), "github", "")
 		t.Fatalf("an approval with expires_at 2^64-1 (request expires %d) was taken; ten years on the reveal answers %v", p.ExpiresAt, cerr)

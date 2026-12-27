@@ -1,6 +1,6 @@
 //! POST /deploy — accept a deploy request, reserve sealId, enqueue worker job.
 
-use crate::error::{ApiError, ApiResult};
+use crate::error::{signed_canonical_or, ApiError, ApiResult};
 use crate::state::AppState;
 use alloy::primitives::Address;
 use attestor_shared::{
@@ -41,7 +41,7 @@ pub async fn handle(
     // deploy payload AND that every outer field matches what was signed.
     // Rejects both "forged signer" and "tampered-after-sign" attacks.
     verify_deploy_signature(&req, state.crypto.as_ref())
-        .map_err(|e| ApiError::bad_request(format!("owner_signature: {e}")))?;
+        .map_err(|e| signed_canonical_or(e, "owner_signature", ApiError::bad_request))?;
 
     // Preflight the owner's two prerequisites (trust-roots ack + prepaid
     // sandbox balance) HERE, with request context — otherwise the failure
@@ -120,7 +120,9 @@ pub async fn handle(
         provisioned_at: None,
         container_record: None,
         provision_deadline: None,
-        last_provision_error: None,
+        provision_timeout_reason: None,
+        start_seen_at: None,
+        last_provision_error: None, last_provision_refusal: None,
         last_provision_error_at: None,
         container_status: None,
         settings: None,
@@ -186,7 +188,7 @@ fn check_sandbox_envelope(
         ));
     }
     let canonical = verify_envelope(env, crypto)
-        .map_err(|e| ApiError::bad_request(format!("sandbox envelope: {e}")))?;
+        .map_err(|e| signed_canonical_or(e, "sandbox envelope", ApiError::bad_request))?;
     if canonical.action != "create" {
         return Err(ApiError::bad_request(format!(
             "sandbox envelope action must be 'create', got {}",
@@ -223,7 +225,7 @@ fn subscribe_url(state: &AppState, seal_id: attestor_shared::SealId) -> String {
 mod tests {
     use super::*;
     use attestor_shared::crypto::RealCrypto;
-    use attestor_shared::mocks::signed_envelope_with_payload;
+    use attestor_shared::mocks::{signed_envelope_raw_bytes, signed_envelope_with_payload};
     use axum::http::StatusCode;
 
     const OWNER_PRIV: [u8; 32] = [0x11; 32];
@@ -256,5 +258,43 @@ mod tests {
                 err.message
             );
         }
+    }
+
+    #[test]
+    fn an_array_sandbox_envelope_canonical_is_refused_as_malformed_record() {
+        let crypto = RealCrypto::new_for_test([0u8; 32]);
+        let raw = br#"["create"]"#;
+        let env = signed_envelope_raw_bytes(&OWNER_PRIV, raw.as_slice());
+        let err = check_sandbox_envelope(&env, env.wallet_address, &crypto, 0)
+            .expect_err("a signed canonical is a JSON object, never an array");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "malformed_record", "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn an_array_owner_canonical_on_deploy_is_refused_as_malformed_record() {
+        let state = crate::state::state_for_tests();
+        let raw = br#"["AgenticID.Deploy.v1"]"#;
+        let env = attestor_shared::mocks::signed_envelope_raw_bytes(&OWNER_PRIV, raw.as_slice());
+        let req = attestor_shared::DeployRequest {
+            idempotency_key: "idem-array".into(),
+            owner: env.wallet_address,
+            owner_signature: env.wallet_signature.clone(),
+            owner_signed_message_b64: env.signed_message_b64.clone(),
+            name: "n".into(),
+            description: "d".into(),
+            image: None,
+            i_data: vec![],
+            sandbox_envelope: None,
+            await_credentials: false,
+        };
+        let err = handle(
+            axum::extract::State(state),
+            axum::Json(req),
+        )
+        .await
+        .expect_err("a signed canonical is a JSON object, never an array");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "malformed_record", "{}", err.message);
     }
 }

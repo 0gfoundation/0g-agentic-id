@@ -56,8 +56,8 @@ pub async fn handle(
     let msg_bytes = base64::engine::general_purpose::STANDARD
         .decode(req.sandbox_envelope.signed_message_b64.as_bytes())
         .map_err(|e| ApiError::bad_request(format!("envelope base64: {e}")))?;
-    let canonical: CanonicalSignedMessage = serde_json::from_slice(&msg_bytes)
-        .map_err(|e| ApiError::bad_request(format!("envelope JSON: {e}")))?;
+    let canonical: CanonicalSignedMessage = attestor_shared::sandbox::parse_signed_object(&msg_bytes)
+        .map_err(|e| ApiError::malformed_record(format!("envelope JSON: {e}")))?;
     if canonical.action != "create" {
         return Err(ApiError::bad_request(format!(
             "envelope action must be 'create' for /reset, got {:?}",
@@ -268,7 +268,9 @@ mod tests {
             provisioned_at: Some(now),
             container_record: None,
             provision_deadline: None,
-            last_provision_error: None,
+            provision_timeout_reason: None,
+            start_seen_at: None,
+            last_provision_error: None, last_provision_refusal: None,
             last_provision_error_at: None,
             container_status: None,
             settings: None,
@@ -353,6 +355,68 @@ mod tests {
             JobPayload::SandboxRecreate { seal_id, .. } => assert_eq!(*seal_id, s.seal_id),
             other => panic!("expected SandboxRecreate, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn a_reset_of_a_failed_deploy_is_queued_for_its_owner_only() {
+        for storage in [true, false] {
+            let s = make_setup();
+            let failed = StageStatus::Failed {
+                at: Utc::now(),
+                reason: "it failed".into(),
+            };
+            if storage {
+                s.deployments.set_storage_stage(s.seal_id, failed).await.unwrap();
+            } else {
+                s.deployments.set_mint_stage(s.seal_id, failed).await.unwrap();
+            }
+            let stranger = handle(
+                axum::extract::State(s.state.clone()),
+                HeaderMap::new(),
+                Json(signed_req(s.seal_id, &ATTACKER_PRIV, "create")),
+            )
+            .await
+            .err()
+            .expect("refused");
+            assert_eq!(stranger.status, StatusCode::UNAUTHORIZED);
+            assert!(s.jobs.submitted.lock().unwrap().is_empty());
+            let (status, _) = handle(
+                axum::extract::State(s.state.clone()),
+                HeaderMap::new(),
+                Json(signed_req(s.seal_id, &OWNER_PRIV, "create")),
+            )
+            .await
+            .unwrap();
+            assert_eq!(status, StatusCode::ACCEPTED);
+            assert!(matches!(
+                s.jobs.submitted.lock().unwrap().as_slice(),
+                [JobPayload::SandboxRecreate { .. }]
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_array_envelope_is_refused_as_malformed_record() {
+        let s = make_setup();
+        let raw = r#"["create",null,null,2000000000,"n1",null,null,"sb-old"]"#;
+        let env = attestor_shared::mocks::signed_envelope_raw_bytes(&OWNER_PRIV, raw.as_bytes());
+        let req = attestor_shared::LifecycleRequest {
+            seal_id: s.seal_id,
+            owner: env.wallet_address,
+            sandbox_envelope: env,
+            framework: None,
+        };
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("a signed canonical is a JSON object, never an array");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "malformed_record", "{}", err.message);
+        assert!(s.jobs.submitted.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

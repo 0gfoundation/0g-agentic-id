@@ -33,6 +33,14 @@ pub struct OperatorCheckpointSuperseded {
     pub minimum_block: u64,
 }
 
+pub const FIRST_REPORT_SECS: i64 = 30 * 60;
+pub const PROVISION_SECS: i64 = 5 * 60;
+pub const RESUME_NOT_STARTED: &str = "resume_not_started";
+
+#[derive(Debug, thiserror::Error)]
+#[error("its deploy did not finish; retry the deploy first")]
+pub struct IdentityFailed;
+
 // ── Chain ───────────────────────────────────────────────────────────────
 #[async_trait]
 pub trait ChainClient: Send + Sync {
@@ -42,6 +50,11 @@ pub trait ChainClient: Send + Sync {
     async fn wait_receipt(&self, tx_hash: TxHash) -> anyhow::Result<ReceiptSummary>;
 
     async fn get_agent_id_by_seal_id(&self, seal_id: SealId) -> anyhow::Result<Option<AgentId>>;
+
+    async fn transaction_outcome(&self, _tx_hash: TxHash) -> anyhow::Result<TransactionOutcome> {
+        Ok(TransactionOutcome::Pending)
+    }
+
     async fn owner_of(&self, agent_id: AgentId) -> anyhow::Result<Address>;
     async fn operator_checkpoint(
         &self,
@@ -76,6 +89,9 @@ pub trait ChainClient: Send + Sync {
         anyhow::bail!("historical operator ownership is not implemented")
     }
 
+    async fn block_timestamp(&self, _block: u64) -> anyhow::Result<i64> {
+        anyhow::bail!("block timestamps are not implemented")
+    }
     async fn is_valid_framework_hash(&self, hash: ImageHash) -> anyhow::Result<bool>;
     async fn is_trusted_attestor(&self, addr: Address) -> anyhow::Result<bool>;
 
@@ -266,6 +282,10 @@ pub trait StorageClient: Send + Sync {
     async fn upload(&self, data: Vec<u8>) -> anyhow::Result<StorageUploadResult>;
 
     async fn wait_confirm(&self, tx_hash: TxHash) -> anyhow::Result<()>;
+
+    async fn holds(&self, _root: B256) -> anyhow::Result<bool> {
+        anyhow::bail!("storage lookups are not implemented")
+    }
 }
 
 // ── Sandbox ─────────────────────────────────────────────────────────────
@@ -345,6 +365,7 @@ pub trait SandboxClient: Send + Sync {
     async fn relay_grant(
         &self,
         envelope: &SandboxEnvelope,
+        body: Option<&str>,
         revoke: bool,
     ) -> anyhow::Result<(u16, String)>;
 
@@ -362,12 +383,6 @@ pub trait DeploymentRepo: Send + Sync {
         _seal_id: SealId,
     ) -> anyhow::Result<Option<crate::auth::operator::OperatorGrant>> {
         Ok(None)
-    }
-
-    async fn list_operator_grants(
-        &self,
-    ) -> anyhow::Result<Vec<(SealId, crate::auth::operator::OperatorGrant)>> {
-        Ok(Vec::new())
     }
 
     async fn observe_operator_transfer(&self, _agent: AgentId, _block: u64) -> anyhow::Result<()> {
@@ -411,6 +426,53 @@ pub trait DeploymentRepo: Send + Sync {
 
     async fn pending_operator_teardowns(&self) -> anyhow::Result<Vec<(SealId, String)>> {
         Ok(Vec::new())
+    }
+
+    async fn settle_identities(&self) -> anyhow::Result<Vec<(SealId, IdentitySettled)>> {
+        Ok(Vec::new())
+    }
+
+    async fn unresolved_mints(
+        &self,
+        _before: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<Vec<(SealId, Option<TxHash>)>> {
+        Ok(Vec::new())
+    }
+
+    async fn unpublished_cards(
+        &self,
+        _before: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<Vec<SealId>> {
+        Ok(Vec::new())
+    }
+
+    async fn arm_missing_deadlines(
+        &self,
+        _now: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<Vec<SealId>> {
+        Ok(Vec::new())
+    }
+
+    async fn sandboxes_at_rest(&self) -> anyhow::Result<Vec<SandboxAtRest>> {
+        Ok(Vec::new())
+    }
+
+    async fn close_mint(
+        &self,
+        _seal_id: SealId,
+        _tx_hash: Option<TxHash>,
+        _failed: StageStatus,
+    ) -> anyhow::Result<bool> {
+        anyhow::bail!("closing a mint is not implemented")
+    }
+
+    async fn end_start_without_sandbox(
+        &self,
+        _seal_id: SealId,
+        _deadline: chrono::DateTime<chrono::Utc>,
+        _stage: StageStatus,
+    ) -> anyhow::Result<bool> {
+        Ok(false)
     }
 
     async fn complete_operator_teardown(
@@ -493,6 +555,7 @@ pub trait DeploymentRepo: Send + Sync {
         _expected_generation: Option<i64>,
         _stage: StageStatus,
         _deadline: Option<chrono::DateTime<chrono::Utc>>,
+        _deadline_reason: Option<String>,
     ) -> anyhow::Result<bool> {
         anyhow::bail!("runtime transition generation fencing is not implemented")
     }
@@ -637,14 +700,27 @@ pub trait DeploymentRepo: Send + Sync {
         data_hash: DataHash,
     ) -> anyhow::Result<()>;
 
-    /// Stamp the wall-clock deadline by which the container must
-    /// complete `/provision`. Written by `handle_deploy` /
-    /// `handle_sandbox_recreate` once `sandbox.create` succeeds. NULL
-    /// out by passing `None` (e.g. on successful `/provision`).
     async fn set_provision_deadline(
         &self,
         seal_id: SealId,
         deadline: Option<chrono::DateTime<chrono::Utc>>,
+        reason: Option<String>,
+    ) -> anyhow::Result<()>;
+
+    async fn set_provision_deadline_if(
+        &self,
+        seal_id: SealId,
+        expected_deadline: chrono::DateTime<chrono::Utc>,
+        expected_reason: Option<String>,
+        new_deadline: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<bool> {
+        anyhow::bail!("provision deadline changes are not implemented")
+    }
+
+    async fn set_provision_timeout_reason(
+        &self,
+        seal_id: SealId,
+        reason: Option<String>,
     ) -> anyhow::Result<()>;
 
     /// Record a `/provision` validation failure for visibility. When
@@ -666,20 +742,27 @@ pub trait DeploymentRepo: Send + Sync {
         generation: Option<i64>,
     ) -> anyhow::Result<bool>;
 
-    /// Atomically flip every deployment whose `provision_deadline` has
-    /// passed AND whose `container_stage` is still `Submitted` to
-    /// `Failed { reason }`, clearing the spent deadline. Returns the
-    /// affected `seal_id`s so the caller can publish
-    /// `WsEvent::ContainerFailed`.
-    ///
-    /// Used by the worker sweep loop to convert "container never
-    /// reached /provision" silent stuck-state into an observable
-    /// Failed for the UI's recovery flow.
-    async fn flip_provision_timeouts(
+    async fn record_provision_refusal(
+        &self,
+        _seal_id: SealId,
+        _reason: String,
+        _generation: Option<i64>,
+    ) -> anyhow::Result<bool> {
+        anyhow::bail!("provision refusals are not implemented")
+    }
+
+    async fn expired_provision_candidates(
         &self,
         now: chrono::DateTime<chrono::Utc>,
-        reason: String,
-    ) -> anyhow::Result<Vec<SealId>>;
+    ) -> anyhow::Result<Vec<ExpiredProvision>>;
+
+    async fn set_provision_stage_if(
+        &self,
+        seal_id: SealId,
+        sandbox_id: &str,
+        expired_before: chrono::DateTime<chrono::Utc>,
+        stage: StageStatus,
+    ) -> anyhow::Result<bool>;
 
     /// Bump `last_heartbeat = now()` for the given deployment. Called
     /// from `POST /status` to track container liveness; the worker
@@ -790,6 +873,14 @@ pub trait DeploymentRepo: Send + Sync {
         status: &ContainerStatus,
     ) -> anyhow::Result<bool>;
 
+    async fn status_token_is_current(
+        &self,
+        _seal_id: SealId,
+        _token_hash: [u8; 32],
+    ) -> anyhow::Result<bool> {
+        anyhow::bail!("status token currency checks are not implemented")
+    }
+
     /// Write a document ONLY onto a row that has never had one — the
     /// container-seeded recovery path (`POST /settings/seed`), which is
     /// agentSeal-signed and so must never be able to overwrite what an owner
@@ -851,21 +942,10 @@ pub trait DeploymentRepo: Send + Sync {
         boot: Option<SettingsBoot>,
     ) -> anyhow::Result<Option<i32>>;
 
-    /// Settle the stages an abandoned job (`ReapCause::Abandoned`) left in
-    /// flight, in one transaction:
-    ///   - storage `Submitted` → `Failed`, so `/retry` re-uploads;
-    ///   - with `starts_identity` (`JobPayload::starts_identity`), storage
-    ///     and mint `NotStarted` → `Failed`: nothing else starts them;
-    ///   - container `Submitted` without a provision deadline gets
-    ///     `container_deadline`, under the same condition as
-    ///     `set_provision_deadline`, leaving the outcome to the
-    ///     provision-timeout sweep (the container may still provision).
-    /// Mint `Submitted` is left alone: its transaction may have landed, and
-    /// `/retry` reconciles it by receipt. Every other stage is untouched.
     async fn resolve_abandoned_stages(
         &self,
         seal_id: SealId,
-        starts_identity: bool,
+        completes_identity: bool,
         reason: String,
         now: chrono::DateTime<chrono::Utc>,
         container_deadline: chrono::DateTime<chrono::Utc>,
@@ -880,13 +960,45 @@ pub trait DeploymentRepo: Send + Sync {
         now: chrono::DateTime<chrono::Utc>,
         threshold_secs: i64,
     ) -> anyhow::Result<Vec<StaleRunner>>;
+
+    async fn set_start_seen_at(
+        &self,
+        _seal_id: SealId,
+        _sandbox_id: &str,
+        _at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> anyhow::Result<bool> {
+        anyhow::bail!("start limit marks are not implemented")
+    }
+
+    async fn clear_start_seen_at(&self, _seal_id: SealId) -> anyhow::Result<()> {
+        anyhow::bail!("start limit marks are not implemented")
+    }
+
+    async fn set_container_warning(
+        &self,
+        _seal_id: SealId,
+        _reason: String,
+        _at: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<bool> {
+        anyhow::bail!("container warnings are not implemented")
+    }
+
+    async fn set_container_warning_for_boot(
+        &self,
+        _seal_id: SealId,
+        _token_hash: [u8; 32],
+        _expected_stage_tag: &'static str,
+        _reason: String,
+        _at: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<bool> {
+        anyhow::bail!("boot-bound container warnings are not implemented")
+    }
 }
 
 /// A running deployment whose last heartbeat is older than the staleness
 /// window.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StaleRunner {
-    pub seal_id: SealId,
+pub struct StaleRunner {    pub seal_id: SealId,
     pub sandbox_id: Option<String>,
     /// Whether the current container completed a 0.4 provision (the row
     /// holds its container record), so it holds a status token and a silent
@@ -895,6 +1007,33 @@ pub struct StaleRunner {
     /// ownership change revoked the container: such a heartbeat is stale
     /// whether or not the agent is alive.
     pub can_report: bool,
+    pub start_seen_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpiredProvision {
+    pub seal_id: SealId,
+    pub sandbox_id: Option<String>,
+    pub timeout_reason: Option<String>,
+    pub start_seen_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub deadline: chrono::DateTime<chrono::Utc>,
+    pub provisioned: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxAtRest {
+    pub seal_id: SealId,
+    pub sandbox_id: String,
+    pub stage: String,
+    pub changed_at: chrono::DateTime<chrono::Utc>,
+    pub is_boot_on: bool,
+    pub has_ticket: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentitySettled {
+    Proven,
+    Retired,
 }
 
 // ── Idempotency ─────────────────────────────────────────────────────────

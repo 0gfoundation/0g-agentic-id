@@ -25,10 +25,6 @@
 //! recovered signer is compared against the owner read LIVE from the chain
 //! (same rule as `lifecycle_auth`), on READ as well as write: an indexed
 //! column that lags would let a seller keep reading and configuring an agent
-//! they already sold. Another signer passes only as the operator whose
-//! current grant lists `settings` (`auth::operator::authorize_delegate`). The document is the owner's, so it is not part of any
-//! public tier — `GET /deployment/:seal_id` and the `/deployments` listings
-//! do not carry it, and this route is the only way to read it.
 //!
 //! A write is compare-and-swap on `settings_version` (`base version` in the
 //! signed message, 0 meaning "I believe there is no document yet"). A stale
@@ -37,7 +33,7 @@
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use alloy::primitives::Address;
-use attestor_shared::auth::operator::route;
+use attestor_shared::auth::delegation::route;
 use attestor_shared::auth::settings::{
     parse_owner_message, settings_digest_hex, verify_seed_signature, OwnerMessage,
 };
@@ -321,7 +317,7 @@ fn owner_auth_parts(headers: &HeaderMap) -> ApiResult<(String, Vec<u8>, OwnerMes
     let msg = header_str(headers, "X-Auth-Message")?;
     let sig = header_sig(headers, "X-Auth-Signature")?;
     let parsed = parse_owner_message(&msg).map_err(|e| ApiError::bad_request(e.to_string()))?;
-    let skew = (Utc::now().timestamp() - parsed.timestamp).abs();
+    let skew = (super::lifecycle_auth::delegation_now() - parsed.timestamp).abs();
     if skew > AUTH_WINDOW_SECS {
         return Err(ApiError::unauthorized(
             "stale or future X-Auth-Message timestamp",
@@ -330,8 +326,6 @@ fn owner_auth_parts(headers: &HeaderMap) -> ApiResult<(String, Vec<u8>, OwnerMes
     Ok((msg, sig, parsed))
 }
 
-/// The signature must recover to the agent's authority right now: the live
-/// owner, or the operator whose current grant lists `settings`.
 async fn authorize_owner(
     state: &AppState,
     d: &Deployment,
@@ -498,6 +492,7 @@ mod tests {
         pub(crate) agent_seal: PrivateKeySigner,
         pub(crate) seal_id: SealId,
         pub(crate) repo: Arc<InMemoryDeploymentRepo>,
+        pub(crate) chain: Arc<MockChain>,
     }
 
     pub(crate) fn make_setup() -> Setup {
@@ -530,7 +525,9 @@ mod tests {
             provisioned_at: None,
             container_record: None,
             provision_deadline: None,
-            last_provision_error: None,
+            provision_timeout_reason: None,
+            start_seen_at: None,
+            last_provision_error: None, last_provision_refusal: None,
             last_provision_error_at: None,
             container_status: None,
             settings: None,
@@ -541,13 +538,14 @@ mod tests {
             created_at: now,
             updated_at: now,
         });
+        let chain = Arc::new(MockChain::new());
         let state = AppState {
             providers: Arc::new(
                 attestor_shared::provider_registry::MemoryProviderRegistry::default(),
             ),
             cfg: test_config(),
             crypto: Arc::new(RealCrypto::new_for_test([0u8; 32])),
-            chain: Arc::new(MockChain::new()),
+            chain: chain.clone(),
             sandbox: Arc::new(MockSandbox),
             deployments: repo.clone(),
             credentials: attestor_shared::credentials_repo::in_memory(),
@@ -557,13 +555,14 @@ mod tests {
             events: Arc::new(InMemoryEventBus::new()),
             delegations: attestor_shared::auth::delegation_store::in_memory(),
             sandbox_grantee: None,
-        };
+            };
         Setup {
             state,
             owner,
             agent_seal,
             seal_id,
             repo,
+            chain,
         }
     }
 
@@ -1536,6 +1535,211 @@ mod delegation_tests {
     }
 
     #[tokio::test]
+    async fn at_the_row_cap_an_unstored_record_settings_read_is_429() {
+        let s = make_setup();
+        let now = Utc::now().timestamp();
+        for n in 0..500u32 {
+            let mut id = [0u8; 32];
+            id[..4].copy_from_slice(&n.to_be_bytes());
+            attestor_shared::auth::delegation_store::DelegationRepo::record_seen(
+                s.state.delegations.as_ref(),
+                &DelegationWire {
+                    owner: s.owner.address(),
+                    holder: Address::repeat_byte(2),
+                    kind: "session".into(),
+                    agents: vec![],
+                    permissions: preset(),
+                    expires_at: now + 86_400,
+                    issued_at: now,
+                    id: B256::from(id),
+                },
+                &[1u8; 65],
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        }
+        let holder = holder();
+        let record = record(&s.owner, &holder, "session", vec![], preset());
+        let msg = read_msg(s.seal_id);
+        let headers = auth_and_record(&holder, &msg, &record, &s.owner);
+        let err = handle_get(
+            State(s.state.clone()),
+            Query(ReadParams {
+                seal_id: format!("0x{}", hex::encode(SEAL)),
+            }),
+            headers,
+        )
+        .await
+        .err()
+        .expect("a record that cannot be stored must not authorize a read");
+        assert_eq!(err.status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(err.code, "too_many_records");
+    }
+
+    #[tokio::test]
+    async fn the_read_route_names_every_pinned_vector_refusal() {
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../docs/delegation-vectors.json"
+        ))
+        .expect("shared vectors"))
+        .expect("shared vectors are JSON");
+        super::super::lifecycle_auth::freeze_delegation_now(v["now"].as_i64().unwrap());
+        for case in v["cases"].as_array().unwrap() {
+            let mut s = make_setup();
+            s.state.cfg.chain_id = v["domain"]["chain_id"].as_u64().unwrap();
+            s.state.cfg.agentic_id_addr = v["domain"]["verifying_contract"]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            let seal: SealId = case["agent_seal_id"].as_str().unwrap().parse().unwrap();
+            let agent_seal: Address = case["agent_seal"].as_str().unwrap().parse().unwrap();
+            let record = attestor_shared::auth::delegation::DelegationWire::parse_strict(
+                &serde_json::to_vec(&case["record"]).unwrap(),
+            )
+            .unwrap();
+            s.repo.seed(Deployment {
+                seal_id: seal,
+                agent_seal_addr: agent_seal,
+                owner: case["live_owner"].as_str().unwrap().parse::<Address>().unwrap(),
+                agent_id: None,
+                agent_uri: String::new(),
+                agent_card: serde_json::Value::Object(Default::default()),
+                i_data: Vec::new(),
+                framework: None,
+                clone_params: None,
+                phase: attestor_shared::DeploymentPhase::Deploying,
+                storage_stage: attestor_shared::StageStatus::NotStarted,
+                mint_stage: attestor_shared::StageStatus::NotStarted,
+                container_stage: attestor_shared::StageStatus::NotStarted,
+                sandbox_id: Some("sb-1".into()),
+                provisioned_at: None,
+                container_record: None,
+                provision_deadline: None,
+                provision_timeout_reason: None,
+                start_seen_at: None,
+                last_provision_error: None, last_provision_refusal: None,
+                last_provision_error_at: None,
+                container_status: None,
+                settings: Some(serde_json::json!({"model": "gpt-oss-120b"})),
+                settings_last_good: None,
+                settings_version: 0,
+                settings_confirmed_version: 0,
+                settings_attempts: 0,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            });
+            let holder = {
+                let role_key = |role: &str| {
+                    PrivateKeySigner::from_bytes(&alloy::primitives::B256::from(
+                        alloy::primitives::keccak256(
+                            format!("AgentDNA delegation {role} test key").as_bytes(),
+                        ),
+                    ))
+                    .unwrap()
+                };
+                let pinned = v["keys"]["holder"].as_str().unwrap().to_lowercase();
+                let other = v["keys"]["other"].as_str().unwrap().to_lowercase();
+                let signer = case["signer"].as_str().unwrap().to_lowercase();
+                if signer == other {
+                    role_key("other")
+                } else {
+                    assert_eq!(signer, pinned, "{}: unexpected signer role", case["name"]);
+                    role_key("holder")
+                }
+            };
+            if case["owner_since"].as_i64().unwrap_or(0) > 0 {
+                s.state
+                    .credentials
+                    .advance_ownership_epoch(seal, 100, case["owner_since"].as_i64().unwrap())
+                    .await
+                    .unwrap();
+            }
+            if let Some(pinned) = case["revoked"].as_array() {
+                for id in pinned {
+                    let id: B256 = id.as_str().unwrap().parse().unwrap();
+                    attestor_shared::auth::delegation_store::DelegationRepo::revoke(
+                        s.state.delegations.as_ref(),
+                        id,
+                        record.owner,
+                        Utc::now(),
+                    )
+                    .await
+                    .unwrap();
+                }
+            }
+            let msg = attestor_shared::auth::settings::owner_read_message(
+                seal,
+                v["now"].as_i64().unwrap(),
+                0,
+            );
+            let mut headers = auth_headers(&holder, &msg);
+            use base64::Engine as _;
+            headers.insert(
+                "X-Delegation-Record",
+                B64.encode(&serde_json::to_vec(&record).unwrap()).parse().unwrap(),
+            );
+            headers.insert(
+                "X-Delegation-Signature",
+                case["signature"].as_str().unwrap().parse().unwrap(),
+            );
+            let result = handle_get(
+                State(s.state.clone()),
+                Query(ReadParams {
+                    seal_id: format!("{seal:#x}"),
+                }),
+                headers,
+            )
+            .await;
+            let pinned = case["expect"].as_str().unwrap();
+            let route_permission = case["permission"].as_str().unwrap();
+            let route_has_settings = record.permissions.iter().any(|p| p == "settings");
+            let expect = if pinned == "allow" {
+                if route_has_settings {
+                    "allow"
+                } else {
+                    "missing_permission"
+                }
+            } else if pinned == "unknown_permission"
+                && attestor_shared::auth::delegation::Permission::from_name(route_permission)
+                    .is_none()
+                && route_has_settings
+            {
+                "allow"
+            } else {
+                pinned
+            };
+            match (result, expect) {
+                (Ok((status, _)), "allow") => {
+                    assert_eq!(status, StatusCode::OK, "{}", case["name"]);
+                }
+                (Err(err), refusal) => {
+                    assert_eq!(
+                        err.code, refusal,
+                        "{}: the refusal name is the error code: {}",
+                        case["name"], err.message
+                    );
+                    assert!(
+                        err.message.contains(&format!("delegation: {refusal}")),
+                        "{}: {}",
+                        case["name"],
+                        err.message
+                    );
+                }
+                (Ok((status, _)), refusal) => {
+                    panic!("{} expected {refusal}, got {status}", case["name"]);
+                }
+                (Err(err), "allow") => {
+                    panic!("{} expected allow, got {err:?}", case["name"]);
+                }
+            }
+        }
+        super::super::lifecycle_auth::freeze_delegation_now(0);
+    }
+
+    #[tokio::test]
     async fn a_session_record_holder_reads_the_document() {
         let s = make_setup();
         s.repo
@@ -1560,7 +1764,7 @@ mod delegation_tests {
         let seen = s
             .state
             .delegations
-            .get(record.id)
+            .get(record.owner, record.id)
             .await
             .unwrap()
             .expect("the record is remembered");
@@ -1590,6 +1794,175 @@ mod delegation_tests {
         .await
         .expect("an operator record with settings may read");
         assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_v1_operator_grant_never_reaches_the_non_lifecycle_routes() {
+        use attestor_shared::auth::operator::OperatorGrant;
+        use attestor_shared::sandbox::eip191_digest;
+        let s = make_setup();
+        let operator = PrivateKeySigner::random();
+        let canonical = serde_json::json!({
+            "domain": "AgenticID.Operator.v1", "chain_id": s.state.cfg.chain_id,
+            "contract": s.state.cfg.agentic_id_addr, "seal_id": s.seal_id,
+            "owner": s.owner.address(), "base_version": 0, "operator": operator.address(),
+            "allow_recreate": true, "expires_at": 0,
+            "issued_at": Utc::now().timestamp() - 10,
+        });
+        let bytes = serde_json::to_vec(&canonical).unwrap();
+        let signature: Vec<u8> = s
+            .owner
+            .sign_hash_sync(&B256::from(eip191_digest(&bytes)))
+            .unwrap()
+            .into();
+        s.repo
+            .compare_and_swap_operator(
+                s.seal_id,
+                0,
+                OperatorGrant {
+                    version: 1,
+                    owner: s.owner.address(),
+                    signed_message_b64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+                    signature: alloy::primitives::Bytes::from(signature),
+                    checkpoint_acceptance: None,
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let msg = read_msg(s.seal_id);
+        let headers = auth_headers(&operator, &msg);
+        let err = handle_get(
+            State(s.state.clone()),
+            Query(ReadParams {
+                seal_id: format!("0x{}", hex::encode(SEAL)),
+            }),
+            headers,
+        )
+        .await
+        .err()
+        .expect("a v1 grant holder is not the owner on /settings");
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+        let owner_headers = auth_headers(&s.owner, &msg);
+        let (status, _) = handle_get(
+            State(s.state.clone()),
+            Query(ReadParams {
+                seal_id: format!("0x{}", hex::encode(SEAL)),
+            }),
+            owner_headers,
+        )
+        .await
+        .expect("the owner reads as ever");
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_record_issued_before_a_transfer_that_predates_epoch_time_is_refused() {
+        let s = make_setup();
+        let holder = holder();
+        let record = record(&s.owner, &holder, "session", vec![], preset());
+        s.state
+            .credentials
+            .set_epoch(s.seal_id, 100)
+            .await
+            .unwrap();
+        s.chain.set_block_timestamp(100, record.issued_at + 1);
+        let msg = read_msg(s.seal_id);
+        let headers = auth_and_record(&holder, &msg, &record, &s.owner);
+        let err = handle_get(
+            State(s.state.clone()),
+            Query(ReadParams {
+                seal_id: format!("0x{}", hex::encode(SEAL)),
+            }),
+            headers,
+        )
+        .await
+        .err()
+        .expect("a record from before a transfer recorded without its timestamp never applies");
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            s.state.credentials.epoch_time(s.seal_id).await.unwrap(),
+            Some(record.issued_at + 1),
+            "the missing timestamp is read once and stored"
+        );
+        let mut later = record.clone();
+        later.issued_at += 2;
+        let msg = read_msg(s.seal_id);
+        let headers = auth_and_record(&holder, &msg, &later, &s.owner);
+        let (status, _) = handle_get(
+            State(s.state.clone()),
+            Query(ReadParams {
+                seal_id: format!("0x{}", hex::encode(SEAL)),
+            }),
+            headers,
+        )
+        .await
+        .expect("a record issued at or after the transfer applies");
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_record_issued_before_the_owner_took_the_agent_is_refused() {
+        let s = make_setup();
+        let holder = holder();
+        let mut record = record(&s.owner, &holder, "session", vec![], preset());
+        s.state
+            .credentials
+            .advance_ownership_epoch(s.seal_id, 100, record.issued_at + 1)
+            .await
+            .unwrap();
+        let msg = read_msg(s.seal_id);
+        let headers = auth_and_record(&holder, &msg, &record, &s.owner);
+        let err = handle_get(
+            State(s.state.clone()),
+            Query(ReadParams {
+                seal_id: format!("0x{}", hex::encode(SEAL)),
+            }),
+            headers,
+        )
+        .await
+        .err()
+        .expect("a record from before the transfer never applies");
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+        record.issued_at += 1;
+        let msg = read_msg(s.seal_id);
+        let headers = auth_and_record(&holder, &msg, &record, &s.owner);
+        let (status, _) = handle_get(
+            State(s.state.clone()),
+            Query(ReadParams {
+                seal_id: format!("0x{}", hex::encode(SEAL)),
+            }),
+            headers,
+        )
+        .await
+        .expect("a record issued at or after the transfer applies");
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn an_operator_record_outside_the_operator_set_is_refused() {
+        let s = make_setup();
+        let holder = holder();
+        let record = record(
+            &s.owner,
+            &holder,
+            "operator",
+            vec![format!("0x{}", hex::encode(SEAL))],
+            vec!["settings".into(), "credentials".into()],
+        );
+        let msg = read_msg(s.seal_id);
+        let headers = auth_and_record(&holder, &msg, &record, &s.owner);
+        let err = handle_get(
+            State(s.state.clone()),
+            Query(ReadParams {
+                seal_id: format!("0x{}", hex::encode(SEAL)),
+            }),
+            headers,
+        )
+        .await
+        .err()
+        .expect("an operator record never carries credentials");
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

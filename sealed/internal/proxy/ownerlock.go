@@ -62,6 +62,9 @@ func (s *Server) ObserveOwner(owner string) (locked, changed bool) {
 	cancels := s.lock.cancels
 	s.lock.cancels = nil
 	s.lock.mu.Unlock()
+	s.delegationOwnerMu.Lock()
+	s.delegationOwnerCache = nil
+	s.delegationOwnerMu.Unlock()
 	for _, cancel := range cancels {
 		cancel()
 	}

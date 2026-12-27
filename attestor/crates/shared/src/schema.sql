@@ -66,6 +66,12 @@ UPDATE deployments SET container_pubkey = NULL
 -- container never got far enough to call /provision at all.
 -- NULL means "no deadline tracked" (legacy rows or no sandbox yet).
 ALTER TABLE deployments ADD COLUMN IF NOT EXISTS provision_deadline TIMESTAMPTZ;
+ALTER TABLE deployments ADD COLUMN IF NOT EXISTS provision_timeout_reason TEXT;
+-- The worker's clock for the 30-minute limit on StartStuck sandboxes: set
+-- by the first pass of the sweep or the deadline that sees the view,
+-- cleared when the view is anything else and on every owner start, stop,
+-- reset, transfer and new deploy.
+ALTER TABLE deployments ADD COLUMN IF NOT EXISTS start_seen_at TIMESTAMPTZ;
 -- A deadline is only live while the container stage is Submitted. Releases
 -- before 0.4 failed a timed-out or refused boot without clearing it; such a
 -- leftover would fail the next boot of that agent while its sandbox is still
@@ -81,6 +87,7 @@ UPDATE deployments SET provision_deadline = NULL
 -- having to grep logs. NULL until first failure.
 ALTER TABLE deployments ADD COLUMN IF NOT EXISTS last_provision_error    TEXT;
 ALTER TABLE deployments ADD COLUMN IF NOT EXISTS last_provision_error_at TIMESTAMPTZ;
+ALTER TABLE deployments ADD COLUMN IF NOT EXISTS last_provision_refusal  TEXT;
 
 -- The last status the current container reported on /status
 -- ({"level","reason","at"}). The phase folds a `warning` into running, so
@@ -324,43 +331,51 @@ ALTER TABLE inference_provider_registry ADD COLUMN IF NOT EXISTS publisher BYTEA
 ALTER TABLE inference_provider_registry DROP COLUMN IF EXISTS acceptance_mac;
 
 -- ── Credential sets (sealed credential proxy) ────────────────────────────
--- One row per seal and holder: the set its holder signed (auth::credentials)
--- as posted and the values the container wrote back for that version. The
--- holder is the agent's owner, or the operator its grant lets keep a set.
--- Every holder's set is deleted when the agent changes hands.
+-- One row per seal: the set the owner signed as posted and the values the
+-- container wrote back for that version. The set is deleted when the agent
+-- changes hands.
 CREATE TABLE IF NOT EXISTS credential_sets (
-    seal_id     BYTEA  NOT NULL,
-    holder      BYTEA  NOT NULL,
+    seal_id     BYTEA  PRIMARY KEY,
     owner       BYTEA  NOT NULL,
     owner_epoch BIGINT NOT NULL DEFAULT 0,
     version     BIGINT NOT NULL DEFAULT 0,
     document    JSONB  NOT NULL,
     writebacks  JSONB  NOT NULL DEFAULT '{}'::jsonb,
-    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
-    PRIMARY KEY (seal_id, holder)
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_credential_sets_owner ON credential_sets (owner);
-ALTER TABLE credential_sets ADD COLUMN IF NOT EXISTS holder BYTEA;
-UPDATE credential_sets SET holder = owner WHERE holder IS NULL;
-ALTER TABLE credential_sets ALTER COLUMN holder SET NOT NULL;
 DO $$
 BEGIN
-    IF NOT EXISTS (
-        SELECT 1 FROM pg_index i
-        JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
-        WHERE i.indrelid = 'credential_sets'::regclass AND i.indisprimary AND a.attname = 'holder'
+    IF EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND table_name = 'credential_sets'
+          AND column_name = 'holder'
     ) THEN
+        DELETE FROM credential_sets WHERE holder <> owner;
+        DELETE FROM credential_sets c
+         WHERE c.ctid NOT IN (
+             SELECT DISTINCT ON (b.seal_id) b.ctid FROM credential_sets b
+              WHERE b.holder = b.owner
+              ORDER BY b.seal_id, b.owner_epoch DESC, b.version DESC
+         );
         ALTER TABLE credential_sets DROP CONSTRAINT IF EXISTS credential_sets_pkey;
-        ALTER TABLE credential_sets ADD PRIMARY KEY (seal_id, holder);
+        ALTER TABLE credential_sets ADD PRIMARY KEY (seal_id);
+        ALTER TABLE credential_sets DROP COLUMN holder;
     END IF;
 END $$;
 -- Ownership epoch per seal: the block of the agent's last transfer (0 =
 -- never transferred). A set signed for an earlier epoch is refused, so a set
 -- the agent's earlier owner signed can never be reinstated.
 CREATE TABLE IF NOT EXISTS credential_epochs (
-    seal_id BYTEA PRIMARY KEY,
-    epoch   BIGINT NOT NULL
+    seal_id    BYTEA  PRIMARY KEY,
+    epoch      BIGINT NOT NULL,
+    epoch_time BIGINT
 );
+ALTER TABLE credential_epochs ADD COLUMN IF NOT EXISTS epoch_time BIGINT;
+ALTER TABLE credential_epochs ALTER COLUMN epoch_time DROP NOT NULL;
+ALTER TABLE credential_epochs ALTER COLUMN epoch_time SET DEFAULT NULL;
+UPDATE credential_epochs SET epoch_time = NULL WHERE epoch_time = 0;
 -- The container's last reported count of requests waiting for the owner
 -- (signed status reports), and the count last notified, so the owner is
 -- told when it rises, not on every report.
@@ -429,7 +444,7 @@ CREATE TABLE IF NOT EXISTS runtime_create_results (
 ALTER TABLE runtime_create_results ADD COLUMN IF NOT EXISTS last_attempt TIMESTAMPTZ;
 
 CREATE TABLE IF NOT EXISTS delegation_records (
-    id bytea PRIMARY KEY,
+    id bytea NOT NULL,
     owner text NOT NULL,
     holder text NOT NULL,
     kind text NOT NULL,
@@ -441,18 +456,59 @@ CREATE TABLE IF NOT EXISTS delegation_records (
     first_seen timestamptz NOT NULL,
     last_seen timestamptz NOT NULL,
     revoked boolean NOT NULL DEFAULT false,
-    revoked_at timestamptz
+    revoked_at timestamptz,
+    PRIMARY KEY (owner, id)
 );
-
+DO $$
+DECLARE
+    pk_cols text[];
+BEGIN
+    SELECT array_agg(a.attname ORDER BY a.attname) INTO pk_cols
+      FROM pg_index i
+      JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey)
+     WHERE i.indrelid = 'delegation_records'::regclass AND i.indisprimary;
+    IF pk_cols IS DISTINCT FROM ARRAY['id', 'owner'] THEN
+        ALTER TABLE delegation_records DROP CONSTRAINT IF EXISTS delegation_records_pkey;
+        ALTER TABLE delegation_records ADD PRIMARY KEY (owner, id);
+    END IF;
+END $$;
+UPDATE delegation_records
+   SET holder = '0x0000000000000000000000000000000000000000'
+ WHERE holder = '0';
+DELETE FROM delegation_records WHERE owner = '0';
 CREATE INDEX IF NOT EXISTS delegation_records_owner ON delegation_records (owner);
 CREATE INDEX IF NOT EXISTS delegation_records_holder ON delegation_records (holder);
+
+CREATE TABLE IF NOT EXISTS delegation_envelope_nonces (
+    nonce text PRIMARY KEY,
+    seen_at timestamptz NOT NULL DEFAULT now()
+);
 
 CREATE TABLE IF NOT EXISTS delegation_session_cutoffs (
     owner text PRIMARY KEY,
     cutoff bigint NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS delegation_revoke_sessions_watermarks (
+CREATE TABLE IF NOT EXISTS delegation_operator_cutoffs (
     owner text PRIMARY KEY,
-    request_ts bigint NOT NULL
+    cutoff bigint NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS delegation_revoke_sessions_watermarks (
+    owner text NOT NULL,
+    kind text NOT NULL DEFAULT 'session',
+    request_ts bigint NOT NULL,
+    PRIMARY KEY (owner, kind)
+);
+ALTER TABLE delegation_revoke_sessions_watermarks
+    ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT 'session';
+ALTER TABLE delegation_revoke_sessions_watermarks
+    DROP CONSTRAINT IF EXISTS delegation_revoke_sessions_watermarks_pkey;
+DO $$
+BEGIN
+    ALTER TABLE delegation_revoke_sessions_watermarks
+        ADD PRIMARY KEY (owner, kind);
+EXCEPTION
+    WHEN duplicate_table THEN NULL;
+END
+$$;
