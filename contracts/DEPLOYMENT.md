@@ -562,8 +562,8 @@ Migration: 2026-10-19 07:54–08:01 UTC, blocks 60946923–60947793 (AgenticID
 
 | Contract | Address | VERSION |
 |---|---|---|
-| AgenticID proxy | `0x5BB50987521A3fb7Da6Cd6aCC0ad1061D975B24A` | **1.4.0** (trust read from the TrustRegistry below — beacon-upgraded 2026-11-12 03:00:53 UTC, upgrade block 65156470; 1.3.0 on 2026-10-26; 1.2.0 on 2026-10-21; 1.1.0 audit on 2026-08-06; §7) |
-| AgenticID impl | `0xFB13f0F3dBD30f55E9F1Da8C6733B02cD497E833` | fixes TrustRegistry `0x71b4…5b17` (`trustRegistry()`); no linked library. Previous: 1.3.0 `0x2faDD255A327d3bB47cE7d94eF4921Bce1623e6B` (links AttestorAppBindingLib `0xC6a9…a01E`), 1.2.0 `0x05cd3114a60fdbd183b0939f85d78e7227406135`, 1.1.0 `0x99484dd8…2F70` |
+| AgenticID proxy | `0x5BB50987521A3fb7Da6Cd6aCC0ad1061D975B24A` | **1.5.0** (`update` / `updateAt` also from a trusted attestor — beacon-upgraded 2026-12-27 08:03 UTC, schedule `0xb9cf9cf6918bba8f6e2ab4335b65f5759f759b65923f13496b7b527a8fe3977f`, execute `0x6b8d549a4e416adadcdbe74280c3fa042bc406464937361065d3216b19757662`, block 73174277; 1.4.0 (trust read from the TrustRegistry below) on 2026-11-12 03:00:53 UTC, upgrade block 65156470; 1.3.0 on 2026-10-26; 1.2.0 on 2026-10-21; 1.1.0 audit on 2026-08-06; §7) |
+| AgenticID impl | `0x782bB9C258cE0618fe536ccEd59f1824F0a9C0D4` | 1.5.0 (deploy `0xf6eb4ee313715bcdc189c565ffe311890ddb5b95c58ecd5e61caa89b70e24d88`, 23,811 bytes; source not verified on chainscan yet); fixes TrustRegistry `0x71b4…5b17` (`trustRegistry()`); no linked library. Previous: 1.4.0 `0xFB13f0F3dBD30f55E9F1Da8C6733B02cD497E833`, 1.3.0 `0x2faDD255A327d3bB47cE7d94eF4921Bce1623e6B` (links AttestorAppBindingLib `0xC6a9…a01E`), 1.2.0 `0x05cd3114a60fdbd183b0939f85d78e7227406135`, 1.1.0 `0x99484dd8…2F70` |
 | AgenticID beacon | `0x2c60DAF0c41A9FABB8Be1F452F1DD6AE0266F431` | |
 | AttestorAppBindingLib (linked library — stateless, no proxy) | `0xC6a9DcfAe6545c820A97f7a6A60DbC8ED791a01E` | deployed 2026-10-26 with the 1.3.0 impl; 1.4.0 links none |
 | TrustRegistry proxy | `0x71b4dae94C8201169F0F93cAF85aa953650c5b17` | **1.1.0** (guardian — beacon-upgraded 2026-11-13, schedule `0x85093819c81be61a394005b5a2b25bd1ae6b5811bbd35c754afdbc53309d1af9`, execute `0x51a90798c915299d4928f66d0c3990aa0ebff229d887a3e15029ccd24d647eb0`, block 65339219). Owner the Timelock below since block 65339465 (`HandOverTrustRegistry` multicall `0xe2a9ce2ec44632c168920bb400d5e583eca4daf640bd329e56565d24770f7f76`: guardian `0x2AB7…a0B3`, Timelock proposed; `acceptOwnership` scheduled `0xe1e24fff6e059b1d7e133e9f823830b2c0bab5e08a661bc9da2ef009b35cfb8d` and executed `0xa43e387df98cf8881e07b2743a4740aaa42a6568e2817096520f338e37a704f7`); guardian `0x2AB7…a0B3`. 1.0.0 deployed 2026-11-12 (`DeployTrustRegistry.s.sol`; owner `0x2AB7…a0B3` until the hand-over). Lists copied from AgenticID 1.3.0 by `MigrateTrust.s.sol` in one multicall (tx `0x9d6c5350b8abd9294356424472799f06fa6855fe1cf51c60e7b06643b02c7237`): the two bound attestors below, instance binding required, and the image list holding the four `pr229r2` images (openclaw `0x189913ef…5aca`, hermes `0xadc5e6d3…9ec4`, prime `0x9a6809bc…caca7`, 0g-harness `0xfb712f51…72f7`); the 148 other image hashes AgenticID listed were left behind. The sealed and harness lists started empty |
@@ -769,14 +769,15 @@ the proxy was deployed at it):
 
 | Contract | dev VERSION | test VERSION | mainnet VERSION |
 |---|---|---|---|
-| AgenticID | **1.4.0** (2026-11-12) | **1.4.0** (2026-11-19) | **1.4.0** (2026-11-28) |
+| AgenticID | **1.5.0** (2026-12-27) | **1.4.0** (2026-11-19) | **1.4.0** (2026-11-28) |
 | TrustRegistry | **1.1.0** (2026-11-13) | **1.1.0** (deployed 2026-11-19) | **1.1.0** (deployed 2026-11-24) |
 | TEEDataVerifier | **1.2.0** (2026-10-21) | **1.2.0** (2026-10-23) | **1.2.0** (2026-11-02) |
 | AgenticIDReputationRegistry (deprecated) | **1.2.0**, paused | **1.2.0**, paused | — (not deployed) |
 | VerifiedFeedbackRegistry | **1.3.0** (2026-11-12) | **1.3.0** (2026-11-19) | **1.3.0** (2026-11-28) |
 | CloneGate | **1.2.0** (2026-12-01) | **1.2.0** (2026-12-06) | **1.2.0** (2026-12-09) |
 
-> All three environments run the source's AgenticID **1.4.0** with
+> Dev runs AgenticID **1.5.0** since 2026-12-27, test and mainnet
+> **1.4.0**; all three with
 > TrustRegistry **1.1.0** (AgenticID's `trustRegistry()`: dev `0x71b4…5b17`,
 > test `0xB667…Eb6f`, mainnet `0xb9F8…57Af`; §6.2 / §6.1 / §6.2m),
 > VerifiedFeedbackRegistry **1.3.0** and FeedbackBatcher v5 — dev since
@@ -836,6 +837,13 @@ Changelog:
   Timelock (UPGRADING.md "TrustRegistry 1.1.0 and the owner move"). 5,905 B.
   Rollback to 1.0.0 leaves `guardian` unread; removing trust is then the
   owner's alone, through the Timelock once it owns the registry.
+- **AgenticID 1.5.0 — dev beacon-upgraded 2026-12-27 (upgrade block
+  73174277; §6.2)** — `update` and `updateAt` are also open to an attestor
+  that the TrustRegistry trusts, so that the attestor can send and pay for an
+  agent's saves; the agent's seal keeps the right, the owner and everybody
+  else still have none. Storage layout, events and reads are those of 1.4.0,
+  and the way back to 1.4.0 was tried on a fork (UPGRADING.md "AgenticID
+  1.5.0: commits sent by the attestor").
 - **AgenticID 1.4.0 + TrustRegistry 1.0.0 — dev beacon-upgraded 2026-11-12
   (upgrade block 65156470; §6.2), test 2026-11-19 (upgrade block 66433234,
   on TrustRegistry 1.1.0; §6.1), mainnet 2026-11-28 (upgrade block 51673123,
