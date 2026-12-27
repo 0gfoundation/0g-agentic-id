@@ -138,10 +138,6 @@ impl AccountService for HttpAccountService {
         self.inner.extend_key(key_id, expires_at).await
     }
 
-    async fn revoke_key(&self, key_id: &str) -> Result<(), crate::account_service::AccountError> {
-        self.inner.revoke_key(key_id).await
-    }
-
     async fn cards(
         &self,
         account_id: &str,

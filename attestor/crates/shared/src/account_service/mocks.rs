@@ -31,7 +31,6 @@ pub enum AccountCall {
         address: Address,
     },
     ExtendKey(String, i64),
-    RevokeKey(String),
     Cards(String),
     TakeCard(String, String),
     LeaveCard(String, String),
@@ -197,6 +196,13 @@ impl MockAccountService {
         assert_eq!(card.state, CardState::Active, "only a live card is ended");
         card.state = CardState::HandingBack;
         card.ends_at = Some(ends_at);
+    }
+
+    /// Somebody revokes a key at the service itself.
+    pub fn revoke(&self, key_id: &str) {
+        let mut state = self.state.lock().unwrap();
+        let key = state.keys.get_mut(key_id);
+        key.expect("a key of this service").revoked = true;
     }
 
     /// Whether this 0G account has money. All have some until told otherwise.
@@ -372,19 +378,6 @@ impl AccountService for MockAccountService {
                 Ok(())
             }
             _ => Err(refused("extend_key", "not_found")),
-        }
-    }
-
-    async fn revoke_key(&self, key_id: &str) -> Result<(), AccountError> {
-        self.take("revoke_key", AccountCall::RevokeKey(key_id.into()))
-            .await?;
-        let mut state = self.state.lock().unwrap();
-        match state.keys.get_mut(key_id) {
-            Some(key) => {
-                key.revoked = true;
-                Ok(())
-            }
-            None => Err(refused("revoke_key", "not_found")),
         }
     }
 
@@ -643,8 +636,7 @@ mod tests {
             s.add_key(&own(&elsewhere, 1)).await,
             Err(AccountError::KeyTaken)
         );
-        s.revoke_key(&first.key_id).await.unwrap();
-        s.revoke_key(&first.key_id).await.unwrap();
+        s.revoke(&first.key_id);
         assert_eq!(
             s.add_key(&own(&account, 1)).await,
             Err(AccountError::KeyTaken)

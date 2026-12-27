@@ -156,9 +156,6 @@ pub trait AccountService: Send + Sync {
 
     async fn extend_key(&self, key_id: &str, expires_at: i64) -> Result<(), AccountError>;
 
-    /// Ok when it is revoked already.
-    async fn revoke_key(&self, key_id: &str) -> Result<(), AccountError>;
-
     /// Every card this storage account ever had or is offered, newest first.
     /// An offer whose time is over is [`CardState::Over`], whatever it is
     /// called.

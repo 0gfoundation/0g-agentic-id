@@ -127,11 +127,6 @@ impl AccountService for Net {
         })
         .await
     }
-    async fn revoke_key(&self, key_id: &str) -> Result<(), AccountError> {
-        let (inner, key_id) = (self.inner.clone(), key_id.to_string());
-        self.call("revoke_key", async move { inner.revoke_key(&key_id).await })
-            .await
-    }
     async fn cards(&self, account_id: &str) -> Result<Vec<Card>, AccountError> {
         let (inner, account) = (self.inner.clone(), account_id.to_string());
         self.call("cards", async move { inner.cards(&account).await })

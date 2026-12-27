@@ -3,7 +3,7 @@
 
 use crate::account_service::AccountService;
 use crate::agent_storage::{AgentFiles, AgentOwners, AgentStorage};
-use crate::config::{Config, StorageAccounts};
+use crate::config::Config;
 use crate::kms::KmsClient;
 use crate::storage_accounts::rows::StorageStore;
 use alloy::primitives::Address;

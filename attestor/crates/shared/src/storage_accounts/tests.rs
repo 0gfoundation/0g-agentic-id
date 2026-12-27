@@ -795,12 +795,6 @@ async fn a_wanted_offer_is_taken_once_the_live_card_is_left() {
         at("made") < at("left") && at("left") < at("taken"),
         "the key is made first, the live card is left, the offer is taken: {calls:?}"
     );
-    assert!(
-        !calls
-            .iter()
-            .any(|call| matches!(call, AccountCall::RevokeKey(_))),
-        "no key is revoked by hand any more: {calls:?}"
-    );
 }
 
 #[tokio::test]
@@ -2204,17 +2198,6 @@ impl AccountService for Losing {
         answer
     }
 
-    async fn revoke_key(&self, key_id: &str) -> Result<(), AccountError> {
-        let answer = self.inner.revoke_key(key_id).await;
-        if self.lost("revoke_key") {
-            return Err(AccountError::Unavailable {
-                op: "revoke_key",
-                why: "the answer was lost".into(),
-            });
-        }
-        answer
-    }
-
     async fn cards(&self, account_id: &str) -> Result<Vec<Card>, AccountError> {
         let answer = self.inner.cards(account_id).await;
         if self.lost("cards") {
@@ -3395,10 +3378,7 @@ async fn the_standings_of_the_keys_stop_or_do_not_stop_a_start() {
         let standing = if word == "sponsor_cap" {
             storage.ready(agent, LI).await.unwrap_err()
         } else {
-            service
-                .revoke_key(&store.get(agent).await.unwrap().unwrap().key_id.unwrap())
-                .await
-                .unwrap();
+            service.revoke(&store.get(agent).await.unwrap().unwrap().key_id.unwrap());
             storage.ready(agent, LI).await.unwrap_err()
         };
         assert_eq!(
@@ -4467,7 +4447,7 @@ async fn a_guest_key_the_service_no_longer_knows_starts_the_next_number() {
     .await
     .unwrap();
     store.put_guest(&first.row).await.unwrap();
-    service.revoke_key(&first.row.key_id).await.unwrap();
+    service.revoke(&first.row.key_id);
 
     let again = settle::guest_key(
         store.as_ref(),

@@ -225,10 +225,6 @@ impl AccountService for Rewritten {
         self.inner.extend_key(key_id, expires_at).await
     }
 
-    async fn revoke_key(&self, key_id: &str) -> Result<(), AccountError> {
-        self.inner.revoke_key(key_id).await
-    }
-
     async fn cards(&self, account_id: &str) -> Result<Vec<Card>, AccountError> {
         self.inner.cards(account_id).await
     }
@@ -976,10 +972,6 @@ impl AccountService for RevokedKey {
         })
     }
 
-    async fn revoke_key(&self, key_id: &str) -> Result<(), AccountError> {
-        self.inner.revoke_key(key_id).await
-    }
-
     async fn cards(&self, account_id: &str) -> Result<Vec<Card>, AccountError> {
         self.inner.cards(account_id).await
     }
@@ -1497,7 +1489,6 @@ async fn one_start_with_every_call_slow_ends_inside_its_limits() {
         ("cards", 4),
         ("leave_card", 9),
         ("take_card", 9),
-        ("revoke_key", 9),
         ("add_key", 25),
         ("standing", 4),
     ] {

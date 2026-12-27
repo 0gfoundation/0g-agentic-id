@@ -1,6 +1,6 @@
 //! What the routes, a boot and a merge ask for, against the store.
 
-use super::rows::{RowWrite, Seen, SeenState, StorageRow, StorageStore};
+use super::rows::{RowWrite, SeenState, StorageRow, StorageStore};
 use super::settle::{self, brought_by, max_bytes, month_window, sight, standing_for, standing_of};
 use super::Limits;
 use crate::account_service::{

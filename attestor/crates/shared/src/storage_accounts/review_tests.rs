@@ -45,9 +45,6 @@ impl AccountService for GiverChanged {
     async fn extend_key(&self, key_id: &str, expires_at: i64) -> Result<(), AccountError> {
         self.inner.extend_key(key_id, expires_at).await
     }
-    async fn revoke_key(&self, key_id: &str) -> Result<(), AccountError> {
-        self.inner.revoke_key(key_id).await
-    }
     async fn cards(&self, account_id: &str) -> Result<Vec<Card>, AccountError> {
         let mut cards = self.inner.cards(account_id).await?;
         let cap = self.cap.load(Ordering::SeqCst);
