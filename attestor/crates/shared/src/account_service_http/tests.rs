@@ -2039,6 +2039,37 @@ async fn a_flat_refusal_about_the_key_is_an_answer() {
     assert!(!standing.serves);
     assert_eq!(standing.reason, "no_funds");
     assert_eq!(standing.resets_at, Some(1798805606));
+    for word in ["account_inactive", "key_not_storage"] {
+        let (url, _) = standing_rig(Arc::new(move |_| {
+            (
+                403,
+                format!(
+                    r#"{{"code":"PermissionDenied","reason":"ACCOUNT","message":"no","retry":false,"accountReason":"{word}","consoleUrl":""}}"#
+                ),
+                None,
+            )
+        }))
+        .await;
+        let standing = standing_service(&url).inner.standing(&[0x42; 32]).await.unwrap();
+        assert_eq!((standing.serves, standing.reason.as_str()), (false, word));
+    }
+}
+
+#[tokio::test]
+async fn a_refusal_that_may_be_tried_again_or_is_not_about_the_account_is_no_answer() {
+    for (status, body) in [
+        (403, r#"{"code":"PermissionDenied","reason":"ACCOUNT","message":"later","retry":true,"accountReason":"lookup_rate"}"#),
+        (401, r#"{"code":"Unauthenticated","reason":"ACCOUNT","message":"later","retry":true,"accountReason":"account_unavailable"}"#),
+        (403, r#"{"code":"PermissionDenied","reason":"REGION","message":"no","retry":false}"#),
+        (403, "<html>no</html>"),
+    ] {
+        let (url, _) = standing_rig(Arc::new(move |_| (status, body.into(), None))).await;
+        let said = standing_service(&url).inner.standing(&[0x42; 32]).await;
+        assert!(
+            matches!(&said, Err(AccountError::Unavailable { why, .. }) if *why == format!("status {status}")),
+            "{status} {body}: {said:?}"
+        );
+    }
 }
 
 #[tokio::test]

@@ -424,21 +424,21 @@ async fn the_guest_keys_of_a_merge_are_made_at_once_within_one_request() {
 fn the_money_of_a_guest_at_the_edges() {
     let gib = 1u64 << 30;
     assert_eq!(settle::guest_month_micros(&[]), 1_000);
-    assert_eq!(settle::guest_month_micros(&[0]), 1_005);
-    assert_eq!(settle::guest_month_micros(&[gib]), 251_000);
-    assert_eq!(settle::guest_month_micros(&[gib + 1]), 251_005);
+    assert_eq!(settle::guest_month_micros(&[0]), 1_010);
+    assert_eq!(settle::guest_month_micros(&[gib]), 501_000);
+    assert_eq!(settle::guest_month_micros(&[gib + 1]), 501_010);
     assert_eq!(
         settle::guest_month_micros(&[0, gib]),
-        1_000 + 5 * (1 + 50_000)
+        1_000 + 10 * (1 + 50_000)
     );
     let a_thousand_files_of_one_byte = vec![1u64; 1_000];
     assert_eq!(
         settle::guest_month_micros(&a_thousand_files_of_one_byte),
-        1_000 + 5 * 1_000
+        1_000 + 10 * 1_000
     );
     assert_eq!(
         settle::guest_month_micros(&[u64::MAX]),
-        4_294_967_296_001_000
+        8_589_934_592_001_000
     );
 }
 

@@ -1,6 +1,8 @@
 use super::rows::{GuestRow, MemoryStorageStore, RowWrite, Seen, SeenState, StorageStore};
 use super::settle::{self, guest_month_micros};
-use super::tests::{an_agent_in_order, put_row, settings, world, KEYS, LI};
+use super::tests::{
+    an_agent_in_order, put_row, settings, world, BROKEN_KEY, KEYS, LI, NO_LIST, SWITCHED_OFF,
+};
 use super::{AccountStorage, Limits};
 use crate::account_service::mocks::{address_of, AccountCall, MockAccountService, GRACE_SECS};
 use crate::account_service::{
@@ -19,7 +21,6 @@ use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-const RECORDS: &str = "the attestor cannot read its records at the moment; try again";
 const SERVICE_AWAY: &str = "the 0G account service cannot be reached at the moment; try again";
 
 struct SoldWorld {
@@ -301,12 +302,12 @@ async fn records_that_cannot_be_read_stop_a_start_and_a_boot() {
 
     assert_eq!(
         storage.ready(agent, owner).await.unwrap_err(),
-        StorageError::Unavailable(RECORDS.into()),
+        StorageError::Unavailable(NO_LIST.into()),
         "a start cannot go on as if the agent had no storage"
     );
     assert_eq!(
         storage.for_boot(agent, owner).await.unwrap_err(),
-        StorageError::Unavailable(RECORDS.into()),
+        StorageError::Unavailable(NO_LIST.into()),
         "a boot cannot answer as if the agent had no storage"
     );
 }
@@ -386,7 +387,7 @@ async fn an_account_that_is_not_active_is_our_trouble_not_the_owner_s() {
 
     assert_eq!(
         storage.ready(agent, owner).await.unwrap_err(),
-        StorageError::Unavailable(SERVICE_AWAY.into()),
+        StorageError::Unavailable(BROKEN_KEY.into()),
         "an account that is not active is for AgentDNA to repair, not a word for the owner"
     );
 }
@@ -706,12 +707,12 @@ async fn a_guest_key_is_given_out_only_while_it_lives_and_only_from_its_own_addr
         Some(at.clone()),
     );
     storage.ready(agent, owner).await.unwrap();
+    let first = storage.for_boot(agent, owner).await.unwrap().unwrap();
     at.fetch_add(35 * 86_400, Ordering::SeqCst);
-    assert!(
-        matches!(
-            storage.for_boot(agent, owner).await,
-            Err(StorageError::Unavailable(_))
-        ),
+    let later = storage.for_boot(agent, owner).await.unwrap().unwrap();
+    assert_eq!((first.read.len(), later.read.len()), (1, 1));
+    assert_ne!(
+        first.read[0].key, later.read[0].key,
         "a guest key that has run out is never given out"
     );
 
@@ -1756,7 +1757,7 @@ async fn a_start_does_not_wait_for_a_chain_that_says_nothing() {
     let said = storage.ready(agent, BUYER).await;
     assert_eq!(
         said.unwrap_err(),
-        StorageError::Unavailable(RECORDS.into()),
+        StorageError::Unavailable(NO_LIST.into()),
         "a list of files that cannot be read stops the start"
     );
     assert!(
@@ -1899,11 +1900,11 @@ async fn a_start_beside_a_held_turn_is_busy_until_it_is_free() {
     storage.ready(agent, BUYER).await.unwrap();
 }
 
-/// §2: without the settings the row alone decides whether the list of files is
-/// asked for at all; a row with an account is on v2 (nothing starts) or on v1
-/// (everything starts).
+/// §2: without the settings whoever has files on v2 waits, a clone without a
+/// storage account of its own too; everybody else goes on as before. A list that
+/// cannot be read holds up only an agent that has an account.
 #[tokio::test]
-async fn without_the_settings_the_row_decides_whether_the_list_is_asked() {
+async fn without_the_settings_whoever_has_files_there_waits() {
     let service = MockAccountService::new();
     let store = MemoryStorageStore::new();
     let files = MockAgentFiles::new();
@@ -1925,6 +1926,16 @@ async fn without_the_settings_the_row_decides_whether_the_list_is_asked() {
     let no_account = SealId::repeat_byte(0x4a);
     put_row(store.as_ref(), no_account, None, None, None, None).await;
     blind.ready(no_account, LI).await.unwrap();
+    assert_eq!(blind.for_boot(no_account, LI).await.unwrap(), None);
+    let unread = SealId::repeat_byte(0x4d);
+    let unread_account = service.open(unread).await.unwrap();
+    put_row(store.as_ref(), unread, Some(&unread_account), None, None, None).await;
+    for said in [
+        blind.ready(unread, LI).await.unwrap_err(),
+        blind.for_boot(unread, LI).await.unwrap_err(),
+    ] {
+        assert_eq!(said, StorageError::Unavailable(NO_LIST.into()));
+    }
     *files.broken.lock().unwrap() = false;
     let v2 = SealId::repeat_byte(0x4b);
     let v2_account = service.open(v2).await.unwrap();
@@ -1932,9 +1943,21 @@ async fn without_the_settings_the_row_decides_whether_the_list_is_asked() {
     files.stores_in(v2, &[&v2_account]);
     assert_eq!(
         blind.ready(v2, LI).await.unwrap_err(),
-        StorageError::Unavailable(SERVICE_AWAY.into()),
+        StorageError::Unavailable(SWITCHED_OFF.into()),
         "an agent on v2 does not start while the attestor has no settings"
     );
+    let clone = SealId::repeat_byte(0x4e);
+    files.stores_in(clone, &[&v2_account]);
+    for said in [
+        blind.ready(clone, LI).await.unwrap_err(),
+        blind.for_boot(clone, LI).await.unwrap_err(),
+    ] {
+        assert_eq!(
+            said,
+            StorageError::Unavailable(SWITCHED_OFF.into()),
+            "nor a clone of it that has no storage account yet"
+        );
+    }
     let v1 = SealId::repeat_byte(0x4c);
     let v1_account = service.open(v1).await.unwrap();
     put_row(store.as_ref(), v1, Some(&v1_account), None, None, None).await;

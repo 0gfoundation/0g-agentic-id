@@ -19,7 +19,16 @@ use std::sync::Arc;
 
 const AWAY: &str = "the 0G account service cannot be reached at the moment; try again";
 const NOT_READ: &str = "the attestor cannot read its records at the moment; try again";
+const NO_LIST: &str = "the attestor cannot read the agent's list of files at the moment; try again";
+const NO_OWNER: &str =
+    "the attestor cannot tell at the moment whom the agent belongs to; try again";
 const KEYMAKER: &str = "the key maker cannot be reached at the moment; try again";
+const KEYS_NOT_READY: &str =
+    "the keys to this agent's storage are not ready; start the agent again";
+const BROKEN_KEY: &str =
+    "a key to this agent's storage does not work; AgentDNA has to repair it";
+const SWITCHED_OFF: &str =
+    "storage from 0G accounts is switched off here at the moment; try again later";
 
 /// How long after a refusal of the storage service the key is asked again.
 const ASKED_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_millis(500);
@@ -33,10 +42,15 @@ fn guest_said(error: settle::SettleError) -> StorageError {
         }
         settle::SettleError::Unavailable(op, why) => {
             tracing::warn!(op, why = %why, "storage: no answer for a guest key");
-            StorageError::Unavailable(AWAY.into())
+            no_answer(op)
         }
         settle::SettleError::Busy => StorageError::Busy,
     }
+}
+
+/// The sentence for whoever gave no answer.
+fn no_answer(op: &str) -> StorageError {
+    StorageError::Unavailable(if op == "kms" { KEYMAKER } else { AWAY }.into())
 }
 
 /// What one page of the account service came to: an answer, a refusal (an
@@ -364,21 +378,10 @@ impl AgentStorage for AccountStorage {
 
     async fn ready(&self, agent: SealId, owner: Address) -> Result<(), StorageError> {
         if self.settings.is_none() {
-            let row = self.store.get(agent).await.map_err(records)?;
-            if row.is_none_or(|row| row.account_id.is_none()) {
-                return Ok(());
-            }
-            let Some(files) = asked(self.files.current_files(agent), self.limits.page).await
-            else {
-                return Err(StorageError::Unavailable(NOT_READ.into()));
-            };
-            if files.is_empty() {
-                return Ok(());
-            }
-            return Err(StorageError::Unavailable(AWAY.into()));
+            return self.needs_no_settings(agent).await;
         }
         let Some(files) = asked(self.files.current_files(agent), self.limits.page).await else {
-            return Err(StorageError::Unavailable(NOT_READ.into()));
+            return Err(StorageError::Unavailable(NO_LIST.into()));
         };
         if files.is_empty() {
             let until = tokio::time::Instant::now() + self.limits.page;
@@ -394,49 +397,35 @@ impl AgentStorage for AccountStorage {
         owner: Address,
     ) -> Result<Option<StorageAccess>, StorageError> {
         if self.settings.is_none() {
-            let row = self.store.get(agent).await.map_err(records)?;
-            let Some(row) = row else {
-                return Ok(None);
-            };
-            if row.account_id.is_none() {
-                return Ok(None);
-            }
-            let files = match self.files.current_files(agent).await {
-                Ok(files) => files,
-                Err(_) => return Err(StorageError::Unavailable(NOT_READ.into())),
-            };
-            if files.is_empty() {
-                return Ok(None);
-            }
-            return Err(StorageError::Unavailable(AWAY.into()));
+            return self.needs_no_settings(agent).await.map(|()| None);
         }
         let files = match self.files.current_files(agent).await {
             Ok(files) => files,
-            Err(_) => return Err(StorageError::Unavailable(NOT_READ.into())),
+            Err(_) => return Err(StorageError::Unavailable(NO_LIST.into())),
         };
         if !files.is_empty() {
             let settings = self
                 .settings
                 .as_ref()
-                .ok_or_else(|| StorageError::Unavailable(AWAY.into()))?;
+                .ok_or_else(|| StorageError::Unavailable(SWITCHED_OFF.into()))?;
             let row = self.store.get(agent).await.map_err(records)?;
             let Some(row) = row else {
-                return Err(StorageError::Unavailable(AWAY.into()));
+                return Err(StorageError::Unavailable(KEYS_NOT_READY.into()));
             };
             let Some(account) = row.account_id.clone() else {
-                return Err(StorageError::Unavailable(AWAY.into()));
+                return Err(StorageError::Unavailable(KEYS_NOT_READY.into()));
             };
             if row.key_id.is_none() || row.key_owner != Some(owner) {
-                return Err(StorageError::Unavailable(AWAY.into()));
+                return Err(StorageError::Unavailable(KEYS_NOT_READY.into()));
             }
             let secret = match self.own_key_of(&row, &account).await? {
                 Some(secret) => secret,
-                None => return Err(StorageError::Unavailable(AWAY.into())),
+                None => return Err(StorageError::Unavailable(KEYS_NOT_READY.into())),
             };
-            let mut read = Vec::new();
-            for other in other_accounts(&files, Some(&account)) {
-                read.push(self.living_guest_key(agent, owner, &other).await?);
-            }
+            let pays = row.card_owner == Some(owner) && row.state == SeenState::Active;
+            let read = self
+                .guests_at_boot(agent, owner, pays, &account, &files)
+                .await?;
             let held = self
                 .files
                 .held_bytes(&account)
@@ -505,17 +494,17 @@ impl AgentStorage for AccountStorage {
     ) -> Result<Option<StorageAccess>, StorageError> {
         let files = match self.files.current_files(source).await {
             Ok(files) => files,
-            Err(_) => return Err(StorageError::Unavailable(NOT_READ.into())),
+            Err(_) => return Err(StorageError::Unavailable(NO_LIST.into())),
         };
         if files.is_empty() {
             return Ok(None);
         }
         let Some(settings) = self.settings.as_ref() else {
-            return Err(StorageError::Unavailable(AWAY.into()));
+            return Err(StorageError::Unavailable(SWITCHED_OFF.into()));
         };
         let owner = match self.owners.owner_now(reader).await {
             Ok(Some(owner)) => owner,
-            Ok(None) | Err(_) => return Err(StorageError::Unavailable(NOT_READ.into())),
+            Ok(None) | Err(_) => return Err(StorageError::Unavailable(NO_OWNER.into())),
         };
         let reader_row = self.store.get(reader).await.map_err(records)?;
         let own = reader_row.as_ref().and_then(|row| row.account_id.clone());
@@ -528,13 +517,13 @@ impl AgentStorage for AccountStorage {
                 async move {
                     if Some(&account) == own.as_ref() {
                         let Some(row) = reader_row.as_ref() else {
-                            return Err(StorageError::Unavailable(AWAY.into()));
+                            return Err(StorageError::Unavailable(KEYS_NOT_READY.into()));
                         };
                         if row.key_owner != Some(owner) {
-                            return Err(StorageError::Unavailable(AWAY.into()));
+                            return Err(StorageError::Unavailable(KEYS_NOT_READY.into()));
                         }
                         let Some(secret) = self.own_key_of(row, &account).await? else {
-                            return Err(StorageError::Unavailable(AWAY.into()));
+                            return Err(StorageError::Unavailable(KEYS_NOT_READY.into()));
                         };
                         Ok(ReadKey {
                             account,
@@ -791,7 +780,7 @@ impl AccountStorage {
             }
             Err(settle::SettleError::Unavailable(op, why)) => {
                 tracing::warn!(op, why = %why, "storage: no answer while settling");
-                return Err(StorageError::Unavailable(AWAY.into()));
+                return Err(no_answer(op));
             }
             Err(settle::SettleError::Busy) => return Err(StorageError::Busy),
         }
@@ -894,9 +883,46 @@ impl AccountStorage {
         let address = crate::account_service::address_of(&secret);
         if row.key_address != Some(address) {
             tracing::error!("storage: the key of a row is not the one it says");
-            return Err(StorageError::Unavailable(AWAY.into()));
+            return Err(StorageError::Unavailable(BROKEN_KEY.into()));
         }
         Ok(Some(secret))
+    }
+
+    /// The guest keys of a boot. The start check has made them; one that is
+    /// missing has come up since, because the list names another account now or
+    /// because a key has ended under a container that runs on. It is made here,
+    /// but only while the present owner's own card pays.
+    async fn guests_at_boot(
+        &self,
+        agent: SealId,
+        owner: Address,
+        pays: bool,
+        own: &str,
+        files: &[AgentFile],
+    ) -> Result<Vec<ReadKey>, StorageError> {
+        let each = other_accounts(files, Some(own))
+            .into_iter()
+            .map(|account| async move {
+                if let Some(key) = self.living_guest_key(agent, owner, &account).await? {
+                    return Ok(key);
+                }
+                if !pays {
+                    return Err(StorageError::Unavailable(KEYS_NOT_READY.into()));
+                }
+                let guest = self
+                    .guest_for(agent, owner, &account, account_sizes(files, &account))
+                    .await
+                    .map_err(guest_said)?;
+                Ok(ReadKey {
+                    account,
+                    key: B256::from(guest.secret),
+                })
+            });
+        tokio::time::timeout(self.limits.page, futures::future::join_all(each))
+            .await
+            .map_err(|_| StorageError::Unavailable(AWAY.into()))?
+            .into_iter()
+            .collect()
     }
 
     /// The living key that `agent`, who belongs to `owner`, has as a guest of
@@ -906,16 +932,12 @@ impl AccountStorage {
         agent: SealId,
         owner: Address,
         account: &str,
-    ) -> Result<ReadKey, StorageError> {
-        let row = self
-            .store
-            .guest(account, agent)
-            .await
-            .map_err(records)?
-            .ok_or_else(|| StorageError::Unavailable(AWAY.into()))?;
-        if row.owner != owner || row.expires_at <= (self.now)() {
-            return Err(StorageError::Unavailable(AWAY.into()));
-        }
+    ) -> Result<Option<ReadKey>, StorageError> {
+        let row = self.store.guest(account, agent).await.map_err(records)?;
+        let Some(row) = row.filter(|row| row.owner == owner && row.expires_at > (self.now)())
+        else {
+            return Ok(None);
+        };
         let material = crate::account_service::storage_key_material(
             self.chain_id,
             self.contract,
@@ -931,12 +953,12 @@ impl AccountStorage {
             .map_err(|_| StorageError::Unavailable(KEYMAKER.into()))?;
         if crate::account_service::address_of(&secret) != row.key_address {
             tracing::error!("storage: a guest key of a row is not the one it says");
-            return Err(StorageError::Unavailable(AWAY.into()));
+            return Err(StorageError::Unavailable(BROKEN_KEY.into()));
         }
-        Ok(ReadKey {
+        Ok(Some(ReadKey {
             account: account.to_string(),
             key: B256::from(secret),
-        })
+        }))
     }
 
     async fn guest_for(
@@ -961,15 +983,27 @@ impl AccountStorage {
         .await
     }
 
+    /// Without the settings: an agent whose files lie on this storage waits
+    /// until they are back, a clone without an account of its own too; everybody
+    /// else goes on as before. A list that cannot be read holds up only an agent
+    /// with a storage account.
+    async fn needs_no_settings(&self, agent: SealId) -> Result<(), StorageError> {
+        let row = self.store.get(agent).await.map_err(records)?;
+        let has_account = row.is_some_and(|row| row.account_id.is_some());
+        match asked(self.files.current_files(agent), self.limits.page).await {
+            Some(files) if files.is_empty() => Ok(()),
+            Some(_) => Err(StorageError::Unavailable(SWITCHED_OFF.into())),
+            None if has_account => Err(StorageError::Unavailable(NO_LIST.into())),
+            None => Ok(()),
+        }
+    }
+
     async fn ready_on_files(
         &self,
         agent: SealId,
         owner: Address,
         files: &[AgentFile],
     ) -> Result<(), StorageError> {
-        if self.settings.is_none() {
-            return Err(StorageError::Unavailable(AWAY.into()));
-        }
         let row = self.store.get(agent).await.map_err(records)?;
         let Some(row) = row else {
             return Err(StorageError::CardMissing(CardStanding::None));
@@ -1048,7 +1082,7 @@ impl AccountStorage {
         };
         let secret = self.own_key_of(&row, &account).await?;
         let Some(secret) = secret else {
-            return Err(StorageError::Unavailable(AWAY.into()));
+            return Err(StorageError::Unavailable(KEYS_NOT_READY.into()));
         };
         let (own_standing, guest_standings) = tokio::join!(
             self.asked_standing(&secret),
@@ -1077,7 +1111,7 @@ impl AccountStorage {
                             account_of_no_row = %guest.row.account_id,
                             "storage: a guest account that no row of ours names withheld a start"
                         );
-                        return Err(StorageError::Unavailable(AWAY.into()));
+                        return Err(StorageError::Unavailable(BROKEN_KEY.into()));
                     };
                     refusals.push((Whose::Agent(*whose), standing.clone()));
                 }
@@ -1092,7 +1126,7 @@ impl AccountStorage {
                     reason = %standing.reason,
                     "storage: a key this agent needs is broken; AgentDNA has to repair it"
                 );
-                return Err(StorageError::Unavailable(AWAY.into()));
+                return Err(StorageError::Unavailable(BROKEN_KEY.into()));
             }
             return Err(StorageError::Refused {
                 whose,

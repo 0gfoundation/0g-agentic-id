@@ -1766,6 +1766,16 @@ async fn an_agent_with_a_card(
 }
 
 pub(super) const AWAY: &str = "the 0G account service cannot be reached at the moment; try again";
+pub(super) const NO_LIST: &str =
+    "the attestor cannot read the agent's list of files at the moment; try again";
+pub(super) const NO_OWNER: &str =
+    "the attestor cannot tell at the moment whom the agent belongs to; try again";
+pub(super) const KEYS_NOT_READY: &str =
+    "the keys to this agent's storage are not ready; start the agent again";
+pub(super) const BROKEN_KEY: &str =
+    "a key to this agent's storage does not work; AgentDNA has to repair it";
+pub(super) const SWITCHED_OFF: &str =
+    "storage from 0G accounts is switched off here at the moment; try again later";
 
 #[tokio::test]
 async fn a_look_tells_each_owner_what_the_storage_has_and_changes_nothing() {
@@ -2786,9 +2796,9 @@ async fn wherever_it_dies_the_next_accept_start_or_pass_finishes_it_the_same_way
 
 #[test]
 fn a_guest_pays_little_and_only_by_what_there_is_to_read() {
-    assert_eq!(guest_month_micros(&[0]), 1_005);
-    assert_eq!(guest_month_micros(&[2_u64.pow(30)]), 251_000);
-    assert_eq!(guest_month_micros(&[100, 2_u64.pow(30)]), 251_005);
+    assert_eq!(guest_month_micros(&[0]), 1_010);
+    assert_eq!(guest_month_micros(&[2_u64.pow(30)]), 501_000);
+    assert_eq!(guest_month_micros(&[100, 2_u64.pow(30)]), 501_010);
 }
 
 #[tokio::test]
@@ -2817,7 +2827,7 @@ async fn a_guest_key_lasts_a_month_and_grows_with_the_list() {
     .unwrap();
     assert_eq!(guest.row.key_number, 1);
     assert_eq!(guest.row.expires_at, now + 30 * 86_400);
-    assert_eq!(guest.row.month_micros, 1_000 + 5 * 233);
+    assert_eq!(guest.row.month_micros, 1_000 + 10 * 233);
 
     store.put_guest(&guest.row).await.unwrap();
 
@@ -3319,12 +3329,12 @@ async fn a_start_without_the_settings_is_unavailable_to_an_agent_on_the_new_stor
     );
     assert_eq!(
         storage.ready(agent, LI).await.unwrap_err(),
-        StorageError::Unavailable(AWAY.into())
+        StorageError::Unavailable(SWITCHED_OFF.into())
     );
     let told = storage.for_boot(agent, LI).await.unwrap_err();
     assert_eq!(
         told,
-        StorageError::Unavailable(AWAY.into()),
+        StorageError::Unavailable(SWITCHED_OFF.into()),
         "an agent on the new storage never gets an answer that says nothing"
     );
 }
@@ -3442,7 +3452,7 @@ async fn the_standings_of_the_keys_stop_or_do_not_stop_a_start() {
                 resets_at: None,
             },
         ),
-        ("key_unknown", StorageError::Unavailable(AWAY.into())),
+        ("key_unknown", StorageError::Unavailable(BROKEN_KEY.into())),
     ];
     for (word, want) in cases {
         let store = MemoryStorageStore::new();
@@ -3589,6 +3599,41 @@ async fn for_boot_gives_the_key_of_an_agent_in_order() {
     assert_eq!(told.version, 1);
 }
 
+/// The list can name another account between the start check and the boot: the
+/// source of a clone hands in its own first list in that moment.
+#[tokio::test(start_paused = true)]
+async fn a_boot_makes_the_guest_key_that_its_start_could_not_know_of() {
+    let store = MemoryStorageStore::new();
+    let service = MockAccountService::new();
+    let files = MockAgentFiles::new();
+    let agent = SealId::repeat_byte(0x11);
+    let account = an_agent_in_order(store.clone(), service.clone(), files.clone(), agent, LI).await;
+    let storage = world(store.clone(), service.clone(), files.clone());
+    storage.ready(agent, LI).await.unwrap();
+
+    let source = service.open(SealId::repeat_byte(0x22)).await.unwrap();
+    files.stores_in(agent, &[&account, &source]);
+    service.slow_down("add_key", std::time::Duration::from_secs(60));
+    let since = tokio::time::Instant::now();
+    assert_eq!(
+        storage.for_boot(agent, LI).await.unwrap_err(),
+        StorageError::Unavailable(AWAY.into())
+    );
+    assert!(since.elapsed() <= std::time::Duration::from_secs(5));
+
+    service.slow_down("add_key", std::time::Duration::ZERO);
+    let told = storage.for_boot(agent, LI).await.unwrap().unwrap();
+    assert_eq!(told.read.len(), 1);
+    assert_eq!(told.read[0].account, source);
+    let calls = service.calls().len();
+    assert_eq!(
+        storage.for_boot(agent, LI).await.unwrap().unwrap().read,
+        told.read,
+        "the next boot has the same key"
+    );
+    assert_eq!(service.calls().len(), calls, "and nobody is asked for it");
+}
+
 #[tokio::test]
 async fn for_boot_needs_a_key_made_for_this_owner() {
     let store = MemoryStorageStore::new();
@@ -3599,7 +3644,7 @@ async fn for_boot_needs_a_key_made_for_this_owner() {
     let storage = world(store, service, files);
     assert_eq!(
         storage.for_boot(agent, LI).await.unwrap_err(),
-        StorageError::Unavailable(AWAY.into()),
+        StorageError::Unavailable(KEYS_NOT_READY.into()),
         "the key was made for Wang, never a None for an agent on the new storage"
     );
 }
@@ -3632,7 +3677,7 @@ async fn for_boot_needs_the_key_to_match_its_address() {
     let storage = world(store, service, files);
     assert_eq!(
         storage.for_boot(agent, LI).await.unwrap_err(),
-        StorageError::Unavailable(AWAY.into()),
+        StorageError::Unavailable(BROKEN_KEY.into()),
         "a key that is not the one in the row is not given out"
     );
     let _ = account;
@@ -3670,8 +3715,6 @@ async fn for_boot_needs_a_living_guest_key_for_every_other_account() {
     assert_eq!(told.read.len(), 1);
     assert_eq!(told.read[0].account, other_account);
 
-    let storage = world(store.clone(), service.clone(), files.clone());
-    storage.ready(agent, LI).await.unwrap();
     let row = store.guest(&other_account, agent).await.unwrap().unwrap();
     store
         .put_guest(&GuestRow {
@@ -3681,11 +3724,41 @@ async fn for_boot_needs_a_living_guest_key_for_every_other_account() {
         })
         .await
         .unwrap();
-    assert_eq!(
-        storage.for_boot(agent, LI).await.unwrap_err(),
-        StorageError::Unavailable(AWAY.into()),
+    let anew = storage.for_boot(agent, LI).await.unwrap().unwrap();
+    assert_ne!(
+        anew.read[0].key, told.read[0].key,
         "a guest key that has ended is not given out"
     );
+    let row = store.guest(&other_account, agent).await.unwrap().unwrap();
+    assert_eq!(row.key_number, 3);
+
+    let own = store.get(agent).await.unwrap().unwrap();
+    store
+        .put_guest(&GuestRow {
+            key_number: 4,
+            expires_at: 1,
+            ..row
+        })
+        .await
+        .unwrap();
+    store
+        .seen(&Seen {
+            agent,
+            card_id: own.card_id.clone(),
+            state: SeenState::Ending,
+            ends_at: Some(1_800_000_000),
+            cap_micros: None,
+            read_ms: own.read_ms + 1,
+        })
+        .await
+        .unwrap();
+    let before = service.calls().len();
+    assert_eq!(
+        storage.for_boot(agent, LI).await.unwrap_err(),
+        StorageError::Unavailable(KEYS_NOT_READY.into()),
+        "nor made anew once the card of its owner has ended"
+    );
+    assert_eq!(service.calls().len(), before);
 }
 
 #[tokio::test]
@@ -3816,7 +3889,7 @@ async fn for_merge_without_a_key_or_settings_is_unavailable() {
             .for_merge(source, SealId::repeat_byte(0x33))
             .await
             .unwrap_err(),
-        StorageError::Unavailable(AWAY.into()),
+        StorageError::Unavailable(SWITCHED_OFF.into()),
         "without the settings"
     );
 }
@@ -4579,7 +4652,7 @@ async fn a_guest_key_the_service_no_longer_knows_starts_the_next_number() {
     .unwrap();
     assert_eq!(again.row.key_number, 2, "the first number is used up");
     assert_ne!(again.secret, first.secret);
-    assert_eq!(again.row.month_micros, 1_015);
+    assert_eq!(again.row.month_micros, 1_030);
 }
 
 #[tokio::test]

@@ -232,9 +232,10 @@ pub trait AgentStorage: Send + Sync {
     /// is not on the new storage.
     async fn ready(&self, agent: SealId, owner: Address) -> Result<(), StorageError>;
 
-    /// For a boot. It asks neither the account service nor the storage service:
+    /// For a boot. It does not ask the storage service, and the account service
+    /// only for a guest key that has come to be missing since [`Self::ready`]:
     /// whether an agent that is not on the new storage yet may move there is
-    /// what [`Self::ready`] last read. None: this agent stores as before.
+    /// what that last read. None: this agent stores as before.
     async fn for_boot(
         &self,
         agent: SealId,

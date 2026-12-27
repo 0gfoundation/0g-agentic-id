@@ -31,6 +31,8 @@ struct FlatRefusal {
     account_reason: Option<String>,
     #[serde(default, rename = "resetsAt")]
     resets_at: Option<i64>,
+    #[serde(default)]
+    retry: bool,
 }
 
 pub(crate) fn standing_digest(payouts: Address, chain_id: u64, signed_at: u64) -> [u8; 32] {
@@ -100,10 +102,10 @@ impl Inner {
                         _ => Err(unavailable(OP, "the answer cannot be read")),
                     };
                 }
-                calls::Mapped::Unauthorized(_) => {
+                _ if status == 401 || status == 403 => {
                     let flat: Option<FlatRefusal> = serde_json::from_slice(&bytes).ok();
                     if let Some(flat) = flat {
-                        if flat.reason == "ACCOUNT" {
+                        if flat.reason == "ACCOUNT" && !flat.retry {
                             if let Some(word) = flat.account_reason {
                                 return Ok(StandingAnswer {
                                     serves: false,
@@ -122,7 +124,7 @@ impl Inner {
                             }
                         }
                     }
-                    return Err(unavailable(OP, "status 401"));
+                    return Err(unavailable(OP, &format!("status {status}")));
                 }
                 calls::Mapped::Unavailable(why) => return Err(unavailable(OP, &why)),
                 _ => return Err(unavailable(OP, &format!("status {status}"))),

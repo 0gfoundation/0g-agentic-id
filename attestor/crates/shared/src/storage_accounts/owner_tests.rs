@@ -1,6 +1,6 @@
 use super::rows::{MemoryStorageStore, StorageStore};
 use super::settle::{self, Guest};
-use super::tests::{an_agent_in_order, world, KEYS, LI, WANG};
+use super::tests::{an_agent_in_order, world, KEYS, LI, NO_OWNER, WANG};
 use super::AccountStorage;
 use crate::account_service::mocks::{AccountCall, MockAccountService};
 use crate::account_service::{address_of, storage_key_material, AccountService, KeyRole, NewKey};
@@ -15,8 +15,6 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 const NOW: i64 = 1_798_190_000;
-const RECORDS: &str = "the attestor cannot read its records at the moment; try again";
-const AWAY: &str = "the 0G account service cannot be reached at the moment; try again";
 
 async fn asked_by(
     store: &MemoryStorageStore,
@@ -89,15 +87,18 @@ async fn a_boot_is_never_given_the_guest_key_of_a_former_owner() {
     files.stores_in(agent, &[&account, &host]);
     let storage = world(store.clone(), service.clone(), files);
 
-    asked_by(&store, &service, agent, WANG, &host).await;
+    let wangs = asked_by(&store, &service, agent, WANG, &host).await;
+    let told = storage.for_boot(agent, LI).await.unwrap().unwrap();
+    assert_eq!(told.read.len(), 1);
+    assert_ne!(told.read[0].key, B256::from(wangs.secret));
     assert_eq!(
-        storage.for_boot(agent, LI).await.unwrap_err(),
-        StorageError::Unavailable(AWAY.into())
+        told.read[0].key,
+        B256::from(key_of(&host, agent, LI, 2).await),
+        "the present owner's, made for this boot"
     );
 
     let lis = asked_by(&store, &service, agent, LI, &host).await;
     let told = storage.for_boot(agent, LI).await.unwrap().unwrap();
-    assert_eq!(told.read.len(), 1);
     assert_eq!(told.read[0].key, B256::from(lis.secret));
 }
 
@@ -148,7 +149,7 @@ async fn a_merge_reads_with_a_key_of_the_owner_the_clone_has_now() {
     owners.down.store(true, Ordering::SeqCst);
     assert_eq!(
         storage.for_merge(source, reader).await.unwrap_err(),
-        StorageError::Unavailable(RECORDS.into()),
+        StorageError::Unavailable(NO_OWNER.into()),
         "nobody is given a key while the owner cannot be said"
     );
     owners.down.store(false, Ordering::SeqCst);
@@ -157,7 +158,7 @@ async fn a_merge_reads_with_a_key_of_the_owner_the_clone_has_now() {
             .for_merge(source, SealId::repeat_byte(0x37))
             .await
             .unwrap_err(),
-        StorageError::Unavailable(RECORDS.into()),
+        StorageError::Unavailable(NO_OWNER.into()),
         "nor somebody whom nobody knows"
     );
     assert_eq!(service.calls().len(), before, "nothing was made for either");

@@ -465,9 +465,11 @@ fn our_trouble(error: AccountError, op: &'static str) -> SettleError {
 const GUEST_LIFE: i64 = 30 * 86_400;
 const GUEST_LEFT: i64 = 7 * 86_400;
 
-/// What a guest may cost its host a month: 0.001 USD, and five times what
-/// one download of everything the list names there costs, each file at least
-/// one micro-USD.
+/// What a guest may cost its host a month: 0.001 USD, and ten times what one
+/// download of everything the list names there costs, each file at least one
+/// micro-USD. A first start reads every file twice, and until it is billed a
+/// download holds twice its price: ten leaves room for two such starts and a
+/// merge within the same two hours.
 pub(crate) fn guest_month_micros(sizes: &[u64]) -> i64 {
     let one_download = |size: u64| (size as u128 * 50_000).div_ceil(1 << 30).max(1);
     let all = sizes
@@ -475,7 +477,7 @@ pub(crate) fn guest_month_micros(sizes: &[u64]) -> i64 {
         .map(|size| one_download(*size))
         .fold(0u128, u128::saturating_add);
     1_000u128
-        .saturating_add(all.saturating_mul(5))
+        .saturating_add(all.saturating_mul(10))
         .min(i64::MAX as u128) as i64
 }
 
