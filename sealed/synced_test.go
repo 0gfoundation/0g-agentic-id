@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"reflect"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -96,9 +95,9 @@ func TestSyncedRecordKnowsEveryVersionTheDiskHasTakenIn(t *testing.T) {
 		}
 	}
 	want("read from the chain", map[string]string{"a": "a1", "b": "b1"}, map[string][]string{"a": {"a1"}, "b": {"b1"}})
-	s.handIn(uploader.HandedIn{Changes: map[string]uploader.Version{"a": version("a2"), "b": {Content: "empty"}}})
+	s.handIn(map[string]uploader.Version{"a": version("a2"), "b": {Content: "empty"}})
 	want("handed in", map[string]string{"a": "a1", "b": "b1"}, map[string][]string{"a": {"a1", "a2"}, "b": {"b1"}})
-	s.handIn(uploader.HandedIn{Changes: map[string]uploader.Version{"a": version("a3")}})
+	s.handIn(map[string]uploader.Version{"a": version("a3")})
 	s.inSync("a", version("a2"))
 	want("the first is on chain, the second may still come", map[string]string{"a": "a2", "b": "b1"}, map[string][]string{"a": {"a1", "a3", "a2"}, "b": {"b1"}})
 	s.inSync("b", uploader.Version{Content: "empty"})
@@ -115,7 +114,7 @@ func TestSyncedRecordKnowsEveryVersionTheDiskHasTakenIn(t *testing.T) {
 	}
 
 	for i := range 3 * uploader.MostVersions {
-		s.handIn(uploader.HandedIn{Changes: map[string]uploader.Version{"a": version(fmt.Sprint(i))}})
+		s.handIn(map[string]uploader.Version{"a": version(fmt.Sprint(i))})
 	}
 	if rec, _ = loadSynced(); len(rec.Versions["a"]) != uploader.MostVersions || rec.Versions["a"][uploader.MostVersions-1] != version(fmt.Sprint(3*uploader.MostVersions-1)) {
 		t.Fatalf("%d versions kept", len(rec.Versions["a"]))
@@ -156,7 +155,7 @@ func TestSyncedRecordOnAFullDisk(t *testing.T) {
 	before := size()
 	writeState = func(string, []byte) error { return full }
 	for i := range uploader.MostVersions {
-		s.handIn(uploader.HandedIn{Changes: map[string]uploader.Version{"a": {Data: "0x" + strings.Repeat("ab", 32), Content: strings.Repeat("cd", 32)}, "b": {Data: fmt.Sprintf("0x%064x", i), Content: strings.Repeat("ef", 32)}}})
+		s.handIn(map[string]uploader.Version{"a": {Data: "0x" + strings.Repeat("ab", 32), Content: strings.Repeat("cd", 32)}, "b": {Data: fmt.Sprintf("0x%064x", i), Content: strings.Repeat("ef", 32)}})
 	}
 	rec, ok := loadSynced()
 	if err := s.trouble(); err != nil || !ok || len(rec.Versions["b"]) != uploader.MostVersions || size() != before {
@@ -251,51 +250,26 @@ func TestSyncedRecordSaysWhetherASaveMayBeOpen(t *testing.T) {
 	was := framework.StateDir
 	framework.StateDir = t.TempDir()
 	t.Cleanup(func() { framework.StateDir = was })
-	is := func(s *syncedStore, open bool, content string) bool {
+	open := func() bool {
 		rec, ok := loadSynced()
 		if !ok {
 			t.Fatal("no record")
 		}
-		isOpen, may := s.isOpen()
-		says := func(may []uploader.HandedIn) string {
-			said := ""
-			for _, h := range may {
-				said += h.Version + h.Changes["skills/"].Content
-			}
-			return said
-		}
-		return isOpen == open && rec.Open == open && says(may) == content && says(rec.HandedIn) == content
-	}
-	one := func(content string) uploader.HandedIn {
-		return uploader.HandedIn{Version: "v", Changes: map[string]uploader.Version{"skills/": {Data: "0x" + content, Content: content}}}
+		return rec.Open
 	}
 	s := newSyncedStore("0x5ea1", "0xC1", syncedRecord{}, nil)
-	s.handIn(one("c"))
-	if !is(s, true, "vc") {
+	s.handIn(map[string]uploader.Version{"skills/": {Data: "0x01", Content: "c"}})
+	if !open() || !s.isOpen() {
 		t.Fatal("a save that is handed in is not open")
 	}
 	rec, _ := loadSynced()
 	next := newSyncedStore("0x5ea1", "0xC1", rec, nil)
 	next.allInSync(map[string]uploader.Version{"skills/": {Data: "0x00", Content: "b"}})
-	if !is(next, true, "vc") {
+	if !open() || !next.isOpen() {
 		t.Fatal("the next boot does not know of it")
 	}
-	next.handIn(one("d"))
-	if !is(next, true, "vcvd") {
-		t.Fatal("either of them may be open")
-	}
-	next.setOpen(true, []uploader.HandedIn{one("c")})
-	if !is(next, true, "vc") {
-		t.Fatal("it names one that nobody took")
-	}
-	next.setOpen(false, nil)
-	if !is(next, false, "") {
+	next.setOpen(false)
+	if open() || next.isOpen() {
 		t.Fatal("open for ever")
-	}
-	for n := range 3 * mostHandedIn {
-		next.handIn(one(strconv.Itoa(n % 10)))
-	}
-	if _, may := next.isOpen(); len(may) != mostHandedIn || may[mostHandedIn-1].Changes["skills/"].Content != strconv.Itoa((3*mostHandedIn-1)%10) {
-		t.Fatalf("%d are kept: %v", len(may), may)
 	}
 }

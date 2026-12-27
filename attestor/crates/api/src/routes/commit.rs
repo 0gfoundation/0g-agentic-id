@@ -360,7 +360,10 @@ mod tests {
     use attestor_shared::agent_storage::{AgentFile, OwnAccount, StorageError};
     use attestor_shared::auth::commit::canonical_message;
     use attestor_shared::auth::status::{new_status_token, BootAuthorization};
-    use attestor_shared::commits::{CommitStore, InMemoryCommitStore, KnownBoot, OpenCommit};
+    use attestor_shared::commits::{
+        did_not_get_on_chain, CommitStore, InMemoryCommitStore, KnownBoot, Loss, OpenCommit,
+        ENDED_WITHOUT_A_WORD, LONGEST_LAST_WORD, NOT_SAVED_YET,
+    };
     use attestor_shared::mocks::{deployment_fixture, InMemoryDeploymentRepo, MockChain};
     use attestor_shared::{SealId, SentUpdate, StageStatus};
     use axum::body::Body;
@@ -501,7 +504,7 @@ mod tests {
         }
 
         async fn says_no_more(&self) -> Said {
-            self.says(json!({"on_chain": true})).await
+            self.says(json!({"stored": {}})).await
         }
 
         async fn says(&self, over: serde_json::Value) -> Said {
@@ -748,20 +751,25 @@ mod tests {
         let known = w.commits.known(SEAL).unwrap();
         let ran = known.closed.map(|(boot, _)| (boot, None));
         w.commits.know(SEAL, KnownBoot { ran, ..known });
-        let lost = || async { w.commits.lost_before(SEAL, [9; 32]).await.unwrap() };
-        let without_a_word = lost().await;
-        assert!(without_a_word.is_some());
+        let lost = || async { w.commits.lost_before(SEAL, [9; 32]).await.unwrap().unwrap() };
+        assert_eq!(lost().await.words, ENDED_WITHOUT_A_WORD);
         let left = json!({"v": 1, "seal_id": SEAL, "agent_id": "42", "ask": true, "last": true, "left": "no_funds"});
         assert_eq!(w.hand_in(left).await.status, StatusCode::OK);
-        assert!(lost().await.unwrap().contains("(no_funds)"), "it may be killed before it says more");
-        assert_eq!(w.says_no_more().await.status, StatusCode::OK);
-        assert_eq!(lost().await, None, "everything was saved in the end");
-        let b = keccak256(keccak256("b"));
-        assert_eq!(w.says(json!({"on_chain": false, "in": [b]})).await.status, StatusCode::OK);
-        assert!(lost().await.is_some(), "nobody has handed that one in");
-        assert_eq!(w.hand_in(last(payload("b", &[]))).await.status, StatusCode::ACCEPTED);
-        w.settle(DONE).await;
-        assert_eq!(lost().await, None, "it is on chain");
+        assert!(lost().await.words.contains("(no_funds)"), "it may be killed before it says more");
+        let word = json!({"stored": {"memory/": [keccak256("b")], "skills/": [""]}});
+        assert_eq!(w.says(word.clone()).await.status, StatusCode::OK);
+        let words = did_not_get_on_chain(NOT_SAVED_YET, false);
+        let said = Loss { words, last_word: Some(word) };
+        assert_eq!(lost().await, said, "what it could not hand in before it could in the end");
+        let too_long = json!({"stored": "x".repeat(LONGEST_LAST_WORD)});
+        for (refused, status) in [
+            (json!(true), StatusCode::BAD_REQUEST),
+            (json!([]), StatusCode::BAD_REQUEST),
+            (too_long, StatusCode::PAYLOAD_TOO_LARGE),
+        ] {
+            assert_eq!(w.says(refused).await.status, status);
+        }
+        assert_eq!(lost().await, said);
 
         let w = world();
         w.end_the_boot(Address::repeat_byte(5));

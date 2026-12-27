@@ -1554,6 +1554,8 @@ pub struct ProvisionResponse {
     pub commit_block: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lost: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_word: Option<serde_json::Value>,
     /// ECIES-encrypted `{"token":"<64 lowercase hex>"}`: the opaque per-boot
     /// status token. The attestor stores only its SHA-256.
     pub encrypted_status_binding: Bytes,

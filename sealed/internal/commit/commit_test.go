@@ -185,11 +185,11 @@ func TestAsk(t *testing.T) {
 		t.Fatalf("asked %v, %v", d.got[2], err)
 	}
 	d.got = d.got[:2]
-	if err = a.NoMore(context.Background(), big.NewInt(42), uploader.LastWord{OnChain: true}, ""); err != nil || !strings.HasSuffix(d.got[2]["payload"], `"ask":true,"last":true,"over":{"on_chain":true}}`) {
+	if err = a.NoMore(context.Background(), big.NewInt(42), uploader.LastWord{Stored: map[string][]string{"memory/": {}}}, ""); err != nil || !strings.HasSuffix(d.got[2]["payload"], `"ask":true,"last":true,"over":{"stored":{"memory/":[]}}}`) {
 		t.Fatalf("said %v, %v", d.got[2], err)
 	}
-	word := uploader.LastWord{In: []string{"0x01"}, Without: []string{"0x02", "0x03"}}
-	if err = a.NoMore(context.Background(), big.NewInt(42), word, long); err != nil || !strings.HasSuffix(d.got[3]["payload"], `"last":true,"left":"`+cut+`","over":{"on_chain":false,"in":["0x01"],"without":["0x02","0x03"]}}`) {
+	word := uploader.LastWord{Stored: map[string][]string{"skills/": {"", "0x03"}, "memory/": {"0x01"}}}
+	if err = a.NoMore(context.Background(), big.NewInt(42), word, long); err != nil || !strings.HasSuffix(d.got[3]["payload"], `"last":true,"left":"`+cut+`","over":{"stored":{"memory/":["0x01"],"skills/":["","0x03"]}}}`) {
 		t.Fatalf("said %v, %v", d.got[3], err)
 	}
 

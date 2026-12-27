@@ -664,9 +664,8 @@ One commit goes like this (`internal/uploader/apply.go`):
 4. The attestor is asked: how long to wait (the pace), and what the account holds.
    Nothing is uploaded for a commit that would not be taken, or not fit.
 5. The files are copied and uploaded, children before their manifest.
-6. What is handed in is written down (`versions` in `synced.json`, and until its outcome
-   is known `open` and `handed_in`: the version it leads to and what it changes), then
-   handed in.
+6. What is handed in is written down (`versions` in `synced.json`, and `open` until its
+   outcome is known), then handed in.
 
 Beside `synced.json`, `/var/lib/sealed` holds `stored-lists.json` (the manifests of the
 agent's own account, so that the first commit after a start reads none of them),
@@ -709,16 +708,21 @@ same text in again every 2 s, hears what became of it, and makes it anew when th
 had moved on. When the owner restarts sealed there is none: the disk stays.
 
 At the end sealed says its last word (`over`, `LastWord`): that it saves nothing more, and
-in which versions everything on the disk is. It compares the disk with the version it last
-had in sync with the chain, and with what each commit would make of it that it handed in
-and has not heard the end of, those of the boot before included. It asks nobody: the
-attestor knows which of them got on chain, and what became of the others. With `left` it
-says why something could not be handed in. The framework gets 4 s to stop, so that there is
-time for this word; it is said again every 2 s until the attestor answers. After a reset
-the new container waits for it, or for the last commit to be on chain. What did not get
-there is in the answer to its `/provision` (`lost`), and sealed shows it to the owner as a
-`warning` for 30 minutes. A file over its size limit does not count: the chain keeps its
-last version within the limit.
+for each role under which hashes what is on the disk is stored. It takes them from the
+versions of the role it knows (`synced.json`: the hash of each and its content). So it
+asks nobody, and it does not matter which of its commits are still open or what becomes
+of them. With `left` it says why something could not be handed in. The framework gets 4 s
+to stop, so that there is time for this word; it is said again every 2 s until the
+attestor answers.
+
+After a reset the new container waits for that word, or for the last commit to be on
+chain. The attestor hands it the word (`last_word` in the answer to `/provision`), and
+`whatIsLost` compares it with the entries it starts from: a role whose entry is not one of
+those named did not get on chain. The owner then reads which roles, and why (`lost`), as a
+`warning` for 30 minutes. A file over its size limit does not count once sealed has looked
+at it: it is never saved, and the chain keeps its last version within the limit, if there
+was one. A role that was made from one of an older release counts as not saved until its
+first commit is on chain.
 
 ### Upstream merge
 

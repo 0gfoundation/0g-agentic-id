@@ -35,10 +35,7 @@ import (
 // syncedStateFile is the record's file name under framework.StateDir.
 const syncedStateFile = "synced.json"
 
-const (
-	recordBlock  = 64 << 10
-	mostHandedIn = 8
-)
+const recordBlock = 64 << 10
 
 // syncedRecord is the record. SealID and Owner say whose state it describes:
 // a record written for another agent, or for the owner before a transfer,
@@ -52,7 +49,6 @@ type syncedRecord struct {
 	Versions map[string][]uploader.Version `json:"versions,omitempty"`
 	Block    uint64                        `json:"block,omitempty"`
 	Open     bool                          `json:"open,omitempty"`
-	HandedIn []uploader.HandedIn           `json:"handed_in,omitempty"`
 	Home     string                        `json:"home,omitempty"`
 }
 
@@ -167,7 +163,7 @@ func newSyncedStore(sealID, owner string, known syncedRecord, block func() uint6
 	for role, list := range known.Versions {
 		versions[role] = slices.Clone(list)
 	}
-	return &syncedStore{rec: syncedRecord{SealID: sealID, Owner: owner, Roles: map[string]string{}, Versions: versions, Open: known.Open, HandedIn: known.HandedIn, Home: known.Home}, block: block}
+	return &syncedStore{rec: syncedRecord{SealID: sealID, Owner: owner, Roles: map[string]string{}, Versions: versions, Open: known.Open, Home: known.Home}, block: block}
 }
 
 // inSync records role's version as the one in sync with the chain and writes
@@ -188,35 +184,29 @@ func (s *syncedStore) allInSync(roles map[string]uploader.Version) {
 	s.saveLocked()
 }
 
-func (s *syncedStore) handIn(h uploader.HandedIn) {
+func (s *syncedStore) handIn(versions map[string]uploader.Version) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for role, v := range h.Changes {
+	for role, v := range versions {
 		s.knowLocked(role, v)
 	}
-	s.openLocked(true, append(slices.Clone(s.rec.HandedIn), h))
+	s.rec.Open = true
 	s.saveLocked()
 }
 
-func (s *syncedStore) setOpen(open bool, may []uploader.HandedIn) {
+func (s *syncedStore) setOpen(open bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	was, had := s.rec.Open, s.rec.HandedIn
-	s.openLocked(open, may)
-	same := func(a, b uploader.HandedIn) bool { return a.Version == b.Version }
-	if was != open || !slices.EqualFunc(had, s.rec.HandedIn, same) {
+	if s.rec.Open != open {
+		s.rec.Open = open
 		s.saveLocked()
 	}
 }
 
-func (s *syncedStore) openLocked(open bool, may []uploader.HandedIn) {
-	s.rec.Open, s.rec.HandedIn = open, may[max(0, len(may)-mostHandedIn):]
-}
-
-func (s *syncedStore) isOpen() (open bool, may []uploader.HandedIn) {
+func (s *syncedStore) isOpen() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.rec.Open, s.rec.HandedIn
+	return s.rec.Open
 }
 
 func (s *syncedStore) setHome(account string) {

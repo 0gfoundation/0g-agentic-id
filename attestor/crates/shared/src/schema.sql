@@ -321,8 +321,8 @@ ALTER TABLE container_status_bindings ADD COLUMN IF NOT EXISTS served_settings_d
 -- The boot a stop or a reset has just ended: its container may still hand in
 -- one last save (crates/shared/src/commits.rs). over_hash: the boot that said
 -- it saves nothing more. ran_hash: the last boot whose agent ran while the
--- attestor saved for it; last_word: in which versions it said that everything
--- it had is; left_words: what it said about why it could not save.
+-- attestor saved for it; last_word: what it said at its end about where its
+-- data is on chain, for the next container; left_words: why it could not save.
 ALTER TABLE container_status_bindings ADD COLUMN IF NOT EXISTS closed_hash BYTEA;
 ALTER TABLE container_status_bindings ADD COLUMN IF NOT EXISTS closed_at TIMESTAMPTZ;
 ALTER TABLE container_status_bindings ADD COLUMN IF NOT EXISTS closed_ticket BYTEA;

@@ -1407,7 +1407,9 @@ async fn a_call_that_is_taken_at_a_higher_price_in_the_end_keeps_its_nonce() {
     });
     let _work = net.work((4, 10));
     net.hand_in(&save(0, "a", "b")).await;
-    let waited = net.all_settled_within(minutes(40)).await;
-    assert!(waited > minutes(15), "{waited:?}: it proves nothing");
+    sleep(minutes(16)).await;
+    net.sim.set(|w| w.suggested = 8 * GWEI);
+    assert_eq!((net.mined("update"), net.mined("empty")), (0, 0), "it proves nothing");
+    net.all_settled_within(minutes(10)).await;
     net.each_save_was_paid_once(1).await;
 }

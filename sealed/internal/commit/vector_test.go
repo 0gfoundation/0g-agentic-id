@@ -3,6 +3,7 @@ package commit
 import (
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"math/big"
 	"os"
 	"strings"
@@ -101,7 +102,7 @@ func TestTheSharedVector(t *testing.T) {
 	got.BaseVersion, got.Version = Digest(c.Base), Digest(c.Entries)
 	commit := sent(a.body(c))
 	got.Payload, got.Message, got.Signature = commit.Payload, commit.Message, commit.Signature
-	got.Question = sent(a.signed(question{V: 1, SealID: a.seal(), AgentID: v.AgentID, Ask: true, Last: true, Over: &uploader.LastWord{In: []string{v.Version}, Without: []string{v.BaseVersion}}}))
+	got.Question = sent(a.signed(question{V: 1, SealID: a.seal(), AgentID: v.AgentID, Ask: true, Last: true, Over: &uploader.LastWord{Stored: map[string][]string{"APPEND_SYSTEM.md": {"", fmt.Sprintf("0x%x", c.Entries[0].DataHash)}, "memory/": {fmt.Sprintf("0x%x", c.Entries[1].DataHash)}, "skills/": {}}}}))
 	want, _ := json.MarshalIndent(v, "", "  ")
 	have, _ := json.MarshalIndent(got, "", "  ")
 	if string(want) != string(have) {

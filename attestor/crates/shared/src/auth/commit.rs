@@ -34,7 +34,7 @@ pub fn verify_commit_signature(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commits::{is_on_v2, version_of, AgentCommit, Handed, LastWord, Question};
+    use crate::commits::{is_on_v2, version_of, AgentCommit, Handed, Question};
     use crate::crypto::RealCrypto;
     use crate::types::IntelligentData;
     use alloy::primitives::B256;
@@ -132,11 +132,11 @@ mod tests {
                 seal_id: commit.seal_id,
                 agent_id: commit.agent_id,
                 last: true,
-                over: Some(LastWord {
-                    on_chain: false,
-                    saved_in: vec![commit.version()],
-                    without: vec![commit.base],
-                }),
+                over: Some(serde_json::json!({"stored": {
+                    "APPEND_SYSTEM.md": ["", commit.entries[0].data_hash],
+                    "memory/": [commit.entries[1].data_hash],
+                    "skills/": [],
+                }})),
                 left: None
             })
         );

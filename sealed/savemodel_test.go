@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -281,7 +282,7 @@ type modelWire struct {
 	Ask        bool            `json:"ask"`
 	Left       string          `json:"left"`
 
-	Over *uploader.LastWord `json:"over"`
+	Over json.RawMessage `json:"over"`
 }
 
 func (p modelWire) entries() []chain.IntelligentData {
@@ -308,7 +309,7 @@ type modelAttestor struct {
 
 	lastAsks int
 	over     string
-	word     uploader.LastWord
+	word     json.RawMessage
 	left     string
 	leftBy   string
 	said     int
@@ -319,6 +320,7 @@ type modelAttestor struct {
 	refuses  string
 
 	turnsAway string
+	meanwhile func()
 	gone      bool
 	isCut     func() bool
 }
@@ -381,45 +383,43 @@ const (
 	notSavedYet   = "it was not saved yet"
 )
 
-func (a *modelAttestor) lostBefore(boot string) string {
-	newestFirst := slices.Clone(a.rows)
-	slices.Reverse(newestFirst)
-	if a.over != boot {
-		for _, r := range newestFirst {
-			switch {
-			case !r.last || r.boot != boot:
-			case r.state == "stale" || r.state == "failed":
-				return r.state
-			default:
-				return ""
-			}
-		}
-		if a.left != "" && a.leftBy == boot {
-			return a.left
-		}
-		return endedSilently
-	}
-	hasAll := func(r *modelRow) bool { return slices.Contains(a.word.In, commit.Digest(r.wire.entries())) }
-	hasNot := func(r *modelRow) bool { return slices.Contains(a.word.Without, commit.Digest(r.wire.entries())) }
-	since, saved := newestFirst, a.word.OnChain
-	if i := slices.IndexFunc(newestFirst, func(r *modelRow) bool { return r.state == "done" }); i >= 0 {
-		since = newestFirst[:i]
-		if landed := newestFirst[i]; hasAll(landed) || hasNot(landed) {
-			saved = hasAll(landed)
+func (a *modelAttestor) lossOf(boot string) (words string, word json.RawMessage) {
+	state := ""
+	for _, r := range slices.Backward(a.rows) {
+		if a.over == boot || r.last && r.boot == boot {
+			state = r.state
+			break
 		}
 	}
-	if saved || slices.ContainsFunc(since, func(r *modelRow) bool { return r.state == "queued" && (hasAll(r) || hasNot(r)) }) {
-		return ""
+	left := ""
+	if a.leftBy == boot {
+		left = a.left
 	}
-	for _, r := range since {
-		if hasAll(r) {
-			return r.state
-		}
+	switch {
+	case state == "failed":
+		words = state
+	case a.over == boot:
+		words = cmp.Or(left, notSavedYet)
+	case state == "stale":
+		words = state
+	case state == "":
+		words = cmp.Or(left, endedSilently)
 	}
-	if a.left != "" {
-		return a.left
+	if a.over == boot {
+		word = a.word
 	}
-	return notSavedYet
+	return words, word
+}
+
+func (w *modelWorld) lostBefore(boot string) string {
+	words, word := w.att.lossOf(boot)
+	onChain := []decryptedEntry{}
+	for _, e := range w.chain.tip().entries {
+		var d storageDescription
+		_ = json.Unmarshal([]byte(e.DataDescription), &d)
+		onChain = append(onChain, decryptedEntry{Role: d.Role, DataHash: e.DataHash})
+	}
+	return whatIsLost(words, word, onChain)
 }
 
 func (a *modelAttestor) place(boot string, last bool) (ok bool, instead *modelRow) {
@@ -552,6 +552,9 @@ func (a *modelAttestor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		hangUp(w)
 		return
 	}
+	if a.meanwhile != nil && !strings.Contains(string(raw), `\"ask\":true`) {
+		a.meanwhile()
+	}
 	if a.turnsAway != "" && !strings.Contains(string(raw), `\"ask\":true`) {
 		switch a.turnsAway {
 		case "answer lost":
@@ -611,7 +614,7 @@ func (a *modelAttestor) take(raw []byte) (int, string, int) {
 	}
 	switch {
 	case p.Over != nil:
-		a.over, a.word = boot, *p.Over
+		a.over, a.word = boot, p.Over
 		return 200, `{"next_in":0}`, 0
 	case !p.Ask && a.over == body["status_binding"] && !a.isCut():
 		a.w.fail("a save comes after it has said that nothing more is saved")
@@ -2034,7 +2037,7 @@ func (w *modelWorld) stop(reset bool) {
 			w.lastSaveHasItAll(last, at)
 		}
 		w.att.mu.Lock()
-		saysAllIsSaved := w.att.over == boot && len(w.att.opens()) == 0 && w.att.lostBefore(boot) == ""
+		saysAllIsSaved := w.att.over == boot && len(w.att.opens()) == 0 && w.lostBefore(boot) == ""
 		w.att.mu.Unlock()
 		if saysAllIsSaved && w.proc != nil && !w.changed {
 			w.lastSaveHasItAll(nil, at)
