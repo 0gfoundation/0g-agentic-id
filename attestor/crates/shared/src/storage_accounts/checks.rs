@@ -363,6 +363,23 @@ impl AgentStorage for AccountStorage {
         agent: SealId,
         owner: Address,
     ) -> Result<Option<StorageAccess>, StorageError> {
+        if self.settings.is_none() {
+            let row = self.store.get(agent).await.map_err(records)?;
+            let Some(row) = row else {
+                return Ok(None);
+            };
+            if row.account_id.is_none() {
+                return Ok(None);
+            }
+            let files = match self.files.current_files(agent).await {
+                Ok(files) => files,
+                Err(_) => return Err(StorageError::Unavailable(NOT_READ.into())),
+            };
+            if files.is_empty() {
+                return Ok(None);
+            }
+            return Err(StorageError::Unavailable(AWAY.into()));
+        }
         let files = match self.files.current_files(agent).await {
             Ok(files) => files,
             Err(_) => return Err(StorageError::Unavailable(NOT_READ.into())),
@@ -472,30 +489,44 @@ impl AgentStorage for AccountStorage {
         };
         let reader_row = self.store.get(reader).await.map_err(records)?;
         let own = reader_row.as_ref().and_then(|row| row.account_id.clone());
-        let mut read = Vec::new();
-        for account in other_accounts(&files, None) {
-            if Some(&account) == own.as_ref() {
-                let Some(row) = reader_row.as_ref() else {
-                    return Err(StorageError::Unavailable(AWAY.into()));
-                };
-                let Some(secret) = self.own_key_of(row, &account).await? else {
-                    return Err(StorageError::Unavailable(AWAY.into()));
-                };
-                read.push(ReadKey {
-                    account,
-                    key: B256::from(secret),
-                });
-            } else {
-                let guest = self
-                    .guest_for(reader, owner, &account, account_bytes(&files, &account))
-                    .await
-                    .map_err(guest_said)?;
-                read.push(ReadKey {
-                    account,
-                    key: B256::from(guest.secret),
-                });
-            }
-        }
+        let accounts = other_accounts(&files, None);
+        let made = tokio::time::timeout(self.limits.request, async {
+            let each = accounts.into_iter().map(|account| {
+                let own = own.clone();
+                let reader_row = &reader_row;
+                let files = &files;
+                async move {
+                    if Some(&account) == own.as_ref() {
+                        let Some(row) = reader_row.as_ref() else {
+                            return Err(StorageError::Unavailable(AWAY.into()));
+                        };
+                        if row.key_owner != Some(owner) {
+                            return Err(StorageError::Unavailable(AWAY.into()));
+                        }
+                        let Some(secret) = self.own_key_of(row, &account).await? else {
+                            return Err(StorageError::Unavailable(AWAY.into()));
+                        };
+                        Ok(ReadKey {
+                            account,
+                            key: B256::from(secret),
+                        })
+                    } else {
+                        let guest = self
+                            .guest_for(reader, owner, &account, account_sizes(&files, &account))
+                            .await
+                            .map_err(guest_said)?;
+                        Ok(ReadKey {
+                            account,
+                            key: B256::from(guest.secret),
+                        })
+                    }
+                }
+            });
+            futures::future::join_all(each).await
+        })
+        .await
+        .map_err(|_| StorageError::Unavailable(AWAY.into()))?;
+        let read = made.into_iter().collect::<Result<Vec<_>, _>>()?;
         Ok(Some(StorageAccess {
             version: 1,
             relayer: settings.relayer.clone(),
@@ -547,6 +578,10 @@ impl AgentStorage for AccountStorage {
                 tracing::error!(op, code = %code, "storage: the code for notices was not taken");
                 Err(StorageError::NoticesRefused(code))
             }
+            Err(AccountError::Unavailable { op, why }) => {
+                tracing::warn!(op, why = %why, "storage: no answer about the notices address");
+                Err(StorageError::Unavailable(AWAY.into()))
+            }
             Err(_) => Err(StorageError::Unavailable(AWAY.into())),
         }
     }
@@ -560,6 +595,10 @@ impl AgentStorage for AccountStorage {
             Err(AccountError::Refused { op, code }) => {
                 tracing::error!(op, code = %code, "storage: the address for notices was not taken");
                 Err(StorageError::NoticesRefused(code))
+            }
+            Err(AccountError::Unavailable { op, why }) => {
+                tracing::warn!(op, why = %why, "storage: no answer about the notices address");
+                Err(StorageError::Unavailable(AWAY.into()))
             }
             Err(_) => Err(StorageError::Unavailable(AWAY.into())),
         }
@@ -671,7 +710,7 @@ impl AccountStorage {
             let seen = sight(&row, &cards, None);
             if seen.state == SeenState::Active
                 && seen.live.as_deref() != Some(offer)
-                && brought_by(&row, seen.live.as_deref()) == Some(owner)
+                && !matches!(brought_by(&row, seen.live.as_deref()), Some(by) if by != owner)
             {
                 return Err(StorageError::WalletNeeded);
             }
@@ -782,12 +821,12 @@ fn row_alone_standing(row: &StorageRow, owner: Address) -> CardStanding {
     standing_for(row, owner, None)
 }
 
-fn account_bytes(files: &[AgentFile], account: &str) -> u64 {
+fn account_sizes(files: &[AgentFile], account: &str) -> Vec<u64> {
     files
         .iter()
         .filter(|file| file.account == account)
         .map(|file| file.size)
-        .sum()
+        .collect()
 }
 
 impl AccountStorage {
@@ -874,7 +913,7 @@ impl AccountStorage {
         reader: SealId,
         owner: Address,
         account: &str,
-        bytes: u64,
+        sizes: Vec<u64>,
     ) -> Result<settle::Guest, settle::SettleError> {
         let service = self.service.as_deref().expect("asked with settings");
         settle::guest_key(
@@ -885,7 +924,7 @@ impl AccountStorage {
             reader,
             owner,
             account,
-            bytes,
+            &sizes,
             (self.now)(),
         )
         .await
@@ -913,7 +952,7 @@ impl AccountStorage {
         let others = other_accounts(files, Some(&account));
         let guest_futures: Vec<_> = others
             .iter()
-            .map(|other| self.guest_for(agent, owner, other, account_bytes(files, other)))
+            .map(|other| self.guest_for(agent, owner, other, account_sizes(files, other)))
             .collect();
         let (guests, (looked, fresh)) = tokio::join!(
             futures::future::join_all(guest_futures),

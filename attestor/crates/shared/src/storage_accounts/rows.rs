@@ -455,23 +455,32 @@ impl StorageStore for MemoryStorageStore {
     ) -> anyhow::Result<Vec<SealId>> {
         let now = (self.now)();
         let rows = self.rows.lock().unwrap();
-        let mut due: Vec<(i64, i64, SealId)> = rows
+        let open = |row: &StorageRow| {
+            row.wanted_card.is_some()
+                || (row.state == SeenState::Active
+                    && row.key_owner.is_some()
+                    && row.key_owner != row.card_owner)
+        };
+        let mut due: Vec<(bool, i64, i64, SealId)> = rows
             .iter()
             .filter(|(_, kept)| {
                 let row = &kept.row;
                 row.account_id.is_some()
-                    && (row.wanted_card.is_some()
+                    && (open(row)
                         || (row.state != SeenState::Active
                             && row.read_at + not_active_after <= now)
                         || row.read_at + seen_after <= now)
             })
-            .map(|(agent, kept)| (kept.row.tried_at, kept.row.read_at, *agent))
+            .map(|(agent, kept)| {
+                let row = &kept.row;
+                (!open(row), row.tried_at, row.read_at, *agent)
+            })
             .collect();
         due.sort();
         Ok(due
             .into_iter()
             .take(at_most)
-            .map(|(_, _, agent)| agent)
+            .map(|(_, _, _, agent)| agent)
             .collect())
     }
 }
@@ -813,9 +822,12 @@ impl StorageStore for PostgresStorageStore {
             "SELECT seal_id FROM storage_accounts \
              WHERE account_id IS NOT NULL \
                AND (wanted_card IS NOT NULL \
+                    OR (state = 'active' AND key_owner IS NOT NULL AND key_owner IS DISTINCT FROM card_owner) \
                     OR (state <> 'active' AND read_at + $1 <= extract(epoch from now())::bigint) \
                     OR read_at + $2 <= extract(epoch from now())::bigint) \
-             ORDER BY tried_at ASC, read_at ASC, seal_id ASC LIMIT $3",
+             ORDER BY (wanted_card IS NOT NULL \
+                       OR (state = 'active' AND key_owner IS NOT NULL AND key_owner IS DISTINCT FROM card_owner)) DESC, \
+                      tried_at ASC, read_at ASC, seal_id ASC LIMIT $3",
         )
         .bind(not_active_after)
         .bind(seen_after)

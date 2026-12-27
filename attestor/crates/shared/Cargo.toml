@@ -66,6 +66,7 @@ ethers = "2.0"
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tracing-subscriber.workspace = true
 
 [build-dependencies]
 tonic-build.workspace = true
