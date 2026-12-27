@@ -1669,6 +1669,49 @@ async fn a_start_with_somebody_else_s_card_makes_no_guest_key_and_asks_nothing()
     );
 }
 
+/// The same without hearing a single card: the row alone refuses, and again
+/// nothing is made and nothing more is asked.
+#[tokio::test]
+async fn a_start_that_hears_nothing_decides_by_the_row_alone() {
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::new();
+    let files = MockAgentFiles::new();
+    let host = SealId::repeat_byte(0x4d);
+    let host_account = an_agent_in_order(store.clone(), service.clone(), files.clone(), host, SELLER).await;
+    let agent = SealId::repeat_byte(0x4e);
+    an_agent_in_order(store.clone(), service.clone(), files.clone(), agent, SELLER).await;
+    files.stores_in(agent, &[&host_account]);
+    service.refuse(
+        "cards",
+        AccountError::Refused {
+            op: "cards",
+            code: "forbidden".into(),
+        },
+    );
+    let before = service.keys().len();
+    service.forget_calls();
+    let storage = world(store.clone(), service.clone(), files.clone());
+    let said = storage.ready(agent, BUYER).await;
+    assert_eq!(
+        said.unwrap_err(),
+        StorageError::CardMissing(CardStanding::Other),
+        "the row says whose card is in force when the account service says nothing"
+    );
+    assert_eq!(
+        service.keys().len(),
+        before,
+        "no guest key is made when the row alone refuses"
+    );
+    assert!(
+        service
+            .calls()
+            .iter()
+            .all(|call| matches!(call, AccountCall::Cards(_))),
+        "after the refused reading nothing else is asked: {:?}",
+        service.calls()
+    );
+}
+
 /// A wish that somebody else's held turn is settling stops the start with
 /// `Busy`, and the start goes on when the turn is given back.
 #[tokio::test]
