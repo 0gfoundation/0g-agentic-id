@@ -212,6 +212,9 @@ impl World {
         if let Some(no) = self.refuses.as_ref().and_then(|refuses| refuses(tx)) {
             return Err(no);
         }
+        if tx.tip > tx.max {
+            return Err("max priority fee per gas higher than max fee per gas".into());
+        }
         let nonce = self.blocks[self.head(node)].nonce;
         if tx.nonce < nonce {
             return Err(format!(

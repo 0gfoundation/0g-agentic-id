@@ -1415,11 +1415,14 @@ pub(crate) mod tests {
         let this_disk = binding_hash(&ticket());
         let word = serde_json::json!({"stored": {"memory/": [B256::repeat_byte(1)]}});
         let refused = did_not_get_on_chain("no_funds", false);
-        for (disk, left, says) in [
+        for ((disk, left, says), commits) in [
             ([0xd0; 32], None, (Some(ENDED_WITHOUT_A_WORD.to_string()), None)),
             ([0xd0; 32], Some("no_funds"), (Some(refused), Some(word.clone()))),
             (this_disk, Some("no_funds"), (None, None)),
-        ] {
+        ]
+        .into_iter()
+        .flat_map(|case| [(case.clone(), true), (case, false)])
+        {
             let (mut state, repo, seal) = setup(None).await;
             let s = saving(&mut state, seal);
             s.boots(Some(disk), 40);
@@ -1427,8 +1430,9 @@ pub(crate) mod tests {
                 s.commits.leave_word(seal, THEN, left).await.unwrap();
                 s.commits.no_more(seal, THEN, &word).await.unwrap();
             }
+            s.chain.updates.allowed.store(commits, std::sync::atomic::Ordering::SeqCst);
             let resp = call(&state, first(&repo, seal).await).await.unwrap();
-            assert_eq!((resp.lost, resp.last_word), says);
+            assert_eq!((resp.lost, resp.last_word), says, "the attestor sends commits: {commits}");
         }
     }
 

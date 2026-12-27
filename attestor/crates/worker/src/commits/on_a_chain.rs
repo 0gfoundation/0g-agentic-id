@@ -1178,6 +1178,22 @@ async fn neither_the_tip_nor_the_fee_goes_above_the_limit() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_network_that_gets_dearer_at_once_is_followed_with_the_fee_as_well() {
+    let net = Net::new(1, 1, |w| {
+        w.suggested = 1000 * GWEI;
+        w.min_tip = 2500 * GWEI;
+    });
+    let _work = net.work((1000, 2000));
+    net.everybody_saves().await;
+    sleep(Duration::from_secs(20)).await;
+    net.sim.set(|w| w.suggested = 3000 * GWEI);
+    net.all_settled_within(minutes(6)).await;
+    net.each_save_was_paid_once(1).await;
+    let offers: Vec<_> = net.sim.set(|w| w.sent.iter().map(|(_, _, tx, _)| (tx.tip / GWEI, tx.max / GWEI)).collect());
+    assert!(offers.iter().all(|(tip, fee)| tip <= fee), "no node takes a tip above the fee: {offers:?}");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_price_that_climbs_slowly_is_followed_to_the_limit() {
     for (last, wants) in [(4, 11), (9, 12), (20, 20), (20, 29)] {
         let net = Net::new(3, 1, |w| {
