@@ -102,6 +102,22 @@ type LastWord struct {
 	Stored map[string][]string `json:"stored"`
 }
 
+type MadeFrom struct {
+	Content string `json:"content"`
+	Entries string `json:"entries"`
+}
+
+func EntriesNamed(hashes map[string]string) string {
+	entries := make([]string, 0, len(hashes))
+	for role, hash := range hashes {
+		entries = append(entries, role+"="+hash)
+	}
+	slices.Sort(entries)
+	return strings.Join(entries, ",")
+}
+
+func (u *Uploader) WasMadeFrom(roles map[string]MadeFrom) { u.madeFrom = roles }
+
 func (u *Uploader) LastWord(disk map[string][]byte) LastWord {
 	word := LastWord{Stored: map[string][]string{}}
 	for _, r := range u.adapter.Roles() {
@@ -111,8 +127,13 @@ func (u *Uploader) LastWord(disk map[string][]byte) LastWord {
 			if content == sha256Hex(u.adapter.Defaults(r.Name)) {
 				under = append(under, "")
 			}
-			for _, v := range slices.Backward(u.versions[r.Name]) {
-				if len(under) < mostNamed && (content == v.contentHash || content == v.onChain) {
+			if made, ok := u.madeFrom[r.Name]; ok && content == made.Content {
+				under = append(under, made.Entries)
+			}
+			known := u.versions[r.Name]
+			for i, v := range slices.Backward(known) {
+				isAsSeenLast := i == len(known)-1 && content == v.contentHash
+				if len(under) < mostNamed && (isAsSeenLast || content == v.onChain) {
 					under = append(under, v.dataHash)
 				}
 			}
@@ -124,12 +145,21 @@ func (u *Uploader) LastWord(disk map[string][]byte) LastWord {
 
 func (w LastWord) NotIn(onChain map[string]string) (roles []string) {
 	for role, under := range w.Stored {
-		if !slices.Contains(under, onChain[role]) {
+		if !slices.ContainsFunc(under, func(one string) bool { return one == onChain[role] || areAll(one, onChain) }) {
 			roles = append(roles, role)
 		}
 	}
 	slices.Sort(roles)
 	return roles
+}
+
+func areAll(entries string, onChain map[string]string) bool {
+	for _, one := range strings.Split(entries, ",") {
+		if role, hash, named := strings.Cut(one, "="); !named || onChain[role] != hash {
+			return false
+		}
+	}
+	return true
 }
 
 func (u *Uploader) NoMore(ctx context.Context, word LastWord) error {

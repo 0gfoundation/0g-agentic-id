@@ -541,12 +541,9 @@ async fn provision(
         None
     };
     let commit_block = state.commits.last_block(req.seal_id).await?;
-    let mut loss = None;
-    if commits {
-        loss = state.commits.lost_before(req.seal_id, claim.ticket_hash).await?;
-        if req.kem_key().is_some() {
-            state.commits.may_save(req.seal_id, bound).await?;
-        }
+    let loss = state.commits.lost_before(req.seal_id, claim.ticket_hash).await?;
+    if commits && req.kem_key().is_some() {
+        state.commits.may_save(req.seal_id, bound).await?;
     }
     if let Some(Loss { words, last_word: None }) = &loss {
         tracing::warn!(seal_id = ?req.seal_id, %words, "provision: the container before did not get everything saved");

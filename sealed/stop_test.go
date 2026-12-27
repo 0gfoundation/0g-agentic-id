@@ -610,6 +610,60 @@ func TestStop_ARoleThatIsGoneSinceTheSaveOfTheBootBefore(t *testing.T) {
 	}
 }
 
+func TestStop_ANewAgentIsResetBeforeItsFirstSave(t *testing.T) {
+	inAHurry(t)
+	for _, c := range []struct {
+		name                   string
+		handsIn, starts, edits bool
+	}{
+		{name: "at once"}, {name: "its first save is given up", handsIn: true}, {name: "after another start", starts: true},
+		{name: "after another start, its first save is given up", handsIn: true, starts: true},
+		{name: "the agent has changed it", edits: true}, {name: "changed after another start", starts: true, edits: true},
+	} {
+		for _, lands := range []bool{false, true} {
+			w := newModelWorld(t, 7, rand.New(rand.NewSource(7)), false, false)
+			t.Cleanup(w.close)
+			w.mintedWithAPersonaRole()
+			if w.boot(0, false); w.proc == nil {
+				t.Fatal("no start")
+			}
+			w.att.stuck = true
+			if c.handsIn {
+				w.handsIn(t)
+			}
+			if c.starts {
+				w.startsWhileOpen(t, true)
+			}
+			if c.edits {
+				w.writes("APPEND_SYSTEM.md", "changed by the agent")
+			}
+			boot := w.isReset(false)
+			for _, r := range w.att.opens() {
+				if lands {
+					w.att.carryOut(r)
+				} else {
+					w.att.giveUp(r)
+				}
+			}
+			w.isToldRight(t, fmt.Sprintf("%s, it lands %v", c.name, lands), boot)
+		}
+	}
+}
+
+func TestStop_ALossNobodyHasHeardIsHandedOn(t *testing.T) {
+	was := currentStatus
+	t.Cleanup(func() { currentStatus = was })
+	for _, heard := range []bool{false, true} {
+		currentStatus = &runtimeStatus{level: "running"}
+		w := inBoot(t)
+		noteWhatIsLost("memory/: lost by the container before", nil, nil)
+		currentStatus.Tell(func(string, string) bool { return heard })
+		if told := w.lostBefore(w.isReset(false)); !w.hasItAllOnChain() || (told == "") != heard {
+			t.Errorf("heard %v: it says %s, told %q", heard, w.att.word, told)
+		}
+	}
+}
+
 func TestStop_TheVersionOfAnEarlierBootComesBack(t *testing.T) {
 	w := inBoot(t)
 	for i, skill := range []string{"", "a skill", ""} {
@@ -815,6 +869,9 @@ func TestStop_TheOwnerIsToldOfALossAndOfNothingElse(t *testing.T) {
 		rnd := rand.New(rand.NewSource(seed))
 		l := &modelLife{modelWorld: newModelWorld(t, 1<<22+seed, rnd, false, false), rnd: rnd, v2: seed%3 == 0, oneFile: seed%5 == 0, narrow: seed%5 > 2}
 		l.att.max = 1 << 20
+		if seed%7 < 2 {
+			l.mintedWithAPersonaRole()
+		}
 		l.starts(t)
 		told := l.until(t)
 		all := l.hasItAllOnChain()

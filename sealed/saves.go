@@ -17,6 +17,7 @@ import (
 	"seal-verify/internal/dataplane"
 	"seal-verify/internal/framework"
 	"seal-verify/internal/logger"
+	"seal-verify/internal/report"
 	"seal-verify/internal/state"
 	"seal-verify/internal/uploader"
 	"seal-verify/internal/watcher"
@@ -35,6 +36,7 @@ const (
 	lossShows         = 30 * time.Minute
 	reportsAgain      = 30
 	storedListsLimit  = 32 << 20
+	untoldLossFile    = "untold-loss"
 )
 
 type saves struct {
@@ -61,6 +63,7 @@ func newSaves(cfg *config.Bootstrap, idata framework.Framework, commitments bool
 	s := &saves{upload: upload, agent: agent, record: record, sold: sold, hurry: make(chan struct{})}
 	if record != nil {
 		upload.Remember(record.versions())
+		upload.WasMadeFrom(record.madeFrom())
 		upload.OnHandIn(record.handIn)
 		upload.OnLanded(record.inSync)
 		upload.OnOpen(record.setOpen)
@@ -202,7 +205,11 @@ func (s *saves) stop(ctx context.Context, mgr stopManager) {
 		if disk == nil {
 			disk = s.watch.Read(ctx)
 		}
-		s.sayNoMore(ctx, s.upload.LastWord(disk))
+		word := s.upload.LastWord(disk)
+		if currentStatus.LossUntold() {
+			word.Stored = nil
+		}
+		s.sayNoMore(ctx, word)
 	})
 }
 
@@ -258,6 +265,26 @@ func untilHeard(report func() bool) {
 			}
 		}
 	}()
+}
+
+func tellStatus(attestorURL string, agentSealPriv []byte, sealID string, binding *report.Binding) bool {
+	return currentStatus.Tell(func(level, message string) bool {
+		return report.Status(attestorURL, agentSealPriv, sealID, level, message, binding)
+	})
+}
+
+func noteWhatIsLost(words string, lastWord json.RawMessage, onChain []decryptedEntry) {
+	lost := whatIsLost(words, lastWord, onChain)
+	if lost == "" {
+		kept, _ := framework.ReadState(untoldLossFile)
+		lost = string(kept)
+	} else if err := framework.WriteState(untoldLossFile, []byte(lost)); err != nil {
+		logger.Logf("the loss is not kept on the disk: %v", err)
+	}
+	if lost != "" {
+		logger.Logf("WARN %s", lost)
+		currentStatus.Lost(lost, time.Now().Add(lossShows))
+	}
 }
 
 func whatIsLost(words string, lastWord json.RawMessage, onChain []decryptedEntry) string {

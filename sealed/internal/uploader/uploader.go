@@ -138,6 +138,7 @@ type Uploader struct {
 	committer       Committer
 	manifests       map[[32]byte]*manifest.Manifest
 	versions        map[string][]outcome
+	madeFrom        map[string]MadeFrom
 	room            Room
 	loose           map[[32]byte]int64
 	stuck           map[[32]byte]bool

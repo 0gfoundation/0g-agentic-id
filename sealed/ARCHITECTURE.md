@@ -711,7 +711,9 @@ At the end sealed says its last word (`over`, `LastWord`): that it saves nothing
 for each role under which hashes what is on the disk is stored. It takes them from the
 versions of the role it knows (`synced.json`: the hash of each and its content). So it
 asks nobody, and it does not matter which of its commits are still open or what becomes
-of them. With `left` it says why something could not be handed in. The framework gets 4 s
+of them. A role made from older entries (a new agent is minted with `persona` alone, from
+which its first container makes `APPEND_SYSTEM.md`) also names those (`made_from`): as
+long as they are on chain, nothing of it is lost. With `left` it says why something could not be handed in. The framework gets 4 s
 to stop, so that there is time for this word; it is said again every 2 s until the
 attestor answers.
 
@@ -719,10 +721,11 @@ After a reset the new container waits for that word, or for the last commit to b
 chain. The attestor hands it the word (`last_word` in the answer to `/provision`), and
 `whatIsLost` compares it with the entries it starts from: a role whose entry is not one of
 those named did not get on chain. The owner then reads which roles, and why (`lost`), as a
-`warning` for 30 minutes. A file over its size limit does not count once sealed has looked
-at it: it is never saved, and the chain keeps its last version within the limit, if there
-was one. A role that was made from one of an older release counts as not saved until its
-first commit is on chain.
+`warning` for 30 minutes, beside whatever else is wrong. Until a report with it was heard
+the loss is kept on the disk (`untold-loss`), and the last word of this container names
+nothing, so that the next one tells it. A file over its size limit does not count once
+sealed has looked at it: it is never saved, and the chain keeps its last version within
+the limit, if there was one.
 
 ### Upstream merge
 

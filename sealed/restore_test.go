@@ -495,7 +495,7 @@ func TestLegacyRoles_AreTakenInOnce(t *testing.T) {
 	} {
 		d := &seedDisk{modelDisk: &modelDisk{dir: t.TempDir()}}
 		d.write("APPEND_SYSTEM.md", "the agent's")
-		if err := takeInLegacyRoles(ctx, d, d, state.New(), entries, declared, c.own, c.haveModel, "0xseal", "0xowner"); err != nil {
+		if _, err := takeInLegacyRoles(ctx, d, d, state.New(), entries, declared, c.own, c.haveModel, "0xseal", "0xowner"); err != nil {
 			t.Fatal(err)
 		}
 		if got := d.files()["APPEND_SYSTEM.md"]; got != c.persona || !slices.Equal(d.seeds, c.seeds) {
@@ -516,16 +516,23 @@ func TestLegacyRoles_WhatTheyFilledIsNotOnChainYet(t *testing.T) {
 		if c.own {
 			d.write("APPEND_SYSTEM.md", c.persona)
 		}
-		entries := []decryptedEntry{{Role: "persona", Plaintext: []byte("the mint's")}}
+		entries := []decryptedEntry{{Role: "persona", DataHash: [32]byte{7}, Plaintext: []byte("the mint's")}}
 		agent := state.New()
 		known, own, err := restoreRoles(context.Background(), d, d, agent, &chainBootstrapResult{entries: entries, owner: "0xowner"}, "0xseal")
 		if err != nil || own != c.own {
 			t.Fatalf("own %v, %v", own, err)
 		}
-		if err := takeInLegacyRoles(context.Background(), d, d, agent, entries, map[string]bool{}, own, true, "0xseal", "0xowner"); err != nil {
-			t.Fatal(err)
+		made, err := takeInLegacyRoles(context.Background(), d, d, agent, entries, map[string]bool{}, own, true, "0xseal", "0xowner")
+		if err != nil || (made == nil) != own {
+			t.Fatalf("made %v, %v", made, err)
 		}
-		startRecord("0xseal", "0xowner", agent, d.Roles(), known, nil)
+		if !own {
+			known.MadeFrom = made
+		}
+		from := uploader.MadeFrom{Content: sha256Hex([]byte("the mint's")), Entries: fmt.Sprintf("persona=0x%x", entries[0].DataHash)}
+		if got := startRecord("0xseal", "0xowner", agent, d.Roles(), known, nil).madeFrom(); len(got) != 1 || got["APPEND_SYSTEM.md"] != from {
+			t.Fatalf("own %v: made from %v, want %v", own, got, from)
+		}
 		if got := d.files()["APPEND_SYSTEM.md"]; got != c.persona {
 			t.Fatalf("persona %q, want %q", got, c.persona)
 		}
