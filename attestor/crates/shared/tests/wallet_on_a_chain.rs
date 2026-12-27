@@ -82,20 +82,23 @@ async fn what_was_mined_is_not_taken_for_open_because_a_node_is_behind() {
     let sim = sim(2, |_| {});
     let chain = sim.client((4, 10));
     let mut at = "a";
-    for (round, to) in ["b", "a", "b", "a", "b"].into_iter().enumerate() {
+    for (round, to) in ["b", "a"].into_iter().cycle().take(21).enumerate() {
         let tx = update(&chain, at, to).await;
         mined(&chain, tx).await;
         at = to;
         assert_eq!(on_chain(&sim), keccak256(to.as_bytes()), "round {round}");
         sleep(Duration::from_secs(3)).await;
         sim.set(|w| {
-            w.behind[0] = 8;
+            w.behind[0] = 600;
             w.pick = Some(Arc::new(|method, turn| {
                 usize::from(method != "eth_getTransactionCount" || turn % 3 == 0)
             }));
         });
     }
-    assert_eq!(sim.set(|w| w.mined("update")), 5);
+    assert_eq!(sim.set(|w| w.mined("update")), 21);
+    sim.set(|w| w.pick = Some(Arc::new(|_, _| 0)));
+    chain.tend_wallet(None).await.unwrap();
+    assert!(nonces(&sim).iter().all(|(_, settled)| *settled), "{:?}", nonces(&sim));
 }
 
 #[tokio::test(start_paused = true)]

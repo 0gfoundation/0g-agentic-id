@@ -3,12 +3,12 @@ use async_trait::async_trait;
 use attestor_shared::agent_storage::{AgentFile, AgentFiles};
 use attestor_shared::commits::{
     did_not_get_on_chain, is_on_v2, saves_a_day, share_of, version_of, AgentCommit, BadCommit, BootSeen,
-    CommitStore, FilesOnChain, Handed, InMemoryCommitStore, KnownBoot, OpenCommit, Outcome,
+    CommitStore, FilesOnChain, Handed, InMemoryCommitStore, KnownBoot, LastWord, OpenCommit, Outcome,
     PostgresCommitStore, Question, Standing, Submitted, Waiting, AT_ONCE, CHANGED_BY_ANOTHER,
     CLAIM_LOST_AFTER_SECS, CLOSED_BOOT_SAVES_SECS, DAY_IS_FULL_SECS, ENDED_WITHOUT_A_WORD,
     FOR_NOTHING_SECS, GAS_OF_A_SAVE, KEEP_UNDONE_DAYS, KEPT_TEXTS, LAST_ONES_AHEAD,
-    LEARNS_WITHIN_SECS, LONGEST_WORDS, MAX_CALL, MAX_ENTRIES, MAX_FILE, MAX_FILES, MAX_SEALED_KEY,
-    MOST_BASES, SAVES_A_DAY, THEN_EVERY_SECS,
+    LONGEST_WORDS, MAX_CALL, MAX_ENTRIES, MAX_FILE, MAX_FILES, MAX_SEALED_KEY, MOST_BASES, MOST_NAMED,
+    NOT_SAVED_YET, SAVES_A_DAY, THEN_EVERY_SECS,
 };
 use attestor_shared::mocks::{deployment_fixture, InMemoryDeploymentRepo, MockChain};
 use attestor_shared::repo::PostgresDeploymentRepo;
@@ -311,7 +311,7 @@ async fn one_at_a_time(store: &dyn CommitStore, boots: &dyn Boots) {
     );
     let asked = Standing {
         open: Some(1),
-        open_version: Some(first.version()),
+        under_way: true,
         ..Standing::default()
     };
     assert_eq!(store.standing(seal, ONE, false, t).await.unwrap(), asked);
@@ -1025,7 +1025,7 @@ async fn the_last_save_of_a_boot_that_was_ended(store: &dyn CommitStore, boots: 
             reset,
             "after a stop the disk has it"
         );
-        store.no_more(seal, TWO, t).await.unwrap();
+        store.no_more(seal, TWO, &all_on_chain()).await.unwrap();
         assert_eq!(store.last_save_expected(seal, secs(20)).await.unwrap(), reset, "not its word");
         boots.ago(seal, 21).await;
         assert!(!store.last_save_expected(seal, secs(20)).await.unwrap());
@@ -1054,12 +1054,13 @@ async fn the_last_save_of_a_boot_that_was_ended(store: &dyn CommitStore, boots: 
         let seal = boots.agent().await;
         start(store, boots, seal, ONE).await;
         if before {
-            store.no_more(seal, ONE, t).await.unwrap();
+            store.no_more(seal, ONE, &all_on_chain()).await.unwrap();
             assert_eq!(store.boot(seal, ONE).await.unwrap(), BootSeen::Current);
         }
         boots.reset(seal, TWO).await;
         assert_eq!(store.last_save_expected(seal, secs(20)).await.unwrap(), !before);
-        store.no_more(seal, ONE, t).await.unwrap();
+        store.no_more(seal, ONE, &all_on_chain()).await.unwrap();
+        store.no_more(seal, [9; 32], &all_on_chain()).await.unwrap();
         assert!(!store.last_save_expected(seal, secs(20)).await.unwrap(), "it has said so");
         start(store, boots, seal, TWO).await;
         boots.reset(seal, [3; 32]).await;
@@ -1101,9 +1102,24 @@ async fn last_saves_run_ahead_of_the_pace_and_not_for_ever(store: &dyn CommitSto
     assert_eq!(taken, AT_ONCE + LAST_ONES_AHEAD);
 }
 
+fn word(on_chain: bool, saved_in: &[B256], without: &[B256]) -> LastWord {
+    LastWord {
+        on_chain,
+        saved_in: saved_in.to_vec(),
+        without: without.to_vec(),
+    }
+}
+
+fn all_on_chain() -> LastWord {
+    word(true, &[], &[])
+}
+
+fn told(why: &str) -> Option<String> {
+    Some(did_not_get_on_chain(why, false))
+}
+
 async fn what_a_container_did_not_get_saved(store: &dyn CommitStore, boots: &dyn Boots) {
     let t = now();
-    let left = |why: &str| Some(did_not_get_on_chain(why, false));
     let without_a_word = Some(ENDED_WITHOUT_A_WORD.to_string());
     let running = || async {
         let seal = boots.agent().await;
@@ -1119,94 +1135,37 @@ async fn what_a_container_did_not_get_saved(store: &dyn CommitStore, boots: &dyn
     boots.reset(seal, TWO).await;
     assert_eq!(lost(seal).await, without_a_word);
     store.leave_word(seal, TWO, Some("not its word")).await.unwrap();
+    store.no_more(seal, TWO, &all_on_chain()).await.unwrap();
     assert_eq!(lost(seal).await, without_a_word);
     store.leave_word(seal, ONE, Some("storage refused: no_funds")).await.unwrap();
-    assert_eq!(lost(seal).await, left("storage refused: no_funds"));
-    store.no_more(seal, ONE, t).await.unwrap();
-    assert_eq!(lost(seal).await, left("storage refused: no_funds"));
+    assert_eq!(lost(seal).await, told("storage refused: no_funds"));
+    store.no_more(seal, ONE, &word(false, &[], &[])).await.unwrap();
+    assert_eq!(lost(seal).await, told("storage refused: no_funds"));
     for last in [false, true] {
         start(store, boots, seal, TWO).await;
-        assert_eq!(lost(seal).await, left("storage refused: no_funds"), "until the new one runs");
+        assert_eq!(lost(seal).await, told("storage refused: no_funds"), "until the new one runs");
         if last {
             store.runs(seal, ONE).await.unwrap();
-            assert_eq!(lost(seal).await, left("storage refused: no_funds"), "not its word");
+            assert_eq!(lost(seal).await, told("storage refused: no_funds"), "not its word");
             store.runs(seal, TWO).await.unwrap();
         }
     }
     assert_eq!(lost(seal).await, None, "it runs, and has been told");
     boots.reset(seal, FIRST_DISK).await;
     assert_eq!(store.lost_before(seal, FIRST_DISK).await.unwrap(), without_a_word);
-    store.no_more(seal, TWO, t).await.unwrap();
+    store.no_more(seal, TWO, &all_on_chain()).await.unwrap();
     assert_eq!(store.lost_before(seal, FIRST_DISK).await.unwrap(), None, "all is saved");
 
-    let seal = running().await;
-    store.leave_word(seal, ONE, Some("no_funds")).await.unwrap();
-    store.leave_word(seal, ONE, None).await.unwrap();
-    store.no_more(seal, ONE, t).await.unwrap();
-    boots.reset(seal, TWO).await;
-    assert_eq!(lost(seal).await, None, "it was saved in the end");
-
-    for (left_behind, words) in [(None, None), (Some("no_funds"), left("no_funds"))] {
+    for (on_chain, says) in [(true, None), (false, told("no_funds"))] {
         let seal = running().await;
-        store.leave_word(seal, ONE, left_behind).await.unwrap();
-        store.no_more(seal, ONE, t).await.unwrap();
+        store.leave_word(seal, ONE, Some("no_funds")).await.unwrap();
+        store.no_more(seal, ONE, &word(on_chain, &[], &[])).await.unwrap();
         boots.reset(seal, OTHER_DISK).await;
         start(store, boots, seal, [3; 32]).await;
-        let other = left_behind.is_none().then_some("the agent did not start");
-        store.leave_word(seal, [3; 32], other).await.unwrap();
-        store.no_more(seal, [3; 32], t).await.unwrap();
+        store.leave_word(seal, [3; 32], Some("the agent did not start")).await.unwrap();
+        store.no_more(seal, [3; 32], &word(!on_chain, &[], &[])).await.unwrap();
         boots.reset(seal, TWO).await;
-        assert_eq!(lost(seal).await, words, "one whose agent never ran has nothing to say about it");
-    }
-
-    for (outcome, words) in [
-        (nothing_sent(3), None),
-        (Outcome::Stale, Some(CHANGED_BY_ANOTHER.to_string())),
-        (Outcome::Failed("it reverted".into()), left("it reverted")),
-    ] {
-        for (ended_after, told) in [
-            (-60, true),
-            (LEARNS_WITHIN_SECS - 60, true),
-            (LEARNS_WITHIN_SECS + 60, false),
-        ] {
-            let seal = running().await;
-            let open = take(store, &from_base(seal, B256::ZERO, "b", false), t).await;
-            boots.reset(seal, TWO).await;
-            assert_eq!(lost(seal).await, without_a_word);
-            store.no_more(seal, ONE, t + secs(ended_after)).await.unwrap();
-            assert_eq!(lost(seal).await, None, "it was handed in and is on its way");
-            settle(store, &open, &outcome, t).await;
-            let words = words.clone().filter(|_| told);
-            assert_eq!(lost(seal).await, words, "{ended_after} s after the save its container ended");
-        }
-    }
-    let seal = running().await;
-    let open = take(store, &from_base(seal, B256::ZERO, "b", false), t).await;
-    settle(store, &open, &Outcome::Failed("it reverted".into()), t).await;
-    done(store, &from_base(seal, B256::ZERO, "b", false), t).await;
-    boots.reset(seal, TWO).await;
-    store.no_more(seal, ONE, t).await.unwrap();
-    assert_eq!(lost(seal).await, None, "it was made anew");
-
-    for (outcome, words) in [
-        (nothing_sent(3), None),
-        (Outcome::Stale, Some(CHANGED_BY_ANOTHER.to_string())),
-        (Outcome::Failed("it reverted".into()), left("it reverted")),
-    ] {
-        let seal = running().await;
-        let open = take(store, &farewell(seal, "bye"), t).await;
-        boots.reset(seal, TWO).await;
-        assert_eq!(lost(seal).await, None, "it is on its way");
-        settle(store, &open, &outcome, t).await;
-        assert_eq!(lost(seal).await, words);
-        let again = store.submit(&farewell(seal, "bye"), ONE, OWNER, t).await.unwrap();
-        let anew = i64::from(matches!(outcome, Outcome::Failed(_)));
-        assert_eq!(again, Submitted::Open(open.number + anew), "one that failed is tried anew");
-        if anew == 1 {
-            let open = store.claim("w", t).await.unwrap().unwrap();
-            settle(store, &open, &nothing_sent(3), t).await;
-            assert_eq!(lost(seal).await, None);
-        }
+        assert_eq!(lost(seal).await, says, "one whose agent never ran has nothing to say about it");
     }
 
     for knows in [false, true] {
@@ -1220,36 +1179,105 @@ async fn what_a_container_did_not_get_saved(store: &dyn CommitStore, boots: &dyn
         boots.reset(seal, TWO).await;
         assert_eq!(lost(seal).await, None, "it did not know of saves, or never ran");
     }
-
     let seal = running().await;
     boots.reset(seal, OTHER_DISK).await;
     boots.boot(seal, TWO).await;
     store.runs(seal, TWO).await.unwrap();
     boots.reset(seal, TWO).await;
     assert_eq!(lost(seal).await, None, "the one that ran last saved by itself");
+}
 
-    let seal = running().await;
-    let open = take(store, &from_base(seal, B256::ZERO, "b", false), t).await;
-    store.no_more(seal, ONE, t).await.unwrap();
+async fn what_a_last_word_comes_to(store: &dyn CommitStore, boots: &dyn Boots) {
+    let t = now();
+    let (a, b) = (version("a"), version("b"));
+    let changed = || Some(CHANGED_BY_ANOTHER.to_string());
+    let failed = || Outcome::Failed("it reverted".into());
+    let done = || Some(nothing_sent(3));
+    let not_yet = || told(NOT_SAVED_YET);
+    type Case = (&'static str, Vec<(&'static str, Option<Outcome>)>, LastWord, Option<&'static str>, Option<String>);
+    let cases: Vec<Case> = vec![
+        ("all is on chain", vec![], word(true, &[], &[]), None, None),
+        ("nothing says why it is not", vec![], word(false, &[], &[]), None, not_yet()),
+        ("it says why it is not", vec![], word(false, &[], &[]), Some("no_funds"), told("no_funds")),
+        ("the open one has it, and lands", vec![("a", done())], word(false, &[a], &[]), Some("x"), None),
+        ("the open one has it, and is still open", vec![("a", None)], word(false, &[a], &[]), Some("x"), None),
+        ("the open one has it, and fails", vec![("a", Some(failed()))], word(false, &[a], &[]), Some("x"), told("it reverted")),
+        ("the open one has it, and comes too late", vec![("a", Some(Outcome::Stale))], word(false, &[a], &[]), Some("x"), changed()),
+        ("nobody ever took the one that has it", vec![], word(false, &[a], &[]), None, not_yet()),
+        ("nobody took it, and it says so", vec![("b", done())], word(false, &[a], &[]), Some("x"), told("x")),
+        ("a change was taken back, and the open one lands", vec![("a", done())], word(true, &[], &[a]), None, not_yet()),
+        ("a change was taken back, and the open one fails", vec![("a", Some(failed()))], word(true, &[], &[a]), None, None),
+        ("a change was taken back, and the open one is open", vec![("a", None)], word(true, &[], &[a]), None, None),
+        ("a change was taken back, and nobody took the other", vec![], word(true, &[], &[a]), None, None),
+        ("more was written than the open one has", vec![("a", done())], word(false, &[], &[a]), None, not_yet()),
+        ("either has it, and the newer fails", vec![("a", done()), ("b", Some(failed()))], word(false, &[a, b], &[]), None, None),
+        ("only the newer has it, and it fails", vec![("a", done()), ("b", Some(failed()))], word(false, &[b], &[a]), None, told("it reverted")),
+        ("only the newer has it, and it lands", vec![("a", done()), ("b", done())], word(false, &[b], &[a]), None, None),
+        ("only the older has it, and both land", vec![("a", done()), ("b", done())], word(false, &[a], &[b]), None, not_yet()),
+        ("it landed, and the same again came too late", vec![("a", done()), ("a", Some(Outcome::Stale))], word(false, &[a], &[]), None, None),
+        ("another one failed that nobody counts on", vec![("b", Some(failed()))], word(true, &[], &[]), None, None),
+        ("it was there once, and comes back in one that fails", vec![("a", done()), ("b", done()), ("a", Some(failed()))], word(false, &[a], &[]), None, told("it reverted")),
+        ("it was there once, and nobody took the one that brings it back", vec![("a", Some(failed())), ("a", done()), ("b", done())], word(false, &[a], &[]), Some("x"), told("x")),
+        ("it comes back and lands", vec![("a", done()), ("b", done()), ("a", done())], word(false, &[a], &[]), None, None),
+        ("what is not wanted was there once, and fails now", vec![("a", done()), ("b", done()), ("a", Some(failed()))], word(true, &[], &[a]), None, None),
+        ("what is not wanted was there once, and nobody took it now", vec![("a", done()), ("b", done())], word(true, &[], &[a]), None, None),
+    ];
+    for (what, saves, said, left, says) in cases {
+        let seal = boots.agent().await;
+        start(store, boots, seal, ONE).await;
+        store.runs(seal, ONE).await.unwrap();
+        let mut base = B256::ZERO;
+        let mut at = t;
+        for (name, outcome) in saves {
+            at += secs(3600);
+            let open = take(store, &from_base(seal, base, name, false), at).await;
+            match outcome {
+                Some(outcome) => settle(store, &open, &outcome, at).await,
+                None => assert!(store.put_back(seal, open.number, &open.claim, at + secs(9)).await.unwrap()),
+            }
+            base = version(name);
+        }
+        store.leave_word(seal, ONE, left).await.unwrap();
+        store.no_more(seal, ONE, &said).await.unwrap();
+        boots.reset(seal, TWO).await;
+        assert_eq!(store.lost_before(seal, TWO).await.unwrap(), says, "{what}");
+        if store.is_open(seal).await.unwrap() {
+            let open = store.claim("w", at + secs(10)).await.unwrap().unwrap();
+            settle(store, &open, &nothing_sent(3), at).await;
+        }
+    }
+
+    for (outcome, says) in [(nothing_sent(3), None), (Outcome::Stale, changed()), (failed(), told("it reverted"))] {
+        let seal = boots.agent().await;
+        start(store, boots, seal, ONE).await;
+        store.runs(seal, ONE).await.unwrap();
+        store.leave_word(seal, ONE, Some("the first try failed")).await.unwrap();
+        let open = take(store, &farewell(seal, "bye"), t).await;
+        boots.reset(seal, TWO).await;
+        assert_eq!(store.lost_before(seal, TWO).await.unwrap(), None, "its last one is on its way");
+        settle(store, &open, &outcome, t).await;
+        assert_eq!(store.lost_before(seal, TWO).await.unwrap(), says, "it was killed before it said a word");
+        let again = store.submit(&farewell(seal, "bye"), ONE, OWNER, t).await.unwrap();
+        let anew = i64::from(matches!(outcome, Outcome::Failed(_)));
+        assert_eq!(again, Submitted::Open(open.number + anew), "one that failed is tried anew");
+        if anew == 1 {
+            let open = store.claim("w", t).await.unwrap().unwrap();
+            settle(store, &open, &nothing_sent(3), t).await;
+            assert_eq!(store.lost_before(seal, TWO).await.unwrap(), None);
+        }
+    }
+
+    let seal = boots.agent().await;
+    start(store, boots, seal, ONE).await;
+    let open = take(store, &from_base(seal, B256::ZERO, "a", false), t).await;
     boots.stop(seal).await;
     start(store, boots, seal, TWO).await;
     store.runs(seal, TWO).await.unwrap();
-    store.no_more(seal, TWO, t + secs(60)).await.unwrap();
+    store.no_more(seal, TWO, &word(false, &[a], &[])).await.unwrap();
     boots.reset(seal, OTHER_DISK).await;
-    assert_eq!(store.lost_before(seal, OTHER_DISK).await.unwrap(), None, "it is on its way");
-    settle(store, &open, &Outcome::Failed("it reverted".into()), t + secs(90)).await;
-    let told = store.lost_before(seal, OTHER_DISK).await.unwrap();
-    assert_eq!(told, left("it reverted"), "the boot before had handed it in, from the same disk");
-
-    for (said, words) in [(None, None), (Some("all but memory/"), left("all but memory/"))] {
-        let seal = running().await;
-        let open = take(store, &farewell(seal, "bye"), t).await;
-        settle(store, &open, &nothing_sent(3), t).await;
-        boots.reset(seal, TWO).await;
-        store.leave_word(seal, ONE, said).await.unwrap();
-        store.no_more(seal, ONE, t + secs(3)).await.unwrap();
-        assert_eq!(lost(seal).await, words, "its last save is done, and it says what is not in it");
-    }
+    settle(store, &open, &failed(), t).await;
+    let says = store.lost_before(seal, OTHER_DISK).await.unwrap();
+    assert_eq!(says, told("it reverted"), "the boot before had handed it in");
 }
 
 async fn what_is_open_keeps_its_text(store: &dyn CommitStore, boots: &dyn Boots) {
@@ -1419,6 +1447,7 @@ async fn all(store: &dyn CommitStore, boots: &dyn Boots) {
     the_last_save_of_a_boot_that_was_ended(store, boots).await;
     last_saves_run_ahead_of_the_pace_and_not_for_ever(store, boots).await;
     what_a_container_did_not_get_saved(store, boots).await;
+    what_a_last_word_comes_to(store, boots).await;
     what_is_open_keeps_its_text(store, boots).await;
     what_a_save_goes_on_from_does_not_pile_up(store, boots).await;
     accounts_with_many_files(store, boots).await;
@@ -1642,14 +1671,38 @@ async fn postgres_who_ends_a_boot_leaves_it_its_last_save_or_not() {
     }
 
     let seal = running().await;
-    let grant = attestor_shared::auth::operator::OperatorGrant {
+    store.runs(seal, ONE).await.unwrap();
+    store.no_more(seal, ONE, &all_on_chain()).await.unwrap();
+    sqlx::query("UPDATE container_status_bindings SET last_word = '{\"on_chain\": \"?\"}' WHERE seal_id = $1")
+        .bind(seal.as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    repo.prepare_status_boot(seal, new_disk, OWNER).await.unwrap().unwrap();
+    let lost = store.lost_before(seal, new_disk.unwrap()).await.unwrap();
+    assert_eq!(lost.as_deref(), Some(ENDED_WITHOUT_A_WORD), "a word nobody can read does not keep the agent from starting");
+
+    let grant = || attestor_shared::auth::operator::OperatorGrant {
         version: 1,
         owner: OWNER,
         signed_message_b64: String::new(),
         signature: vec![1u8].into(),
         checkpoint_acceptance: None,
     };
-    let update = repo.compare_and_swap_operator(seal, 0, grant).await.unwrap().unwrap();
+    for deleted in [false, true] {
+        let seal = running().await;
+        if deleted {
+            repo.compare_and_swap_operator(seal, 0, grant()).await.unwrap().unwrap();
+        } else {
+            boots.stop(seal).await;
+        }
+        let open = take(store.as_ref(), &farewell(seal, "bye"), now()).await;
+        assert_eq!(open.disk_is_there, !deleted, "a sandbox that is about to be deleted has no disk");
+        settle(store.as_ref(), &open, &nothing_sent(1), now()).await;
+    }
+
+    let seal = running().await;
+    let update = repo.compare_and_swap_operator(seal, 0, grant()).await.unwrap().unwrap();
     assert_eq!(update.retired_sandbox_id.as_deref(), Some("sb"));
     assert_eq!(left(seal).await, (JustClosed, false), "the owner is the same");
     assert!(repo.pending_operator_teardowns().await.unwrap().contains(&(seal, "sb".to_string())));
@@ -1892,8 +1945,14 @@ async fn postgres_and_the_mock_answer_alike_whatever_happens() {
                 );
             }
             if rng.gen_bool(0.1) {
-                pg_store.no_more(seal, boot, t).await.unwrap();
-                mock.no_more(seal, boot, t).await.unwrap();
+                let mut some = || {
+                    let names = ["n1", "n2", "n3"].into_iter().filter(|_| rng.gen_bool(0.4));
+                    names.map(version).collect::<Vec<_>>()
+                };
+                let (saved_in, without) = (some(), some());
+                let said = word(rng.gen_bool(0.5), &saved_in, &without);
+                pg_store.no_more(seal, boot, &said).await.unwrap();
+                mock.no_more(seal, boot, &said).await.unwrap();
             }
             if rng.gen_bool(0.2) {
                 pg_store.runs(seal, boot).await.unwrap();
@@ -2097,6 +2156,15 @@ fn what_a_commit_must_be() {
     };
     let fits = many_entries(MAX_CALL / MAX_ENTRIES - 40);
     assert!(fits.0 && fits.1.is_ok(), "{fits:?}");
+    let long_keys = |each: usize| {
+        let mut v: serde_json::Value = serde_json::from_str(&good).unwrap();
+        let description = format!("{{\"role\":\"p\",\"x\":\"{}\"}}", "x".repeat(2000));
+        v["entries"] = (0..MAX_ENTRIES).map(|n| json!({"description": description, "hash": hash(&n.to_string())})).collect();
+        v["sealed_keys"] = json!(vec![format!("0x{}", "ab".repeat(each)); MAX_ENTRIES]);
+        v["files"] = json!([]);
+        AgentCommit::parse(&v.to_string()).map(|_| ())
+    };
+    assert!(long_keys(1000).is_ok() && matches!(long_keys(2000), Err(BadCommit::TooLarge(_))));
     let one_more = many_entries(MAX_CALL / MAX_ENTRIES);
     assert!(!one_more.0 && matches!(one_more.1, Err(BadCommit::TooLarge(_))), "{one_more:?}");
     let large: [&dyn Fn(&mut serde_json::Value); 5] = [
@@ -2125,6 +2193,13 @@ fn what_a_commit_must_be() {
 }
 
 #[test]
+fn the_share_of_one_agent() {
+    for (a_day, share) in [(2000, 400), (100, 20), (50, 20), (20, 20), (7, 7)] {
+        assert_eq!(share_of(a_day), share, "of {a_day}");
+    }
+}
+
+#[test]
 fn a_question_is_told_from_a_commit() {
     let seal = B256::repeat_byte(1);
     let ask = |more: serde_json::Value| {
@@ -2136,12 +2211,25 @@ fn a_question_is_told_from_a_commit() {
         let handed = ask(json!({ "last": last })).unwrap();
         assert_eq!(
             handed,
-            Handed::Question(Question { seal_id: seal, agent_id: U256::from(42), last, over: false, left: None })
+            Handed::Question(Question { seal_id: seal, agent_id: U256::from(42), last, over: None, left: None })
         );
         assert_eq!((handed.seal_id(), handed.agent_id(), handed.last()), (seal, U256::from(42), last));
     }
     assert!(!ask(json!({})).unwrap().last());
-    assert!(matches!(ask(json!({"over": true})), Ok(Handed::Question(Question { over: true, .. }))));
+    for (over, says) in [
+        (json!({"on_chain": true}), all_on_chain()),
+        (json!({"on_chain": false, "in": [hash("a")], "without": [hash("b")]}), word(false, &[hash("a")], &[hash("b")])),
+    ] {
+        match ask(json!({"over": over})).unwrap() {
+            Handed::Question(q) => assert_eq!(q.over, Some(says)),
+            other => panic!("{other:?}"),
+        }
+    }
+    let many = |n: usize| ask(json!({"over": {"on_chain": true, "in": vec![hash("a"); n], "without": [hash("b")]}}));
+    assert!(many(MOST_NAMED - 1).is_ok());
+    for bad in [many(MOST_NAMED), ask(json!({"over": true})), ask(json!({"over": {"in": []}}))] {
+        assert!(matches!(bad, Err(BadCommit::Malformed(_))), "{bad:?}");
+    }
     let words = "没存上".repeat(LONGEST_WORDS);
     match ask(json!({"last": true, "left": words})).unwrap() {
         Handed::Question(q) => assert_eq!(q.left.unwrap(), "没存上".repeat(LONGEST_WORDS / 3)),

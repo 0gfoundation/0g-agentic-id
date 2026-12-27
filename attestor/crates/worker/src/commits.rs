@@ -618,6 +618,7 @@ mod tests {
                 Some(Outcome::Done { tx_hash: None, block: 8 })
             );
             assert_eq!(w.sent(), 0);
+            assert_eq!(w.store.waiting(clock::now()).await.unwrap().saves_today, 0, "nobody pays for it");
         }
     }
 
@@ -1098,7 +1099,7 @@ mod tests {
             self.works()?;
             Ok(vec![("acc".into(), from)])
         }
-        async fn no_more(&self, _: B256, _: [u8; 32], _: DateTime<Utc>) -> anyhow::Result<()> {
+        async fn no_more(&self, _: B256, _: [u8; 32], _: &attestor_shared::commits::LastWord) -> anyhow::Result<()> {
             unimplemented!()
         }
         async fn leave_word(&self, _: B256, _: [u8; 32], _: Option<&str>) -> anyhow::Result<()> {

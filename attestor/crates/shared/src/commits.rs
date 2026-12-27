@@ -6,7 +6,7 @@ use crate::types::{AgentId, IntelligentData, SealId};
 use alloy::primitives::{keccak256, Address, Bytes, B256, U256};
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgRow;
 use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 use std::collections::{HashMap, HashSet};
@@ -28,7 +28,7 @@ pub const KEPT_TEXTS: i64 = 10;
 pub const MOST_FILES_HELD: u64 = 100_000;
 pub const REVERTS: i32 = 3;
 pub const MOST_BASES: usize = 32;
-pub const LEARNS_WITHIN_SECS: i64 = 8 * 60;
+pub const MOST_NAMED: usize = 16;
 pub const MAX_CALL: usize = 100_000;
 pub const CLAIM_LOST_AFTER_SECS: i64 = 60;
 pub const KEEP_UNDONE_DAYS: i64 = 7;
@@ -51,12 +51,21 @@ pub struct AgentCommit {
     payload: String,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastWord {
+    pub on_chain: bool,
+    #[serde(default, rename = "in")]
+    pub saved_in: Vec<B256>,
+    #[serde(default)]
+    pub without: Vec<B256>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Question {
     pub seal_id: SealId,
     pub agent_id: AgentId,
     pub last: bool,
-    pub over: bool,
+    pub over: Option<LastWord>,
     pub left: Option<String>,
 }
 
@@ -77,8 +86,7 @@ impl Handed {
             ask: bool,
             #[serde(default)]
             last: bool,
-            #[serde(default)]
-            over: bool,
+            over: Option<LastWord>,
             #[serde(default)]
             left: String,
         }
@@ -89,6 +97,9 @@ impl Handed {
         }
         if wire.v != 1 {
             return Err(unknown_version(wire.v));
+        }
+        if wire.over.iter().any(|w| w.saved_in.len() + w.without.len() > MOST_NAMED) {
+            return Err(BadCommit::Malformed("it names too many saves".into()));
         }
         Ok(Self::Question(Question {
             seal_id: wire.seal_id,
@@ -309,7 +320,7 @@ pub enum BootSeen {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Standing {
     pub open: Option<i64>,
-    pub open_version: Option<B256>,
+    pub under_way: bool,
     pub retry_at: Option<DateTime<Utc>>,
     pub block: u64,
 }
@@ -411,7 +422,7 @@ pub trait CommitStore: Send + Sync {
         &self,
         seal_id: SealId,
         boot: [u8; 32],
-        now: DateTime<Utc>,
+        word: &LastWord,
     ) -> anyhow::Result<()>;
     async fn leave_word(
         &self,
@@ -523,28 +534,61 @@ pub fn did_not_get_on_chain(why: &str, disk_is_there: bool) -> String {
 
 pub const CHANGED_BY_ANOTHER: &str = "what the agent saved last did not get on chain: its data there was changed by somebody else, and it goes on from that";
 pub const ENDED_WITHOUT_A_WORD: &str = "the agent's last container ended without saying that everything was saved; what it did last may be missing";
+pub const NOT_SAVED_YET: &str = "it was not saved yet when the container stopped";
+
+struct Ended {
+    version: B256,
+    state: String,
+    reason: Option<String>,
+    own_last: bool,
+}
+
+impl Ended {
+    fn is_open(&self) -> bool {
+        matches!(self.state.as_str(), "queued" | "sending")
+    }
+
+    fn why_not(&self) -> Option<String> {
+        match self.state.as_str() {
+            "stale" => Some(CHANGED_BY_ANOTHER.to_string()),
+            "failed" => Some(did_not_get_on_chain(self.reason.as_deref().unwrap_or("it failed"), false)),
+            _ => None,
+        }
+    }
+}
 
 struct Ending {
-    over: bool,
+    word: Option<LastWord>,
     left: Option<String>,
-    newest: Option<(String, Option<String>)>,
+    newest_first: Vec<Ended>,
 }
 
 impl Ending {
     fn lost(self) -> Option<String> {
-        if let Some((state, reason)) = &self.newest {
-            return match state.as_str() {
-                "stale" => Some(CHANGED_BY_ANOTHER.to_string()),
-                "failed" => Some(did_not_get_on_chain(reason.as_deref().unwrap_or("it failed"), false)),
-                "done" if self.over => self.left.map(|left| did_not_get_on_chain(&left, false)),
-                _ => None,
+        let left = self.left.map(|left| did_not_get_on_chain(&left, false));
+        let Some(word) = self.word else {
+            return match self.newest_first.iter().find(|s| s.own_last) {
+                Some(last) => last.why_not(),
+                None => left.or_else(|| Some(ENDED_WITHOUT_A_WORD.to_string())),
             };
+        };
+        let has_all = |s: &&Ended| word.saved_in.contains(&s.version);
+        let has_not = |s: &&Ended| word.without.contains(&s.version);
+        let since = || self.newest_first.iter().take_while(|s| s.state != "done");
+        if since().any(|s| s.is_open() && (has_all(&s) || has_not(&s))) {
+            return None;
         }
-        match self.left {
-            Some(left) => Some(did_not_get_on_chain(&left, false)),
-            None if self.over => None,
-            None => Some(ENDED_WITHOUT_A_WORD.to_string()),
+        let on_chain = self.newest_first.iter().find(|s| s.state == "done");
+        let is_there = match on_chain {
+            Some(s) if has_all(&s) => true,
+            Some(s) if has_not(&s) => false,
+            _ => word.on_chain,
+        };
+        if is_there {
+            return None;
         }
+        let why_not = since().filter(has_all).find_map(Ended::why_not);
+        why_not.or(left).or_else(|| Some(did_not_get_on_chain(NOT_SAVED_YET, false)))
     }
 }
 
@@ -1250,7 +1294,7 @@ impl CommitStore for PostgresCommitStore {
         sqlx::query(
             r#"UPDATE container_status_bindings
                   SET ran_hash = CASE WHEN saving_hash = $2 THEN $2 END, ran_ticket = ticket_hash,
-                      ran_over_at = NULL, left_words = NULL
+                      last_word = NULL, left_words = NULL
                 WHERE seal_id = $1 AND enabled AND binding_hash = $2
                   AND ran_hash IS DISTINCT FROM CASE WHEN saving_hash = $2 THEN $2 END"#,
         )
@@ -1265,16 +1309,16 @@ impl CommitStore for PostgresCommitStore {
         &self,
         seal_id: SealId,
         boot: [u8; 32],
-        now: DateTime<Utc>,
+        word: &LastWord,
     ) -> anyhow::Result<()> {
         sqlx::query(
             r#"UPDATE container_status_bindings
-                  SET over_hash = $2, ran_over_at = CASE WHEN ran_hash = $2 THEN $3 ELSE ran_over_at END
+                  SET over_hash = $2, last_word = CASE WHEN ran_hash = $2 THEN $3 ELSE last_word END
                 WHERE seal_id = $1 AND (binding_hash = $2 OR closed_hash = $2)"#,
         )
         .bind(seal_id.as_slice())
         .bind(boot.as_slice())
-        .bind(now)
+        .bind(serde_json::to_value(word)?)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -1304,29 +1348,43 @@ impl CommitStore for PostgresCommitStore {
         disk: [u8; 32],
     ) -> anyhow::Result<Option<String>> {
         let row = sqlx::query(
-            r#"SELECT b.ran_over_at IS NOT NULL AS over, b.left_words, c.reason,
-                      CASE WHEN c.last AND c.boot = b.ran_hash OR c.state IN ('stale', 'failed')
-                                AND c.settled_at > b.ran_over_at - make_interval(secs => $3)
-                           THEN c.state END AS state
-                 FROM container_status_bindings b
-                 LEFT JOIN LATERAL (SELECT state, reason, last, boot, settled_at FROM agent_commits
-                                     WHERE seal_id = b.seal_id AND ticket IS NOT DISTINCT FROM b.ran_ticket
-                                     ORDER BY number DESC LIMIT 1) c ON TRUE
-                WHERE b.seal_id = $1 AND b.ran_hash IS NOT NULL
-                  AND b.ran_ticket IS DISTINCT FROM $2"#,
+            r#"SELECT ran_hash, last_word, left_words FROM container_status_bindings
+                WHERE seal_id = $1 AND ran_hash IS NOT NULL AND ran_ticket IS DISTINCT FROM $2"#,
         )
         .bind(seal_id.as_slice())
         .bind(disk.as_slice())
-        .bind(LEARNS_WITHIN_SECS as f64)
         .fetch_optional(&self.pool)
         .await?;
         let Some(row) = row else { return Ok(None) };
-        let state: Option<String> = row.try_get("state")?;
-        let reason: Option<String> = row.try_get("reason")?;
+        let word: Option<serde_json::Value> = row.try_get("last_word")?;
+        let word: Option<LastWord> = word.and_then(|w| serde_json::from_value(w).ok());
+        let named = word.iter().flat_map(|w| w.saved_in.iter().chain(&w.without));
+        let named: Vec<&[u8]> = named.map(|v| v.as_slice()).collect();
+        let saves = sqlx::query(
+            r#"SELECT version, state, reason, last AND boot = $2 AS own_last FROM agent_commits
+                WHERE seal_id = $1
+                  AND (version = ANY($3) OR last AND boot = $2
+                       OR number = (SELECT max(number) FROM agent_commits
+                                     WHERE seal_id = $1 AND state = 'done'))
+                ORDER BY number DESC"#,
+        )
+        .bind(seal_id.as_slice())
+        .bind(row.try_get::<Vec<u8>, _>("ran_hash")?)
+        .bind(&named)
+        .fetch_all(&self.pool)
+        .await?;
+        let ended = |save: &PgRow| -> anyhow::Result<Ended> {
+            Ok(Ended {
+                version: hash_of(save, "version")?,
+                state: save.try_get("state")?,
+                reason: save.try_get("reason")?,
+                own_last: save.try_get("own_last")?,
+            })
+        };
         let ending = Ending {
-            over: row.try_get("over")?,
+            word,
             left: row.try_get("left_words")?,
-            newest: state.map(|state| (state, reason)),
+            newest_first: saves.iter().map(ended).collect::<anyhow::Result<_>>()?,
         };
         Ok(ending.lost())
     }
@@ -1585,7 +1643,7 @@ fn standing(seen: &Seen, last: bool, now: DateTime<Utc>, block: u64) -> Standing
     };
     Standing {
         open,
-        open_version: seen.open.last().map(|o| o.version),
+        under_way: !seen.open.is_empty(),
         retry_at,
         block,
     }
@@ -1682,15 +1740,15 @@ pub struct KnownBoot {
     pub over: Option<[u8; 32]>,
     pub saving: Option<[u8; 32]>,
     pub ran: Option<([u8; 32], Option<[u8; 32]>)>,
-    pub ran_over_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Default)]
 pub struct InMemoryCommitStore {
     agents: Mutex<HashMap<SealId, Vec<Kept>>>,
     boots: Mutex<HashMap<SealId, KnownBoot>>,
-    left: Mutex<HashMap<SealId, String>>,
+    words: Mutex<HashMap<SealId, (Option<LastWord>, Option<String>)>>,
     pub told_to_save: Mutex<Vec<SealId>>,
+    pub starts_held_up: Mutex<Vec<SealId>>,
     pub saves_a_day: Mutex<Option<i64>>,
 }
 
@@ -2055,6 +2113,7 @@ impl CommitStore for InMemoryCommitStore {
         disk: [u8; 32],
         settled_since: Option<DateTime<Utc>>,
     ) -> anyhow::Result<bool> {
+        self.starts_held_up.lock().unwrap().push(seal_id);
         let agents = self.agents.lock().unwrap();
         Ok(agents.get(&seal_id).is_some_and(|rows| {
             rows.iter().filter(|r| r.ticket != Some(disk)).any(|r| {
@@ -2083,8 +2142,7 @@ impl CommitStore for InMemoryCommitStore {
             if known.current == Some(boot) && !ran {
                 let saves = known.saving == Some(boot);
                 known.ran = saves.then_some((boot, known.ticket));
-                known.ran_over_at = None;
-                self.left.lock().unwrap().remove(&seal_id);
+                self.words.lock().unwrap().remove(&seal_id);
             }
         }
         Ok(())
@@ -2094,13 +2152,13 @@ impl CommitStore for InMemoryCommitStore {
         &self,
         seal_id: SealId,
         boot: [u8; 32],
-        now: DateTime<Utc>,
+        word: &LastWord,
     ) -> anyhow::Result<()> {
         if let Some(known) = self.boots.lock().unwrap().get_mut(&seal_id) {
             if known.current == Some(boot) || known.closed.is_some_and(|(b, _)| b == boot) {
                 known.over = Some(boot);
                 if known.ran.is_some_and(|(b, _)| b == boot) {
-                    known.ran_over_at = Some(now);
+                    self.words.lock().unwrap().entry(seal_id).or_default().0 = Some(word.clone());
                 }
             }
         }
@@ -2115,11 +2173,7 @@ impl CommitStore for InMemoryCommitStore {
     ) -> anyhow::Result<()> {
         let known = self.known(seal_id).unwrap_or_default();
         if known.ran.is_some_and(|(b, _)| b == boot) {
-            let mut words = self.left.lock().unwrap();
-            match left {
-                Some(left) => words.insert(seal_id, left.to_string()),
-                None => words.remove(&seal_id),
-            };
+            self.words.lock().unwrap().entry(seal_id).or_default().1 = left.map(str::to_string);
         }
         Ok(())
     }
@@ -2132,34 +2186,25 @@ impl CommitStore for InMemoryCommitStore {
         let Some(known) = self.known(seal_id) else {
             return Ok(None);
         };
-        let Some((boot, ticket)) = known.ran.filter(|(_, ticket)| *ticket != Some(disk)) else {
+        let Some((boot, _)) = known.ran.filter(|(_, ticket)| *ticket != Some(disk)) else {
             return Ok(None);
         };
-        let left = self.left.lock().unwrap().get(&seal_id).cloned();
+        let (word, left) = self.words.lock().unwrap().get(&seal_id).cloned().unwrap_or_default();
         let agents = self.agents.lock().unwrap();
-        let knew = known.ran_over_at.map(|at| at - Duration::seconds(LEARNS_WITHIN_SECS));
-        let newest = agents
-            .get(&seal_id)
-            .and_then(|rows| {
-                rows.iter()
-                    .rev()
-                    .find(|r| r.ticket == ticket && r.state != "forgotten")
-            })
-            .filter(|r| {
-                let later = r.settled_at.zip(knew).is_some_and(|(at, knew)| at > knew);
-                r.last && r.boot == boot || matches!(r.state, "stale" | "failed") && later
-            })
-            .map(|r| {
-                let reason = match &r.outcome {
-                    Some(Outcome::Failed(reason)) => Some(reason.clone()),
-                    _ => None,
-                };
-                (r.state.to_string(), reason)
-            });
+        let rows = agents.get(&seal_id).into_iter().flatten().rev();
+        let ended = |r: &Kept| Ended {
+            version: r.version,
+            state: r.state.to_string(),
+            reason: match &r.outcome {
+                Some(Outcome::Failed(reason)) => Some(reason.clone()),
+                _ => None,
+            },
+            own_last: r.last && r.boot == boot,
+        };
         let ending = Ending {
-            over: known.ran_over_at.is_some(),
+            word,
             left,
-            newest,
+            newest_first: rows.filter(|r| r.state != "forgotten").map(ended).collect(),
         };
         Ok(ending.lost())
     }

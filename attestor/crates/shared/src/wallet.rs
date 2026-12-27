@@ -332,7 +332,7 @@ where
     fn dearer_than(&self, (tip, most): Price, usual: u128) -> Price {
         let at_most = (usual * TIMES_THE_USUAL).min(self.limit());
         let tip = dearer(tip).max(usual).min(at_most);
-        (tip, enough(most).max(tip).min(self.limit()))
+        (tip, enough(most).max(tip))
     }
 
     async fn send_next(
@@ -504,7 +504,11 @@ where
             Some(false) => Duration::ZERO,
             None => stuck.refused_for,
         };
-        stuck.refused_at = (first_is_refused == Some(true)).then_some(instant);
+        stuck.refused_at = match first_is_refused {
+            Some(true) => Some(instant),
+            Some(false) => None,
+            None => stuck.refused_at,
+        };
         let mut tended = Tended {
             pending: end - mined,
             ..Tended::default()

@@ -805,7 +805,7 @@ pub(crate) mod tests {
     use attestor_shared::agent_storage::StorageAccess;
     use attestor_shared::broker::{InMemoryPlacementRepo, Placement, PlacementRepo};
     use attestor_shared::broker_mocks::{account_way, MockBroker, MockProviders, BROKER_APP};
-    use attestor_shared::commits::{AgentCommit, CommitStore, InMemoryCommitStore, KnownBoot, Outcome};
+    use attestor_shared::commits::{AgentCommit, CommitStore, InMemoryCommitStore, KnownBoot, LastWord, Outcome};
     use attestor_shared::crypto::RealCrypto;
     use attestor_shared::identity::SandboxServiceIdentity;
     use attestor_shared::sandbox_ways::{InMemorySpentEnvelopes, SandboxWays};
@@ -1368,7 +1368,7 @@ pub(crate) mod tests {
         let (mut state, repo, seal) = setup(None).await;
         let s = saving(&mut state, seal);
         s.boots(other_disk, 1);
-        s.commits.no_more(seal, THEN, Utc::now()).await.unwrap();
+        s.commits.no_more(seal, THEN, &LastWord::default()).await.unwrap();
         let started = tokio::time::Instant::now();
         call(&state, first(&repo, seal).await).await.unwrap();
         assert_eq!(started.elapsed(), Duration::ZERO, "it has said that it saves nothing more");
@@ -1405,6 +1405,7 @@ pub(crate) mod tests {
             };
             call(&state, req).await.unwrap();
             assert_eq!(*s.commits.told_to_save.lock().unwrap(), vec![seal; usize::from(knows)]);
+            assert_eq!(*s.commits.starts_held_up.lock().unwrap(), [seal, seal], "before it binds the boot, and after");
         }
     }
 
@@ -1422,7 +1423,7 @@ pub(crate) mod tests {
             s.boots(Some(disk), 40);
             if left.is_some() {
                 s.commits.leave_word(seal, THEN, left).await.unwrap();
-                s.commits.no_more(seal, THEN, Utc::now()).await.unwrap();
+                s.commits.no_more(seal, THEN, &LastWord::default()).await.unwrap();
             }
             assert_eq!(call(&state, first(&repo, seal).await).await.unwrap().lost, says);
         }

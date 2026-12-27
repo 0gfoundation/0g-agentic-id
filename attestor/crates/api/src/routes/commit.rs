@@ -129,14 +129,14 @@ async fn owner_of_the_boot(
 }
 
 async fn ask(state: &AppState, question: &Question, boot: [u8; 32]) -> ApiResult<Response> {
-    if question.last && (question.over || question.left.is_some()) {
+    if question.last && (question.over.is_some() || question.left.is_some()) {
         state
             .commits
             .leave_word(question.seal_id, boot, question.left.as_deref())
             .await?;
     }
-    if question.over {
-        state.commits.no_more(question.seal_id, boot, Utc::now()).await?;
+    if let Some(word) = &question.over {
+        state.commits.no_more(question.seal_id, boot, word).await?;
     }
     let now = Utc::now();
     let standing = state
@@ -144,15 +144,14 @@ async fn ask(state: &AppState, question: &Question, boot: [u8; 32]) -> ApiResult
         .standing(question.seal_id, boot, question.last, now)
         .await?;
     if standing.open.is_some() {
-        let version = json!({"open": standing.open_version});
-        return Ok(later(another_one_runs().with_details(version), RUNNING_RETRY_SECS));
+        return Ok(running());
     }
     let mut body = json!({
         "next_in": standing.retry_at.map_or(0, |at| seconds_until(at, now)),
         "block": standing.block,
     });
-    if let Some(version) = standing.open_version {
-        body["open"] = json!(version);
+    if standing.under_way {
+        body["open"] = json!(true);
     }
     if let Some(room) = room_of(state, question.seal_id).await? {
         body["held_bytes"] = json!(room.held);
@@ -188,11 +187,9 @@ async fn take(
         Submitted::AnotherOpen(_) => return Ok(running()),
         Submitted::TooSoon { retry_at } => {
             return Ok(later(
-                ApiError::with_code(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "commit_pace",
-                    "this agent has made many commits; changes are kept together until the next one",
-                ),
+                StatusCode::TOO_MANY_REQUESTS,
+                "commit_pace",
+                "this agent has made many commits; changes are kept together until the next one",
                 seconds_until(retry_at, Utc::now()),
             ))
         }
@@ -320,20 +317,17 @@ fn seconds_until(at: DateTime<Utc>, now: DateTime<Utc>) -> i64 {
     (at - now).num_seconds() + 1
 }
 
-fn another_one_runs() -> ApiError {
-    ApiError::with_code(
+fn running() -> Response {
+    later(
         StatusCode::CONFLICT,
         "commit_running",
         "another commit of this agent is under way",
+        RUNNING_RETRY_SECS,
     )
 }
 
-fn running() -> Response {
-    later(another_one_runs(), RUNNING_RETRY_SECS)
-}
-
-fn later(why: ApiError, seconds: i64) -> Response {
-    let mut response = why.into_response();
+fn later(status: StatusCode, code: &'static str, message: &str, seconds: i64) -> Response {
+    let mut response = ApiError::with_code(status, code, message).into_response();
     response
         .headers_mut()
         .insert(header::RETRY_AFTER, seconds.max(1).into());
@@ -507,7 +501,11 @@ mod tests {
         }
 
         async fn says_no_more(&self) -> Said {
-            self.hand_in(json!({"v": 1, "seal_id": SEAL, "agent_id": "42", "ask": true, "last": true, "over": true}))
+            self.says(json!({"on_chain": true})).await
+        }
+
+        async fn says(&self, over: serde_json::Value) -> Said {
+            self.hand_in(json!({"v": 1, "seal_id": SEAL, "agent_id": "42", "ask": true, "last": true, "over": over}))
                 .await
         }
 
@@ -621,10 +619,8 @@ mod tests {
             (said.status, said.code(), said.retry_after.as_deref()),
             (StatusCode::CONFLICT, "commit_running", Some("10"))
         );
-        let version = json!(keccak256(keccak256("a")));
-        assert_eq!(said.body["open"], version);
         let said = w.ask(true).await;
-        assert_eq!((said.status, &said.body["open"]), (StatusCode::OK, &version), "a last one goes behind it");
+        assert_eq!((said.status, &said.body["open"]), (StatusCode::OK, &json!(true)), "a last one goes behind it");
         w.settle(Outcome::Done { tx_hash: None, block: 31 }).await;
         let said = w.ask(false).await;
         assert_eq!(said.body, json!({"next_in": 0, "block": 31, "held_bytes": 60, "max_bytes": 100}));
@@ -760,6 +756,12 @@ mod tests {
         assert!(lost().await.unwrap().contains("(no_funds)"), "it may be killed before it says more");
         assert_eq!(w.says_no_more().await.status, StatusCode::OK);
         assert_eq!(lost().await, None, "everything was saved in the end");
+        let b = keccak256(keccak256("b"));
+        assert_eq!(w.says(json!({"on_chain": false, "in": [b]})).await.status, StatusCode::OK);
+        assert!(lost().await.is_some(), "nobody has handed that one in");
+        assert_eq!(w.hand_in(last(payload("b", &[]))).await.status, StatusCode::ACCEPTED);
+        w.settle(DONE).await;
+        assert_eq!(lost().await, None, "it is on chain");
 
         let w = world();
         w.end_the_boot(Address::repeat_byte(5));
