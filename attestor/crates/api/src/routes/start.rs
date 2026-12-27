@@ -182,7 +182,9 @@ pub async fn handle(
                     None => Ok(()),
                 }
             },
-            state.storage.ready(req.seal_id, principal.owner)
+            state
+                .storage
+                .ready_to_resume(req.seal_id, principal.owner)
         );
         payer?;
         storage.map_err(super::storage::refused)?;

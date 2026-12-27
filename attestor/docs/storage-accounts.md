@@ -25,6 +25,8 @@ where `<what>` is `read`, `open` or `accept-<id of the offer>`. A captured reque
 
 `used_micros` (this UTC month, whoever paid) can be `null` when it could not be read in time; the answer still comes. `needed` says the agent's data is on this storage already: without a card of its present owner it cannot start.
 
+`GET /deployments` gives each agent the short form `"storage": {"state","cap_micros","ends_at"}`, and `null` for an agent without a storage account. A clone of an agent on this storage is on it from the start: its list entry is `null` until its owner opens the account, while its own `StorageView` says `needed` at once.
+
 ## The states
 
 | `state` | Meaning |
@@ -40,7 +42,7 @@ An owner confirms a card at the 0G account service itself (`account_url`, signin
 
 ## What changes for a start
 
-For an agent whose data is on this storage (`needed`), every create and start asks for a **live card its present owner brought**, whatever way the sandbox is paid and whoever pays for it: the operator's card is no answer to that. The check runs inside `POST /start`, `POST /reset` and a `POST /retry` that makes a sandbox, beside the payer's own check, and a refusal leaves no job and no framework written. A key that the storage service does not serve is asked again for up to 3 seconds before the start is refused: a card taken, an amount raised or money paid in shows there a moment later. Whether an agent's data is on this storage its newest list of files says; when that cannot be read within 5 seconds, the answer is `503 storage_unavailable` for every agent. Deploy, clone, stop and a retry that only resumes ask nothing. On the deposit way `sandbox` billing is unchanged.
+For an agent whose data is on this storage (`needed`), every create and start asks for a **live card its present owner brought**, whatever way the sandbox is paid and whoever pays for it: the operator's card is no answer to that. The check runs inside `POST /start`, `POST /reset` and a `POST /retry` that makes a sandbox, beside the payer's own check, and a refusal leaves no job and no framework written. A key that the storage service does not serve is asked again for up to 3 seconds before the start is refused: a card taken, an amount raised or money paid in shows there a moment later. A clone that has not saved yet reads from the account of the agent it was cloned from, so a new container asks about that one too; a container that is there already has the files on its disk and is asked about the agent's own account only. The keys it reads other accounts with are made at the start; one that is missing or has ended by the time it boots is made at the boot, while the present owner's own card is live. Whether an agent's data is on this storage its newest list of files says; when that cannot be read within 5 seconds, the answer is `503 storage_unavailable` for every agent. Deploy, clone, stop and a retry that only resumes ask nothing. On the deposit way `sandbox` billing is unchanged.
 
 ## The operator's route
 
@@ -54,14 +56,17 @@ Beside `error` the body carries what a client can act on. The message is a sente
 | Status, code | Meaning | What to do |
 |---|---|---|
 | `402 storage_card_missing` (`state`) | The present owner has brought no card the account service knows of, or it is not live | the owner opens or takes a card; `state` says how things stand |
-| `402 storage_refused` (`reason`, `resets_at`, `whose`) | The storage service does not serve a key this agent needs: the month's amount is spent, the giver's account is empty or short of 7 days (`no_funds`, `runway`, `sponsor_cap`, `principal_budget`), or nobody pays any more (`sponsor_ending`) | whoever gave the card pays at their 0G account (`whose`: `own` or the seal id of the agent it reads from) |
+| `402 storage_refused` (`reason`, `resets_at`, `whose`) | The storage service does not serve a key this agent needs: the month's amount is spent (`sponsor_cap`), the giver's account is empty or closed (`no_funds`, `account_budget`, `closed`), or nobody pays any more (`sponsor_ending`) | whoever gave the card pays at their 0G account (`whose`: `own`, or the seal id of the agent it was cloned from) |
+| the same with `reason` `principal_budget` | This agent has read as much this month as it may from the agent it was cloned from | nothing but wait: it begins anew on the 1st (`resets_at`) |
 | `403 wallet_signature_needed` | A live card of the owner's pays for this agent already | replacing it takes the owner's wallet signature, not a login |
 | `404 no_such_offer` | Nobody offers this agent such a card | ask the giver to offer again |
 | `409 card_refused` (`reason`, `storage`) | The account service would not take the offer | see `reason`; `storage` is the view as things stand now |
 | `409 notices_refused` (`reason`) | The account service did not take the address or the code | the code is 4 to 12 digits from the mail it just sent |
 | `409 storage_busy` | Another request about this agent's storage is under way | try again in a moment |
 | `503 storage_not_ready` | The operator has not bound the notices address yet | the operator runs the two steps of `POST /storage/notices` |
-| `503 storage_unavailable` | Not at the moment (the account service did not answer, a guest key could not be made, or the agent's list of files could not be read) | try again later |
+| `503 storage_unavailable` | Not at the moment; the message says what is missing: an answer of the account service or of the key maker, the agent's list of files, its owner, or storage from 0G accounts is switched off here | try again later |
+| the same, "the keys to this agent's storage are not ready" | A boot or a merge found no key made for the present owner | start the agent again |
+| the same, "a key to this agent's storage does not work" | The key is not known to the storage service, was revoked, or is not the one our records say | AgentDNA repairs it; an error is in the attestor's log |
 | `404 storage_off` | This attestor has no storage from 0G accounts | nothing; the agent stores as before |
 
 Whoever gave a card sees the results of `sponsor_cap` and the like in their own account first; the attestor's answers are for the agent's owner. `email_required` and anything `key_…` mean AgentDNA has to repair something: an error is in the attestor's log.

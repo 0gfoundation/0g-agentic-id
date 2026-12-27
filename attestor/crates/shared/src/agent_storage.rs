@@ -95,7 +95,7 @@ pub struct StorageAccess {
     pub version: u8,
     pub relayer: String,
     pub chain_id: u64,
-    /// In EIP-55 form.
+    /// `0x` and 40 hex digits.
     pub payouts: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub write: Option<OwnStorage>,
@@ -232,6 +232,11 @@ pub trait AgentStorage: Send + Sync {
     /// is not on the new storage.
     async fn ready(&self, agent: SealId, owner: Address) -> Result<(), StorageError>;
 
+    /// The same before a container is started that is there already. What its
+    /// disk has it does not read again, so an account the agent was cloned from
+    /// refuses nothing here.
+    async fn ready_to_resume(&self, agent: SealId, owner: Address) -> Result<(), StorageError>;
+
     /// For a boot. It does not ask the storage service, and the account service
     /// only for a guest key that has come to be missing since [`Self::ready`]:
     /// whether an agent that is not on the new storage yet may move there is
@@ -362,6 +367,10 @@ impl AgentStorage for NoStorage {
     }
 
     async fn ready(&self, _: SealId, _: Address) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    async fn ready_to_resume(&self, _: SealId, _: Address) -> Result<(), StorageError> {
         Ok(())
     }
 

@@ -1920,16 +1920,27 @@ async fn without_the_settings_whoever_has_files_there_waits() {
     )
     .await
     .unwrap();
-    *files.broken.lock().unwrap() = true;
     let no_row = SealId::repeat_byte(0x49);
-    blind.ready(no_row, LI).await.unwrap();
     let no_account = SealId::repeat_byte(0x4a);
     put_row(store.as_ref(), no_account, None, None, None, None).await;
-    blind.ready(no_account, LI).await.unwrap();
-    assert_eq!(blind.for_boot(no_account, LI).await.unwrap(), None);
+    files.stores_in(no_row, &["an account no row names"]);
+    files.stores_in(no_account, &["an account no row names"]);
+    for agent in [no_row, no_account] {
+        blind.ready(agent, LI).await.unwrap();
+        assert_eq!(
+            blind.for_boot(agent, LI).await.unwrap(),
+            None,
+            "where no agent ever had a storage account no list is read"
+        );
+    }
     let unread = SealId::repeat_byte(0x4d);
     let unread_account = service.open(unread).await.unwrap();
     put_row(store.as_ref(), unread, Some(&unread_account), None, None, None).await;
+    *files.broken.lock().unwrap() = true;
+    for agent in [no_row, no_account] {
+        blind.ready(agent, LI).await.unwrap();
+        assert_eq!(blind.for_boot(agent, LI).await.unwrap(), None);
+    }
     for said in [
         blind.ready(unread, LI).await.unwrap_err(),
         blind.for_boot(unread, LI).await.unwrap_err(),
@@ -2035,5 +2046,57 @@ async fn a_wish_that_nobody_answers_about_lets_no_start_through() {
     assert_eq!(
         store.get(agent).await.unwrap().unwrap().card_owner,
         Some(BUYER)
+    );
+}
+
+/// Whoever gave no answer is named: a key maker that is away is not the
+/// account service.
+#[tokio::test]
+async fn a_key_maker_that_is_away_is_named() {
+    struct Away;
+    #[async_trait::async_trait]
+    impl crate::kms::KmsClient for Away {
+        async fn derive(&self, _: &[u8]) -> anyhow::Result<[u8; 32]> {
+            anyhow::bail!("away")
+        }
+        async fn derive_v2(&self, _: &[u8]) -> anyhow::Result<[u8; 32]> {
+            anyhow::bail!("away")
+        }
+    }
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::new();
+    let files = MockAgentFiles::new();
+    let agent = SealId::repeat_byte(0x4f);
+    let account = an_agent_in_order(store.clone(), service.clone(), files.clone(), agent, LI).await;
+    let host = service.open(SealId::repeat_byte(0x50)).await.unwrap();
+    files.stores_in(agent, &[&account, &host]);
+    let newcomer = SealId::repeat_byte(0x51);
+    let theirs = service.open(newcomer).await.unwrap();
+    let offer = service.offer(&theirs, "yan", 1_000_000);
+    let storage = AccountStorage::over(
+        Some(settings()),
+        16602,
+        KEYS.contract,
+        store.clone(),
+        Some(service),
+        Arc::new(Away),
+        files,
+        MockAgentOwners::all(LI),
+    )
+    .with_clock(|| 1_798_190_000);
+    let away = StorageError::Unavailable(
+        "the key maker cannot be reached at the moment; try again".into(),
+    );
+    assert_eq!(storage.ready(agent, LI).await.unwrap_err(), away);
+    assert_eq!(storage.for_boot(agent, LI).await.unwrap_err(), away);
+    assert_eq!(
+        storage.accept(newcomer, LI, &offer, true).await.unwrap_err(),
+        StorageError::NoSuchOffer,
+        "an agent without a row has no storage account to give a card to"
+    );
+    put_row(store.as_ref(), newcomer, Some(&theirs), None, None, None).await;
+    assert_eq!(
+        storage.accept(newcomer, LI, &offer, true).await.unwrap_err(),
+        away
     );
 }

@@ -53,6 +53,14 @@ fn no_answer(op: &str) -> StorageError {
     StorageError::Unavailable(if op == "kms" { KEYMAKER } else { AWAY }.into())
 }
 
+/// Whether a start makes a container, which reads all of its files, or wakes
+/// one that has them on its disk.
+#[derive(Clone, Copy)]
+enum Container {
+    New,
+    There,
+}
+
 /// What one page of the account service came to: an answer, a refusal (an
 /// answer too), or nothing at all.
 enum Heard<T> {
@@ -355,6 +363,9 @@ impl AgentStorage for AccountStorage {
             .await
         {
             Ok(Some(turn)) => turn,
+            Ok(None) if self.store.get(agent).await.map_err(records)?.is_none() => {
+                return Err(StorageError::NoSuchOffer)
+            }
             Ok(None) => return Err(StorageError::Busy),
             Err(error) => return Err(records(error)),
         };
@@ -377,18 +388,11 @@ impl AgentStorage for AccountStorage {
     }
 
     async fn ready(&self, agent: SealId, owner: Address) -> Result<(), StorageError> {
-        if self.settings.is_none() {
-            return self.needs_no_settings(agent).await;
-        }
-        let Some(files) = asked(self.files.current_files(agent), self.limits.page).await else {
-            return Err(StorageError::Unavailable(NO_LIST.into()));
-        };
-        if files.is_empty() {
-            let until = tokio::time::Instant::now() + self.limits.page;
-            self.look_after_inner(agent, false, Some(owner), Some(until)).await;
-            return Ok(());
-        }
-        self.ready_on_files(agent, owner, &files).await
+        self.ready_for(agent, owner, Container::New).await
+    }
+
+    async fn ready_to_resume(&self, agent: SealId, owner: Address) -> Result<(), StorageError> {
+        self.ready_for(agent, owner, Container::There).await
     }
 
     async fn for_boot(
@@ -986,10 +990,13 @@ impl AccountStorage {
     /// Without the settings: an agent whose files lie on this storage waits
     /// until they are back, a clone without an account of its own too; everybody
     /// else goes on as before. A list that cannot be read holds up only an agent
-    /// with a storage account.
+    /// with a storage account, and where no agent ever had one nothing is read.
     async fn needs_no_settings(&self, agent: SealId) -> Result<(), StorageError> {
         let row = self.store.get(agent).await.map_err(records)?;
         let has_account = row.is_some_and(|row| row.account_id.is_some());
+        if !has_account && self.store.is_empty().await.map_err(records)? {
+            return Ok(());
+        }
         match asked(self.files.current_files(agent), self.limits.page).await {
             Some(files) if files.is_empty() => Ok(()),
             Some(_) => Err(StorageError::Unavailable(SWITCHED_OFF.into())),
@@ -998,11 +1005,32 @@ impl AccountStorage {
         }
     }
 
+    async fn ready_for(
+        &self,
+        agent: SealId,
+        owner: Address,
+        container: Container,
+    ) -> Result<(), StorageError> {
+        if self.settings.is_none() {
+            return self.needs_no_settings(agent).await;
+        }
+        let Some(files) = asked(self.files.current_files(agent), self.limits.page).await else {
+            return Err(StorageError::Unavailable(NO_LIST.into()));
+        };
+        if files.is_empty() {
+            let until = tokio::time::Instant::now() + self.limits.page;
+            self.look_after_inner(agent, false, Some(owner), Some(until)).await;
+            return Ok(());
+        }
+        self.ready_on_files(agent, owner, &files, container).await
+    }
+
     async fn ready_on_files(
         &self,
         agent: SealId,
         owner: Address,
         files: &[AgentFile],
+        container: Container,
     ) -> Result<(), StorageError> {
         let row = self.store.get(agent).await.map_err(records)?;
         let Some(row) = row else {
@@ -1084,10 +1112,14 @@ impl AccountStorage {
         let Some(secret) = secret else {
             return Err(StorageError::Unavailable(KEYS_NOT_READY.into()));
         };
+        let needed = match container {
+            Container::New => guests.as_slice(),
+            Container::There => &[],
+        };
         let (own_standing, guest_standings) = tokio::join!(
             self.asked_standing(&secret),
             futures::future::join_all(
-                guests
+                needed
                     .iter()
                     .map(|guest| self.asked_standing(&guest.secret))
             ),
@@ -1103,7 +1135,7 @@ impl AccountStorage {
                 refusals.push((Whose::Own, standing.clone()));
             }
         }
-        for (standing, guest) in guest_standings.iter().zip(guests.iter()) {
+        for (standing, guest) in guest_standings.iter().zip(needed) {
             if let Some(standing) = standing {
                 if !standing.serves {
                     let Some(whose) = whose.get(&guest.row.account_id) else {

@@ -104,8 +104,8 @@ pub async fn from_config(
 }
 
 /// The one store for every process, with or without the settings: without
-/// them every owner-facing answer is off and a start or a boot decides from
-/// the row alone.
+/// them every owner-facing answer is off, and a start or a boot goes by where
+/// the agent's files lie.
 pub(crate) async fn build(
     settings: Option<crate::config::StorageAccounts>,
     chain_id: u64,

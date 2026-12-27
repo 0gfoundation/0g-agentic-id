@@ -17,6 +17,7 @@ pub enum StorageCall {
         wallet_signed: bool,
     },
     Ready(SealId, Address),
+    ReadyToResume(SealId, Address),
     ForBoot(SealId, Address),
     ForMerge {
         source: SealId,
@@ -128,6 +129,11 @@ impl AgentStorage for MockAgentStorage {
 
     async fn ready(&self, agent: SealId, owner: Address) -> Result<(), StorageError> {
         self.take("ready", StorageCall::Ready(agent, owner)).await
+    }
+
+    async fn ready_to_resume(&self, agent: SealId, owner: Address) -> Result<(), StorageError> {
+        self.take("ready_to_resume", StorageCall::ReadyToResume(agent, owner))
+            .await
     }
 
     async fn for_boot(

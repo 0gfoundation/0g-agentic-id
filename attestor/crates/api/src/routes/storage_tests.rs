@@ -777,7 +777,7 @@ async fn a_create_refused_by_storage_leaves_no_trace() {
 async fn a_start_refused_by_storage_leaves_no_trace() {
     let storage = MockAgentStorage::new();
     storage.refuse(
-        "ready",
+        "ready_to_resume",
         StorageError::Refused {
             whose: Whose::Own,
             reason: "sponsor_cap".into(),
@@ -790,6 +790,11 @@ async fn a_start_refused_by_storage_leaves_no_trace() {
     assert_eq!(status, StatusCode::PAYMENT_REQUIRED, "{body}");
     assert_eq!(body["error"]["code"], "storage_refused", "{body}");
     assert!(s.jobs.submitted.lock().unwrap().is_empty());
+    assert_eq!(
+        storage.calls(),
+        vec![StorageCall::ReadyToResume(s.seal_id, s.owner.address())],
+        "its container is there already"
+    );
 }
 
 #[tokio::test]
@@ -969,7 +974,7 @@ async fn an_operator_paying_for_the_sandbox_is_asked_for_the_owners_card() {
     // Li owns the agent; an operator starts it and pays for the sandbox
     // itself. The card demanded is Li's, never the operator's.
     let storage = MockAgentStorage::new();
-    storage.refuse("ready", refused_create_refusal());
+    storage.refuse("ready_to_resume", refused_create_refusal());
     let mut s = make_setup(storage.clone());
     seed_boot(&s);
     let grantee = attestor_shared::sandbox::AdminSigner::from_priv([0x77; 32])
@@ -1025,7 +1030,7 @@ async fn an_operator_paying_for_the_sandbox_is_asked_for_the_owners_card() {
     assert!(s.jobs.submitted.lock().unwrap().is_empty());
     assert_eq!(
         storage.calls(),
-        vec![StorageCall::Ready(s.seal_id, s.owner.address())],
+        vec![StorageCall::ReadyToResume(s.seal_id, s.owner.address())],
         "storage is asked for the owner's card even when the operator pays"
     );
 }

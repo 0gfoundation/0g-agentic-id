@@ -3519,6 +3519,29 @@ async fn a_refused_guest_key_names_the_agent_whose_account_it_is() {
         },
         "whose account it is, from the table"
     );
+
+    service.forget_calls();
+    storage.ready_to_resume(agent, LI).await.unwrap();
+    let standings = |calls: Vec<AccountCall>| {
+        calls
+            .iter()
+            .filter(|call| matches!(call, AccountCall::Standing(_)))
+            .count()
+    };
+    assert_eq!(
+        standings(service.calls()),
+        1,
+        "a container that is there has the files: only its own key is asked about"
+    );
+    service.has_used(&account, 1_000_000);
+    assert_eq!(
+        storage.ready_to_resume(agent, LI).await.unwrap_err(),
+        StorageError::Refused {
+            whose: Whose::Own,
+            reason: "sponsor_cap".into(),
+            resets_at: None,
+        }
+    );
 }
 
 #[tokio::test]
@@ -3632,6 +3655,27 @@ async fn a_boot_makes_the_guest_key_that_its_start_could_not_know_of() {
         "the next boot has the same key"
     );
     assert_eq!(service.calls().len(), calls, "and nobody is asked for it");
+
+    let later = AccountStorage::over(
+        Some(settings()),
+        16602,
+        KEYS.contract,
+        store,
+        Some(service.clone()),
+        Arc::new(MockKmsClient::dev()),
+        files,
+        MockAgentOwners::all(LI),
+    )
+    .with_clock(|| 1_798_190_000 + 28 * 86_400);
+    assert_eq!(
+        later.for_boot(agent, LI).await.unwrap().unwrap().read,
+        told.read
+    );
+    assert_eq!(
+        service.calls().len(),
+        calls,
+        "a boot leaves a key alone that lives two more days"
+    );
 }
 
 #[tokio::test]
@@ -4327,17 +4371,25 @@ async fn without_settings_an_empty_table_gives_no_storage_and_a_row_a_start() {
         None,
         Arc::new(MockKmsClient::dev()),
         PostgresStorageStore::new(pool.clone()),
-        files as Arc<dyn AgentFiles>,
+        files.clone() as Arc<dyn AgentFiles>,
         MockAgentOwners::all(LI),
     )
     .await
     .unwrap();
+    let clones = files;
     assert!(
         matches!(
             (*built).for_boot(agent, LI).await,
             Err(StorageError::Unavailable(_))
         ),
         "a row with an account but no settings stops an agent on the new storage"
+    );
+    let clone = SealId::repeat_byte(0x12);
+    clones.stores_in(clone, &["00000000-0000-7000-8000-000000000099"]);
+    assert_eq!(
+        (*built).ready(clone, LI).await.unwrap_err(),
+        StorageError::Unavailable(SWITCHED_OFF.into()),
+        "and its clone, which has no row yet"
     );
     sqlx::query("DELETE FROM storage_accounts WHERE seal_id=$1")
         .bind(agent.as_slice())

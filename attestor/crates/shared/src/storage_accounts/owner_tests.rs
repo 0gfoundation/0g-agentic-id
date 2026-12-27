@@ -1,6 +1,6 @@
-use super::rows::{MemoryStorageStore, StorageStore};
+use super::rows::{MemoryStorageStore, RowWrite, SeenState, StorageStore};
 use super::settle::{self, Guest};
-use super::tests::{an_agent_in_order, world, KEYS, LI, NO_OWNER, WANG};
+use super::tests::{an_agent_in_order, world, KEYS, KEYS_NOT_READY, LI, NO_OWNER, WANG};
 use super::AccountStorage;
 use crate::account_service::mocks::{AccountCall, MockAccountService};
 use crate::account_service::{address_of, storage_key_material, AccountService, KeyRole, NewKey};
@@ -85,7 +85,7 @@ async fn a_boot_is_never_given_the_guest_key_of_a_former_owner() {
     let account = an_agent_in_order(store.clone(), service.clone(), files.clone(), agent, LI).await;
     let host = service.open(SealId::repeat_byte(0x34)).await.unwrap();
     files.stores_in(agent, &[&account, &host]);
-    let storage = world(store.clone(), service.clone(), files);
+    let storage = world(store.clone(), service.clone(), files.clone());
 
     let wangs = asked_by(&store, &service, agent, WANG, &host).await;
     let told = storage.for_boot(agent, LI).await.unwrap().unwrap();
@@ -100,6 +100,30 @@ async fn a_boot_is_never_given_the_guest_key_of_a_former_owner() {
     let lis = asked_by(&store, &service, agent, LI, &host).await;
     let told = storage.for_boot(agent, LI).await.unwrap().unwrap();
     assert_eq!(told.read[0].key, B256::from(lis.secret));
+
+    let turn = store.take_turn(agent, 60).await.unwrap().unwrap();
+    let wangs_card = RowWrite::Card {
+        id: "wangs-card".into(),
+        owner: WANG,
+        cap_micros: 1_000_000,
+        state: SeenState::Active,
+        ends_at: None,
+        read_ms: 0,
+    };
+    store
+        .write(agent, &turn.id, &wangs_card)
+        .await
+        .unwrap();
+    store.end_turn(agent, &turn.id).await.unwrap();
+    let another = service.open(SealId::repeat_byte(0x38)).await.unwrap();
+    files.stores_in(agent, &[&account, &host, &another]);
+    let before = service.calls().len();
+    assert_eq!(
+        storage.for_boot(agent, LI).await.unwrap_err(),
+        StorageError::Unavailable(KEYS_NOT_READY.into()),
+        "a former owner's card has no key made for the present one"
+    );
+    assert_eq!(service.calls().len(), before);
 }
 
 fn merging(
