@@ -347,12 +347,13 @@ func TestProvisionHandsOutTheStorageKeys(t *testing.T) {
 	}
 	result := provisioned(func(m *mockAttestor) {
 		m.payload["encrypted_storage"], m.payload["commits"], m.payload["lost"] = m.encrypt([]byte(`{"version":1}`)), "attestor", "it was given up"
+		m.payload["last_word"] = map[string]any{"stored": map[string]any{"memory/": []string{"0x01"}}}
 	})
-	if string(result.Storage) != `{"version":1}` || result.Commits != "attestor" || result.Lost != "it was given up" || result.AgentSealPriv == nil {
+	if string(result.Storage) != `{"version":1}` || result.Commits != "attestor" || result.Lost != "it was given up" || string(result.LastWord) != `{"stored":{"memory/":["0x01"]}}` || result.AgentSealPriv == nil {
 		t.Fatalf("provisioned %+v", result)
 	}
 	result = provisioned(func(*mockAttestor) {})
-	if result.Storage != nil || result.Commits != "" || result.Lost != "" || result.AgentSealPriv == nil {
+	if result.Storage != nil || result.Commits != "" || result.Lost != "" || result.LastWord != nil || result.AgentSealPriv == nil {
 		t.Fatalf("without the fields: %+v", result)
 	}
 	result = provisioned(func(m *mockAttestor) { m.payload["encrypted_storage"] = "0x0102" })
