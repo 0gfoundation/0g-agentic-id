@@ -50,6 +50,7 @@ type syncedRecord struct {
 	Block    uint64                        `json:"block,omitempty"`
 	Open     bool                          `json:"open,omitempty"`
 	Home     string                        `json:"home,omitempty"`
+	MadeFrom map[string]uploader.MadeFrom  `json:"made_from,omitempty"`
 }
 
 // loadSynced reads the record. ok is false when there is none or it cannot
@@ -163,7 +164,7 @@ func newSyncedStore(sealID, owner string, known syncedRecord, block func() uint6
 	for role, list := range known.Versions {
 		versions[role] = slices.Clone(list)
 	}
-	return &syncedStore{rec: syncedRecord{SealID: sealID, Owner: owner, Roles: map[string]string{}, Versions: versions, Open: known.Open, Home: known.Home}, block: block}
+	return &syncedStore{rec: syncedRecord{SealID: sealID, Owner: owner, Roles: map[string]string{}, Versions: versions, Open: known.Open, Home: known.Home, MadeFrom: known.MadeFrom}, block: block}
 }
 
 // inSync records role's version as the one in sync with the chain and writes
@@ -216,6 +217,12 @@ func (s *syncedStore) setHome(account string) {
 		s.rec.Home = account
 		s.saveLocked()
 	}
+}
+
+func (s *syncedStore) madeFrom() map[string]uploader.MadeFrom {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return maps.Clone(s.rec.MadeFrom)
 }
 
 func (s *syncedStore) home() string {

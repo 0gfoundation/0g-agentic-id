@@ -18,11 +18,11 @@ import (
 	"seal-verify/internal/uploader"
 )
 
-func takeInLegacyRoles(ctx context.Context, adapter, idata framework.Framework, agent *state.Agent, entries []decryptedEntry, declared map[string]bool, own, haveModel bool, sealID, owner string) error {
+func takeInLegacyRoles(ctx context.Context, adapter, idata framework.Framework, agent *state.Agent, entries []decryptedEntry, declared map[string]bool, own, haveModel bool, sealID, owner string) (made map[string]uploader.MadeFrom, err error) {
 	if own {
 		seeder, ok := any(adapter).(framework.LegacySettingsSeeder)
 		if haveModel || !ok {
-			return nil
+			return nil, nil
 		}
 		for i := range entries {
 			e := &entries[i]
@@ -36,36 +36,45 @@ func takeInLegacyRoles(ctx context.Context, adapter, idata framework.Framework, 
 			if dataplane.NotThere(err) {
 				logger.Logf("the owner settings in role %q cannot be read any more: %v", e.Role, err)
 			} else if err != nil {
-				return err
+				return nil, err
 			}
 		}
-		return nil
+		return nil, nil
 	}
 	converted, err := convertRetiredFramework(ctx, adapter, entries, sealID, owner)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	older := map[string]string{}
 	for i := range entries {
 		e := &entries[i]
-		if declared[e.Role] || converted[e.Role] || e.Role == uploader.UpstreamRole {
+		if declared[e.Role] || e.Role == uploader.UpstreamRole {
+			continue
+		}
+		older[e.Role] = fmt.Sprintf("0x%x", e.DataHash)
+		if converted[e.Role] {
 			continue
 		}
 		if err := e.read(ctx); err != nil {
-			return err
+			return nil, err
 		}
 		if err := adapter.HandleLegacy(ctx, e.Role, e.Plaintext); err != nil {
-			return fmt.Errorf("HandleLegacy %s: %w", e.Role, err)
+			return nil, fmt.Errorf("HandleLegacy %s: %w", e.Role, err)
 		}
 	}
+	made = map[string]uploader.MadeFrom{}
 	for _, r := range adapter.Roles() {
 		if findEntry(entries, r.Name) != nil {
 			continue
 		}
 		if _, hash, err := diskContent(ctx, idata, r.Name); err == nil && hash != agent.ChainEntry(r.Name).ContentHash {
 			agent.SeedChainSnapshot(r.Name, notOnChain, "")
+			if len(older) > 0 {
+				made[r.Name] = uploader.MadeFrom{Content: hash, Entries: uploader.EntriesNamed(older)}
+			}
 		}
 	}
-	return nil
+	return made, nil
 }
 
 // LEGACY(framework-migration): an agent minted on a retired framework

@@ -139,11 +139,7 @@ func (u *Uploader) own(o outcome) {
 	if o.dataHash == "" {
 		return
 	}
-	list := u.versions[o.role]
-	if i := u.owned(o.role, o.dataHash); i >= 0 {
-		list[i] = o
-		return
-	}
+	list := slices.DeleteFunc(u.versions[o.role], func(v outcome) bool { return v.dataHash == o.dataHash })
 	list = append(list, o)
 	u.versions[o.role] = list[max(0, len(list)-MostVersions):]
 }

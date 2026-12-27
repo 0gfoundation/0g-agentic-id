@@ -266,8 +266,7 @@ func reportPendingChanges(cfg *config.Bootstrap, agentSealPriv []byte, store *cr
 			}
 		}
 		if changed {
-			level, msg := currentStatus.Get()
-			report.Status(cfg.AttestorURL, agentSealPriv, cfg.Attestation.SealID, level, msg, cfg.StatusBinding)
+			tellStatus(cfg.AttestorURL, agentSealPriv, cfg.Attestation.SealID, cfg.StatusBinding)
 		}
 	}
 }

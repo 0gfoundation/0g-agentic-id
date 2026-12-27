@@ -329,13 +329,60 @@ func TestRuntimeStatus_WhatIsLostIsShownForAWhile(t *testing.T) {
 		t.Fatalf("%s %q", level, msg)
 	}
 	s.SaveIssue("waits")
-	if _, msg := s.Get(); msg != "waits" {
-		t.Fatalf("%q hides what is wrong now", msg)
+	if _, msg := s.Get(); msg != "waits; the last save did not get on chain" {
+		t.Fatalf("beside what is wrong now: %q", msg)
 	}
+	s.ModelKeyIssue("no key")
+	if level, msg := s.Get(); level != "error" || msg != "no key; the last save did not get on chain" {
+		t.Fatalf("beside an error: %s %q", level, msg)
+	}
+	s.OwnerChanged("sold")
+	if _, msg := s.Get(); msg != "sold" {
+		t.Fatalf("somebody else's agent: %q", msg)
+	}
+	s.OwnerChanged("")
+	s.ModelKeyIssue("")
 	s.SaveIssue("")
 	s.Lost("the last save did not get on chain", time.Now().Add(-time.Second))
 	if level, msg := s.Get(); level != "running" || msg != "" {
 		t.Fatalf("still %s %q", level, msg)
+	}
+}
+
+func TestRuntimeStatus_ALossIsUntoldUntilAReportWithItWasHeard(t *testing.T) {
+	inTempState(t)
+	was := currentStatus
+	t.Cleanup(func() { currentStatus = was })
+	starts := func(lost string) string {
+		currentStatus = &runtimeStatus{level: "running"}
+		noteWhatIsLost(lost, nil, nil)
+		_, msg := currentStatus.Get()
+		return msg
+	}
+	if got := starts(""); got != "" || currentStatus.LossUntold() {
+		t.Fatalf("nothing is lost, and it shows %q", got)
+	}
+	for _, found := range []string{"memory/: lost", "", ""} {
+		if got := starts(found); got != "memory/: lost" || !currentStatus.LossUntold() {
+			t.Fatalf("found %q, it shows %q", found, got)
+		}
+		if currentStatus.Tell(func(string, string) bool { return false }) || !currentStatus.LossUntold() {
+			t.Fatal("told, and nobody has heard it")
+		}
+	}
+	currentStatus.OwnerChanged("sold")
+	if currentStatus.Tell(func(string, string) bool { return true }); !currentStatus.LossUntold() {
+		t.Fatal("told by a report that does not say it")
+	}
+	currentStatus.OwnerChanged("")
+	if currentStatus.Tell(func(string, string) bool { return true }); currentStatus.LossUntold() {
+		t.Fatal("heard, and not told")
+	}
+	if _, msg := currentStatus.Get(); msg != "memory/: lost" {
+		t.Fatalf("shown once only: %q", msg)
+	}
+	if got := starts(""); got != "" {
+		t.Fatalf("told again: %q", got)
 	}
 }
 
@@ -393,7 +440,7 @@ func TestStatusReporterFlushSendsBeforeReturning(t *testing.T) {
 	var sent []string
 	release := make(chan struct{})
 	first := true
-	r := newStatusReporter(func(level, msg string) {
+	r := newStatusReporter(func(level, msg string) bool {
 		mu.Lock()
 		wait := first
 		first = false
@@ -404,6 +451,7 @@ func TestStatusReporterFlushSendsBeforeReturning(t *testing.T) {
 		mu.Lock()
 		sent = append(sent, level+": "+msg)
 		mu.Unlock()
+		return true
 	})
 	r.Soon()
 	currentStatus.SupervisorFailed("start harness: exit 1")
@@ -435,7 +483,7 @@ func TestStatusReporterFlushSendsBeforeReturning(t *testing.T) {
 func TestStatusReporterFlushTimesOut(t *testing.T) {
 	block := make(chan struct{})
 	t.Cleanup(func() { close(block) })
-	r := newStatusReporter(func(string, string) { <-block })
+	r := newStatusReporter(func(string, string) bool { <-block; return true })
 	start := time.Now()
 	r.Flush(100 * time.Millisecond)
 	if d := time.Since(start); d > 2*time.Second {

@@ -198,14 +198,14 @@ type mockAttestor struct {
 	getN    int
 	sent    []provisionRequest
 	raw     []map[string]json.RawMessage
-	payload map[string]string
+	payload map[string]any
 	// hybridAnswer, when set, answers a 200 POST for its request.
 	hybridAnswer func(provisionRequest) any
 }
 
 func newMockAttestor(t *testing.T, containerKey []byte, gets, posts []answer) (*mockAttestor, *httptest.Server) {
 	m := &mockAttestor{t: t, key: eciesgo.NewPrivateKeyFromBytes(containerKey), gets: gets, posts: posts}
-	m.payload = map[string]string{
+	m.payload = map[string]any{
 		"encrypted_agent_seal_priv": m.encrypt(bytes.Repeat([]byte{9}, 32)),
 		"encrypted_settings":        m.encrypt([]byte(`{"model":"m"}`)),
 		"encrypted_status_binding":  m.encrypt([]byte(`{"token":"` + strings.Repeat("ab", 32) + `"}`)),
@@ -386,7 +386,7 @@ func TestLayeredClaimReportsSealedHash(t *testing.T) {
 }
 
 // hybridPayload answers a claim sealed to its two keys.
-func hybridPayload(t *testing.T, containerKey []byte, request provisionRequest, root []byte) map[string]string {
+func hybridPayload(t *testing.T, containerKey []byte, request provisionRequest, root []byte) map[string]any {
 	t.Helper()
 	container, err := crypto.ToECDSA(containerKey)
 	if err != nil {
@@ -399,7 +399,7 @@ func hybridPayload(t *testing.T, containerKey []byte, request provisionRequest, 
 		}
 		return "0x" + hex.EncodeToString(blob)
 	}
-	payload := map[string]string{
+	payload := map[string]any{
 		"encrypted_agent_seal_priv": seal(hybridkem.ContextProvisionAgentSeal, bytes.Repeat([]byte{9}, 32)),
 		"encrypted_settings":        seal(hybridkem.ContextProvisionSettings, []byte(`{"model":"m"}`)),
 		"encrypted_credentials":     seal(hybridkem.ContextProvisionCredentials, []byte(`{}`)),

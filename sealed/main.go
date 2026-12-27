@@ -281,10 +281,7 @@ func runMainPipeline(cfg *config.Bootstrap, adapter manager.Adapter, agent *stat
 		return
 	}
 	res.hybridDataKeys = prov.HybridDataKeys
-	if lost := whatIsLost(prov.Lost, prov.LastWord, res.entries); lost != "" {
-		logger.Logf("WARN %s", lost)
-		currentStatus.Lost(lost, time.Now().Add(lossShows))
-	}
+	noteWhatIsLost(prov.Lost, prov.LastWord, res.entries)
 
 	// The owner's sealed secret env needs both agentSeal_priv (Phase 1) and
 	// the on-chain owner (Phase 2), so it opens here, before any adapter
@@ -351,8 +348,7 @@ func runMainPipeline(cfg *config.Bootstrap, adapter manager.Adapter, agent *stat
 		sealedProxy.SetBootOwner(res.owner)
 		go sealedProxy.WatchOwner(context.Background(), ownerWatchInterval, func() {
 			currentStatus.OwnerChanged("the agent now belongs to another owner: this container no longer serves it; reset the agent to run it")
-			level, m := currentStatus.Get()
-			report.Status(cfg.AttestorURL, agentSealPriv, cfg.Attestation.SealID, level, m, cfg.StatusBinding)
+			tellStatus(cfg.AttestorURL, agentSealPriv, cfg.Attestation.SealID, cfg.StatusBinding)
 		})
 	}
 
@@ -369,8 +365,8 @@ func runMainPipeline(cfg *config.Bootstrap, adapter manager.Adapter, agent *stat
 	// so the platform can decide whether to recreate the sandbox.
 	// Reports from the supervisor and the model key paths go through one
 	// sender, in order, each with the effective status when it leaves.
-	statusReports := newStatusReporter(func(level, msg string) {
-		report.Status(cfg.AttestorURL, agentSealPriv, cfg.Attestation.SealID, level, msg, cfg.StatusBinding)
+	statusReports := newStatusReporter(func(level, msg string) bool {
+		return report.Status(cfg.AttestorURL, agentSealPriv, cfg.Attestation.SealID, level, msg, cfg.StatusBinding)
 	})
 	onFailed := func(err error) {
 		logger.Logf("FAIL supervisor: max retries exceeded: %v", err)
@@ -406,8 +402,7 @@ func runMainPipeline(cfg *config.Bootstrap, adapter manager.Adapter, agent *stat
 	// "running" unless something is already wrong, e.g. a pinned
 	// secret_env_not_applied warning (applySecretEnv).
 	untilHeard(func() bool {
-		level, msg := currentStatus.Get()
-		return report.Status(cfg.AttestorURL, agentSealPriv, cfg.Attestation.SealID, level, msg, cfg.StatusBinding)
+		return tellStatus(cfg.AttestorURL, agentSealPriv, cfg.Attestation.SealID, cfg.StatusBinding)
 	})
 	confirmTrial(cfg)
 	sealedSettled.Store(true)
@@ -716,8 +711,12 @@ func startAgent(
 
 	// Phase C. The upstream record never reaches an adapter (chainBootstrap
 	// leaves it out; it is skipped here too).
-	if err := takeInLegacyRoles(ctx, adapter, idata, agent, res.entries, declared, own, settingsDoc.Model != "", sealID, res.owner); err != nil {
+	made, err := takeInLegacyRoles(ctx, adapter, idata, agent, res.entries, declared, own, settingsDoc.Model != "", sealID, res.owner)
+	if err != nil {
 		return err
+	}
+	if !own {
+		known.MadeFrom = made
 	}
 
 	// ── Owner settings ──────────────────────────────────────────────────
@@ -1102,8 +1101,8 @@ func startAgent(
 		// A document that applied clears a boot-time settings warning; say
 		// so now rather than at the next heartbeat.
 		if doc.Validate() == nil && currentStatus.SettingsIssue("") != "running" {
-			if level, msg := currentStatus.Get(); level == "running" {
-				go report.Status(cfg.AttestorURL, agentSealPriv, sealID, level, msg, cfg.StatusBinding)
+			if level, _ := currentStatus.Get(); level == "running" {
+				go tellStatus(cfg.AttestorURL, agentSealPriv, sealID, cfg.StatusBinding)
 			}
 		}
 		return true, nil
@@ -1369,8 +1368,7 @@ func runHeartbeat(ctx context.Context, attestorURL string, agentSealPriv []byte,
 }
 
 func heartbeat(ctx context.Context, attestorURL string, agentSealPriv []byte, sealID string, binding *report.Binding, onBeat func()) {
-	level, msg := currentStatus.Get()
-	report.Status(attestorURL, agentSealPriv, sealID, level, msg, binding)
+	tellStatus(attestorURL, agentSealPriv, sealID, binding)
 	if onBeat != nil {
 		go onBeat()
 	}
@@ -1450,8 +1448,7 @@ func handleDrift(
 		// Push the status on the transition so the owner sees it without
 		// waiting for the next heartbeat; later failures only update it.
 		if prev := currentStatus.Set(level, msg); prev != level {
-			level, msg := currentStatus.Get()
-			report.Status(attestorURL, agentSealPriv, sealID, level, msg, binding)
+			tellStatus(attestorURL, agentSealPriv, sealID, binding)
 		}
 		return
 	}
@@ -1471,8 +1468,7 @@ func commitSucceeded(attestorURL string, agentSealPriv []byte, sealID string, bi
 	// A pinned warning (applySecretEnv) survives this: report the effective
 	// status, not a literal "running".
 	if prev := currentStatus.Set("running", ""); prev != "running" {
-		level, msg := currentStatus.Get()
-		report.Status(attestorURL, agentSealPriv, sealID, level, msg, binding)
+		tellStatus(attestorURL, agentSealPriv, sealID, binding)
 	}
 }
 

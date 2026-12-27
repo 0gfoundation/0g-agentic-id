@@ -476,6 +476,30 @@ func TestLastWord_SaysUnderWhichHashesTheDiskIsStored(t *testing.T) {
 	}
 }
 
+func TestLastWord_OfARoleMadeFromOlderOnes(t *testing.T) {
+	h, _, _ := moved(t)
+	older := map[string]string{"persona": "0x07", "framework": "0x08"}
+	h.up.WasMadeFrom(map[string]MadeFrom{"APPEND_SYSTEM.md": {Content: sha256Hex([]byte("made")), Entries: EntriesNamed(older)}})
+	skills := h.onChain(t)["skills/"]
+	for _, c := range []struct {
+		name, content string
+		onChain       map[string]string
+		lost          bool
+	}{
+		{"the older ones are there", "made", map[string]string{"persona": "0x07", "framework": "0x08"}, false},
+		{"it has changed since", "changed", map[string]string{"persona": "0x07", "framework": "0x08"}, true},
+		{"one of the older ones is gone", "made", map[string]string{"persona": "0x07"}, true},
+		{"one of the older ones is another", "made", map[string]string{"persona": "0x07", "framework": "0x09"}, true},
+		{"nothing is there", "made", map[string]string{}, true},
+	} {
+		h.stubLeafRole("APPEND_SYSTEM.md", []byte(c.content))
+		c.onChain["skills/"] = skills
+		if got := h.up.LastWord(h.plaintexts()).NotIn(c.onChain); (len(got) > 0) != c.lost {
+			t.Errorf("%s: %v is not on chain", c.name, got)
+		}
+	}
+}
+
 func TestLastWord_NamesTheNewestHashes(t *testing.T) {
 	h, _, _ := moved(t)
 	content := sha256Hex([]byte("persona"))
@@ -492,12 +516,20 @@ func TestLastWord_OfAFileOverItsLimit(t *testing.T) {
 	h, _, _ := moved(t)
 	entry := h.findRoleOnChain(t, "APPEND_SYSTEM.md")
 	h.up.own(outcome{role: "APPEND_SYSTEM.md", contentHash: sha256Hex([]byte("with the large file")), onChain: sha256Hex([]byte("persona")), dataHash: rootHexOf(entry)})
-	for content, missing := range map[string]int{"with the large file": 0, "persona": 0, "another": 1} {
-		h.stubLeafRole("APPEND_SYSTEM.md", []byte(content))
-		if got := h.up.LastWord(h.plaintexts()).NotIn(h.onChain(t)); len(got) != missing {
-			t.Fatalf("%s: %v", content, got)
+	is := func(when string, want map[string]int) {
+		t.Helper()
+		for content, missing := range want {
+			h.stubLeafRole("APPEND_SYSTEM.md", []byte(content))
+			if got := h.up.LastWord(h.plaintexts()).NotIn(h.onChain(t)); len(got) != missing {
+				t.Fatalf("%s, %s: %v", when, content, got)
+			}
 		}
 	}
+	is("the file is too large", map[string]int{"with the large file": 0, "persona": 0, "another": 1})
+	h.up.own(outcome{role: "APPEND_SYSTEM.md", contentHash: sha256Hex([]byte("another")), onChain: sha256Hex([]byte("another")), dataHash: "0x02"})
+	is("it was within its limit for one save, which did not land", map[string]int{"with the large file": 1, "persona": 0, "another": 1})
+	h.up.own(outcome{role: "APPEND_SYSTEM.md", contentHash: sha256Hex([]byte("with the large file")), onChain: sha256Hex([]byte("persona")), dataHash: rootHexOf(entry)})
+	is("it is too large again, and the first one is the newest", map[string]int{"with the large file": 0, "persona": 0, "another": 1})
 }
 
 func TestOpen_WhetherOneMayBeOpenIsSaidEachTime(t *testing.T) {

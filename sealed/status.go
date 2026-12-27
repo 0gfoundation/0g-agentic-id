@@ -5,6 +5,7 @@ import (
 	"sync"
 	"time"
 
+	"seal-verify/internal/framework"
 	"seal-verify/internal/logger"
 )
 
@@ -66,6 +67,7 @@ type runtimeStatus struct {
 	startsAgain   string
 	lost          string
 	lostUntil     time.Time
+	lossUntold    bool
 	// ownerChanged is set while the agent belongs to an owner other than the
 	// one this container was started for: the container no longer serves it.
 	ownerChanged string
@@ -75,6 +77,24 @@ var currentStatus = &runtimeStatus{level: "running"}
 
 // effective is what a /status report should declare. Caller holds mu.
 func (s *runtimeStatus) effective() (string, string) {
+	level, message := s.withoutTheLoss()
+	switch {
+	case !s.showsTheLoss():
+		return level, message
+	case level == "running":
+		return "warning", s.lost
+	case message == "":
+		return level, s.lost
+	default:
+		return level, message + "; " + s.lost
+	}
+}
+
+func (s *runtimeStatus) showsTheLoss() bool {
+	return s.ownerChanged == "" && time.Now().Before(s.lostUntil)
+}
+
+func (s *runtimeStatus) withoutTheLoss() (string, string) {
 	if s.ownerChanged != "" {
 		return "error", s.ownerChanged
 	}
@@ -98,9 +118,6 @@ func (s *runtimeStatus) effective() (string, string) {
 	if s.level == "running" && s.saveIssue != "" {
 		return "warning", s.saveIssue
 	}
-	if s.level == "running" && time.Now().Before(s.lostUntil) {
-		return "warning", s.lost
-	}
 	return s.level, s.message
 }
 
@@ -109,6 +126,23 @@ func (s *runtimeStatus) Get() (string, string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.effective()
+}
+
+func (s *runtimeStatus) Tell(send func(level, message string) bool) bool {
+	s.mu.Lock()
+	level, message := s.effective()
+	tellsTheLoss := s.lossUntold && s.showsTheLoss()
+	s.mu.Unlock()
+	if !send(level, message) {
+		return false
+	}
+	if tellsTheLoss {
+		s.mu.Lock()
+		s.lossUntold = false
+		s.mu.Unlock()
+		_ = framework.RemoveState(untoldLossFile)
+	}
+	return true
 }
 
 // Set replaces the current level + message. Returns the previous
@@ -146,7 +180,13 @@ func (s *runtimeStatus) SaveIssue(message string) (changed bool) {
 func (s *runtimeStatus) Lost(message string, until time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.lost, s.lostUntil = message, until
+	s.lost, s.lostUntil, s.lossUntold = message, until, true
+}
+
+func (s *runtimeStatus) LossUntold() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lossUntold
 }
 
 func (s *runtimeStatus) StartsAgain(message string) {
@@ -183,15 +223,15 @@ type statusReporter struct {
 	flush chan chan struct{}
 }
 
-func newStatusReporter(send func(level, message string)) *statusReporter {
+func newStatusReporter(send func(level, message string) bool) *statusReporter {
 	r := &statusReporter{nudge: make(chan struct{}, 1), flush: make(chan chan struct{})}
 	go func() {
 		for {
 			select {
 			case <-r.nudge:
-				send(currentStatus.Get())
+				currentStatus.Tell(send)
 			case sent := <-r.flush:
-				send(currentStatus.Get())
+				currentStatus.Tell(send)
 				close(sent)
 			}
 		}

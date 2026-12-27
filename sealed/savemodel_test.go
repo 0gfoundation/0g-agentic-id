@@ -1413,8 +1413,12 @@ func (w *modelWorld) boot(crash int, after bool) {
 		for _, r := range modelRoles {
 			declared[r.Name] = true
 		}
-		if err = takeInLegacyRoles(w.ctx, disk, disk, p.agent, res.entries, declared, own, true, w.sealID, res.owner); err != nil {
+		made, merr := takeInLegacyRoles(w.ctx, disk, disk, p.agent, res.entries, declared, own, true, w.sealID, res.owner)
+		if err = merr; err != nil {
 			return
+		}
+		if !own {
+			known.MadeFrom = made
 		}
 		record := startRecord(w.sealID, res.owner, p.agent, disk.Roles(), known, res.client)
 		cfg := &config.Bootstrap{AttestorURL: p.srv[1].URL, ChainRPC: p.srv[0].URL, FallbackIndexer: "http://indexer", StatusBinding: report.NewBinding(token)}
