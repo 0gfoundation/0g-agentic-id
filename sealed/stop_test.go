@@ -468,6 +468,15 @@ func TestStop_WhatTheBootBeforeSavedLandsAndTheChainCannotBeRead(t *testing.T) {
 	}
 }
 
+func TestStop_IsNotHeldUpByARefusal(t *testing.T) {
+	w := savedWorld(t, false)
+	w.theAttestor(func(a *modelAttestor) bool { a.token = "the next boot"; return true })
+	dataplane.UseV2(nil)
+	if took := <-w.stops(5 * time.Second); took > 2*time.Second || w.att.over != "" {
+		t.Fatalf("the stop takes %s, over %q", took, w.att.over)
+	}
+}
+
 func TestStop_WhatCannotBeReadIsNotSaidToBeSaved(t *testing.T) {
 	w := savedWorld(t, false)
 	w.disk.illegible = "memory/"
