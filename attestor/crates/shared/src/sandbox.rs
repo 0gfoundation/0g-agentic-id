@@ -240,9 +240,15 @@ pub enum ProviderView {
     Draining,
     Down,
     Missing,
+    /// It does not run, but it is still there with the agent's disk, and a
+    /// start can bring it back.
+    Crashed,
     Broken,
     Unknown,
 }
+
+/// The reason of a row whose sandbox crashed.
+pub const CRASHED: &str = "the sandbox failed; start the agent again";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum StageOutcome {
@@ -259,7 +265,7 @@ impl ProviderView {
             ProviderView::Running | ProviderView::Draining | ProviderView::StartStuck => {
                 StageOutcome::FollowsSandbox
             }
-            ProviderView::Down => StageOutcome::Stopped,
+            ProviderView::Down | ProviderView::Crashed => StageOutcome::Stopped,
             ProviderView::Missing | ProviderView::Broken => StageOutcome::Failed,
             ProviderView::StartPending => StageOutcome::StartPending,
             ProviderView::Unknown => StageOutcome::Undecided,
@@ -278,8 +284,10 @@ impl ProviderView {
         ];
         const END_STATES: [&str; 4] = ["stopped", "stopping", "archived", "archiving"];
         match (state, desired_state) {
-            ("error" | "build_failed" | "destroyed" | "destroying", _)
-            | (_, Some("destroyed")) => Self::Broken,
+            ("build_failed" | "destroyed" | "destroying", _) | (_, Some("destroyed")) => {
+                Self::Broken
+            }
+            ("error", _) => Self::Crashed,
             (s, Some("stopped" | "archived"))
                 if s == "started" || START_STATES.contains(&s) =>
             {

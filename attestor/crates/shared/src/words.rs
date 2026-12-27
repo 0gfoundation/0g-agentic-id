@@ -242,6 +242,8 @@ mod tests {
             "the provider of this sandbox runs a version that is not approved, so the sandbox cannot be started there; reset the agent to move it to another provider",
             "stopped at the request of the 0G account that pays",
             "stopped by the provider",
+            "the sandbox failed; start the agent again",
+            "the sandbox failed while it started; start the agent again, or reset it to get a new sandbox",
             "this attestor has no sandbox broker",
             "workload attestation requires authenticated sandbox discovery",
             "sandbox temporarily unavailable — resume again in a moment",

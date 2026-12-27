@@ -67,9 +67,10 @@ overwrites the reaped row.
 
 The sweep also reconciles each running deployment whose container has sent
 no `/status` for 15 min against its sandbox. The provider's answer decides
-when it gives one: a deleted sandbox marks the agent failed, an `error`
-sandbox marks it failed and deletes the sandbox, and any other state that is
-not running marks it stopped, so the owner can resume it. A started sandbox,
+when it gives one: a deleted sandbox marks the agent failed, and any other
+state that is not running, `error` included, marks it stopped, so the owner
+can resume it. An `error` sandbox is never deleted for that: its disk is the
+only copy of what the agent has not saved. A started sandbox,
 or one the provider cannot report, is decided by the agent's `/healthz`:
 when it does not answer, the sweep stops the sandbox and marks the agent
 stopped. The sandbox is not deleted, so its billing ends while its disk is

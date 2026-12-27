@@ -267,7 +267,7 @@ async fn snapshot(p: &Pair, repo: &dyn DeploymentRepo) -> BTreeMap<&'static str,
     m.insert("record", d.container_record.is_some().to_string());
     m.insert("boot", format!("{} gen {} sb {:?}", boot.enabled, boot.generation, boot.sandbox_id));
     m.insert("sweep", format!("{:?}", stale.map(|c| (c.sandbox_id, c.can_report, c.start_seen_at.is_some()))));
-    m.insert("expired", format!("{:?}", expired.map(|c| (c.sandbox_id, c.timeout_reason, c.start_seen_at.is_some(), c.provisioned))));
+    m.insert("expired", format!("{:?}", expired.map(|c| (c.sandbox_id, c.timeout_reason, c.start_seen_at.is_some(), c.provisioned, c.last_heartbeat.map(|t| t.timestamp_micros())))));
     m.insert("queued", format!("{queued:?}"));
     m.insert("agent", d.agent_id.is_some().to_string());
     m.insert("ciphertext", d.i_data.iter().any(|a| !a.ciphertext.is_empty()).to_string());

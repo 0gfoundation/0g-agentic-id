@@ -1798,7 +1798,7 @@ impl DeploymentRepo for PostgresDeploymentRepo {
         now: DateTime<Utc>,
     ) -> anyhow::Result<Vec<crate::traits::ExpiredProvision>> {
         let rows = sqlx::query(
-            "SELECT seal_id, sandbox_id, provision_timeout_reason, start_seen_at, provision_deadline,
+            "SELECT seal_id, sandbox_id, provision_timeout_reason, start_seen_at, provision_deadline, last_heartbeat,
                     EXISTS(SELECT 1 FROM container_status_bindings b
                            WHERE b.seal_id = deployments.seal_id AND b.enabled AND b.binding_hash IS NOT NULL) AS provisioned
              FROM deployments
@@ -1819,6 +1819,7 @@ impl DeploymentRepo for PostgresDeploymentRepo {
                 start_seen_at: row.try_get("start_seen_at")?,
                 deadline: row.try_get("provision_deadline")?,
                 provisioned: row.try_get("provisioned")?,
+                last_heartbeat: row.try_get("last_heartbeat")?,
             });
         }
         Ok(out)

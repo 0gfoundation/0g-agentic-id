@@ -3402,6 +3402,7 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         now: chrono::DateTime<chrono::Utc>,
     ) -> anyhow::Result<Vec<crate::traits::ExpiredProvision>> {
         let provisioned = self.status_bindings.lock().unwrap().clone();
+        let heartbeats = self.heartbeats.lock().unwrap().clone();
         let g = self.by_seal.lock().unwrap();
         Ok(g.values()
             .filter(|d| {
@@ -3415,6 +3416,7 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
                 start_seen_at: d.start_seen_at,
                 deadline: d.provision_deadline.expect("expired rows carry a deadline"),
                 provisioned: provisioned.contains_key(&d.seal_id),
+                last_heartbeat: heartbeats.get(&d.seal_id).copied(),
             })
             .collect())
     }
