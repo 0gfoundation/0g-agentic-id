@@ -2639,9 +2639,7 @@ async fn handle_resume_deploy(
     sandbox_envelope: Option<SandboxEnvelope>,
 ) -> anyhow::Result<()> {
     let before = load(ctx, seal_id).await?;
-    let finishes_clone = before.clone_params.is_some()
-        && (before.agent_uri.is_empty()
-            || !matches!(before.mint_stage, StageStatus::Confirmed { .. }));
+    let finishes_clone = before.is_an_unfinished_clone();
     let d = complete_identity(ctx, seal_id, artifacts).await?;
     if finishes_clone {
         if let (Some(recipe), true) = (&d.clone_params, d.agent_uri.is_empty()) {

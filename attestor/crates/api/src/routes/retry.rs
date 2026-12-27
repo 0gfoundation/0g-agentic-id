@@ -58,7 +58,7 @@ pub async fn handle(
         .map_err(super::ways::refused)?;
     // A retry that makes a sandbox is like a create: the payer is asked on
     // the account way only, the owner's card on every way.
-    if d.needs_fresh_sandbox() {
+    if d.needs_fresh_sandbox() && !d.is_an_unfinished_clone() {
         let (payer, storage) = tokio::join!(
             async {
                 if way == Way::Account {

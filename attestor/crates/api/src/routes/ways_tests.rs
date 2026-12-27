@@ -972,6 +972,39 @@ async fn a_retry_asks_for_money_only_when_it_buys_a_sandbox() {
     assert_eq!(status, StatusCode::PAYMENT_REQUIRED, "{answer}");
     assert_eq!(w.broker.calls(), asked_before_an_order(me));
 
+    for is_minted in [false, true] {
+        let w = world();
+        lost_its_sandbox(&w);
+        {
+            let mut rows = w.repo.by_seal.lock().unwrap();
+            let clone = rows.get_mut(&SEAL).unwrap();
+            clone.clone_params = Some(attestor_shared::types::CloneRetryParams {
+                source_seal_id: B256::repeat_byte(9),
+                name: "c".into(),
+                description: String::new(),
+                image: None,
+                authorization: Default::default(),
+                owner_signer: None,
+            });
+            clone.agent_uri = "https://uri".into();
+            clone.mint_stage = if is_minted {
+                StageStatus::Confirmed { at: Utc::now() }
+            } else {
+                StageStatus::Failed {
+                    at: Utc::now(),
+                    reason: "no".into(),
+                }
+            };
+        }
+        let (status, answer) = w.post("/retry", body()).await;
+        let (expected, calls) = if is_minted {
+            (StatusCode::PAYMENT_REQUIRED, asked_before_an_order(me))
+        } else {
+            (StatusCode::ACCEPTED, vec![])
+        };
+        assert_eq!((status, w.broker.calls()), (expected, calls), "minted {is_minted}: {answer}");
+    }
+
     // On the deposit way a retry never asked beforehand.
     let mut w = world();
     lost_its_sandbox(&w);

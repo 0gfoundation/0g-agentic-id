@@ -645,6 +645,12 @@ impl Deployment {
         }
     }
 
+    pub fn is_an_unfinished_clone(&self) -> bool {
+        self.clone_params.is_some()
+            && (self.agent_uri.is_empty()
+                || !matches!(self.mint_stage, StageStatus::Confirmed { .. }))
+    }
+
     /// True once the current container has completed `/provision`: the
     /// timestamp and its container record (key, image, provider instance)
     /// are written.
