@@ -12,7 +12,7 @@ All six follow one rule. The first three follow the table below; the last three 
 
 ## The rule
 - **A row is written Stopped or Failed only in two cases:**
-  - the provider reports the sandbox is not running (Draining, Down, Missing or Broken, below);
+  - the provider reports the sandbox is not running (Draining, Down, Missing, Crashed or Broken, below);
   - a stop call for it has just succeeded.
 - **A path that gives up on a sandbox the provider reports running or starting stops it first.**
   - If the stop fails, or the provider cannot be read, the row keeps its stage.
@@ -23,7 +23,7 @@ All six follow one rule. The first three follow the table below; the last three 
   - for the deadline, the row is still Submitted past its deadline.
 
   The write after the stop carries the same condition.
-- **These paths delete only `error` and `build_failed` sandboxes.** Sandboxes that no row holds any more are deleted by the reaper (under "The other paths").
+- **None of these paths deletes a sandbox in which the agent ran.** Its disk is the only copy of what the agent has not saved, also when the provider reports `error`. It goes when a reset or a retry replaces it, or with a transfer. Only the deadline deletes one, and only an `error` or `build_failed` sandbox that was made for the very boot that failed and in which the agent never came up: the row has no `provision_timeout_reason`, the sandbox holds the boot's current ticket, and the agent has neither fetched its keys nor reported from it. After a reset or a retry that was cut off the row still names the old sandbox, which holds a ticket of before: it stays. Sandboxes that no row holds any more are deleted by the reaper (under "The other paths").
 
 ## The provider's view
 There is one classifier, `ProviderView::of(state, desired_state)`, used by all three paths.
@@ -36,16 +36,19 @@ There is one classifier, `ProviderView::of(state, desired_state)`, used by all t
 | Draining | `started` or a start state, with desired `stopped` or `archived` |
 | Down | `stopped`, `stopping`, `archived` or `archiving`, desired not `started` |
 | Missing | the provider answers 404 |
-| Broken | `error`, `build_failed`, `destroyed`, `destroying`, or desired `destroyed` |
+| Crashed | `error`, desired not `destroyed` |
+| Broken | `build_failed`, `destroyed`, `destroying`, or desired `destroyed` |
 | Unknown | the lookup failed, no sandbox id, or a state not listed here |
 
 The start states are `starting`, `restoring`, `creating`, `pulling_snapshot`, `pending_build`, `building_snapshot` and `pending`.
+
+**A crashed sandbox still has the agent's disk, and a start can bring it back.** So its agent counts as asleep, and its owner is offered the start. Only when the provider refuses that start with a 400 (it is neither busy nor short of anything, it cannot start this sandbox) does the row become Failed, and a reset is what is left.
 
 ## The start limit
 - A sandbox seen StartStuck gets 30 minutes.
 - The first pass of either the sweep or the deadline that sees it stores `start_seen_at` in the row, using the worker's clock.
 - `start_seen_at` is cleared:
-  - when a pass sees Running, StartPending, Draining, Down, Missing or Broken. Unknown keeps it, so an unreachable provider cannot restart the clock;
+  - when a pass sees Running, StartPending, Draining, Down, Missing, Crashed or Broken. Unknown keeps it, so an unreachable provider cannot restart the clock;
   - on every owner start (including one that changes nothing), every owner stop that succeeds, every reset and every transfer. A failed stop, the owner's included, keeps it;
   - on a new deploy;
   - after the stop that ends the limit succeeded and the row was recorded.
@@ -73,7 +76,7 @@ The start states are `starting`, `restoring`, `creating`, `pulling_snapshot`, `p
 - **"A warning"** means the row's warning field holds the sentence, so the console shows it. A `ContainerWarning` event is published when the sentence changes, not on every pass. A log line alone is not a warning.
 - **"Deadline 5 minutes ahead"** writes only `provision_deadline`, on the condition that the row is still Submitted with the deadline and reason the pass read. It keeps the recorded refusal and `start_seen_at`.
 - **A new boot attempt** (a start, resume, reset, retry, deploy or transfer arming a new deadline) clears the recorded refusal. Nothing else does: not the 5-minute extension, not settling an abandoned stage.
-- **A failed stop keeps every clock**, the owner's stop included. For StartStuck the mark stays, so the next pass tries again at once. A pass that sees Running, StartPending, Draining, Down, Missing or Broken clears it, in the sweep and the deadline alike.
+- **A failed stop keeps every clock**, the owner's stop included. For StartStuck the mark stays, so the next pass tries again at once. A pass that sees Running, StartPending, Draining, Down, Missing, Crashed or Broken clears it, in the sweep and the deadline alike.
 - **Settling an abandoned stage** keeps `provision_timeout_reason`, `start_seen_at` and the refusal, unless it records a failed identity, which ends the boot. It is not a new boot attempt.
 
 | View | Heartbeat sweep (Confirmed, heartbeat stale) | Provision deadline (Submitted, past the deadline) | Owner's stop (any stage) |
@@ -84,14 +87,15 @@ The start states are `starting`, `restoring`, `creating`, `pulling_snapshot`, `p
 | Draining | Stopped "stopped by the provider", no call. | As Down. | Stopped, no call. |
 | Down | Stopped "stopped by the provider", no call. | For a start of an existing sandbox, Stopped `resume_not_started`; for a new deploy, Failed "provision timeout". | Stopped, no call. |
 | Missing | Failed "the sandbox is gone". | Failed "the sandbox is gone". | Failed "the sandbox is gone", no call. |
-| Broken | Failed; delete it if `error` or `build_failed`. | Failed; delete it if `error` or `build_failed`. | Failed, no call. |
+| Crashed | Stopped "the sandbox failed; start the agent again", no call. | For a start of an existing sandbox, Stopped `resume_not_started`, and the row says `start refused: the sandbox failed while it started; …`. For a new deploy as Broken. | Stopped, no call. |
+| Broken | Failed. The sandbox stays. | Failed. The sandbox stays, unless it was made for this boot and the agent never came up in it: then it is deleted if `error` or `build_failed`. | Failed, no call. |
 | Unknown | Keep, with a warning. | Keep Submitted; set the deadline 5 minutes ahead, with a warning. | Call stop. If the call succeeds, Stopped. If it fails, the job fails with its reason. |
 
 - **An owner's stop on the account way is sent at once**, whatever the view is: the last column is the deposit way's. The broker takes every stop on (200 and 202 both count), and the row is Stopped. Only after a refusal is the state read, and the outcome is then as for a failed call below: a stop that nobody took on is not recorded as Stopped. A 404 gives Failed "the sandbox is gone".
 - **An owner's stop never ends silently.**
-  - The no-call views write their outcome on every stage, a Stopped row included: Draining and Down give Stopped, Missing and Broken give Failed.
+  - The no-call views write their outcome on every stage, a Stopped row included: Draining, Down and Crashed give Stopped, Missing and Broken give Failed.
   - When the stop call fails, the provider is read again:
-    - Draining or Down: Stopped, and the job succeeds;
+    - Draining, Down or Crashed: Stopped, and the job succeeds;
     - Missing: Failed "the sandbox is gone";
     - Broken: Failed;
     - anything else: the job fails with the call's reason, and the console shows "Couldn't stop".
@@ -105,11 +109,11 @@ The start states are `starting`, `restoring`, `creating`, `pulling_snapshot`, `p
 - **A stopped row whose container reports later** is accepted only through an owner start. A Submitted row accepts a container that reports, as today.
 - **A row whose container cannot report** (no `container_pubkey`, a boot from before tickets) is not judged by the heartbeat sweep. The deadline and the owner's stop apply to it as to any row.
 - **The re-read leaves a short window** between the re-read and the stop call. A heartbeat that lands in it still has its sandbox stopped. The write after the stop then misses, and the next pass sees Down and records Stopped "stopped by the provider".
-- **A reset or retry that replaces the sandbox** reads the provider first. It stops the old sandbox only when the view is Running, StartPending, StartStuck or Unknown. If that stop fails, the reset fails with the reason and keeps the row. For Draining, Down, Missing and Broken it goes on without a stop call. Onto the account way, the reset looks before it stops: the request must still fit and be unspent, be valid for at least 45 more seconds, and a ready provider must be able to host the agent among those the payer named — otherwise nothing is stopped, no new ticket is minted, and the row keeps its stage and sandbox besides the reason (`reset refused: …` in the row's warning), and a start still works. After the stop, when the create certainly made nothing (a broker refusal below 500; 503 `create_failed`, `account_unavailable` or `registry_unavailable`; or a request that was not sent), and the old sandbox itself held the agent's boot ticket, for the same owner, and is still at its provider, that ticket counts again, whoever of owner and operators had started it: the row becomes Stopped `reset refused: <the refusal>` and an owner start brings the old sandbox back to Submitted. When the outcome is not known (504, another 5xx, no answer), everything stays as before: failed, and only a new reset helps.
+- **A reset or retry that replaces the sandbox** reads the provider first. It stops the old sandbox only when the view is Running, StartPending, StartStuck or Unknown. If that stop fails, the reset fails with the reason and keeps the row. For Draining, Down, Missing, Crashed and Broken it goes on without a stop call. Onto the account way, the reset looks before it stops: the request must still fit and be unspent, be valid for at least 45 more seconds, and a ready provider must be able to host the agent among those the payer named — otherwise nothing is stopped, no new ticket is minted, and the row keeps its stage and sandbox besides the reason (`reset refused: …` in the row's warning), and a start still works. After the stop, when the create certainly made nothing (a broker refusal below 500; 503 `create_failed`, `account_unavailable` or `registry_unavailable`; or a request that was not sent), and the old sandbox itself held the agent's boot ticket, for the same owner, and is still at its provider, that ticket counts again, whoever of owner and operators had started it: the row becomes Stopped `reset refused: <the refusal>` and an owner start brings the old sandbox back to Submitted. When the outcome is not known (504, another 5xx, no answer), everything stays as before: failed, and only a new reset helps.
 
 ## The other paths
 - **A container's `error` report.** sealed sends it when the agent cannot run (bootstrap, harness choice, the supervisor out of retries); a failed data commit is a `warning`, never an `error`. The report starts the sweep's stop: stop, then Stopped "the agent reported an error: <detail>", so a plain start can try again with its data. If the stop fails, the row keeps its stage with the detail as its warning, and the next report or sweep pass tries again.
-- **The public `/probe`** uses `ProviderView::of`. It never stops anything. It records only what the provider reports as not running: Draining or Down give Stopped, Missing gives Failed "the sandbox is gone", Broken gives Failed. Every other view changes nothing.
+- **The public `/probe`** uses `ProviderView::of`. It never stops anything. It records only what the provider reports as not running: Draining, Down or Crashed give Stopped, Missing gives Failed "the sandbox is gone", Broken gives Failed. Every other view changes nothing.
 - **A refused `/provision`** (401 or 403 for the authorized boot) records the refusal on the row as its warning and keeps the row Submitted. The deadline then decides by the table, and its Failed or Stopped outcome becomes Failed "<the refusal>", because a plain start would be refused again.
 - **A check once after every start of the worker** covers what earlier releases can have left running: a Failed or not started row that holds a sandbox, and a running row whose boot is switched off (a transfer that was not finished). The provider is read for each. A sandbox it reports running or starting is stopped, not deleted; the running row becomes Stopped "its start was no longer authorized".
   - A container that may still report is given 30 minutes from the last change of its row.
@@ -162,8 +166,8 @@ An agent's identity is complete when its data is stored and its mint is confirme
 ## 规则
 
 - **一行只有两种情况会被写成 Stopped 或 Failed：**
-  - provider 报告该沙箱不在运行（即下文的 Draining、Down、Missing 或
-    Broken）；
+  - provider 报告该沙箱不在运行（即下文的 Draining、Down、Missing、Crashed
+    或 Broken）；
   - 对它的停止调用刚刚成功。
 - **对 provider 报告运行中或正在启动的沙箱，任何放弃它的路径都要先停止它。**
   - 停止失败，或 provider 无法读取时，行保持其阶段不变。
@@ -175,8 +179,13 @@ An agent's identity is complete when its data is stored and its mint is confirme
   - 对截止期，该行仍然是超过截止期的 Submitted。
 
   停止之后的写入携带相同的条件。
-- **这些路径只删除 `error` 和 `build_failed` 的沙箱。** 不再被任何行持有的沙箱
-  由回收器删除（见"其他路径"）。
+- **这些路径都不删除 agent 运行过的沙箱。** 它的磁盘是 agent 尚未保存的内容的
+  唯一副本，provider 报告 `error` 时也一样。重置或重试用新沙箱替换它时才会删除
+  它，转移时也会。只有截止期会删除沙箱，而且只删除 `error` 或 `build_failed`、
+  为失败的这次启动新建、agent 从未在其中起来过的沙箱：该行没有
+  `provision_timeout_reason`，沙箱持有这次启动的当前票据，agent 既没有取过密钥，
+  也没有从中上报过。重置或重试中途断掉时，该行仍然指向旧沙箱，旧沙箱持有的是
+  之前的票据，因此保留。不再被任何行持有的沙箱由回收器删除（见"其他路径"）。
 
 ## provider 的视图
 
@@ -190,11 +199,16 @@ An agent's identity is complete when its data is stored and its mint is confirme
 | Draining | `started` 或任意启动中状态，desired 为 `stopped` 或 `archived` |
 | Down | `stopped`、`stopping`、`archived` 或 `archiving`，desired 不是 `started` |
 | Missing | provider 回答 404 |
-| Broken | `error`、`build_failed`、`destroyed`、`destroying`，或 desired 为 `destroyed` |
+| Crashed | `error`，desired 不是 `destroyed` |
+| Broken | `build_failed`、`destroyed`、`destroying`，或 desired 为 `destroyed` |
 | Unknown | 查询失败、没有沙箱 id，或上表未列出的状态 |
 
 启动中状态包括 `starting`、`restoring`、`creating`、`pulling_snapshot`、
 `pending_build`、`building_snapshot` 和 `pending`。
+
+**出错（Crashed）的沙箱里还有 agent 的磁盘，再启动一次可以把它带回来。** 所以它的
+agent 算作睡着，所有者看到的是启动。只有 provider 以 400 拒绝这次启动时（不是忙，也
+不是缺什么，而是这个沙箱启动不了），该行才变为 Failed，剩下的办法是重置。
 
 ## 启动时限
 
@@ -202,8 +216,8 @@ An agent's identity is complete when its data is stored and its mint is confirme
 - 清扫或截止期第一次看到它的那次经过，把 `start_seen_at` 写入该行，
   使用 worker 的时钟。
 - `start_seen_at` 在以下情况清除：
-  - 一次经过看到 Running、StartPending、Draining、Down、Missing 或
-    Broken 时。Unknown 保留它，因此无法访问的 provider 不能重启计时；
+  - 一次经过看到 Running、StartPending、Draining、Down、Missing、Crashed
+    或 Broken 时。Unknown 保留它，因此无法访问的 provider 不能重启计时；
   - 每次所有者的启动（包括什么都没改变的）、每次成功的所有者停止、每次重置
     和每次转移。失败的停止保留它，所有者的停止也不例外；
   - 新部署时；
@@ -262,7 +276,7 @@ An agent's identity is complete when its data is stored and its mint is confirme
   理一个被遗弃的阶段。
 - **失败的停止保留所有计时**，所有者的停止也不例外。对 StartStuck 标记保
   留，因此下一次经过立即重试。看到 Running、StartPending、Draining、Down、
-  Missing 或 Broken 的经过会清除它，清扫和截止期一样。
+  Missing、Crashed 或 Broken 的经过会清除它，清扫和截止期一样。
 - **处理一个被遗弃的阶段**保留 `provision_timeout_reason`、`start_seen_at`
   和拒绝原因，除非它记录了身份失败（那会结束该次启动）。它不是新的启动尝试。
 
@@ -274,7 +288,8 @@ An agent's identity is complete when its data is stored and its mint is confirme
 | Draining | 记录 Stopped "stopped by the provider"，不调用。 | 按 Down 处理。 | 记录 Stopped，不调用。 |
 | Down | 记录 Stopped "stopped by the provider"，不调用。 | 对已有沙箱的启动，记录 Stopped `resume_not_started`；对新部署，记录 Failed "provision timeout"。 | 记录 Stopped，不调用。 |
 | Missing | 记录 Failed "the sandbox is gone"。 | 记录 Failed "the sandbox is gone"。 | 记录 Failed "the sandbox is gone"，不调用。 |
-| Broken | 记录 Failed；若为 `error` 或 `build_failed` 则删除。 | 记录 Failed；若为 `error` 或 `build_failed` 则删除。 | 记录 Failed，不调用。 |
+| Crashed | 记录 Stopped "the sandbox failed; start the agent again"，不调用。 | 对已有沙箱的启动，记录 Stopped `resume_not_started`，行里写明 `start refused: the sandbox failed while it started; …`；对新部署，按 Broken 处理。 | 记录 Stopped，不调用。 |
+| Broken | 记录 Failed。沙箱保留。 | 记录 Failed。沙箱保留；只有为这次启动新建、agent 从未在其中起来过的，若为 `error` 或 `build_failed` 则删除。 | 记录 Failed，不调用。 |
 | Unknown | 保留，并给出警告。 | 保持 Submitted；截止时间顺延 5 分钟，并给出警告。 | 调用停止。成功则记录 Stopped；失败则该作业以其原因失败。 |
 
 - **账户路径上，所有者的停止立即发出**，无论视图是什么：表的最后一列只适用于
@@ -283,9 +298,9 @@ An agent's identity is complete when its data is stored and its mint is confirme
   不会被记录为 Stopped。404 记录 Failed "the sandbox is gone"。
 - **所有者的停止从不无声结束。**
   - 不做调用的视图在任何阶段都写下它们的结果，Stopped 的行也不例外：
-    Draining 和 Down 给出 Stopped，Missing 和 Broken 给出 Failed。
+    Draining、Down 和 Crashed 给出 Stopped，Missing 和 Broken 给出 Failed。
   - 停止调用失败时，重新读取 provider：
-    - Draining 或 Down：记录 Stopped，作业成功；
+    - Draining、Down 或 Crashed：记录 Stopped，作业成功；
     - Missing：记录 Failed "the sandbox is gone"；
     - Broken：记录 Failed；
     - 其他情况：作业以调用的原因失败，控制台显示 "Couldn't stop"。
@@ -319,7 +334,7 @@ An agent's identity is complete when its data is stored and its mint is confirme
   Stopped "stopped by the provider"。
 - **替换沙箱的重置或重试**先读取 provider。只有视图为 Running、
   StartPending、StartStuck 或 Unknown 时才停止旧沙箱。该停止失败时，重置
-  以其原因失败并保留该行。对 Draining、Down、Missing 和 Broken，不做停
+  以其原因失败并保留该行。对 Draining、Down、Missing、Crashed 和 Broken，不做停
   止调用直接继续。在账户路径上，重置在停止之前先看：请求仍须完好且未
   用过、还剩至少 45 秒有效期，且在付款人点名的 provider 里有一个就绪的
   能托管该 agent——否则什么也不停止，不铸造新票据，该行除了原因
@@ -341,7 +356,7 @@ An agent's identity is complete when its data is stored and its mint is confirme
   reported an error: <细节>"，因此普通的启动可以带着它的数据再试。停止
   失败时，行保持其阶段，细节作为它的警告，下一次上报或清扫经过会重试。
 - **公开的 `/probe`** 使用 `ProviderView::of`。它从不停止任何东西，只记录
-  provider 报告为不在运行的状态：Draining 和 Down 给出 Stopped，Missing
+  provider 报告为不在运行的状态：Draining、Down 和 Crashed 给出 Stopped，Missing
   给出 Failed "the sandbox is gone"，Broken 给出 Failed。其余视图不改变
   任何东西。
 - **被拒绝的 `/provision`**（对已授权启动的 401 或 403）把拒绝原因作为该

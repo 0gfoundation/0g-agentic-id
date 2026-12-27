@@ -1045,6 +1045,7 @@ pub struct ExpiredProvision {
     pub start_seen_at: Option<chrono::DateTime<chrono::Utc>>,
     pub deadline: chrono::DateTime<chrono::Utc>,
     pub provisioned: bool,
+    pub last_heartbeat: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1349,12 +1349,29 @@ impl ResumeFailure {
     }
 }
 
+/// Whether no start can bring this sandbox back: it is gone or broken, or it
+/// has crashed and the provider refuses to start it.
+fn is_lost(e: &anyhow::Error, view: &ProviderView) -> bool {
+    match view {
+        ProviderView::Missing | ProviderView::Broken => true,
+        ProviderView::Crashed => {
+            if let Some(broker) = e.downcast_ref::<attestor_shared::broker::BrokerError>() {
+                broker.status == 400 && broker.code != "bad_request" && !broker.is_transient()
+            } else {
+                e.downcast_ref::<SandboxError>()
+                    .is_some_and(|se| se.status == Some(400) && !se.is_transient())
+            }
+        }
+        _ => false,
+    }
+}
+
 fn classify_resume_failure(e: &anyhow::Error, view: &ProviderView) -> ResumeFailure {
     const UNAVAILABLE: &str = "sandbox temporarily unavailable — resume again in a moment";
     let broker_says_gone = e
         .downcast_ref::<attestor_shared::broker::BrokerError>()
         .is_some_and(|broker| broker.status == 404 && broker.code == "not_found");
-    if matches!(view, ProviderView::Missing | ProviderView::Broken) || broker_says_gone {
+    if is_lost(e, view) || broker_says_gone {
         return ResumeFailure::of(
             "the sandbox no longer exists or is broken — bring the agent online or reset it to create a new one",
             false,
@@ -1825,7 +1842,7 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                     return Ok(());
                 }
                 let failure = classify_resume_failure(&e, &view);
-                if matches!(view, ProviderView::Missing | ProviderView::Broken) {
+                if is_lost(&e, &view) {
                     // No start can bring this sandbox back. Record the agent
                     // offline, as the heartbeat sweep does for a missing
                     // sandbox, so the owner is offered a new container
@@ -1937,7 +1954,10 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                 if let Some(d) = &deployment {
                     let view = provider_view(ctx, seal_id, d.sandbox_id.as_deref()).await;
                     if matches!(d.container_stage, StageStatus::Stopped { .. })
-                        && matches!(view, ProviderView::Draining | ProviderView::Down)
+                        && matches!(
+                            view,
+                            ProviderView::Draining | ProviderView::Down | ProviderView::Crashed
+                        )
                     {
                         tracing::info!(
                             ?seal_id,
@@ -2034,7 +2054,7 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                                     .await?;
                                 return Ok(());
                             }
-                            ProviderView::Down | ProviderView::Draining => {
+                            ProviderView::Down | ProviderView::Draining | ProviderView::Crashed => {
                                 let reason = if principal.operator_version.is_some() {
                                     "operator_stop"
                                 } else {
@@ -2116,7 +2136,11 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                 let sb = sandbox_id.clone();
                 if matches!(
                     view,
-                    ProviderView::Down | ProviderView::Draining | ProviderView::Missing | ProviderView::Broken
+                    ProviderView::Down
+                        | ProviderView::Draining
+                        | ProviderView::Crashed
+                        | ProviderView::Missing
+                        | ProviderView::Broken
                 ) {
                     let stop_reason = if principal.operator_version.is_some() {
                         "operator_stop"
@@ -2125,11 +2149,11 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                     }
                     .to_string();
                     match view {
-                        ProviderView::Down | ProviderView::Draining => {
+                        ProviderView::Down | ProviderView::Draining | ProviderView::Crashed => {
                             tracing::info!(
                                 ?seal_id,
                                 error = %e,
-                                "sandbox.stop errored but the provider reports the sandbox stopped or draining — treating as success"
+                                "sandbox.stop errored but the provider reports a sandbox that does not run — treating as success"
                             );
                             if !ctx
                                 .deployments
@@ -8253,13 +8277,18 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn sandbox_start_on_missing_sandbox_goes_offline_without_deleting() {
-        for (state, desired) in [(None, None), (Some("error"), None)] {
+        for (state, desired, status, message) in [
+            (None, None, 403, "forbidden"),
+            (Some("build_failed"), None, 403, "forbidden"),
+            (Some("error"), Some("destroyed"), 409, "Sandbox state change in progress"),
+            (Some("error"), None, 400, "Sandbox is in an errored state"),
+        ] {
             let t = make_test_ctx();
             let seal = dummy_seal();
             seed_stopped_deployment(&t, seal, 9, "sb-gone").await;
             t.sandbox.start_fails.store(true, Ordering::SeqCst);
-            *t.sandbox.fail_status.lock().unwrap() = Some(403);
-            *t.sandbox.fail_msg.lock().unwrap() = Some("forbidden".into());
+            *t.sandbox.fail_status.lock().unwrap() = Some(status);
+            *t.sandbox.fail_msg.lock().unwrap() = Some(message.into());
             set_provider_state(&t, state, desired);
 
             let res = run_start(&t, seal).await;
@@ -8279,6 +8308,38 @@ pub(crate) mod tests {
             assert_eq!(t.sandbox.admin_delete_calls.load(Ordering::SeqCst), 0);
             assert!(warning_reasons(&t).is_empty(), "{state:?}");
             assert!(emitted_container_failed(&t), "{state:?}");
+        }
+    }
+
+    /// The provider refuses this start, but not because of the sandbox: it still has the agent's
+    /// disk, so the agent stays asleep and its owner reads what is in the way.
+    #[tokio::test]
+    async fn a_start_of_a_crashed_sandbox_refused_for_another_reason_leaves_the_agent_asleep() {
+        for (status, message, words) in [
+            (402, "insufficient balance", "insufficient sandbox balance"),
+            (400, "State change in progress", "temporarily unavailable"),
+            (503, "upstream", "temporarily unavailable"),
+            (403, "forbidden", "refused the request"),
+        ] {
+            let t = make_test_ctx();
+            let seal = dummy_seal();
+            seed_stopped_deployment(&t, seal, 9, "sb-crashed").await;
+            t.sandbox.start_fails.store(true, Ordering::SeqCst);
+            *t.sandbox.fail_status.lock().unwrap() = Some(status);
+            *t.sandbox.fail_msg.lock().unwrap() = Some(message.into());
+            set_provider_state(&t, Some("error"), Some("started"));
+
+            let _ = run_start(&t, seal).await;
+
+            let d = t.deployments.get(seal).await.unwrap().unwrap();
+            assert!(
+                matches!(d.container_stage, StageStatus::Stopped { ref reason, .. } if reason == "resume_not_started"),
+                "{status} {message}: {:?}",
+                d.container_stage
+            );
+            let told = d.last_provision_error.unwrap_or_default();
+            assert!(told.starts_with("start refused: ") && told.contains(words), "{status} {message}: {told}");
+            assert_eq!(t.sandbox.admin_delete_calls.load(Ordering::SeqCst), 0);
         }
     }
 
@@ -8526,7 +8587,7 @@ pub(crate) mod tests {
     async fn a_stop_on_a_stopped_row_missing_or_broken_writes_failed() {
         for (state, want) in [
             (None, "the sandbox is gone"),
-            (Some("error"), "sandbox error"),
+            (Some("build_failed"), "sandbox build_failed"),
         ] {
             let t = make_test_ctx();
             let seal = dummy_seal();
@@ -8559,8 +8620,9 @@ pub(crate) mod tests {
         for (second, stopped, reason) in [
             (RereadSandbox::info("started", Some("stopped")), true, "user_stop"),
             (RereadSandbox::info("stopped", None), true, "user_stop"),
+            (RereadSandbox::info("error", Some("started")), true, "user_stop"),
             (None, false, "the sandbox is gone"),
-            (RereadSandbox::info("error", None), false, "sandbox error"),
+            (RereadSandbox::info("build_failed", None), false, "sandbox build_failed"),
         ] {
             let base = make_test_ctx();
             let TestCtx {
@@ -9573,7 +9635,7 @@ pub(crate) mod tests {
         let t = make_test_ctx();
         let seal = dummy_seal();
         seed_confirmed_deployment(&t, seal, 118, "sb-broken").await;
-        set_provider_state(&t, Some("error"), None);
+        set_provider_state(&t, Some("build_failed"), None);
 
         run_stop(&t, seal)
             .await
@@ -9581,7 +9643,7 @@ pub(crate) mod tests {
 
         let d = t.deployments.get(seal).await.unwrap().unwrap();
         assert!(
-            matches!(d.container_stage, StageStatus::Failed { ref reason, .. } if reason == "sandbox error"),
+            matches!(d.container_stage, StageStatus::Failed { ref reason, .. } if reason == "sandbox build_failed"),
             "got {:?}",
             d.container_stage
         );
@@ -9591,6 +9653,32 @@ pub(crate) mod tests {
             0,
             "Broken makes no provider call"
         );
+    }
+
+    /// It does not run, so there is nothing to call, and the agent can be started again.
+    #[tokio::test]
+    async fn a_stop_of_a_crashed_sandbox_puts_the_agent_to_sleep_without_a_call() {
+        for asleep_already in [false, true] {
+            let t = make_test_ctx();
+            let seal = dummy_seal();
+            if asleep_already {
+                seed_stopped_deployment(&t, seal, 118, "sb-crashed").await;
+            } else {
+                seed_confirmed_deployment(&t, seal, 118, "sb-crashed").await;
+            }
+            set_provider_state(&t, Some("error"), Some("started"));
+
+            run_stop(&t, seal).await.expect("the job succeeds");
+
+            let d = t.deployments.get(seal).await.unwrap().unwrap();
+            assert!(
+                matches!(d.container_stage, StageStatus::Stopped { .. }),
+                "{asleep_already}: {:?}",
+                d.container_stage
+            );
+            assert!(!emitted_container_failed(&t), "{asleep_already}");
+            assert_eq!(t.sandbox.stop_calls.load(Ordering::SeqCst), 0, "{asleep_already}");
+        }
     }
 
     #[tokio::test]
@@ -9687,7 +9775,9 @@ pub(crate) mod tests {
             ("archiving", None, ProviderView::Down),
             ("archived", None, ProviderView::Down),
             ("stopped", Some("stopped"), ProviderView::Down),
-            ("error", Some("started"), ProviderView::Broken),
+            ("error", Some("started"), ProviderView::Crashed),
+            ("error", None, ProviderView::Crashed),
+            ("error", Some("destroyed"), ProviderView::Broken),
             ("build_failed", None, ProviderView::Broken),
             ("build_failed", Some("started"), ProviderView::Broken),
             ("destroying", None, ProviderView::Broken),
@@ -9763,11 +9853,27 @@ pub(crate) mod tests {
             );
             assert!(!got.transient, "{view:?}");
         }
+        for (status, message, lost) in [
+            (400, "Sandbox is in an errored state", true),
+            (400, "State change in progress", false),
+            (402, "insufficient balance", false),
+            (403, "forbidden", false),
+            (409, "conflict", false),
+            (502, "bad gateway", false),
+        ] {
+            let e: anyhow::Error = SandboxError::new("start", status, message).into();
+            let got = classify_resume_failure(&e, &ProviderView::Crashed);
+            assert_eq!(is_lost(&e, &ProviderView::Crashed), lost, "{e}");
+            assert_eq!(got.hint.contains("bring the agent online"), lost, "{e}: {}", got.hint);
+            assert_eq!(got == classify_resume_failure(&e, &ProviderView::Down), !lost, "{e}");
+        }
         let broker_errors: Vec<(u16, &str)> = vec![
             (403, "grantee_not_allowed"),
             (403, "payer_moved"),
             (409, "no_provider"),
             (400, "bad_request"),
+            (400, "Sandbox is in an errored state"),
+            (400, "Sandbox state change in progress"),
             (500, "backend_down"),
             (404, "not_found"),
         ];
@@ -9778,6 +9884,7 @@ pub(crate) mod tests {
             ProviderView::Down,
             ProviderView::Draining,
             ProviderView::Unknown,
+            ProviderView::Crashed,
             ProviderView::Missing,
             ProviderView::Broken,
         ];
@@ -9794,6 +9901,7 @@ pub(crate) mod tests {
                 let got = classify_resume_failure(&error, view);
                 if matches!(view, ProviderView::Missing | ProviderView::Broken)
                     || (status == 404 && code == "not_found")
+                    || (*view == ProviderView::Crashed && code == "Sandbox is in an errored state")
                 {
                     assert!(
                         got.hint.contains("bring the agent online"),
@@ -9856,7 +9964,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_stop_on_a_stopped_row_the_provider_holds_down_publishes_its_state() {
-        for (state, desired) in [("stopped", None), ("started", Some("stopped"))] {
+        for (state, desired) in [("stopped", None), ("started", Some("stopped")), ("error", None)] {
             let t = make_test_ctx();
             let seal = dummy_seal();
             seed_deployment(

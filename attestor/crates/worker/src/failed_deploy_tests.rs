@@ -630,6 +630,103 @@ fn reset() -> JobPayload {
     }
 }
 
+// The worker dies while the provider makes the new sandbox: the row waits without a reason, as after any
+// create, and still has the sandbox in which the agent ran.
+#[tokio::test]
+async fn a_reset_that_is_cut_off_does_not_cost_the_agent_its_old_sandbox() {
+    let w = world();
+    jobs::run(&w.ctx, deploy()).await.unwrap();
+    let token = container_provisions(&w.repo, seal()).await.unwrap();
+    container_reports_running(&w.repo, seal(), token).await;
+    w.repo
+        .heartbeats
+        .lock()
+        .unwrap()
+        .insert(seal(), Utc::now() - Duration::hours(1));
+
+    w.sandbox.create_delay_ms.store(60_000, Ordering::SeqCst);
+    {
+        let job = jobs::run(&w.ctx, reset());
+        tokio::pin!(job);
+        while w.sandbox.create_calls.load(Ordering::SeqCst) < 2 {
+            tokio::select! {
+                ended = &mut job => panic!("the reset ended before its create: {ended:?}"),
+                _ = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
+            }
+        }
+    }
+    let d = row(&w).await;
+    assert!(matches!(d.container_stage, StageStatus::Submitted { .. }), "{:?}", d.container_stage);
+    assert_eq!((d.provision_timeout_reason, d.sandbox_id.as_deref()), (None, Some("mock-id")));
+
+    *w.sandbox.sandbox_state.lock().unwrap() = Some("error".into());
+    all_passes(&w, Utc::now() + Duration::minutes(6)).await;
+    let d = row(&w).await;
+    assert!(
+        matches!(&d.container_stage, StageStatus::Failed { reason, .. } if reason == "sandbox error"),
+        "{:?}",
+        d.container_stage
+    );
+    assert_eq!(d.sandbox_id.as_deref(), Some("mock-id"));
+    assert_eq!(w.sandbox.admin_delete_calls.load(Ordering::SeqCst), 0);
+}
+
+// What the agent wrote is only on that disk: the agent sleeps, its owner starts it, and it goes on where it was.
+#[tokio::test]
+async fn an_agent_whose_sandbox_crashed_comes_back_on_it_with_a_start() {
+    let w = world();
+    jobs::run(&w.ctx, deploy()).await.unwrap();
+    let token = container_provisions(&w.repo, seal()).await.unwrap();
+    container_reports_running(&w.repo, seal(), token).await;
+    w.repo
+        .heartbeats
+        .lock()
+        .unwrap()
+        .insert(seal(), Utc::now() - Duration::hours(1));
+
+    *w.sandbox.sandbox_state.lock().unwrap() = Some("error".into());
+    all_passes(&w, Utc::now()).await;
+    let d = row(&w).await;
+    assert!(matches!(d.container_stage, StageStatus::Stopped { .. }), "{:?}", d.container_stage);
+    assert_eq!(d.phase, attestor_shared::DeploymentPhase::Stopped);
+
+    let start = JobPayload::SandboxStart {
+        seal_id: seal(),
+        sandbox_envelope: envelope("start", "mock-id"),
+        delegation: None,
+    };
+    jobs::run(&w.ctx, start).await.expect("the provider takes the start");
+    *w.sandbox.sandbox_state.lock().unwrap() = Some("started".into());
+    let token = container_provisions(&w.repo, seal()).await.expect("its boot is the agent's present one");
+    container_reports_running(&w.repo, seal(), token).await;
+
+    let d = row(&w).await;
+    assert!(matches!(d.container_stage, StageStatus::Confirmed { .. }), "{:?}", d.container_stage);
+    assert_eq!(d.sandbox_id.as_deref(), Some("mock-id"));
+    assert_eq!(w.sandbox.create_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(w.sandbox.admin_delete_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_new_sandbox_that_breaks_before_the_agent_comes_up_is_deleted_and_a_later_one_is_kept() {
+    for came_up in [false, true] {
+        let w = world();
+        jobs::run(&w.ctx, deploy()).await.unwrap();
+        if came_up {
+            container_provisions(&w.repo, seal()).await.unwrap();
+        }
+        *w.sandbox.sandbox_state.lock().unwrap() = Some("error".into());
+        all_passes(&w, Utc::now() + Duration::minutes(36)).await;
+        let d = row(&w).await;
+        assert!(matches!(d.container_stage, StageStatus::Failed { .. }), "{:?}", d.container_stage);
+        assert_eq!(
+            w.sandbox.admin_delete_calls.load(Ordering::SeqCst),
+            u64::from(!came_up),
+            "the agent came up in it: {came_up}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn the_reaper_never_deletes_a_bound_sandbox() {
     let w = world();
