@@ -23,6 +23,8 @@ mod rule_tests;
 mod review_tests;
 #[cfg(test)]
 mod edge_tests;
+#[cfg(test)]
+mod order_tests;
 
 pub use checks::AccountStorage;
 
