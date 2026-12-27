@@ -541,6 +541,15 @@ pub trait DeploymentRepo: Send + Sync {
         Ok(false)
     }
 
+    async fn teardown_was_told_within(
+        &self,
+        _seal_id: SealId,
+        _sandbox_id: &str,
+        _secs: i64,
+    ) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
     async fn teardown_was_told_to_stop(
         &self,
         _seal_id: SealId,

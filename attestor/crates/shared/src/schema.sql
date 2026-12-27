@@ -314,6 +314,7 @@ CREATE TABLE IF NOT EXISTS operator_teardowns (
     PRIMARY KEY (seal_id, sandbox_id)
 );
 ALTER TABLE operator_teardowns ADD COLUMN IF NOT EXISTS stop_first BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE operator_teardowns ADD COLUMN IF NOT EXISTS told_at TIMESTAMPTZ;
 -- The settings document the current boot was served. A running/warning
 -- report confirms the version only when its applied digest equals this one.
 ALTER TABLE container_status_bindings ADD COLUMN IF NOT EXISTS served_settings_version BIGINT;

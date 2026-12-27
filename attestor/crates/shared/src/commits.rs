@@ -34,6 +34,7 @@ pub const MAX_CALL: usize = 100_000;
 pub const CLAIM_LOST_AFTER_SECS: i64 = 60;
 pub const KEEP_UNDONE_DAYS: i64 = 7;
 pub const CLOSED_BOOT_SAVES_SECS: i64 = 60;
+pub const LAST_SAVE_WITHIN_SECS: i64 = 20;
 pub const LONGEST_WORDS: usize = 300;
 pub const STORAGE_V2: &str = "0g-storage-v2";
 const CLONES_OF_CLONES: usize = 16;

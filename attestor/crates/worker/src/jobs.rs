@@ -5,6 +5,7 @@ use attestor_shared::auth::operator::{
     authorize_runtime, create_permission, revalidate_runtime_principal, validate_operator_snapshot,
     LifecyclePermission, OperatorVersionMismatch, RuntimeAuthorizationError, RuntimePrincipal,
 };
+use attestor_shared::commits::LAST_SAVE_WITHIN_SECS;
 use attestor_shared::{
     agent_card::{build_agent_card, AgentCardInputs},
     auth::delegation::PresentedDelegation,
@@ -944,6 +945,31 @@ async fn reap_teardowns_of(ctx: &Ctx, seal_id: SealId) {
     }
 }
 
+async fn is_still_stopping(ctx: &Ctx, seal: SealId, sandbox: &str) -> anyhow::Result<bool> {
+    let is_waited_for = ctx
+        .deployments
+        .teardown_was_told_within(seal, sandbox, LAST_SAVE_WITHIN_SECS)
+        .await?;
+    if !is_waited_for {
+        return Ok(false);
+    }
+    Ok(match ctx.sandbox.get_sandbox(sandbox).await {
+        Ok(Some(info)) => !matches!(
+            info.state.as_str(),
+            "stopped" | "archiving" | "archived" | "error" | "build_failed" | "destroying" | "destroyed"
+        ),
+        Ok(None) => false,
+        Err(_) => true,
+    })
+}
+
+async fn delete_once_stopped(ctx: Ctx, seal: SealId, sandbox: String) {
+    while is_still_stopping(&ctx, seal, &sandbox).await.unwrap_or(false) {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    reap_teardowns_of(&ctx, seal).await;
+}
+
 async fn reap(ctx: &Ctx, pending: Vec<(SealId, String)>) -> anyhow::Result<usize> {
     let mut removed = 0;
     for (seal, sandbox) in pending {
@@ -971,6 +997,9 @@ async fn reap(ctx: &Ctx, pending: Vec<(SealId, String)>) -> anyhow::Result<usize
                     tracing::warn!(?seal, %sandbox, error = %e, "operator cleanup: the sandbox could not be told to stop; it is deleted as it is")
                 }
             }
+        }
+        if is_still_stopping(ctx, seal, &sandbox).await? {
+            continue;
         }
         match ctx.sandbox.admin_delete(&sandbox).await {
             Ok(()) => {
@@ -3005,7 +3034,14 @@ async fn handle_sandbox_recreate(
         {
             tracing::error!(?seal_id, old_sandbox_id = %old, error = %e, "the replaced sandbox could not be queued for deletion");
         }
-        reap_teardowns_of(ctx, seal_id).await;
+        if let Err(e) = ctx.deployments.teardown_was_told_to_stop(seal_id, &old).await {
+            tracing::error!(?seal_id, old_sandbox_id = %old, error = %e, "the replaced sandbox is deleted without waiting for its last save");
+        }
+        if is_still_stopping(ctx, seal_id, &old).await.unwrap_or(false) {
+            tokio::spawn(delete_once_stopped(ctx.clone(), seal_id, old));
+        } else {
+            reap_teardowns_of(ctx, seal_id).await;
+        }
     }
 
     // Two paths depending on whether phase 2 already ran for this
@@ -11216,6 +11252,74 @@ pub(crate) mod tests {
         );
         let d = t.deployments.get(seal).await.unwrap().unwrap();
         assert_eq!(d.sandbox_id.as_deref(), Some("mock-id"));
+    }
+
+    async fn reset_of_an_agent_that_saves_at_its_end() -> TestCtx {
+        let t = make_test_ctx();
+        seed_deployment(
+            &t.deployments,
+            dummy_seal(),
+            Vec::new(),
+            StageStatus::Confirmed { at: Utc::now() },
+            StageStatus::Confirmed { at: Utc::now() },
+            Some(U256::from(33u64)),
+            Some("sb-old".into()),
+        );
+        t.sandbox.stops_slowly.store(true, Ordering::SeqCst);
+        handle_sandbox_recreate(&t.ctx, dummy_seal(), dummy_envelope("create"))
+            .await
+            .expect("the reset does not wait for the old sandbox");
+        t
+    }
+
+    async fn deletes_after(t: &TestCtx, secs: u64) -> u64 {
+        tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+        t.sandbox.admin_delete_calls.load(Ordering::SeqCst)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_replaced_sandbox_is_deleted_once_it_has_stopped_and_not_before() {
+        let t = reset_of_an_agent_that_saves_at_its_end().await;
+        assert_eq!(deletes_after(&t, 9).await, 0, "it may still save");
+        assert_eq!(reap_operator_teardowns(&t.ctx).await.unwrap(), 0, "the sweep waits for it too");
+        assert_eq!(deletes_after(&t, 0).await, 0);
+        t.sandbox.stopped.lock().unwrap().insert("sb-old".into());
+        assert_eq!(deletes_after(&t, 2).await, 1, "nobody has to come by for it");
+        assert_eq!(t.deployments.pending_operator_teardowns().await.unwrap(), Vec::new());
+        assert_eq!(deletes_after(&t, 60).await, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_replaced_sandbox_that_does_not_stop_is_waited_for_twenty_seconds() {
+        for is_silent in [false, true] {
+            let t = reset_of_an_agent_that_saves_at_its_end().await;
+            t.sandbox.get_sandbox_fails.store(is_silent, Ordering::SeqCst);
+            assert_eq!(deletes_after(&t, 18).await, 0, "silent: {is_silent}");
+            assert_eq!(deletes_after(&t, 4).await, 1, "silent: {is_silent}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_replaced_sandbox_that_is_still_stopping_is_waited_for_and_one_at_rest_is_not() {
+        for (state, deletes) in [("stopping", 0), ("stopped", 1), ("archiving", 1), ("archived", 1), ("error", 1)] {
+            let t = make_test_ctx();
+            seed_deployment(
+                &t.deployments,
+                dummy_seal(),
+                Vec::new(),
+                StageStatus::Confirmed { at: Utc::now() },
+                StageStatus::Confirmed { at: Utc::now() },
+                Some(U256::from(34u64)),
+                Some("sb-old".into()),
+            );
+            *t.sandbox.sandbox_state.lock().unwrap() = Some(state.into());
+            handle_sandbox_recreate(&t.ctx, dummy_seal(), dummy_envelope("create"))
+                .await
+                .unwrap();
+            assert_eq!(t.sandbox.app_stop_calls.load(Ordering::SeqCst), 0, "{state}");
+            assert_eq!(t.sandbox.admin_delete_calls.load(Ordering::SeqCst), deletes, "{state}");
+            assert_eq!(deletes_after(&t, 22).await, 1, "{state}");
+        }
     }
 
     #[tokio::test]

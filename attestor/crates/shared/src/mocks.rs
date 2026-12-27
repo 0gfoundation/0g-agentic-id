@@ -1286,6 +1286,8 @@ pub struct ConfigurableSandbox {
     pub get_sandbox_fails: AtomicBool,
     /// `get_sandbox` and `stop_as_app` never return while set.
     pub silent: AtomicBool,
+    pub stops_slowly: AtomicBool,
+    pub stopped: Mutex<HashSet<String>>,
     pub get_sandbox_calls: AtomicU64,
     pub create_calls: AtomicU64,
     pub start_calls: AtomicU64,
@@ -1336,6 +1338,8 @@ impl ConfigurableSandbox {
             sandbox_desired_state: Mutex::new(None),
             get_sandbox_fails: AtomicBool::new(false),
             silent: AtomicBool::new(false),
+            stops_slowly: AtomicBool::new(false),
+            stopped: Mutex::new(HashSet::new()),
             get_sandbox_calls: AtomicU64::new(0),
             create_calls: AtomicU64::new(0),
             start_calls: AtomicU64::new(0),
@@ -1500,6 +1504,14 @@ impl SandboxClient for ConfigurableSandbox {
         if self.get_sandbox_fails.load(Ordering::SeqCst) {
             anyhow::bail!("configured to fail");
         }
+        if self.stopped.lock().unwrap().contains(sandbox_id) {
+            return Ok(Some(SandboxInfo {
+                id: sandbox_id.to_string(),
+                state: "stopped".to_string(),
+                desired_state: Some("stopped".to_string()),
+                stop_reason: None,
+            }));
+        }
         let desired_state = self.sandbox_desired_state.lock().unwrap().clone();
         Ok(self
             .sandbox_state
@@ -1575,6 +1587,7 @@ impl SandboxClient for ConfigurableSandbox {
         if self.app_start_fails.load(Ordering::SeqCst) {
             return Err(self.fail_error());
         }
+        self.stopped.lock().unwrap().remove(sandbox_id);
         Ok(())
     }
 
@@ -1586,6 +1599,9 @@ impl SandboxClient for ConfigurableSandbox {
         }
         if self.app_stop_fails.load(Ordering::SeqCst) {
             return Err(self.fail_error());
+        }
+        if !self.stops_slowly.load(Ordering::SeqCst) {
+            self.stopped.lock().unwrap().insert(sandbox_id.to_string());
         }
         Ok(())
     }
@@ -2129,6 +2145,7 @@ pub struct InMemoryDeploymentRepo {
     pub operator_grants: Mutex<HashMap<SealId, crate::auth::operator::OperatorGrant>>,
     pub operator_teardowns: Mutex<HashSet<(SealId, String)>>,
     pub teardowns_to_stop_first: Mutex<HashSet<(SealId, String)>>,
+    pub teardowns_told: Mutex<HashMap<(SealId, String), chrono::DateTime<chrono::Utc>>>,
     operator_transfer_invalidated: Mutex<HashSet<SealId>>,
     pub status_bindings: Mutex<HashMap<SealId, [u8; 32]>>,
     /// Settings served to the boot whose token hash is in `status_bindings`.
@@ -2445,6 +2462,7 @@ impl InMemoryDeploymentRepo {
             operator_grants: Mutex::new(HashMap::new()),
             operator_teardowns: Mutex::new(HashSet::new()),
             teardowns_to_stop_first: Mutex::new(HashSet::new()),
+            teardowns_told: Mutex::new(HashMap::new()),
             operator_transfer_invalidated: Mutex::new(HashSet::new()),
             status_bindings: Mutex::new(HashMap::new()),
             settings_attempt_boots: Mutex::new(HashMap::new()),
@@ -2646,7 +2664,24 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
             .lock()
             .unwrap()
             .remove(&(seal, sandbox.to_owned()));
+        self.teardowns_told
+            .lock()
+            .unwrap()
+            .entry((seal, sandbox.to_owned()))
+            .or_insert_with(crate::clock::now);
         Ok(())
+    }
+
+    async fn teardown_was_told_within(
+        &self,
+        seal: SealId,
+        sandbox: &str,
+        secs: i64,
+    ) -> anyhow::Result<bool> {
+        let told = self.teardowns_told.lock().unwrap();
+        Ok(told
+            .get(&(seal, sandbox.to_owned()))
+            .is_some_and(|at| *at > crate::clock::now() - chrono::Duration::seconds(secs)))
     }
 
     async fn settle_identities(&self) -> anyhow::Result<Vec<(SealId, IdentitySettled)>> {
@@ -2829,6 +2864,10 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
     }
 
     async fn complete_operator_teardown(&self, seal: SealId, sandbox: &str) -> anyhow::Result<()> {
+        self.teardowns_told
+            .lock()
+            .unwrap()
+            .remove(&(seal, sandbox.to_owned()));
         self.operator_teardowns
             .lock()
             .unwrap()
