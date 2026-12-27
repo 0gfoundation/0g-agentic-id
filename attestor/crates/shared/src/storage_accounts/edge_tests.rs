@@ -527,63 +527,36 @@ async fn the_pass_takes_what_is_open_first(store: Arc<dyn StorageStore>, agents:
         .await
         .unwrap();
 
-    let with_another_owners_card = seal(agents - 2);
-    store.make(with_another_owners_card).await.unwrap();
-    let turn = store
-        .take_turn(with_another_owners_card, 60)
-        .await
-        .unwrap()
-        .unwrap();
-    store
-        .write(
-            with_another_owners_card,
-            &turn.id,
-            &RowWrite::Account(format!("account-{}", agents - 2)),
-        )
-        .await
-        .unwrap();
-    store
-        .write(
-            with_another_owners_card,
-            &turn.id,
-            &RowWrite::Card {
-                id: "their-card".into(),
-                owner: ANOTHER,
-                cap_micros: 1_000_000,
-            },
-        )
-        .await
-        .unwrap();
-    store
-        .write(
-            with_another_owners_card,
-            &turn.id,
-            &RowWrite::Key {
+    let with_another_owners_key = seal(agents - 2);
+    let with_nobodys_key = seal(agents - 3);
+    for agent in [with_another_owners_key, with_nobodys_key] {
+        let turn = store.take_turn(agent, 60).await.unwrap().unwrap();
+        let mut writes = vec![
+            RowWrite::Key {
                 number: 1,
                 id: "key-1".into(),
                 address: Address::repeat_byte(0x99),
                 principal: "principal-1".into(),
                 owner: S,
             },
-        )
-        .await
-        .unwrap();
-    store
-        .end_turn(with_another_owners_card, &turn.id)
-        .await
-        .unwrap();
-    store.tried(with_another_owners_card, now).await.unwrap();
-    store
-        .seen(&Seen {
-            agent: with_another_owners_card,
-            card_id: Some("their-card".into()),
-            state: SeenState::Active,
-            ends_at: None,
-            cap_micros: Some(1_000_000),
-            read_at: now,
-        })
-        .await
-        .unwrap();
+            RowWrite::Card {
+                id: "their-card".into(),
+                owner: ANOTHER,
+                cap_micros: 1_000_000,
+                state: SeenState::Active,
+                ends_at: None,
+                read_at: now,
+            },
+        ];
+        if agent == with_nobodys_key {
+            writes.push(RowWrite::KeyOfNobody);
+        }
+        for what in &writes {
+            assert!(store.write(agent, &turn.id, what).await.unwrap());
+        }
+        store.end_turn(agent, &turn.id).await.unwrap();
+        store.tried(agent, now).await.unwrap();
+    }
 
     let limits = super::Limits::default();
     let first_ten = store
@@ -595,23 +568,29 @@ async fn the_pass_takes_what_is_open_first(store: Arc<dyn StorageStore>, agents:
         "an open wish does not wait behind ten thousand closed ones: {first_ten:?}"
     );
     assert!(
-        first_ten.contains(&with_another_owners_card),
+        first_ten.contains(&with_another_owners_key),
         "a card that is active while its key is another owner's is open too: {first_ten:?}"
+    );
+    assert!(
+        first_ten.contains(&with_nobodys_key),
+        "so is one whose key is nobody's: the making of the next one was cut short: {first_ten:?}"
     );
     let all = store
         .due(limits.not_active_after, limits.seen_after, agents as usize)
         .await
         .unwrap();
     assert_eq!(all.len(), agents as usize);
-    let open: Vec<SealId> = all.iter().copied().take(2).collect();
+    let open = &all[..3];
     assert!(
-        open.contains(&wishing) && open.contains(&with_another_owners_card),
-        "the open ones come first: {all:?}"
+        open.contains(&wishing)
+            && open.contains(&with_another_owners_key)
+            && open.contains(&with_nobodys_key),
+        "the open ones come first: {open:?}"
     );
     assert_eq!(
-        all[2],
+        all[3],
         seal(0),
-        "within the rest, whoever was tried longest ago: {all:?}"
+        "within the rest, whoever was tried longest ago"
     );
 }
 

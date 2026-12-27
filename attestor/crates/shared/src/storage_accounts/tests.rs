@@ -1204,6 +1204,80 @@ async fn a_pass_drops_a_wish_of_a_former_owner_and_leaves_the_buyers_card_alone(
 }
 
 #[tokio::test]
+async fn the_pass_that_drops_a_former_owners_wish_makes_the_buyers_key_too() {
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::new();
+    let owners = MockAgentOwners::all(LI);
+    let (agent, account, offer) = a_former_owners_wish(&service, &store).await;
+    let row = store.get(agent).await.unwrap().unwrap();
+    put_row(
+        store.as_ref(),
+        agent,
+        Some(&account),
+        Some((&offer, LI, 1_000_000)),
+        Some((
+            1,
+            row.key_id.as_deref().unwrap(),
+            row.key_address.unwrap(),
+            row.key_principal.as_deref().unwrap(),
+            WANG,
+        )),
+        Some((&offer, WANG)),
+    )
+    .await;
+    let storage = storage_with_owners(store.clone(), service.clone(), MockAgentFiles::new(), owners);
+
+    storage.tend().await.unwrap();
+
+    let row = store.get(agent).await.unwrap().unwrap();
+    assert_eq!(row.wanted_card, None, "the former owner's wish is dropped");
+    assert_eq!(
+        (row.key_number, row.key_owner),
+        (2, Some(LI)),
+        "the buyer does not wait another hour for a key"
+    );
+    assert_eq!(row.card_owner, Some(LI));
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_is_read_after_a_refused_take_is_dated_by_when_that_reading_began() {
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::new();
+    let agent = SealId::repeat_byte(0x11);
+    let account = service.open(agent).await.unwrap();
+    let offer = service.offer(&account, "li", 1_000_000);
+    service.has_money("li", false);
+    put_row(
+        store.as_ref(),
+        agent,
+        Some(&account),
+        None,
+        None,
+        Some((&offer, LI)),
+    )
+    .await;
+    service.slow_down("cards", std::time::Duration::from_secs(3));
+    let began = tokio::time::Instant::now();
+    let storage = storage_with_owners(
+        store.clone(),
+        service.clone(),
+        MockAgentFiles::new(),
+        MockAgentOwners::all(LI),
+    )
+    .with_clock(move || 1_798_190_000 + began.elapsed().as_secs() as i64);
+
+    storage.tend().await.unwrap();
+
+    let row = store.get(agent).await.unwrap().unwrap();
+    assert_eq!(row.wanted_card, None, "the refusal ends the wish");
+    assert_eq!(
+        row.read_at,
+        1_798_190_000 + 6,
+        "the third reading began after two of three seconds each"
+    );
+}
+
+#[tokio::test]
 async fn a_start_with_a_wish_of_a_former_owner_drops_it_and_goes_through() {
     let service = MockAccountService::new();
     let store = MemoryStorageStore::new();

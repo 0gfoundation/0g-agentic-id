@@ -265,13 +265,12 @@ pub(crate) async fn settle(
     let mut current = row.clone();
     let mut changed = false;
 
-    if let Some(wanted) = row.wanted_card.clone() {
-        if row.wanted_owner != Some(owner) {
-            put_or_busy(store, agent, turn, RowWrite::NothingWanted).await?;
-            current.wanted_card = None;
-            current.wanted_owner = None;
-            return Ok(false);
-        }
+    if row.wanted_card.is_some() && row.wanted_owner != Some(owner) {
+        put_or_busy(store, agent, turn, RowWrite::NothingWanted).await?;
+        current.wanted_card = None;
+        current.wanted_owner = None;
+    }
+    if let Some(wanted) = current.wanted_card.clone() {
         let found = cards.iter().find(|card| card.id == wanted).cloned();
         match found.as_ref().map(|card| card.state) {
             Some(CardState::Active | CardState::HandingBack) => {
@@ -326,13 +325,12 @@ pub(crate) async fn settle(
             }
         }
     } else if let Some(live) = cards.iter().find(|card| card.state == CardState::Active) {
-        if brought_by(row, Some(&live.id)) == Some(owner)
-            && (row.key_id.is_none() || row.key_owner != Some(owner))
+        if brought_by(&current, Some(&live.id)) == Some(owner)
+            && (current.key_id.is_none() || current.key_owner != Some(owner))
         {
             make_the_key(store, service, kms, keys, &mut current, owner, turn).await?;
         }
     }
-    let _ = &mut changed;
     Ok(changed)
 }
 

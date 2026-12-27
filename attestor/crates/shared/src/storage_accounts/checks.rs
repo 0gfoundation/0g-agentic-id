@@ -1259,6 +1259,7 @@ impl AccountStorage {
             Ok(changed) => changed,
             Err(one) => {
                 if matches!(one, settle::SettleError::Refused(_, _)) {
+                    let began = (self.now)();
                     match self
                         .heard_until(account, tokio::time::Instant::now() + self.limits.page)
                         .await
@@ -1271,7 +1272,6 @@ impl AccountStorage {
                                 .ok()
                                 .flatten()
                                 .unwrap_or(row_under);
-                            let began = (self.now)();
                             self.note_once(&row_after, &fresh, began, money).await;
                         }
                         _ => {}

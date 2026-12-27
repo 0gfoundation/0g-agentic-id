@@ -216,9 +216,10 @@ pub trait StorageStore: Send + Sync {
     /// number, then the later expiry, then the higher budget.
     async fn put_guest(&self, row: &GuestRow) -> anyhow::Result<()>;
 
-    /// The agents that are due for a pass: something is wanted, or their card
-    /// is not `active` and was read before `not_active_after`, or they were
-    /// read before `seen_after`. The oldest first.
+    /// The agents that are due for a pass: something is open (a wish, or a card
+    /// in force whose owner has no key of their own), or their card is not
+    /// `active` and was read before `not_active_after`, or they were read
+    /// before `seen_after`. What is open first, then the oldest.
     async fn due(
         &self,
         not_active_after: i64,
@@ -458,7 +459,7 @@ impl StorageStore for MemoryStorageStore {
         let open = |row: &StorageRow| {
             row.wanted_card.is_some()
                 || (row.state == SeenState::Active
-                    && row.key_owner.is_some()
+                    && row.card_owner.is_some()
                     && row.key_owner != row.card_owner)
         };
         let mut due: Vec<(bool, i64, i64, SealId)> = rows
@@ -822,11 +823,11 @@ impl StorageStore for PostgresStorageStore {
             "SELECT seal_id FROM storage_accounts \
              WHERE account_id IS NOT NULL \
                AND (wanted_card IS NOT NULL \
-                    OR (state = 'active' AND key_owner IS NOT NULL AND key_owner IS DISTINCT FROM card_owner) \
+                    OR (state = 'active' AND card_owner IS NOT NULL AND key_owner IS DISTINCT FROM card_owner) \
                     OR (state <> 'active' AND read_at + $1 <= extract(epoch from now())::bigint) \
                     OR read_at + $2 <= extract(epoch from now())::bigint) \
              ORDER BY (wanted_card IS NOT NULL \
-                       OR (state = 'active' AND key_owner IS NOT NULL AND key_owner IS DISTINCT FROM card_owner)) DESC, \
+                       OR (state = 'active' AND card_owner IS NOT NULL AND key_owner IS DISTINCT FROM card_owner)) DESC, \
                       tried_at ASC, read_at ASC, seal_id ASC LIMIT $3",
         )
         .bind(not_active_after)
