@@ -334,7 +334,7 @@ func (b *box) save(ctx context.Context) {
 		err = b.saving.upload.Apply(ctx, plaintexts)
 		if err == nil {
 			commitSucceeded(b.cfg.AttestorURL, b.priv, b.cfg.Attestation.SealID, b.cfg.StatusBinding)
-		} else if level, message := commitFailureStatus(err, failureEscalateAt, ""); !errors.Is(err, uploader.ErrUnsettled) && level != "" {
+		} else if level, message := commitFailureStatus(err, failureEscalateAt, ""); !errors.Is(err, uploader.ErrUnsettled) && !errors.As(err, new(*uploader.Later)) && level != "" {
 			currentStatus.Set(level, message)
 			b.tell()
 		}
