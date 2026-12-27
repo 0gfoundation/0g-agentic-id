@@ -591,7 +591,6 @@ async fn provision(
 
 const SAVES_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 const SAVES_LOOK: std::time::Duration = std::time::Duration::from_millis(500);
-const LAST_SAVE_WITHIN_SECS: i64 = 20;
 
 async fn wait_for_saves(
     state: &AppState,
@@ -604,7 +603,7 @@ async fn wait_for_saves(
         let expected = one_may_come
             && state
                 .commits
-                .last_save_expected(seal_id, chrono::Duration::seconds(LAST_SAVE_WITHIN_SECS))
+                .last_save_expected(seal_id, chrono::Duration::seconds(attestor_shared::commits::LAST_SAVE_WITHIN_SECS))
                 .await?;
         let open = state.commits.holds_up_a_start(seal_id, ticket, None).await?;
         if !expected && !open {

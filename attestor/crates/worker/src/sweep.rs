@@ -2489,6 +2489,7 @@ mod tests {
             "a deposit agent is asked at the usual address"
         );
 
+        sandbox.stopped.lock().unwrap().clear();
         let asked: std::sync::Mutex<
             Vec<(String, Option<std::collections::BTreeMap<u16, String>>)>,
         > = std::sync::Mutex::new(Vec::new());

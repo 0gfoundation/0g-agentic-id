@@ -737,8 +737,24 @@ impl DeploymentRepo for PostgresDeploymentRepo {
         .await?)
     }
 
+    async fn teardown_was_told_within(
+        &self,
+        seal: SealId,
+        sandbox: &str,
+        secs: i64,
+    ) -> anyhow::Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM operator_teardowns WHERE seal_id=$1 AND sandbox_id=$2 AND told_at > now() - make_interval(secs => $3))",
+        )
+        .bind(seal.as_slice())
+        .bind(sandbox)
+        .bind(secs as f64)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
     async fn teardown_was_told_to_stop(&self, seal: SealId, sandbox: &str) -> anyhow::Result<()> {
-        sqlx::query("UPDATE operator_teardowns SET stop_first=FALSE WHERE seal_id=$1 AND sandbox_id=$2")
+        sqlx::query("UPDATE operator_teardowns SET stop_first=FALSE,told_at=COALESCE(told_at,now()) WHERE seal_id=$1 AND sandbox_id=$2")
             .bind(seal.as_slice())
             .bind(sandbox)
             .execute(&self.pool)
@@ -3524,6 +3540,36 @@ mod settings_retry_tests {
             .execute(&pool)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+    async fn postgres_a_replaced_sandbox_is_waited_for_from_the_first_time_it_is_told_to_stop() {
+        let pool = connect(&test_database_url()).await.unwrap();
+        let repo = PostgresDeploymentRepo::new(pool.clone());
+        let seal = B256::from(rand::random::<[u8; 32]>());
+        sqlx::query("INSERT INTO deployments(seal_id,agent_seal_addr,owner) VALUES($1,$2,$2)")
+            .bind(seal.as_slice())
+            .bind(Address::ZERO.as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+        repo.enqueue_operator_teardown(seal, "old").await.unwrap();
+        repo.enqueue_operator_teardown(seal, "other").await.unwrap();
+        let told = |id: &'static str| async { repo.teardown_was_told_within(seal, id, 20).await.unwrap() };
+        assert!(!told("old").await, "nobody has told it to stop");
+        repo.teardown_was_told_to_stop(seal, "old").await.unwrap();
+        assert!(told("old").await && !told("other").await);
+        sqlx::query("UPDATE operator_teardowns SET told_at = told_at - interval '21 seconds' WHERE seal_id=$1")
+            .bind(seal.as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(!told("old").await);
+        repo.teardown_was_told_to_stop(seal, "old").await.unwrap();
+        assert!(!told("old").await, "telling it again gives it no more time");
+        repo.complete_operator_teardown(seal, "old").await.unwrap();
+        repo.complete_operator_teardown(seal, "other").await.unwrap();
     }
 
     #[tokio::test]
