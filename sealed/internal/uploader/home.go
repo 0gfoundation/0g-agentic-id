@@ -25,6 +25,7 @@ const (
 	readsWait   = 10 * time.Minute
 	recordWait  = time.Hour
 	heldWait    = 24 * time.Hour
+	keptUnput   = 8 << 20
 )
 
 var (
@@ -339,16 +340,22 @@ func (u *Uploader) copyHere(ctx context.Context, w *work, c manifest.StoragePtr)
 		rctx, cancel = context.WithTimeout(ctx, recordTimeout)
 		defer cancel()
 	}
-	ct, err := u.storage.Download(rctx, hash, u.locationOf(w.entry))
-	if err != nil {
-		var refused *dataplane.Refused
-		if errors.As(err, &refused) && !refused.Source {
-			return err
+	ct := u.unput[hash]
+	if ct == nil {
+		if ct, err = u.storage.Download(rctx, hash, u.locationOf(w.entry)); err != nil {
+			var refused *dataplane.Refused
+			if errors.As(err, &refused) && !refused.Source {
+				return err
+			}
+			return unreadable{outOfReach{err}}
 		}
-		return unreadable{outOfReach{err}}
 	}
 	got, err := u.put(ctx, ct)
+	u.unput = nil
 	if err != nil {
+		if len(ct) <= keptUnput {
+			u.unput = map[[32]byte][]byte{hash: ct}
+		}
 		return err
 	}
 	if got != hash {

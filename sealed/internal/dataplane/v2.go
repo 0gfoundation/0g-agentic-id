@@ -33,11 +33,12 @@ var maxV2File int64 = 1 << 30
 var (
 	ReadBackoff = time.Second
 	NoNodeWait  = 20 * time.Second
+	busyWait    = 10 * time.Second
 )
 
 func options(purpose string) relayclient.Options {
 	if purpose == readPurpose {
-		return relayclient.Options{Timeout: time.Minute, Wait: 10 * time.Second, HotWait: NoNodeWait}
+		return relayclient.Options{Timeout: time.Minute, Wait: busyWait, HotWait: NoNodeWait}
 	}
 	return relayclient.Options{}
 }

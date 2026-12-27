@@ -169,6 +169,9 @@ func (s *saves) issue(now time.Time) string {
 			return fmt.Sprintf("the container's disk takes no note of what is saved (%v); after a crash the agent may start from its last save", err)
 		}
 	}
+	if why := s.upload.Stays(); why != "" {
+		return why
+	}
 	if !s.agent.HasChanges() {
 		commitRetry.NothingWaits()
 	}

@@ -509,7 +509,8 @@ agent 写哪种存储由 `/provision` 决定，每次启动都给一遍。答复
   钥匙问，只有答"没有这个文件"时才问下一把。最多 10 次，间隔从 2 秒起翻倍到 60 秒；提交时要读
   的，以及答"没有这个文件"的，最多 3 次；因为账户被拒（`no_funds`、`sponsor_cap` 等）时两次就停，报
   `storage refused: <原因>`。启动时因此读不出数据，上报的也是这一句。被拒的是克隆的源的账户时，
-  末尾有 `(the source's account)`。
+  末尾有 `(the source's account)`。存储服务标明是暂时的回答（`account_unavailable`、`lookup_rate`、
+  所有 503）不算被拒，不管带着哪个词，和别的错误一样再问。
 - **新容器**一次读 8 个文件，磁盘上已经有的不再读，所以中途断掉的启动会接着做。5 分钟什么都没
   读到就结束（读自己磁盘花的时间不算）；sealed 的版本还在试用时，启动后满 17 分钟也结束。存储或链
   没有回答时，启动上报 `starting` 和原因，过一会儿再试（以 69 退出）；被拒
@@ -519,6 +520,10 @@ agent 写哪种存储由 `/provision` 决定，每次启动都给一遍。答复
 - **从 v1 搬过来**。还指着 v1 的条目算没有同步：这个 role 连同它的文件重新写进存储账户
   （超过大小上限的条目搬已提交的那份），克隆的 `upstream` 记录也一起搬。有这种条目、而 v1 已经
   读不出那份的 role 留在 v1，其他的照搬。
+- **存储卡付不了钱**，而 agent 还没有任何东西在 v2 上时，被自己账户拒收的那次保存改存 v1
+  （`internal/uploader/former.go`），和没有卡时一样由 agentSeal 付钱。搬过去之前状态一直是
+  `warning`，"storage refused: <原因>"；每次保存都会再试着搬，没有改动时至少每 30 分钟试一次。
+  停止时的最后一次保存不会改存 v1。只要有一个条目在 v2 上，就不再回头。
 - **从别的账户搬过来**（克隆的源）：blob 原样复制（`internal/uploader/home.go`）。v2 里内容
   相同哈希就相同，所以链上条目不变，交给 attestor 的只是新的文件清单。启动时拿到 `read` 钥匙
   的，要一直交到清单被收下为止。谁都读不到的 `upstream` 记录不再带上。
@@ -1005,6 +1010,7 @@ sandbox 对账（见 attestor README）：sandbox 处于 started 但 `/healthz` 
 | **成功**（drift 上链了，或无 drift）| `running` | 状态变回时上报 | 清零；重试退避重新开始 |
 | **失败，owner 能处理** —— 典型：agentSeal 钱包没 gas | `warning`，"agent data not committed to chain: …" | **立刻** | 计数 |
 | **存储账户不收或不给数据** | `warning`，"storage refused: <原因>" | **立刻** | 计数 |
+| **存储账户不收，这次改存了 v1**（还没有东西在 v2 上） | `warning`，"storage refused: <原因>" | **立刻** | 清零 |
 | **attestor 让晚点再交**（`commit_running`、`commit_pace`） | 不变 | 不上报；到那时之前不再提交 | 不计数 |
 | **失败，其他** —— 典型：0g-storage 上传超时、RPC 异常、indexer 不可达 | `warning`，"agent data not committed to chain (N attempts): …" | **连续 5 次**失败后，避免单次网络抖动显示出来 | 计数 |
 

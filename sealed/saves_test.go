@@ -483,6 +483,16 @@ func TestSaves_TheOwnerIsToldWhatWaitsAndWhatCannotBeNoted(t *testing.T) {
 		t.Fatalf("%s %q, %d reports", level, msg, reports)
 	}
 
+	w.rel.refuse = "runway"
+	w.writes("APPEND_SYSTEM.md", "persona without a card")
+	s.commit(w.ctx, s.watch.Read(w.ctx))
+	if got := s.issue(now); got != "" {
+		t.Fatalf("an agent that has moved reads %q", got)
+	}
+	w.rel.refuse = ""
+	commitRetry.Succeeded()
+	s.commit(w.ctx, s.watch.Read(w.ctx))
+
 	commitRetry.Hold(now.Add(-time.Hour), time.Hour)
 	if got := s.issue(now); got != "" {
 		t.Fatalf("nothing has changed, and the owner reads %q", got)
