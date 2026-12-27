@@ -338,7 +338,7 @@ async fn the_key_of_the_owner_before_stops_a_start() {
                 cap_micros: 1_000_000,
                 state: SeenState::Active,
                 ends_at: None,
-                read_at: 0,
+                read_ms: 0,
             },
         )
         .await
@@ -449,7 +449,7 @@ async fn an_ended_or_a_foreign_card_moves_no_agent_of_the_old_storage() {
             state: SeenState::Ending,
             ends_at: Some(1_800_100_000),
             cap_micros: None,
-            read_at: 1_700_100_000,
+            read_ms: 1_700_100_000_000,
         })
         .await
         .unwrap();
@@ -473,7 +473,7 @@ async fn an_ended_or_a_foreign_card_moves_no_agent_of_the_old_storage() {
                 cap_micros: 1_000_000,
                 state: SeenState::Active,
                 ends_at: None,
-                read_at: 0,
+                read_ms: 0,
             },
         )
         .await
@@ -486,7 +486,7 @@ async fn an_ended_or_a_foreign_card_moves_no_agent_of_the_old_storage() {
             state: SeenState::Active,
             ends_at: None,
             cap_micros: None,
-            read_at: 1_700_100_001,
+            read_ms: 1_700_100_001_000,
         })
         .await
         .unwrap();
@@ -894,7 +894,7 @@ async fn the_list_names_only_agents_with_an_account_and_no_amount_of_an_ended_ca
             state: SeenState::Active,
             ends_at: None,
             cap_micros: None,
-            read_at: 1,
+            read_ms: 1,
         })
         .await
         .unwrap();
@@ -914,7 +914,7 @@ async fn the_list_names_only_agents_with_an_account_and_no_amount_of_an_ended_ca
             state: SeenState::Unpaid,
             ends_at: Some(1_800_600_000),
             cap_micros: None,
-            read_at: 1,
+            read_ms: 1,
         })
         .await
         .unwrap();

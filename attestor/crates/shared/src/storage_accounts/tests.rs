@@ -155,7 +155,7 @@ async fn the_store_protects_its_writers(
         state: SeenState::Waiting,
         ends_at: None,
         cap_micros: None,
-        read_at: 500,
+        read_ms: 500,
     };
     store.seen(&seen).await.unwrap();
     let another_card = Seen {
@@ -164,7 +164,7 @@ async fn the_store_protects_its_writers(
         state: SeenState::Active,
         ends_at: None,
         cap_micros: None,
-        read_at: 600,
+        read_ms: 600,
     };
     store.seen(&another_card).await.unwrap();
     let same_card_older = Seen {
@@ -173,14 +173,25 @@ async fn the_store_protects_its_writers(
         state: SeenState::Unpaid,
         ends_at: Some(1),
         cap_micros: None,
-        read_at: 400,
+        read_ms: 400,
     };
     store.seen(&same_card_older).await.unwrap();
     let row = store.get(a).await.unwrap().unwrap();
     assert_eq!(
-        (row.state, row.read_at),
+        (row.state, row.read_ms),
         (SeenState::Waiting, 500),
         "a reading of another card, and an older one of the same card, land not"
+    );
+    let same_moment = Seen {
+        state: SeenState::None,
+        ..seen
+    };
+    store.seen(&same_moment).await.unwrap();
+    let row = store.get(a).await.unwrap().unwrap();
+    assert_eq!(
+        (row.state, row.read_ms),
+        (SeenState::None, 500),
+        "of two readings of one moment the one noted later stands"
     );
 
     let accounts = vec![
@@ -328,6 +339,73 @@ async fn one_writer_at_a_time_two_rows_two_guests_in_postgres() {
         std::thread::sleep(std::time::Duration::from_millis(2_100))
     })
     .await;
+}
+
+/// A card that is not active is read again after fifty minutes, an active one
+/// after twenty-three hours; `now_ms` is what the store's own clock says.
+async fn a_card_is_read_again_when_it_is_time(store: Arc<dyn StorageStore>, now_ms: i64) {
+    let minute = 60_000;
+    let agents = [
+        (0x91, SeenState::Waiting, 49, false),
+        (0x92, SeenState::Waiting, 51, true),
+        (0x93, SeenState::Active, 22 * 60, false),
+        (0x94, SeenState::Active, 24 * 60, true),
+    ];
+    for (byte, state, minutes_ago, _) in agents {
+        let agent = SealId::repeat_byte(byte);
+        store.make(agent).await.unwrap();
+        let turn = store.take_turn(agent, 60).await.unwrap().unwrap();
+        let account = format!("00000000-0000-7000-8000-0000000000{byte:x}");
+        store
+            .write(agent, &turn.id, &RowWrite::Account(account))
+            .await
+            .unwrap();
+        store.end_turn(agent, &turn.id).await.unwrap();
+        store
+            .seen(&Seen {
+                agent,
+                card_id: None,
+                state,
+                ends_at: None,
+                cap_micros: None,
+                read_ms: now_ms - minutes_ago * minute,
+            })
+            .await
+            .unwrap();
+    }
+    let limits = Limits::default();
+    let due = store
+        .due(limits.not_active_after, limits.seen_after, 10_000)
+        .await
+        .unwrap();
+    for (byte, state, minutes_ago, again) in agents {
+        assert_eq!(
+            due.contains(&SealId::repeat_byte(byte)),
+            again,
+            "{state:?}, read {minutes_ago} minutes ago"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_card_is_read_again_when_it_is_time_in_memory() {
+    let store = MemoryStorageStore::with_now(|| 1_798_190_000);
+    a_card_is_read_again_when_it_is_time(store, 1_798_190_000_000).await;
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+async fn a_card_is_read_again_when_it_is_time_in_postgres() {
+    let pool = crate::repo::connect(&test_database_url()).await.unwrap();
+    let agents: Vec<Vec<u8>> = (0x91..=0x94).map(|byte| vec![byte; 32]).collect();
+    let forget = "DELETE FROM storage_accounts WHERE seal_id = ANY($1)";
+    sqlx::query(forget).bind(&agents).execute(&pool).await.unwrap();
+    a_card_is_read_again_when_it_is_time(
+        PostgresStorageStore::new(pool.clone()),
+        chrono::Utc::now().timestamp_millis(),
+    )
+    .await;
+    sqlx::query(forget).bind(&agents).execute(&pool).await.unwrap();
 }
 
 fn card(id: &str, state: CardState, cap_micros: i64) -> Card {
@@ -557,7 +635,7 @@ pub(super) async fn put_row(
                     cap_micros,
                     state: SeenState::Active,
                     ends_at: None,
-                    read_at: 0,
+                    read_ms: 0,
                 },
             )
             .await
@@ -628,7 +706,7 @@ async fn settle_it(
     }
     if done.is_ok() || matches!(done, Err(settle::SettleError::Refused(_, _))) {
         let mut seen = settle::noted(&row, &cards, money);
-        seen.read_at = now;
+        seen.read_ms = now;
         store.seen(&seen).await.unwrap();
     }
     store.end_turn(agent, &turn.id).await.unwrap();
@@ -698,7 +776,7 @@ async fn a_settle_of_a_sold_agent_takes_the_new_owners_card_and_key() {
     assert_eq!(row.wanted_card, None, "nothing is wanted any more");
     assert_eq!(row.key_number, 2, "the first key was made for Wang");
     assert_eq!(row.key_owner, Some(LI));
-    assert_eq!((row.state, row.read_at), (SeenState::Active, 1_000));
+    assert_eq!((row.state, row.read_ms), (SeenState::Active, 1_000));
     let number_two = kms
         .derive(&storage_key_material(
             16602,
@@ -1306,8 +1384,8 @@ async fn what_is_read_after_a_refused_take_is_dated_by_when_that_reading_began()
     let row = store.get(agent).await.unwrap().unwrap();
     assert_eq!(row.wanted_card, None, "the refusal ends the wish");
     assert_eq!(
-        row.read_at,
-        1_798_190_000 + 6,
+        row.read_ms,
+        (1_798_190_000 + 6) * 1000,
         "the third reading began after two of three seconds each"
     );
 }
@@ -1722,9 +1800,9 @@ async fn a_look_tells_each_owner_what_the_storage_has_and_changes_nothing() {
     );
     let row = store.get(agent).await.unwrap().unwrap();
     assert_eq!(
-        (row.state, row.read_at),
-        (SeenState::Active, 1_798_190_000),
-        "the look notes what it read, dated by the second of its reading"
+        (row.state, row.read_ms),
+        (SeenState::Active, 1_798_190_000_000),
+        "the look notes what it read, dated by when its reading began"
     );
     assert_eq!(
         store.get(agent).await.unwrap().unwrap().card_id,
@@ -1746,7 +1824,7 @@ async fn what_does_not_come_in_time_is_none_and_the_rest_stands() {
             state: SeenState::Ending,
             ends_at: Some(2_000),
             cap_micros: None,
-            read_at: 1_000,
+            read_ms: 1_000,
         })
         .await
         .unwrap();
@@ -3066,7 +3144,7 @@ async fn a_wanted_card_that_is_ending_is_told_as_ending() {
     assert_eq!(row.card_owner, Some(WANG));
     assert_eq!(row.wanted_card, None, "the wish is over");
     assert_eq!(
-        row.read_at, 1_000,
+        row.read_ms, 1_000,
         "dated by the reading, nothing was taken"
     );
 }
@@ -3352,7 +3430,7 @@ async fn a_key_of_the_list_that_cannot_be_made_stops_the_start() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn the_standings_of_the_keys_stop_or_do_not_stop_a_start() {
     let agent = SealId::repeat_byte(0x11);
     let cases = [
@@ -3392,7 +3470,7 @@ async fn the_standings_of_the_keys_stop_or_do_not_stop_a_start() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_refused_guest_key_names_the_agent_whose_account_it_is() {
     let store = MemoryStorageStore::new();
     let service = MockAccountService::new();
@@ -3630,7 +3708,7 @@ async fn for_boot_of_an_agent_not_on_the_new_storage_needs_the_card_of_its_owner
                 state: SeenState::Active,
                 ends_at: None,
                 cap_micros: None,
-                read_at: 1,
+                read_ms: 1,
             })
             .await
             .unwrap();
@@ -3776,7 +3854,7 @@ async fn own_account_names_the_account_and_the_most_it_may_hold() {
                 cap_micros: 0,
                 state: SeenState::Active,
                 ends_at: None,
-                read_at: 0,
+                read_ms: 0,
             },
         )
         .await
@@ -3893,7 +3971,7 @@ async fn the_list_of_agents_comes_from_one_reading_of_many() {
                 state: SeenState::Active,
                 ends_at: None,
                 cap_micros: None,
-                read_at: 1_798_189_000,
+                read_ms: 1_798_189_000_000,
             })
             .await
             .unwrap();
@@ -4450,7 +4528,7 @@ async fn accounts_that_are_gone_hold_up_nobody() {
     }
     let mut unread = 0;
     for agent in &good {
-        if store.get(*agent).await.unwrap().unwrap().read_at == 0 {
+        if store.get(*agent).await.unwrap().unwrap().read_ms == 0 {
             unread += 1;
         }
     }

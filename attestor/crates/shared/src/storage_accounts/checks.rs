@@ -114,7 +114,10 @@ pub struct AccountStorage {
     pub(crate) limits: Limits,
     pub(crate) chain_id: u64,
     pub(crate) contract: Address,
+    /// Unix seconds.
     pub(crate) now: Box<dyn Fn() -> i64 + Send + Sync>,
+    /// Unix milliseconds: which of two readings of the cards began later.
+    pub(crate) moment: Box<dyn Fn() -> i64 + Send + Sync>,
 }
 
 impl AccountStorage {
@@ -139,6 +142,7 @@ impl AccountStorage {
             chain_id,
             contract,
             now: Box::new(|| chrono::Utc::now().timestamp()),
+            moment: Box::new(|| chrono::Utc::now().timestamp_millis()),
         })
     }
 
@@ -152,7 +156,29 @@ impl AccountStorage {
         mut self: Arc<Self>,
         now: impl Fn() -> i64 + Send + Sync + 'static,
     ) -> Arc<Self> {
-        Arc::get_mut(&mut self).expect("one holder").now = Box::new(now);
+        let now = Arc::new(now);
+        let own = Arc::get_mut(&mut self).expect("one holder");
+        own.moment = Box::new({
+            let now = now.clone();
+            move || now() * 1000
+        });
+        own.now = Box::new(move || now());
+        self
+    }
+
+    /// The clock, said in milliseconds.
+    #[cfg(test)]
+    pub(crate) fn with_moments(
+        mut self: Arc<Self>,
+        moment: impl Fn() -> i64 + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        let moment = Arc::new(moment);
+        let own = Arc::get_mut(&mut self).expect("one holder");
+        own.now = Box::new({
+            let moment = moment.clone();
+            move || moment() / 1000
+        });
+        own.moment = Box::new(move || moment());
         self
     }
 }
@@ -213,8 +239,8 @@ impl AgentStorage for AccountStorage {
             needed: None,
         };
         match heard {
-            Heard::Yes((cards, read_at)) => {
-                self.note_once(&row_after, &cards, read_at, money.clone())
+            Heard::Yes((cards, read_ms)) => {
+                self.note_once(&row_after, &cards, read_ms, money.clone())
                     .await;
                 let seen = sight(&cards, money.clone());
                 let noted = settle::noted(&row_after, &cards, money.clone());
@@ -690,8 +716,8 @@ impl AccountStorage {
         };
         let until = tokio::time::Instant::now() + self.limits.page;
         let (row, heard) = self.read_cards(&row, &account, until).await;
-        let (cards, read_at) = match heard {
-            Heard::Yes((cards, read_at)) => (cards, read_at),
+        let (cards, read_ms) = match heard {
+            Heard::Yes((cards, read_ms)) => (cards, read_ms),
             _ => return Err(StorageError::Unavailable(AWAY.into())),
         };
         let wanted = cards.iter().find(|card| card.id == offer);
@@ -747,8 +773,8 @@ impl AccountStorage {
             owner,
             turn,
             &cards,
-            read_at,
-            &self.now,
+            read_ms,
+            &self.moment,
         )
         .await
         {
@@ -1095,15 +1121,14 @@ impl AccountStorage {
     /// One reading of an agent's cards: the row before it and after it, and
     /// when the card in the row, the wish or their owners changed in between,
     /// the cards once more, not a third time. It gives back the last row, the
-    /// cards with the second in which the one it uses was asked for.
+    /// cards with the millisecond in which the ones it uses were asked for.
     async fn read_cards(
         &self,
         row: &StorageRow,
         account: &str,
         until: tokio::time::Instant,
     ) -> (StorageRow, Heard<(Vec<Card>, i64)>) {
-        let began = (self.now)();
-        let mut read_at = began;
+        let mut read_ms = (self.moment)();
         let mut heard = self.heard_until(account, until).await;
         let after = self
             .store
@@ -1125,7 +1150,7 @@ impl AccountStorage {
             after.wanted_owner,
         );
         if before != now {
-            read_at = (self.now)();
+            read_ms = (self.moment)();
             heard = self.heard_until(account, until).await;
             return (
                 self.store
@@ -1134,23 +1159,23 @@ impl AccountStorage {
                     .ok()
                     .flatten()
                     .unwrap_or(after),
-                heard.map(|cards| (cards, read_at)),
+                heard.map(|cards| (cards, read_ms)),
             );
         }
-        (after, heard.map(|cards| (cards, read_at)))
+        (after, heard.map(|cards| (cards, read_ms)))
     }
 
-    /// Notes one reading in the row, once, dated by the second in which its
-    /// cards were asked for.
+    /// Notes one reading in the row, once, dated by the millisecond in which
+    /// its cards were asked for.
     async fn note_once(
         &self,
         row: &StorageRow,
         cards: &[Card],
-        read_at: i64,
+        read_ms: i64,
         money: Option<StorageMoney>,
     ) {
         let mut seen = settle::noted(row, cards, money);
-        seen.read_at = read_at;
+        seen.read_ms = read_ms;
         if let Err(error) = self.store.seen(&seen).await {
             tracing::warn!(error = %error, "storage: what was seen could not be noted");
         }
@@ -1181,8 +1206,8 @@ impl AccountStorage {
         }
         let read_until = self.bounded(until);
         let (row, heard) = self.read_cards(&row, &account, read_until).await;
-        let (cards, read_at) = match heard {
-            Heard::Yes((cards, read_at)) => (cards, read_at),
+        let (cards, read_ms) = match heard {
+            Heard::Yes((cards, read_ms)) => (cards, read_ms),
             Heard::Refused => return (Looked::Answered, None),
             Heard::Nothing => return (Looked::Away, None),
         };
@@ -1199,14 +1224,14 @@ impl AccountStorage {
                     Ok(owner) => owner,
                     Err(error) => {
                         tracing::warn!(error = %error, "storage: whom the agent belongs to cannot be said");
-                        self.note_once(&row, &cards, read_at, money).await;
+                        self.note_once(&row, &cards, read_ms, money).await;
                         return (Looked::Unowned, None);
                     }
                 },
             };
             let Some(owner) = owner else {
                 tracing::warn!("storage: nobody knows whom the agent belongs to");
-                self.note_once(&row, &cards, read_at, money).await;
+                self.note_once(&row, &cards, read_ms, money).await;
                 return (Looked::Unowned, None);
             };
             let turn = self
@@ -1257,12 +1282,12 @@ impl AccountStorage {
                     };
                 }
                 _ => {
-                    self.note_once(&row, &cards, read_at, money).await;
+                    self.note_once(&row, &cards, read_ms, money).await;
                     return (Looked::Skipped, Some(cards));
                 }
             }
         }
-        self.note_once(&row, &cards, read_at, money).await;
+        self.note_once(&row, &cards, read_ms, money).await;
         (Looked::Done, Some(cards))
     }
 
@@ -1298,7 +1323,7 @@ impl AccountStorage {
         let until = self.bounded(bound);
         let (row_under, heard_under) = self.read_cards(row, account, until).await;
         let (cards_under, read_under) = match heard_under {
-            Heard::Yes((cards, read_at)) => (cards, read_at),
+            Heard::Yes((cards, read_ms)) => (cards, read_ms),
             Heard::Refused => return (Looked::Answered, None),
             Heard::Nothing => return (Looked::Away, None),
         };
@@ -1312,14 +1337,14 @@ impl AccountStorage {
             turn,
             &cards_under,
             read_under,
-            &self.now,
+            &self.moment,
         )
         .await;
         let changed = match answer {
             Ok(changed) => changed,
             Err(one) => {
                 if matches!(one, settle::SettleError::Refused(_, _)) {
-                    let began = (self.now)();
+                    let began = (self.moment)();
                     match self
                         .heard_until(account, self.bounded(bound))
                         .await
@@ -1352,7 +1377,7 @@ impl AccountStorage {
                 .await;
             return (Looked::Done, Some(cards_under));
         }
-        let began = (self.now)();
+        let began = (self.moment)();
         match self
             .heard_until(account, self.bounded(bound))
             .await

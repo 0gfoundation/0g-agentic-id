@@ -635,7 +635,7 @@ CREATE TABLE IF NOT EXISTS storage_accounts (
     key_number integer not null default 0, key_id text, key_address text, key_principal text, key_owner text,
     card_id text, card_owner text, cap_micros bigint,
     wanted_card text, wanted_owner text,
-    state text not null default 'none', ends_at bigint, read_at bigint not null default 0,
+    state text not null default 'none', ends_at bigint, read_ms bigint not null default 0,
     tried_at bigint not null default 0,
     turn text, turn_until timestamptz,
     created_at timestamptz not null default now()

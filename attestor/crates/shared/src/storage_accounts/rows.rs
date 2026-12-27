@@ -66,7 +66,9 @@ pub struct StorageRow {
     pub wanted_owner: Option<Address>,
     pub state: SeenState,
     pub ends_at: Option<i64>,
-    pub read_at: i64,
+    /// When the reading began that `state`, `ends_at` and `cap_micros` are
+    /// from, in unix milliseconds: a network answers several times a second.
+    pub read_ms: i64,
     /// When it was last attempted, successful or not. The pass reads the rows
     /// that were attempted last first.
     pub tried_at: i64,
@@ -89,7 +91,7 @@ impl StorageRow {
             wanted_owner: None,
             state: SeenState::None,
             ends_at: None,
-            read_at: 0,
+            read_ms: 0,
             tried_at: 0,
         }
     }
@@ -123,15 +125,15 @@ pub enum RowWrite {
     },
     NothingWanted,
     /// The card in force, in one write: by whom it was brought, what it pays a
-    /// month, its state and end, the second it was taken or read, and the wish
-    /// over.
+    /// month, its state and end, the millisecond it was taken or read, and the
+    /// wish over.
     Card {
         id: String,
         owner: Address,
         cap_micros: i64,
         state: SeenState,
         ends_at: Option<i64>,
-        read_at: i64,
+        read_ms: i64,
     },
     /// The key of the row is nobody's: the owner it was made for lost the
     /// agent. Number, id, address and principal stay.
@@ -149,7 +151,7 @@ pub enum RowWrite {
 }
 
 /// What one reading of the cards says, for the row's `state`, `ends_at`,
-/// `cap_micros` and `read_at`. It needs no turn: it lands while `card_id` is
+/// `cap_micros` and `read_ms`. It needs no turn: it lands while `card_id` is
 /// still the same. `cap_micros`: the amount of the row's own card; `None`
 /// leaves the amount as it is.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -160,7 +162,7 @@ pub struct Seen {
     pub state: SeenState,
     pub ends_at: Option<i64>,
     pub cap_micros: Option<i64>,
-    pub read_at: i64,
+    pub read_ms: i64,
 }
 
 /// A turn to change one agent's row: a text of its own, until its time is
@@ -203,8 +205,8 @@ pub trait StorageStore: Send + Sync {
     /// Writes under the turn. False: another writer's turn is there by now.
     async fn write(&self, agent: SealId, turn: &str, what: &RowWrite) -> anyhow::Result<bool>;
 
-    /// Notes what was seen. It lands while `card_id` is still the same and
-    /// `read_at` is older.
+    /// Notes what was seen. It lands while `card_id` is still the same and no
+    /// reading that began later is there.
     async fn seen(&self, seen: &Seen) -> anyhow::Result<()>;
 
     /// Notes that the agent was attempted, successful or not.
@@ -277,14 +279,14 @@ fn apply_write(kept: &mut Kept, what: &RowWrite) -> bool {
             cap_micros,
             state,
             ends_at,
-            read_at,
+            read_ms,
         } => {
             kept.row.card_id = Some(id.clone());
             kept.row.card_owner = Some(*owner);
             kept.row.cap_micros = Some(*cap_micros);
             kept.row.state = *state;
             kept.row.ends_at = *ends_at;
-            kept.row.read_at = *read_at;
+            kept.row.read_ms = *read_ms;
             kept.row.wanted_card = None;
             kept.row.wanted_owner = None;
         }
@@ -405,10 +407,10 @@ impl StorageStore for MemoryStorageStore {
         let Some(kept) = rows.get_mut(&seen.agent) else {
             return Ok(());
         };
-        if kept.row.card_id == seen.card_id && kept.row.read_at < seen.read_at {
+        if kept.row.card_id == seen.card_id && kept.row.read_ms <= seen.read_ms {
             kept.row.state = seen.state;
             kept.row.ends_at = seen.ends_at;
-            kept.row.read_at = seen.read_at;
+            kept.row.read_ms = seen.read_ms;
             if let Some(cap_micros) = seen.cap_micros {
                 kept.row.cap_micros = Some(cap_micros);
             }
@@ -454,7 +456,7 @@ impl StorageStore for MemoryStorageStore {
         seen_after: i64,
         at_most: usize,
     ) -> anyhow::Result<Vec<SealId>> {
-        let now = (self.now)();
+        let now = (self.now)() * 1000;
         let rows = self.rows.lock().unwrap();
         let open = |row: &StorageRow| {
             row.wanted_card.is_some()
@@ -469,12 +471,12 @@ impl StorageStore for MemoryStorageStore {
                 row.account_id.is_some()
                     && (open(row)
                         || (row.state != SeenState::Active
-                            && row.read_at + not_active_after <= now)
-                        || row.read_at + seen_after <= now)
+                            && row.read_ms + not_active_after * 1000 <= now)
+                        || row.read_ms + seen_after * 1000 <= now)
             })
             .map(|(agent, kept)| {
                 let row = &kept.row;
-                (!open(row), row.tried_at, row.read_at, *agent)
+                (!open(row), row.tried_at, row.read_ms, *agent)
             })
             .collect();
         due.sort();
@@ -502,11 +504,11 @@ struct RawAccount {
     wanted_owner: Option<String>,
     state: String,
     ends_at: Option<i64>,
-    read_at: i64,
+    read_ms: i64,
     tried_at: i64,
 }
 
-const ACCOUNT_COLUMNS: &str = "seal_id,account_id,key_number,key_id,key_address,key_principal,key_owner,card_id,card_owner,cap_micros,wanted_card,wanted_owner,state,ends_at,read_at,tried_at";
+const ACCOUNT_COLUMNS: &str = "seal_id,account_id,key_number,key_id,key_address,key_principal,key_owner,card_id,card_owner,cap_micros,wanted_card,wanted_owner,state,ends_at,read_ms,tried_at";
 
 impl TryFrom<RawAccount> for StorageRow {
     type Error = anyhow::Error;
@@ -528,7 +530,7 @@ impl TryFrom<RawAccount> for StorageRow {
             state: SeenState::parse(&raw.state)
                 .ok_or_else(|| anyhow::anyhow!("an unknown storage state {}", raw.state))?,
             ends_at: raw.ends_at,
-            read_at: raw.read_at,
+            read_ms: raw.read_ms,
             tried_at: raw.tried_at,
         })
     }
@@ -695,8 +697,8 @@ impl StorageStore for PostgresStorageStore {
                 .await?
                 .rows_affected()
             }
-            RowWrite::Card { id, owner, cap_micros, state, ends_at, read_at } => sqlx::query(
-                "UPDATE storage_accounts SET card_id=$3, card_owner=$4, cap_micros=$5, state=$6, ends_at=$7, read_at=$8, wanted_card=NULL, wanted_owner=NULL \
+            RowWrite::Card { id, owner, cap_micros, state, ends_at, read_ms } => sqlx::query(
+                "UPDATE storage_accounts SET card_id=$3, card_owner=$4, cap_micros=$5, state=$6, ends_at=$7, read_ms=$8, wanted_card=NULL, wanted_owner=NULL \
                  WHERE seal_id=$1 AND turn=$2",
             )
             .bind(agent.as_slice())
@@ -706,7 +708,7 @@ impl StorageStore for PostgresStorageStore {
             .bind(cap_micros)
             .bind(state.as_str())
             .bind(ends_at)
-            .bind(read_at)
+            .bind(read_ms)
             .execute(&self.pool)
             .await?
             .rows_affected(),
@@ -753,13 +755,13 @@ impl StorageStore for PostgresStorageStore {
 
     async fn seen(&self, seen: &Seen) -> anyhow::Result<()> {
         sqlx::query(
-            "UPDATE storage_accounts SET state=$2, ends_at=$3, read_at=$4, cap_micros=COALESCE($6, cap_micros) \
-             WHERE seal_id=$1 AND card_id IS NOT DISTINCT FROM $5 AND read_at < $4",
+            "UPDATE storage_accounts SET state=$2, ends_at=$3, read_ms=$4, cap_micros=COALESCE($6, cap_micros) \
+             WHERE seal_id=$1 AND card_id IS NOT DISTINCT FROM $5 AND read_ms <= $4",
         )
         .bind(seen.agent.as_slice())
         .bind(seen.state.as_str())
         .bind(seen.ends_at)
-        .bind(seen.read_at)
+        .bind(seen.read_ms)
         .bind(seen.card_id.as_deref())
         .bind(seen.cap_micros)
         .execute(&self.pool)
@@ -824,11 +826,11 @@ impl StorageStore for PostgresStorageStore {
              WHERE account_id IS NOT NULL \
                AND (wanted_card IS NOT NULL \
                     OR (state = 'active' AND card_owner IS NOT NULL AND key_owner IS DISTINCT FROM card_owner) \
-                    OR (state <> 'active' AND read_at + $1 <= extract(epoch from now())::bigint) \
-                    OR read_at + $2 <= extract(epoch from now())::bigint) \
+                    OR (state <> 'active' AND read_ms + $1 * 1000 <= (extract(epoch from now()) * 1000)::bigint) \
+                    OR read_ms + $2 * 1000 <= (extract(epoch from now()) * 1000)::bigint) \
              ORDER BY (wanted_card IS NOT NULL \
                        OR (state = 'active' AND card_owner IS NOT NULL AND key_owner IS DISTINCT FROM card_owner)) DESC, \
-                      tried_at ASC, read_at ASC, seal_id ASC LIMIT $3",
+                      tried_at ASC, read_ms ASC, seal_id ASC LIMIT $3",
         )
         .bind(not_active_after)
         .bind(seen_after)

@@ -486,7 +486,7 @@ async fn the_pass_takes_what_is_open_first(store: Arc<dyn StorageStore>, agents:
                 state: SeenState::Waiting,
                 ends_at: None,
                 cap_micros: None,
-                read_at: now - 10 * 86_400 + n as i64 * 60,
+                read_ms: (now - 10 * 86_400 + n as i64 * 60) * 1000,
             })
             .await
             .unwrap();
@@ -522,7 +522,7 @@ async fn the_pass_takes_what_is_open_first(store: Arc<dyn StorageStore>, agents:
             state: SeenState::Waiting,
             ends_at: None,
             cap_micros: None,
-            read_at: now,
+            read_ms: now * 1000,
         })
         .await
         .unwrap();
@@ -545,7 +545,7 @@ async fn the_pass_takes_what_is_open_first(store: Arc<dyn StorageStore>, agents:
                 cap_micros: 1_000_000,
                 state: SeenState::Active,
                 ends_at: None,
-                read_at: now,
+                read_ms: now * 1000,
             },
         ];
         if agent == with_nobodys_key {
@@ -610,7 +610,7 @@ async fn the_pass_takes_what_is_open_first_in_postgres() {
 }
 
 #[test]
-fn the_read_at_index_is_gone() {
+fn the_index_of_the_readings_is_gone() {
     let schema = include_str!("../schema.sql");
-    assert!(!schema.contains("storage_accounts_read_at"), "{schema}");
+    assert!(!schema.contains("storage_accounts_read_"), "{schema}");
 }

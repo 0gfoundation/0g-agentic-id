@@ -28,8 +28,8 @@ pub(crate) struct Sight {
 /// What one reading of the cards notes in the row: state, end, and the amount
 /// when the card that is live or handing back is the row's own. Without such a
 /// card and without an answer about the money, a row that says `unpaid` keeps
-/// `unpaid` and its end. The caller dates it with the second in which the
-/// cards it goes by were asked for.
+/// `unpaid` and its end. The caller dates it with the millisecond in which
+/// the cards it goes by were asked for.
 pub(crate) fn noted(row: &StorageRow, cards: &[Card], money: Option<StorageMoney>) -> Seen {
     let seen = sight(cards, money.clone());
     let cap_micros = if seen.live.as_deref() == row.card_id.as_deref() {
@@ -51,7 +51,7 @@ pub(crate) fn noted(row: &StorageRow, cards: &[Card], money: Option<StorageMoney
         state,
         ends_at,
         cap_micros,
-        read_at: 0,
+        read_ms: 0,
     }
 }
 
@@ -255,8 +255,8 @@ pub(crate) async fn settle(
     owner: Address,
     turn: &str,
     cards: &[Card],
-    read_at: i64,
-    now: &(dyn Fn() -> i64 + Sync),
+    read_ms: i64,
+    moment: &(dyn Fn() -> i64 + Sync),
 ) -> Result<bool, SettleError> {
     let Some(account) = row.account_id.clone() else {
         return Ok(false);
@@ -276,7 +276,7 @@ pub(crate) async fn settle(
             Some(CardState::Active | CardState::HandingBack) => {
                 let found = found.expect("seen");
                 make_the_key(store, service, kms, keys, &mut current, owner, turn).await?;
-                put_card(store, agent, turn, &found, owner, read_at).await?;
+                put_card(store, agent, turn, &found, owner, read_ms).await?;
                 current.card_id = Some(wanted.clone());
                 current.card_owner = Some(owner);
                 current.cap_micros = Some(found.cap_micros);
@@ -294,10 +294,10 @@ pub(crate) async fn settle(
                         }
                     }
                 }
-                let asked_at = now();
+                let asked_ms = moment();
                 match service.take_card(&account, &wanted).await {
                     Ok(card) => {
-                        put_card(store, agent, turn, &card, owner, asked_at).await?;
+                        put_card(store, agent, turn, &card, owner, asked_ms).await?;
                         current.card_id = Some(wanted.clone());
                         current.card_owner = Some(owner);
                         current.cap_micros = Some(card.cap_micros);
@@ -414,14 +414,14 @@ async fn make_the_key(
 }
 
 /// The card in force, in one write: card, owner, amount, state, end, the
-/// second it was asked for, and the wish over.
+/// millisecond it was asked for, and the wish over.
 async fn put_card(
     store: &dyn StorageStore,
     agent: SealId,
     turn: &str,
     card: &Card,
     owner: Address,
-    asked_at: i64,
+    asked_ms: i64,
 ) -> Result<(), SettleError> {
     let (state, ends_at) = match card.state {
         CardState::Active => (SeenState::Active, None),
@@ -438,7 +438,7 @@ async fn put_card(
             cap_micros: card.cap_micros,
             state,
             ends_at,
-            read_at: asked_at,
+            read_ms: asked_ms,
         },
     )
     .await

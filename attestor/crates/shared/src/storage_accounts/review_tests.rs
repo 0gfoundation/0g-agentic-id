@@ -12,7 +12,7 @@ use crate::agent_storage::{AgentStorage as _, CardStanding, ListedStorage, Stora
 use crate::kms::MockKmsClient;
 use crate::types::SealId;
 use alloy::primitives::Address;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,7 +31,8 @@ fn no_answer(op: &'static str) -> AccountError {
 struct GiverChanged {
     inner: Arc<MockAccountService>,
     cap: AtomicI64,
-    late: std::sync::atomic::AtomicBool,
+    /// How long the next answer takes on its way back, in milliseconds.
+    late: AtomicU64,
 }
 
 #[async_trait::async_trait]
@@ -55,9 +56,8 @@ impl AccountService for GiverChanged {
                 }
             }
         }
-        if self.late.swap(false, Ordering::SeqCst) {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
+        let late = self.late.swap(0, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(late)).await;
         Ok(cards)
     }
     async fn take_card(&self, account_id: &str, card_id: &str) -> Result<Card, AccountError> {
@@ -170,6 +170,111 @@ async fn a_changed_amount_is_taken_over_by_the_next_reading() {
     }
 }
 
+/// An agent in order whose giver sets the amount, and a clock that says
+/// milliseconds: a network answers several times within one second.
+async fn at_the_pace_of_a_network(cap: i64) -> (Arc<GiverChanged>, Arc<AccountStorage>) {
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::new();
+    let files = MockAgentFiles::new();
+    an_agent_in_order(store.clone(), service.clone(), files.clone(), AGENT, WANG).await;
+    let over = Arc::new(GiverChanged {
+        inner: service.clone(),
+        cap: AtomicI64::new(cap),
+        late: Default::default(),
+    });
+    let began = tokio::time::Instant::now();
+    let storage = AccountStorage::over(
+        Some(settings()),
+        16602,
+        KEYS.contract,
+        store,
+        Some(over.clone() as Arc<dyn AccountService>),
+        Arc::new(MockKmsClient::dev()),
+        files,
+        MockAgentOwners::all(WANG),
+    )
+    .with_moments(move || 1_798_190_000_000 + began.elapsed().as_millis() as i64);
+    (over, storage)
+}
+
+async fn what_the_card_pays_for(storage: &AccountStorage) -> u64 {
+    let own = storage.own_account(AGENT).await.unwrap().unwrap();
+    let list = storage.listed(&[(AGENT, WANG)]).await.unwrap()[&AGENT].clone();
+    assert_eq!(
+        list.cap_micros.map(max_bytes),
+        Some(own.max_bytes),
+        "the list and the commit route say the same"
+    );
+    own.max_bytes
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_amount_raised_within_one_second_is_in_force_at_once() {
+    let (over, storage) = at_the_pace_of_a_network(300).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    storage.look(AGENT, WANG).await.unwrap();
+    assert_eq!(what_the_card_pays_for(&storage).await, max_bytes(300));
+
+    for cap in [1_000_000, 2_000_000, 400] {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        over.cap.store(cap, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let told = storage.look(AGENT, WANG).await.unwrap();
+        assert_eq!(told.cap_micros, Some(cap), "the page");
+        assert_eq!(
+            what_the_card_pays_for(&storage).await,
+            max_bytes(cap),
+            "{cap}: looked at twice within one second"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_older_answer_that_comes_later_in_the_same_second_changes_nothing() {
+    let (over, storage) = at_the_pace_of_a_network(300).await;
+    over.late.store(700, Ordering::SeqCst);
+    let slow = tokio::spawn({
+        let storage = storage.clone();
+        async move { storage.look(AGENT, WANG).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    over.cap.store(1_000_000, Ordering::SeqCst);
+    storage.look(AGENT, WANG).await.unwrap();
+    assert_eq!(what_the_card_pays_for(&storage).await, max_bytes(1_000_000));
+
+    let told = slow.await.unwrap().unwrap();
+    assert_eq!(told.cap_micros, Some(300), "it was asked before the raise");
+    assert_eq!(
+        what_the_card_pays_for(&storage).await,
+        max_bytes(1_000_000),
+        "the reading that began later counts"
+    );
+}
+
+#[tokio::test]
+async fn of_two_readings_of_one_moment_the_one_noted_later_counts() {
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::new();
+    let files = MockAgentFiles::new();
+    an_agent_in_order(store.clone(), service.clone(), files.clone(), AGENT, WANG).await;
+    let over = Arc::new(GiverChanged {
+        inner: service.clone(),
+        cap: AtomicI64::new(300),
+        late: Default::default(),
+    });
+    let storage = world_on_the_clock(
+        store,
+        service,
+        over.clone() as Arc<dyn AccountService>,
+        files,
+        MockAgentOwners::all(WANG),
+    );
+    storage.look(AGENT, WANG).await.unwrap();
+    over.cap.store(1_000_000, Ordering::SeqCst);
+    storage.look(AGENT, WANG).await.unwrap();
+    assert_eq!(what_the_card_pays_for(&storage).await, max_bytes(1_000_000));
+}
+
 #[tokio::test]
 async fn nobody_paying_is_noted_once_and_a_start_does_not_wipe_it() {
     let service = MockAccountService::new();
@@ -238,7 +343,7 @@ async fn a_start_beside_an_accept_goes_by_the_cards_of_after_it() {
         MockAgentOwners::all(WANG),
     );
     let offer = service.offer(&account, "buyer", 1_000_000);
-    over.late.store(true, Ordering::SeqCst);
+    over.late.store(1_000, Ordering::SeqCst);
     let start = tokio::spawn({
         let storage = storage.clone();
         async move { storage.ready(AGENT, WANG).await }
@@ -297,7 +402,7 @@ async fn a_page_without_an_answer_names_the_card_in_force_not_the_wish() {
             state: SeenState::Active,
             ends_at: None,
             cap_micros: None,
-            read_at: 1,
+            read_ms: 1,
         })
         .await
         .unwrap();
