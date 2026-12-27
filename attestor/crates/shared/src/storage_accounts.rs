@@ -25,6 +25,8 @@ mod review_tests;
 mod edge_tests;
 #[cfg(test)]
 mod order_tests;
+#[cfg(test)]
+mod saves_tests;
 
 pub use checks::AccountStorage;
 
