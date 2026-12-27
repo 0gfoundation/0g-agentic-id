@@ -137,6 +137,9 @@ async fn probe(
                 attestor_shared::sandbox::ProviderView::Broken => {
                     Outcome::Failed(format!("sandbox {}", i.state))
                 }
+                attestor_shared::sandbox::ProviderView::Crashed => {
+                    Outcome::Stopped(attestor_shared::sandbox::CRASHED.to_string())
+                }
                 _ => Outcome::Alive,
             }
         }
@@ -456,7 +459,8 @@ mod tests {
             ("restoring", Some("archived"), "Stopped", "stopped by the provider"),
             ("stopped", None, "Stopped", "stopped by the provider"),
             ("archiving", None, "Stopped", "stopped by the provider"),
-            ("error", None, "Failed", "sandbox error"),
+            ("error", Some("started"), "Stopped", "the sandbox failed; start the agent again"),
+            ("error", Some("destroyed"), "Failed", "sandbox error"),
             ("build_failed", None, "Failed", "sandbox build_failed"),
             ("creating", Some("bogus"), "Alive", ""),
         ] {

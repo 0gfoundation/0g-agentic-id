@@ -730,7 +730,7 @@ async fn a_reset_under_a_later_reset_gives_nothing_back() {
 
 #[tokio::test]
 async fn a_reset_whose_old_sandbox_is_gone_or_broken_fails_as_it_does_today() {
-    for left_behind in [None, Some("error")] {
+    for left_behind in [None, Some("build_failed")] {
         let w = stop_world();
         w.agent_runs_on("sb-old").await;
         w.boot_holds("sb-old").await;
@@ -760,6 +760,34 @@ async fn a_reset_whose_old_sandbox_is_gone_or_broken_fails_as_it_does_today() {
             d.container_stage
         );
     }
+}
+
+/// Nothing took its place, and a start can still bring it back.
+#[tokio::test]
+async fn a_reset_that_nobody_takes_gives_a_crashed_sandbox_back() {
+    let w = stop_world();
+    w.agent_runs_on("sb-old").await;
+    w.boot_holds("sb-old").await;
+    let broker = w.broker.clone();
+    w.broker
+        .meanwhile
+        .lock()
+        .unwrap()
+        .replace(Box::new(move |call| {
+            if matches!(call, BrokerCall::Create { .. }) {
+                broker.orders.lock().unwrap().get_mut("sb-old").unwrap().state = "error".into();
+            }
+            Ok(())
+        }));
+    w.broker.refuse("create", 400, "bad_request", "");
+    let _ = w.reset(&w.reset_envelope(180, "old-crashed")).await;
+    let d = w.deployments.get(AGENT).await.unwrap().unwrap();
+    assert!(
+        matches!(&d.container_stage, StageStatus::Stopped { reason, .. } if reason.starts_with("reset refused: ")),
+        "{:?}",
+        d.container_stage
+    );
+    assert!(w.boot().unwrap().holds_current_ticket(Some("sb-old")));
 }
 
 /// After a create nobody answered, the old sandbox's ticket is void for

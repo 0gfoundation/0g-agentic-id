@@ -387,6 +387,9 @@ pub async fn reconcile_stale_runners<H, F>(
                     crate::jobs::ProviderView::Broken => {
                         Act::Fail(format!("sandbox {}", i.state))
                     }
+                    crate::jobs::ProviderView::Crashed => {
+                        Act::Stop(attestor_shared::sandbox::CRASHED.to_string(), false)
+                    }
                     crate::jobs::ProviderView::Draining
                     | crate::jobs::ProviderView::Down => Act::Stop(
                         attestor_shared::broker::stop_reason_in_words(i.stop_reason.as_deref())
@@ -492,6 +495,7 @@ pub async fn reconcile_stale_runners<H, F>(
                 | crate::jobs::ProviderView::Draining
                 | crate::jobs::ProviderView::Down
                 | crate::jobs::ProviderView::Missing
+                | crate::jobs::ProviderView::Crashed
                 | crate::jobs::ProviderView::Broken
         );
         if clears_mark && start_seen_at.is_some() {
@@ -1368,9 +1372,10 @@ mod tests {
 
     #[tokio::test]
     async fn the_providers_own_verdicts_do_not_wait_for_the_report_path() {
-        let cases: [(Option<&str>, bool); 3] = [
+        let cases: [(Option<&str>, bool); 4] = [
             (None, true),
-            (Some("error"), true),
+            (Some("build_failed"), true),
+            (Some("error"), false),
             (Some("stopped"), false),
         ];
         for (state, failed) in cases {
@@ -1644,8 +1649,7 @@ mod tests {
     async fn a_broken_sandbox_fails_even_with_a_start_requested_and_keeps_the_agents_disk() {
         for (state, desired) in [
             ("build_failed", Some("started")),
-            ("error", Some("started")),
-            ("error", None),
+            ("error", Some("destroyed")),
             ("destroyed", Some("started")),
             ("destroying", Some("started")),
             ("started", Some("destroyed")),
@@ -1665,6 +1669,28 @@ mod tests {
                 0,
                 "{state}"
             );
+        }
+    }
+
+    /// The agent's disk is still in it, and a start can bring it back.
+    #[tokio::test]
+    async fn a_crashed_sandbox_puts_its_agent_to_sleep() {
+        for desired in [Some("started"), None] {
+            let now = Utc::now();
+            let mut w = World::new(now);
+            w.reports.check(now - Duration::minutes(20)).await;
+            set_state(&w, "error", desired);
+            set_mark(&w, now - Duration::minutes(10));
+            w.sweep(now, false, quiet).await;
+            assert!(
+                matches!(w.stage(), StageStatus::Stopped { ref reason, .. } if reason == "the sandbox failed; start the agent again"),
+                "{desired:?}: {:?}",
+                w.stage()
+            );
+            assert_eq!(w.mark(), None, "{desired:?}: its next start has the whole limit");
+            assert_eq!(w.sandbox.admin_delete_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(w.sandbox.app_stop_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(w.healthz_calls.load(Ordering::SeqCst), 0);
         }
     }
 

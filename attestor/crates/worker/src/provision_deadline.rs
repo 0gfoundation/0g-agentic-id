@@ -6,6 +6,9 @@ use chrono::{DateTime, Duration, Utc};
 use crate::jobs::ProviderView;
 use crate::sweep::SLOW_START_GIVEUP_SECS;
 
+/// Told to the owner whose start ended in an error.
+const START_CRASHED: &str = "the sandbox failed while it started; start the agent again, or reset it to get a new sandbox";
+
 pub const EXTEND_BY_SECS: i64 = 5 * 60;
 const NO_SANDBOX: &str = "no sandbox was created for it";
 const NEVER_REPORTED: &str = "the agent never reported that it runs";
@@ -153,7 +156,7 @@ async fn reconcile_one(
             Ok(None) => ProviderView::Missing,
             Ok(Some(info)) => {
                 let view = ProviderView::of(&info.state, info.desired_state.as_deref());
-                if matches!(view, ProviderView::Broken) {
+                if matches!(view, ProviderView::Broken | ProviderView::Crashed) {
                     provider_state = Some(info.state.clone());
                 } else if matches!(view, ProviderView::Draining | ProviderView::Down) {
                     stopped_for = Some(info);
@@ -218,6 +221,7 @@ async fn reconcile_one(
         return;
     };
     let broken_state = provider_state.clone();
+    let start_crashed = matches!(view, ProviderView::Crashed) && e.timeout_reason.is_some();
     let refusal = deployments
         .get(e.seal_id)
         .await
@@ -234,7 +238,7 @@ async fn reconcile_one(
                 at: now,
                 reason: "the sandbox is gone".to_string(),
             },
-            ProviderView::Broken => StageStatus::Failed {
+            ProviderView::Broken | ProviderView::Crashed if !start_crashed => StageStatus::Failed {
                 at: now,
                 reason: broken_state
                     .as_deref()
@@ -285,7 +289,7 @@ async fn reconcile_one(
             return;
         }
     }
-    if matches!(view, ProviderView::Broken)
+    if matches!(view, ProviderView::Broken | ProviderView::Crashed)
         && broken_state
             .as_deref()
             .is_some_and(|state| matches!(state, "error" | "build_failed"))
@@ -293,6 +297,13 @@ async fn reconcile_one(
     {
         if let Err(err) = sandbox.admin_delete(&sb).await {
             tracing::warn!(?e.seal_id, sandbox_id = %sb, error = %err, "provision deadline: admin_delete failed (non-fatal)");
+        }
+    }
+    if start_crashed && matches!(stage, StageStatus::Stopped { .. }) {
+        if let Err(err) =
+            crate::jobs::tell_refused_by(deployments, events, e.seal_id, "start", START_CRASHED).await
+        {
+            tracing::warn!(?e.seal_id, error = %err, "provision deadline: the owner could not be told that the start failed");
         }
     }
     let event = match stage {
@@ -553,6 +564,8 @@ mod tests {
                 }
                 other => panic!("{state:?}: expected Failed, got {other:?}"),
             }
+            let told = w.row().last_provision_error;
+            assert!(told.is_none(), "{state:?}: a start would only be refused again: {told:?}");
         }
     }
 
@@ -729,7 +742,7 @@ mod tests {
     #[tokio::test]
     async fn a_start_that_ends_in_an_error_leaves_the_agents_disk_alone() {
         let now = Utc::now();
-        for state in ["error", "build_failed", "destroyed"] {
+        for state in ["build_failed", "destroyed"] {
             let w = World::new(Some(attestor_shared::traits::RESUME_NOT_STARTED), None);
             w.set_state(Some(state), Some("started"));
             w.run(now).await;
@@ -746,6 +759,41 @@ mod tests {
                 "{state}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_start_that_ends_in_an_error_can_be_tried_again_and_says_so() {
+        let now = Utc::now();
+        for desired in [Some("started"), None] {
+            let w = World::new(Some(attestor_shared::traits::RESUME_NOT_STARTED), None);
+            w.set_state(Some("error"), desired);
+            w.run(now).await;
+            assert!(
+                matches!(w.stage(), StageStatus::Stopped { ref reason, .. } if reason == "resume_not_started"),
+                "{desired:?}: {:?}",
+                w.stage()
+            );
+            assert_eq!(w.row().sandbox_id.as_deref(), Some("sb-1"));
+            let told = w.row().last_provision_error.unwrap_or_default();
+            assert_eq!(told, format!("start refused: {START_CRASHED}"));
+            assert_eq!(w.sandbox.admin_delete_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(w.sandbox.app_stop_calls.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    /// The first start of a new sandbox: the agent has nothing in it that a second one could bring back.
+    #[tokio::test]
+    async fn a_new_sandbox_that_ends_in_an_error_is_a_failed_one() {
+        let now = Utc::now();
+        let w = World::new(None, None);
+        w.set_state(Some("error"), Some("started"));
+        w.run(now).await;
+        assert!(
+            matches!(w.stage(), StageStatus::Failed { ref reason, .. } if reason == "sandbox error"),
+            "{:?}",
+            w.stage()
+        );
+        assert!(w.row().last_provision_error.is_none(), "{:?}", w.row().last_provision_error);
     }
 
     #[tokio::test]
@@ -815,7 +863,10 @@ mod tests {
                     StageStatus::Failed { reason, .. } => {
                         assert_eq!(reason, format!("sandbox {state}"), "{case}");
                     }
-                    other => panic!("{case}: expected Failed, got {other:?}"),
+                    StageStatus::Stopped { reason: why, .. } => {
+                        assert!(state == "error" && reason == Some(why.as_str()), "{case}: {why}");
+                    }
+                    other => panic!("{case}: {other:?}"),
                 }
                 assert_eq!(w.repo.by_seal.lock().unwrap()[&seal()].sandbox_id.as_deref(), Some("sb-1"), "{case}");
                 assert_eq!(

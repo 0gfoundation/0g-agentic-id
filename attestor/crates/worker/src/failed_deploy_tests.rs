@@ -671,6 +671,42 @@ async fn a_reset_that_is_cut_off_does_not_cost_the_agent_its_old_sandbox() {
     assert_eq!(w.sandbox.admin_delete_calls.load(Ordering::SeqCst), 0);
 }
 
+// What the agent wrote is only on that disk: the agent sleeps, its owner starts it, and it goes on where it was.
+#[tokio::test]
+async fn an_agent_whose_sandbox_crashed_comes_back_on_it_with_a_start() {
+    let w = world();
+    jobs::run(&w.ctx, deploy()).await.unwrap();
+    let token = container_provisions(&w.repo, seal()).await.unwrap();
+    container_reports_running(&w.repo, seal(), token).await;
+    w.repo
+        .heartbeats
+        .lock()
+        .unwrap()
+        .insert(seal(), Utc::now() - Duration::hours(1));
+
+    *w.sandbox.sandbox_state.lock().unwrap() = Some("error".into());
+    all_passes(&w, Utc::now()).await;
+    let d = row(&w).await;
+    assert!(matches!(d.container_stage, StageStatus::Stopped { .. }), "{:?}", d.container_stage);
+    assert_eq!(d.phase, attestor_shared::DeploymentPhase::Stopped);
+
+    let start = JobPayload::SandboxStart {
+        seal_id: seal(),
+        sandbox_envelope: envelope("start", "mock-id"),
+        delegation: None,
+    };
+    jobs::run(&w.ctx, start).await.expect("the provider takes the start");
+    *w.sandbox.sandbox_state.lock().unwrap() = Some("started".into());
+    let token = container_provisions(&w.repo, seal()).await.expect("its boot is the agent's present one");
+    container_reports_running(&w.repo, seal(), token).await;
+
+    let d = row(&w).await;
+    assert!(matches!(d.container_stage, StageStatus::Confirmed { .. }), "{:?}", d.container_stage);
+    assert_eq!(d.sandbox_id.as_deref(), Some("mock-id"));
+    assert_eq!(w.sandbox.create_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(w.sandbox.admin_delete_calls.load(Ordering::SeqCst), 0);
+}
+
 #[tokio::test]
 async fn a_new_sandbox_that_breaks_before_the_agent_comes_up_is_deleted_and_a_later_one_is_kept() {
     for came_up in [false, true] {
