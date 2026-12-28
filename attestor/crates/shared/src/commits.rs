@@ -604,16 +604,12 @@ impl FilesOnChain {
 
     async fn needed_by_clones(&self, agent: SealId) -> anyhow::Result<Needed> {
         let mut needed = Needed::default();
-        let mut made_from = HashMap::new();
         let mut layer = vec![agent];
         for _ in 0..CLONES_OF_CLONES {
             let mut next = Vec::new();
             for source in layer {
                 for clone in self.deployments.clones_of(source).await? {
-                    if clone.seal_id == agent || made_from.insert(clone.seal_id, source).is_some() {
-                        continue;
-                    }
-                    self.needed_by(agent, &clone, &made_from, &mut needed).await?;
+                    self.needed_by(agent, &clone, &mut needed).await?;
                     next.push(clone.seal_id);
                 }
             }
@@ -625,13 +621,7 @@ impl FilesOnChain {
         anyhow::bail!("clones of clones, deeper than {CLONES_OF_CLONES}")
     }
 
-    async fn needed_by(
-        &self,
-        agent: SealId,
-        clone: &CloneOf,
-        made_from: &HashMap<SealId, SealId>,
-        needed: &mut Needed,
-    ) -> anyhow::Result<()> {
+    async fn needed_by(&self, agent: SealId, clone: &CloneOf, needed: &mut Needed) -> anyhow::Result<()> {
         needed.digests.extend(clone.merging);
         if let Some(own) = self.commits.needs_of(clone.seal_id).await? {
             needed.versions.extend(own.versions);
@@ -652,8 +642,11 @@ impl FilesOnChain {
         }
         let version = version_of(&entries);
         let mut holder = clone.seal_id;
-        while holder != agent {
-            holder = made_from[&holder];
+        for _ in 0..CLONES_OF_CLONES {
+            let Some(from) = self.deployments.get(holder).await?.and_then(|d| d.clone_params) else {
+                break;
+            };
+            holder = from.source_seal_id;
             if self.commits.has_version(holder, version).await? {
                 needed.versions.extend((holder == agent).then_some(version));
                 return Ok(());
@@ -1148,8 +1141,8 @@ async fn kept_numbers(
     needed: &Needed,
 ) -> anyhow::Result<Option<KeptNumbers>> {
     let newest: Vec<(i64, Vec<u8>)> = sqlx::query_as(
-        r#"SELECT number, version FROM agent_commits
-            WHERE seal_id = $1 AND state = 'done' ORDER BY number DESC LIMIT $2"#,
+        r#"SELECT max(number), version FROM agent_commits
+            WHERE seal_id = $1 AND state = 'done' GROUP BY version ORDER BY 1 DESC LIMIT $2"#,
     )
     .bind(seal_id.as_slice())
     .bind(i64::try_from(FORMER_VERSIONS_KEPT + 1)?)
@@ -1753,7 +1746,7 @@ impl CommitStore for PostgresCommitStore {
                         (SELECT 1 FROM agent_commits c
                           WHERE c.seal_id = f.seal_id AND c.number = f.until AND c.settled_at > $3))
                   AND (f.going IS NOT NULL OR f.since = f.until OR $4 <
-                        (SELECT count(*) FROM agent_commits c
+                        (SELECT count(DISTINCT c.version) FROM agent_commits c
                           WHERE c.seal_id = f.seal_id AND c.number >= f.until AND c.state = 'done'))
                 ORDER BY f.seal_id LIMIT $2"#,
         )
@@ -2158,11 +2151,13 @@ fn kept_of(rows: &[Kept], on_chain: B256, needed: &Needed) -> Option<KeptRows> {
     if done.first()?.version != on_chain {
         return None;
     }
+    let mut versions = HashSet::new();
+    let newest = done.iter().filter(|r| versions.insert(r.version)).take(FORMER_VERSIONS_KEPT + 1);
     let is_pinned = |r: &&&Kept| {
         needed.versions.contains(&r.version) || r.digest.is_some_and(|d| needed.digests.contains(&d))
     };
     Some(KeptRows {
-        from: done.iter().take(FORMER_VERSIONS_KEPT + 1).last().map_or(0, |r| r.number),
+        from: newest.last().map_or(0, |r| r.number),
         pinned: done.iter().filter(is_pinned).map(|r| r.number).collect(),
     })
 }
@@ -2858,7 +2853,10 @@ impl CommitStore for InMemoryCommitStore {
         let (agents, stored) = (self.agents.lock().unwrap(), self.stored.lock().unwrap());
         let has_some = |seal: &SealId| {
             let rows = agents.get(seal).map_or(&[][..], Vec::as_slice);
-            let done_since = |n: i64| rows.iter().filter(|r| r.state == "done" && r.number >= n).count();
+            let done_since = |n: i64| {
+                let done = rows.iter().filter(|r| r.state == "done" && r.number >= n);
+                done.map(|r| r.version).collect::<HashSet<_>>().len()
+            };
             stored[seal].values().filter(|f| !f.gone).any(|f| {
                 f.spans.iter().any(|&(since, until)| {
                     until.is_some_and(|until| {

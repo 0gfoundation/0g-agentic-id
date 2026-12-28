@@ -197,7 +197,9 @@ past version can be told, and how much an account holds, what was uploaded for
 commits that came to nothing included. These lists are nowhere else: when the
 database is restored to an earlier moment, an agent that has committed since then has
 no list for its version on chain. Restore to the last moment, not to the last nightly
-copy.
+copy. A clone made since then comes back without its source (`clone_params`), and the
+clean-up below would not know that it needs files: write the source into its row before
+the worker starts.
 
 Watch the attestor's wallet. The uploads to storage v1 go through it, too, and hold it
 for up to 750 s each; commits wait meanwhile. The worker logs an error every minute
@@ -222,7 +224,7 @@ whoever pays for the account pays for all of them. Once an hour the worker
 its own in the account that can do nothing else. A file goes when
 
 - the agent's newest save is the version on chain, and none is open;
-- neither that version nor the 5 before it name the file;
+- neither that version nor the 5 different ones before it name the file;
 - for 24 hours no version has named it and no commit has told it;
 - no clone of the agent needs it. The version a clone was made from stays, those it has
   merged, and the one it is merging now; a clone without a save of its own reads its

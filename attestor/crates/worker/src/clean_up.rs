@@ -108,6 +108,9 @@ async fn clean(
 }
 
 #[cfg(test)]
+mod family;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use alloy::primitives::{keccak256, Address, B256, U256};
@@ -118,22 +121,22 @@ mod tests {
     use attestor_shared::types::CloneRetryParams;
     use serde_json::json;
 
-    const BOOT: [u8; 32] = [1; 32];
-    const A_DAY: Duration = Duration::from_secs(24 * 3600);
+    pub(super) const BOOT: [u8; 32] = [1; 32];
+    const A_DAY: Duration = Duration::from_secs(24 * 3600 + 60);
 
-    struct World {
-        files: FilesOnChain,
-        store: Arc<InMemoryCommitStore>,
-        deployments: Arc<InMemoryDeploymentRepo>,
-        chain: Arc<MockChain>,
-        storage: Arc<MockAgentStorage>,
+    pub(super) struct World {
+        pub(super) files: FilesOnChain,
+        pub(super) store: Arc<InMemoryCommitStore>,
+        pub(super) deployments: Arc<InMemoryDeploymentRepo>,
+        pub(super) chain: Arc<MockChain>,
+        pub(super) storage: Arc<MockAgentStorage>,
     }
 
-    fn hash(name: &str) -> B256 {
+    pub(super) fn hash(name: &str) -> B256 {
         keccak256(name.as_bytes())
     }
 
-    fn world() -> World {
+    pub(super) fn world() -> World {
         let (store, chain) = (InMemoryCommitStore::new(), Arc::new(MockChain::new()));
         let deployments = Arc::new(InMemoryDeploymentRepo::new());
         chain.updates.head.store(1_000, std::sync::atomic::Ordering::SeqCst);
@@ -194,7 +197,7 @@ mod tests {
             }
         }
 
-        async fn pass(&self) -> Cleaned {
+        pub(super) async fn pass(&self) -> Cleaned {
             pass(&self.files, self.storage.as_ref()).await.unwrap()
         }
 

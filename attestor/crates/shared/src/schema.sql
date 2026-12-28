@@ -615,7 +615,6 @@ CREATE TABLE IF NOT EXISTS agent_files (
 CREATE UNIQUE INDEX IF NOT EXISTS agent_files_named ON agent_files (seal_id, account, hash) WHERE until IS NULL;
 ALTER TABLE agent_files ADD COLUMN IF NOT EXISTS going TIMESTAMPTZ;
 ALTER TABLE agent_files ADD COLUMN IF NOT EXISTS gone TIMESTAMPTZ;
-DROP INDEX IF EXISTS agent_files_held;
 CREATE INDEX IF NOT EXISTS agent_files_there ON agent_files (account, hash) INCLUDE (size) WHERE gone IS NULL;
 CREATE INDEX IF NOT EXISTS agent_files_former ON agent_files (seal_id) WHERE until IS NOT NULL AND gone IS NULL;
 ALTER TABLE agent_commits ADD COLUMN IF NOT EXISTS digest BYTEA;

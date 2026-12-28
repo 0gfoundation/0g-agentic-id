@@ -2065,10 +2065,16 @@ impl Watched {
         }
     }
 
+    fn newest_six(&self) -> Vec<&BTreeSet<&'static str>> {
+        let mut names = BTreeSet::new();
+        let newest = self.done.iter().rev().filter(|(name, _)| names.insert(name));
+        newest.take(6).map(|(_, files)| files).collect()
+    }
+
     fn may_go(&self, file: &str, needed: &[String], at: DateTime<Utc>) -> bool {
         let stays = |(name, files): &(String, BTreeSet<&str>)| needed.contains(name) && files.contains(file);
         !self.marked.contains_key(file)
-            && !self.done.iter().rev().take(6).any(|(_, files)| files.contains(file))
+            && !self.newest_six().iter().any(|files| files.contains(file))
             && !self.done.iter().any(stays)
             && self.seen.get(file).is_some_and(|seen| *seen <= at - hours(24))
     }
@@ -2112,7 +2118,9 @@ async fn postgres_and_the_mock_let_go_what_nobody_needs_and_nothing_else() {
             match what {
                 0..=5 if open.is_none() => {
                     let known: Vec<_> = lists.keys().cloned().collect();
+                    let present = watched.done.last().map(|(name, _)| name.clone());
                     let name = match known.choose(&mut rng) {
+                        _ if present.is_some() && rng.gen_bool(0.2) => present.unwrap(),
                         Some(known) if rng.gen_bool(0.25) => known.clone(),
                         _ => format!("v{step}"),
                     };
@@ -2197,7 +2205,7 @@ async fn postgres_and_the_mock_let_go_what_nobody_needs_and_nothing_else() {
                     assert_eq!(kept, mock.kept_bytes(seal, on_chain, &needed).await.unwrap(), "{}", context());
                     let stays = |f: &&str| {
                         !watched.marked.contains_key(*f)
-                            && (watched.done.iter().rev().take(6).any(|(_, files)| files.contains(*f))
+                            && (watched.newest_six().iter().any(|files| files.contains(*f))
                                 || watched.done.iter().any(|(name, files)| names.contains(name) && files.contains(*f)))
                     };
                     let files: Vec<_> = FILES.into_iter().filter(stays).collect();
@@ -2634,6 +2642,9 @@ async fn what_nobody_needs_goes(store: &dyn CommitStore, boots: &dyn Boots) {
     }
     let left = with(&["never"]);
     assert_eq!(store.held_bytes(&account).await.unwrap(), bytes(&left), "m3 was never marked");
+    for n in 0..5 {
+        done(store, newest, t + hours(10 + n)).await;
+    }
     assert_eq!(store.files_held(&account).await.unwrap(), left.len() as u64);
     assert!(store.crowded(9).await.unwrap().contains(&(account.clone(), 9)));
     assert!(!store.crowded(10).await.unwrap().iter().any(|(of, _)| *of == account));
@@ -2782,7 +2793,7 @@ async fn what_the_clones_of_an_agent_need_stays() {
     let grandchild = f.agent(3, Some(3), Some(clone), young);
     f.shows(3, memory("s2", None));
     assert_eq!(f.stays(source).await, needed(&[version_with("s1", None), version_with("s2", None)], &[]));
-    assert_eq!(f.stays(clone).await.unwrap_err(), "nobody knows where the data of a clone of it is", "it is its source's");
+    assert_eq!(f.stays(clone).await, needed(&[], &[]), "its clone reads from the source");
     f.shows(3, memory("s9", None));
     assert!(f.stays(source).await.is_err());
 
