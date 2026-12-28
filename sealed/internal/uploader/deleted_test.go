@@ -210,3 +210,19 @@ func TestDeleted_AFileThatIsBackAndNamedByNothingIsToldToo(t *testing.T) {
 		t.Fatalf("loose %v, again %v", last.Loose, last.Again)
 	}
 }
+
+func TestDeleted_WhatWasToldLastCounts(t *testing.T) {
+	h, hs, _ := moved(t)
+	f := File{Account: hs.mine, Hash: "0x" + strings.Repeat("ab", 32), Size: 1}
+	for _, told := range []*Deleted{
+		{Gone: []Mark{{Hash: f.Hash, Mark: 1}}},
+		{Gone: []Mark{{Hash: f.Hash, Mark: 2}}},
+		{Going: []string{f.Hash}},
+		{Gone: []Mark{{Hash: f.Hash, Mark: 3}}},
+	} {
+		h.up.lose(told)
+		if again := h.up.uploadedAgain([]File{f}); !slices.Equal(again, told.Gone) {
+			t.Fatalf("told %v, says %v", told, again)
+		}
+	}
+}
