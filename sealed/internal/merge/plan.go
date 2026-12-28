@@ -8,7 +8,7 @@ import (
 // TrackedRoles are the roles a merge takes from the upstream, in plan order:
 // the persona, the skills, private and public memory. `framework` and
 // legacy roles (`persona`) are never merged. The attestor hands out the
-// keys of these roles only (attestor routes/merge.rs MERGED_ROLES), and the
+// keys of these roles only (attestor commits.rs MERGED_ROLES), and the
 // SDK takes an upstream version as these roles' entries (sdk UpstreamMerge.ts
 // MERGED_ROLES): both copies, change all three together.
 var TrackedRoles = []string{leafRole, "skills/", "memory/", "memory-public/"}

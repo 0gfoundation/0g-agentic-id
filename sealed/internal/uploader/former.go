@@ -17,12 +17,13 @@ type place struct {
 	storageTag string
 	indexerURL string
 	loose      map[[32]byte]int64
+	deleted    map[[32]byte]bool
 	pending    *pendingUploads
 	uploaded   *uploadedBlobs
 }
 
 func newPlace(storage StorageClient, indexerURL string) place {
-	return place{storage: storage, indexerURL: indexerURL, loose: map[[32]byte]int64{}, pending: &pendingUploads{}, uploaded: &uploadedBlobs{}}
+	return place{storage: storage, indexerURL: indexerURL, loose: map[[32]byte]int64{}, deleted: map[[32]byte]bool{}, pending: &pendingUploads{}, uploaded: &uploadedBlobs{}}
 }
 
 func (u *Uploader) Stays() string {
@@ -39,6 +40,12 @@ func (u *Uploader) apply(ctx context.Context, read func() map[string][]byte, up 
 		defer lock.Unlock()
 	}
 	err := u.save(ctx, read, up, mode)
+	var deleted *Deleted
+	if errors.As(err, &deleted) && u.home != nil {
+		logger.Logf("uploader.Apply: %v; it is put together again without them", deleted)
+		u.lose(deleted)
+		err = u.save(ctx, read, up, mode)
+	}
 	if err == nil {
 		u.stays.Store(nil)
 		return nil

@@ -13,6 +13,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"math/big"
 	"math/rand"
 	"net"
@@ -281,6 +282,7 @@ type modelWire struct {
 	SealedKeys []string        `json:"sealed_keys"`
 	Files      []uploader.File `json:"files"`
 	Loose      []uploader.File `json:"loose"`
+	Again      []string        `json:"again"`
 	Last       bool            `json:"last"`
 	Ask        bool            `json:"ask"`
 	Left       string          `json:"left"`
@@ -318,6 +320,9 @@ type modelAttestor struct {
 	said     int
 	lists    map[string][]uploader.File
 	told     map[string]int64
+	going    map[string]bool
+	cleaned  int
+	refusals int
 	max      int64
 	fault    string
 	refuses  string
@@ -343,6 +348,12 @@ func (a *modelAttestor) held(more ...[]uploader.File) int64 {
 		sum += n
 	}
 	return sum
+}
+
+func (a *modelAttestor) knows(hash common.Hash, more ...[]uploader.File) bool {
+	name := "0x" + hex.EncodeToString(hash[:])
+	_, told := a.told[name]
+	return told || slices.ContainsFunc(slices.Concat(more...), func(f uploader.File) bool { return f.Hash == name })
 }
 
 func (a *modelAttestor) lastBlock() uint64 {
@@ -478,6 +489,67 @@ func (a *modelAttestor) carryOut(r *modelRow) {
 	a.lists[commit.Digest(next)] = r.wire.Files
 }
 
+func (a *modelAttestor) clean(rnd *rand.Rand) {
+	a.w.chain.mu.Lock()
+	live := commit.Digest(a.w.chain.tip().entries)
+	a.w.chain.mu.Unlock()
+	newest := ""
+	for _, r := range a.rows {
+		if r.state == "done" {
+			newest = commit.Digest(r.wire.entries())
+		}
+	}
+	if newest != live || len(a.opens()) > 0 {
+		return
+	}
+	named := map[string]bool{}
+	for _, f := range a.lists[live] {
+		named[f.Hash] = true
+	}
+	for _, hash := range slices.Sorted(maps.Keys(a.told)) {
+		if !named[hash] && rnd.Intn(4) > 0 {
+			a.going[hash] = false
+		}
+	}
+	a.w.rel.mu.Lock()
+	defer a.w.rel.mu.Unlock()
+	for _, hash := range slices.Sorted(maps.Keys(a.going)) {
+		if named[hash] {
+			a.w.fail("%s is named, and about to be deleted", hash)
+		}
+		switch k := rnd.Intn(8); {
+		case a.going[hash], k == 0:
+		case k == 1:
+			delete(a.going, hash)
+		default:
+			delete(a.w.rel.files["mine"], common.HexToHash(hash))
+			delete(a.told, hash)
+			a.going[hash] = true
+			a.cleaned++
+		}
+	}
+}
+
+func (a *modelAttestor) refusesDeleted(p modelWire) string {
+	told := map[bool][]string{true: {}, false: {}}
+	for _, f := range p.Files {
+		if gone, marked := a.going[f.Hash]; marked && !(gone && slices.Contains(p.Again, f.Hash)) {
+			told[gone] = append(told[gone], f.Hash)
+		}
+	}
+	if len(told[true])+len(told[false]) == 0 {
+		for _, hash := range p.Again {
+			if a.going[hash] {
+				delete(a.going, hash)
+			}
+		}
+		return ""
+	}
+	a.refusals++
+	body, _ := json.Marshal(map[string]any{"error": map[string]string{"code": "files_gone", "message": "m"}, "gone": told[true], "going": told[false]})
+	return string(body)
+}
+
 func (a *modelAttestor) from(p modelWire) {
 	c := a.w.chain
 	c.mu.Lock()
@@ -521,6 +593,9 @@ func (a *modelAttestor) work(rnd *rand.Rand, until <-chan struct{}) {
 		case <-time.After(time.Duration(500+rnd.Intn(4000)) * time.Microsecond):
 		}
 		a.mu.Lock()
+		if rnd.Intn(3) == 0 {
+			a.clean(rnd)
+		}
 		if open := a.opens(); len(open) > 0 && !a.stuck {
 			r := open[0]
 			a.w.chain.mu.Lock()
@@ -657,6 +732,9 @@ func (a *modelAttestor) take(raw []byte) (int, string, int) {
 		if after := a.held(p.Files, p.Loose); after > a.held() && after > a.max {
 			return 413, fmt.Sprintf(`{"error":{"code":"storage_full","message":"m"},"held_bytes":%d,"max_bytes":%d}`, a.held(), a.max), 0
 		}
+		if refused := a.refusesDeleted(p); refused != "" {
+			return 409, refused, 0
+		}
 		row = &modelRow{number: len(a.rows) + 1, payload: body["payload"], state: "queued", last: p.Last, wire: p, out: a.said%3 == 0,
 			boot: boot, disk: a.disks[boot], bases: []string{p.Base}}
 		for _, r := range a.opens() {
@@ -702,6 +780,7 @@ type modelRelayer struct {
 	failNext int
 	over     string
 	unknown  int64
+	unseen   map[common.Hash]bool
 	delay    time.Duration
 	requests int
 	noReads  bool
@@ -1273,14 +1352,14 @@ func newModelWorld(t *testing.T, seed int64, rnd *rand.Rand, wallet, clone bool)
 	w.ctx, w.end = context.WithCancel(context.Background())
 	w.wallet, w.clone = wallet, clone
 	w.rel = &modelRelayer{w: w, domain: relayauth.Domain{ChainID: 16602, VerifyingContract: w.payouts}, accounts: map[common.Address]string{},
-		files: map[string]map[common.Hash][]byte{"mine": {}, "source": {}}, uploads: map[uint64]*modelUpload{}}
+		files: map[string]map[common.Hash][]byte{"mine": {}, "source": {}}, uploads: map[uint64]*modelUpload{}, unseen: map[common.Hash]bool{}}
 	for _, name := range []string{"mine", "source"} {
 		k, _ := crypto.GenerateKey()
 		w.keys[name] = dataplane.StorageKey{Account: name, Key: k}
 		w.rel.accounts[crypto.PubkeyToAddress(k.PublicKey)] = name
 	}
 	w.chain = &modelChain{abi: a, rnd: rand.New(rand.NewSource(seed + 1)), head: 100, mined: map[common.Hash]uint64{}}
-	w.att = &modelAttestor{w: w, disks: map[string]int{}, lists: map[string][]uploader.File{}, told: map[string]int64{}, max: 1 << 20}
+	w.att = &modelAttestor{w: w, disks: map[string]int{}, lists: map[string][]uploader.File{}, told: map[string]int64{}, going: map[string]bool{}, max: 1 << 20}
 	if rnd.Intn(4) == 0 {
 		w.att.max = 14_000
 	}
@@ -1397,6 +1476,11 @@ func (w *modelWorld) lostSight() {
 	w.rel.mu.Lock()
 	known := w.att.held(w.att.openFiles()...)
 	w.rel.unknown = max(w.rel.unknown, w.rel.stored("mine")-known)
+	for hash := range w.rel.files["mine"] {
+		if !w.att.knows(hash, w.att.openFiles()...) {
+			w.rel.unseen[hash] = true
+		}
+	}
 	w.rel.mu.Unlock()
 }
 
@@ -1717,6 +1801,30 @@ func (w *modelWorld) edit() {
 	w.say("edit %s: %q (%d)", name, short(content), len(content))
 }
 
+func (w *modelWorld) thereAndBack() {
+	name := modelNames[w.rnd.Intn(len(modelNames))]
+	w.counter += 2
+	first, second := fmt.Sprintf("%s there %d", name, w.counter), fmt.Sprintf("%s back %d", name, w.counter)
+	for _, content := range []string{first, second, first} {
+		if w.proc == nil {
+			return
+		}
+		w.disk.write(name, content)
+		w.note(name, content)
+		w.say("%s goes there and back: %q", name, content)
+		w.act("tick", func(p *modelProc) error { return w.save(p, false) })
+		w.cleanUp()
+	}
+}
+
+func (w *modelWorld) cleanUp() {
+	w.att.mu.Lock()
+	defer w.att.mu.Unlock()
+	had := w.att.cleaned
+	w.att.clean(w.rnd)
+	w.say("%d files are deleted", w.att.cleaned-had)
+}
+
 func (w *modelWorld) drifted(p *modelProc) (map[string][]byte, bool) {
 	plaintexts := p.saving.watch.Read(w.ctx)
 	for _, r := range modelRoles {
@@ -1760,11 +1868,16 @@ func (w *modelWorld) saved(at map[string]int) {
 }
 
 func (w *modelWorld) step() {
+	if w.rnd.Intn(5) == 0 {
+		w.cleanUp()
+	}
 	if w.proc == nil {
 		w.sleep()
 		return
 	}
 	switch k := w.rnd.Intn(100); {
+	case k < 6:
+		w.thereAndBack()
 	case k < 28:
 		w.edit()
 	case k < 52:
@@ -2300,7 +2413,13 @@ func (w *modelWorld) unexplained() int64 {
 	defer w.att.mu.Unlock()
 	w.rel.mu.Lock()
 	defer w.rel.mu.Unlock()
-	return w.rel.stored("mine") - w.att.held() - w.rel.unknown
+	var sum int64
+	for hash, data := range w.rel.files["mine"] {
+		if !w.rel.unseen[hash] && !w.att.knows(hash) {
+			sum += int64(len(data))
+		}
+	}
+	return sum
 }
 
 func (w *modelWorld) close() {
@@ -2327,7 +2446,7 @@ func runModelWorlds(t *testing.T, worlds int, beside bool) {
 	if *modelSeed != 0 {
 		first, n = *modelSeed, 1
 	}
-	bad := 0
+	bad, cleaned, refusals := 0, 0, 0
 	for seed := first; seed < first+n && bad < 5; seed++ {
 		w := anyModelWorld(t, seed)
 		uploadToV1 = w.uploadsToV1
@@ -2350,5 +2469,10 @@ func runModelWorlds(t *testing.T, worlds int, beside bool) {
 		if w.failed {
 			bad++
 		}
+		cleaned, refusals = cleaned+w.att.cleaned, refusals+w.att.refusals
+	}
+	t.Logf("%d files were deleted, %d saves named some of them", cleaned, refusals)
+	if n > 30 && (cleaned < 100 || refusals < 10) {
+		t.Error("the clean-up is not tried")
 	}
 }

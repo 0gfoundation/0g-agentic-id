@@ -38,6 +38,7 @@ type Home interface {
 	Holds(ctx context.Context, hash [32]byte) (bool, error)
 	Look(ctx context.Context, hash [32]byte) (bool, error)
 	Served(hash [32]byte) (account string, ok bool)
+	Lost(hash [32]byte)
 	Forget()
 	Doubts() int
 }
@@ -55,6 +56,8 @@ func (h v2Home) Holds(ctx context.Context, hash [32]byte) (bool, error) {
 func (h v2Home) Look(ctx context.Context, hash [32]byte) (bool, error) {
 	return h.v2.Look(ctx, hash)
 }
+
+func (h v2Home) Lost(hash [32]byte) { dataplane.Lost(hash) }
 
 func (h v2Home) Forget() { dataplane.ForgetOwn() }
 
@@ -133,6 +136,9 @@ func (u *Uploader) atHome(ctx context.Context, hash [32]byte) (bool, error) {
 	}
 	if account, ok := u.home.Served(hash); ok {
 		return account == u.home.Account(), nil
+	}
+	if _, told := u.deleted[hash]; told {
+		return false, nil
 	}
 	if !u.looking && u.trust == u.Doubts() {
 		return true, nil

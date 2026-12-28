@@ -570,6 +570,7 @@ manifest，启动后的第一次提交因此不用再读它们）、`upstream.js
 | 409 `stale_commit` | 链上已不是它基于的版本：重新读，重新做 |
 | 409 `commit_running`、429 `commit_pace` | 到 `Retry-After` 之前不再提交 |
 | 409 `commit_failed` | 停一会儿，重新做 |
+| 409 `files_gone` | 旧内容又出现了，而它原来的文件已经删掉：重新存一份，马上再交一次 |
 | 413 `storage_full` | `storage refused: full` |
 | 409 `commits_off`、403 `not_the_current_boot` | 这次启动存不了东西：改动留在磁盘上，停一会儿再问 |
 | 没有答复、5xx，或 202 之后没按时上链 | 不知道它会不会上链：回到第 1 步 |

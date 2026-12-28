@@ -11,6 +11,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -309,6 +310,7 @@ func TestCommit_WhatARefusalSaysOfTheCommit(t *testing.T) {
 	}{
 		{409, `{"error":{"code":"stale_commit"}}`, true, true},
 		{409, `{"error":{"code":"commit_failed"}}`, true, true},
+		{409, `{"error":{"code":"files_gone"},"gone":["0x01"]}`, true, false},
 		{400, `{"error":{"code":"malformed_commit"}}`, true, false},
 		{400, `{"error":{"code":"files_missing"}}`, true, false},
 		{404, `{"error":{"code":"not_found"}}`, true, false},
@@ -328,6 +330,16 @@ func TestCommit_WhatARefusalSaysOfTheCommit(t *testing.T) {
 		if !errors.As(err, &answered) || answered.Over != c.over || answered.Taken != c.taken {
 			t.Errorf("HTTP %d %s: %+v", c.status, c.body, answered)
 		}
+	}
+}
+
+func TestCommit_SaysWhichFilesAreDeleted(t *testing.T) {
+	many := strings.Repeat(`"0x`+strings.Repeat("ab", 32)+`",`, 30_000)
+	a, _, c := world(t, &desk{status: 409, body: `{"error":{"code":"files_gone","message":"m"},"gone":[` + many + `"0x01"],"going":["0x02"]}`})
+	_, err := a.Commit(context.Background(), c)
+	var deleted *uploader.Deleted
+	if !errors.As(err, &deleted) || len(deleted.Gone) != 30_001 || deleted.Gone[30_000] != "0x01" || !slices.Equal(deleted.Going, []string{"0x02"}) {
+		t.Fatalf("%.200v", err)
 	}
 }
 

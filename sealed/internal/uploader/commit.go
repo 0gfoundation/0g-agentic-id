@@ -31,6 +31,7 @@ type Commit struct {
 	SealedKeys [][]byte
 	Files      []File
 	Loose      []File
+	Again      []string
 	Last       bool
 }
 
@@ -73,6 +74,30 @@ type Later struct {
 }
 
 func (l *Later) Error() string { return fmt.Sprintf("%s; again in %s", l.Why, l.After) }
+
+type Deleted struct{ Gone, Going []string }
+
+func (d *Deleted) Error() string {
+	return fmt.Sprintf("files_gone: of the files that this save names %d are deleted and %d about to be", len(d.Gone), len(d.Going))
+}
+
+func (u *Uploader) lose(d *Deleted) {
+	for i, name := range slices.Concat(d.Gone, d.Going) {
+		if hash, err := hashOf(name); err == nil {
+			u.deleted[hash] = i < len(d.Gone)
+			u.home.Lost(hash)
+		}
+	}
+}
+
+func (u *Uploader) uploadedAgain(files []File) (again []string) {
+	for _, f := range files {
+		if hash, err := hashOf(f.Hash); err == nil && u.deleted[hash] {
+			again = append(again, f.Hash)
+		}
+	}
+	return again
+}
 
 type Closed struct{ Code, Text string }
 
@@ -228,6 +253,7 @@ func (u *Uploader) handIn(ctx context.Context, h *handedIn) error {
 		if c.Files, c.Loose, err = u.filesOf(ctx, c.Entries, c.SealedKeys); err != nil {
 			return fmt.Errorf("uploader.Apply: the files of the commit: %w", err)
 		}
+		c.Again = u.uploadedAgain(slices.Concat(c.Files, c.Loose))
 	}
 	if u.handingIn != nil {
 		u.handingIn(h.changes())
@@ -272,6 +298,11 @@ func (u *Uploader) told(c Commit) {
 	for _, f := range slices.Concat(c.Files, c.Loose) {
 		if hash, err := hashOf(f.Hash); err == nil {
 			delete(u.loose, hash)
+		}
+	}
+	for _, name := range c.Again {
+		if hash, err := hashOf(name); err == nil {
+			delete(u.deleted, hash)
 		}
 	}
 }

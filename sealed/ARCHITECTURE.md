@@ -688,6 +688,7 @@ merge whose commit is not on chain yet: every commit carries it until it is).
 | 409 `stale_commit` | the chain is not at the version it was made from: reads again, makes it anew |
 | 409 `commit_running`, 429 `commit_pace` | holds every commit back until `Retry-After` |
 | 409 `commit_failed` | makes it anew after a pause |
+| 409 `files_gone` | content came back whose old files are deleted: stores it anew and hands the commit in again, once at once |
 | 413 `storage_full` | `storage refused: full` |
 | 409 `commits_off`, 403 `not_the_current_boot` | nothing of this boot can be saved: the changes stay on the disk, and it asks again after a pause |
 | no answer, 5xx, or a 202 that did not land in time | it is not known whether it goes through: step 1 |

@@ -27,7 +27,7 @@ import (
 const (
 	path        = "/agent/commit"
 	postTimeout = 2 * time.Minute
-	maxAnswer   = 64 << 10
+	maxAnswer   = 4 << 20
 	watchFor    = 2 * time.Minute
 	watchEvery  = 3 * time.Second
 	minLater    = 5 * time.Second
@@ -66,6 +66,7 @@ type payload struct {
 	SealedKeys []string        `json:"sealed_keys"`
 	Files      []uploader.File `json:"files"`
 	Loose      []uploader.File `json:"loose,omitempty"`
+	Again      []string        `json:"again,omitempty"`
 	Last       bool            `json:"last,omitempty"`
 }
 
@@ -93,7 +94,7 @@ func (a *Attestor) seal() string {
 
 func (a *Attestor) body(c uploader.Commit) ([]byte, error) {
 	p := payload{V: 1, SealID: a.seal(), AgentID: c.AgentID.String(), Base: Digest(c.Base), Block: c.Block,
-		Entries: make([]entry, 0, len(c.Entries)), SealedKeys: make([]string, 0, len(c.SealedKeys)), Files: c.Files, Loose: c.Loose, Last: c.Last}
+		Entries: make([]entry, 0, len(c.Entries)), SealedKeys: make([]string, 0, len(c.SealedKeys)), Files: c.Files, Loose: c.Loose, Again: c.Again, Last: c.Last}
 	for _, e := range c.Entries {
 		p.Entries = append(p.Entries, entry{Description: e.DataDescription, Hash: "0x" + hex.EncodeToString(e.DataHash[:])})
 	}
@@ -127,13 +128,15 @@ type answer struct {
 	raw    []byte
 	after  time.Duration
 
-	Commit int64  `json:"commit"`
-	TxHash string `json:"tx_hash"`
-	Block  uint64 `json:"block"`
-	NextIn int64  `json:"next_in"`
-	Open   bool   `json:"open"`
-	Held   int64  `json:"held_bytes"`
-	Max    int64  `json:"max_bytes"`
+	Commit int64    `json:"commit"`
+	TxHash string   `json:"tx_hash"`
+	Block  uint64   `json:"block"`
+	NextIn int64    `json:"next_in"`
+	Open   bool     `json:"open"`
+	Held   int64    `json:"held_bytes"`
+	Max    int64    `json:"max_bytes"`
+	Gone   []string `json:"gone"`
+	Going  []string `json:"going"`
 	Error  struct {
 		Code    string `json:"code"`
 		Message string `json:"message"`
@@ -153,6 +156,8 @@ func (a answer) refusal() error {
 		return &uploader.Answered{Err: &dataplane.Refused{Reason: uploader.Full}, Over: true}
 	case a.status == http.StatusConflict && code == "stale_commit":
 		return &uploader.Answered{Err: uploader.ErrStale, Over: true, Taken: true}
+	case a.status == http.StatusConflict && code == "files_gone":
+		return &uploader.Answered{Err: &uploader.Deleted{Gone: a.Gone, Going: a.Going}, Over: true}
 	case a.status == http.StatusTooManyRequests, a.status == http.StatusConflict && code == uploader.Running:
 		return &uploader.Answered{Err: &uploader.Later{After: a.after, Why: code}, Over: true}
 	case a.status == http.StatusConflict && code == "commits_off", a.status == http.StatusForbidden && code == "not_the_current_boot":

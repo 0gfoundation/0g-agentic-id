@@ -146,6 +146,8 @@ func (h *houses) Forget() {
 	}
 }
 
+func (h *houses) Lost(hash [32]byte) { delete(h.served, hash) }
+
 func (h *houses) Doubts() int { return h.doubts }
 
 type taken struct {

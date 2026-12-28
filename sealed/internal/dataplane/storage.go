@@ -176,6 +176,12 @@ func ForgetOwn() {
 	}
 }
 
+func Lost(hash [32]byte) {
+	active.Lock()
+	defer active.Unlock()
+	delete(active.where, hash)
+}
+
 type Refused struct {
 	Reason string
 	Source bool
