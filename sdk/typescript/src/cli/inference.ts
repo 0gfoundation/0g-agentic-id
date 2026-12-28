@@ -14,6 +14,9 @@ import {
 export async function deployWithInference(ag: AgenticID, params: {
   name: string; provider: string; model: string;
   provision: boolean; apiKey?: string;
+  payFrom?: '0g-account' | 'deposit';
+  maxHourlyMicros?: number;
+  sealedImage?: string;
 }) {
   const definition = (await ag.agent.refreshProviders()).find((p) => p.id === params.provider);
   if (!definition) throw new CliError('INFERENCE_PROVIDER_UNSUPPORTED', `unknown provider: ${params.provider}`);
@@ -23,7 +26,7 @@ export async function deployWithInference(ag: AgenticID, params: {
     name: params.name,
     description: 'deployed from 0g-agentdna',
     inference: { provider: params.provider, model: params.model },
-    ...(params.provision && !mintFirst ? { sandbox: { apiKey: params.apiKey } } : {}),
+    ...(params.provision && !mintFirst ? { sandbox: { apiKey: params.apiKey, ...(params.payFrom ? { payFrom: params.payFrom } : {}), ...(params.maxHourlyMicros !== undefined ? { maxHourlyMicros: params.maxHourlyMicros } : {}), ...(params.sealedImage ? { sealedImage: params.sealedImage } : {}) } } : {}),
   });
   const mint = await ag.agent.waitForMint(deployment.sealId, { timeoutMs: 180000, before: deployment.stagesBefore });
   // deploy stored the key in the set as it created the agent (a mint-first
@@ -40,6 +43,8 @@ export async function deployWithInference(ag: AgenticID, params: {
   }
   if (mintFirst && params.provision) await ag.agent.start(deployment.sealId, {
     provider: params.provider, apiKey: params.apiKey, secretEnv: 'sealed',
+    ...(params.payFrom ? { payFrom: params.payFrom } : {}),
+    ...(params.maxHourlyMicros !== undefined ? { maxHourlyMicros: params.maxHourlyMicros } : {}),
   });
   return { deployment, agentId: String((mint as { agentId?: unknown }).agentId ?? mint) };
 }

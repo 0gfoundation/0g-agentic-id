@@ -75,7 +75,7 @@ npx @0gfoundation/0g-agentdna --help
 
 ### `doctor`
 
-检查部署的每项前提：attestor 可达、RPC、钱包、gas、信任根 ack、sandbox 预付费余额（≥ 0.1 OG）。**每个未通过的项都打印一行修复办法。** 全部通过则退出码 0；否则退出码 3，错误带**第一个**未通过检查的代码。RPC 取 `AGENTIC_RPC_URL`，没有则取 attestor 的 `/config` 给出的那个；两者都没有时跳过这项检查。钱包那一行说明私钥从哪里来（`saved by login` 或 `from AGENTIC_PRIVATE_KEY`）。只做诊断：ack 和充值的修复办法是交易（需要 gas），在 shell 里运行（`ack`、`deposit <og>`）。
+检查部署的每项前提：attestor 可达、RPC、钱包、gas、sandbox 提供方的版本已确认（仅对从 deposit 付费的钱包）、sandbox 预付费余额（≥ 0.1 OG）。**每个未通过的项都打印一行修复办法。** 全部通过则退出码 0；否则退出码 3，错误带**第一个**未通过检查的代码。RPC 取 `AGENTIC_RPC_URL`，没有则取 attestor 的 `/config` 给出的那个；两者都没有时跳过这项检查。钱包那一行说明私钥从哪里来（`saved by login` 或 `from AGENTIC_PRIVATE_KEY`）。只做诊断：ack 和充值的修复办法是交易（需要 gas），在 shell 里运行（`ack`、`deposit <og>`）。
 
 ### `status <agent>`
 
@@ -154,9 +154,9 @@ attestor 的发布通知，最新的在前（`--json`：`{ releases, agents }`�
 
 ### manager 层（`0g-agentdna>` 提示符）
 
-在终端上（至少 30×12，不在 CI 中，且没有设置 `AGENTDNA_INK=off`），外层的排版与会话层一样。首页单独占一个屏幕（终端之前显示的内容被推进回滚区，从 agent 返回时也一样；回滚记录从不清除）：`0G AgentDNA`、到期的更新提示或发布通知，然后是你的 agent：在跑的排在前面，然后依次是部署中、失败、已停止、离线（在跑的 agent 如果容器超过 7 分钟没有报告，即过了它 5 分钟一次的心跳，列表里显示为 `running · quiet 12 min`，标记变黄；在会话里它的卡片显示 `● running · no report for 12 min`。attestor 要等 15 分钟、并查过它的沙盒后，才把它记为已停止），每组内新的在前（最多 8 个，其余显示为 `… N more — list`）。钱包卡片钉在屏幕底部：钱包和 attestor、信任根（`ack ok`，或 `trust root not acknowledged — ack`）、钱包余额、沙盒预付余额，以及其中还能花的部分（较少时显示为 `(available 3 OG)`，其余是欠费或待扣费用），和按当前在跑的 agent 这部分大约够用多久（一点都不剩时会明说：在你存钱之前，沙盒可能被停掉）、你有几个 agent 在跑，以及需要你处理的事（预付余额不够 2 小时、没有模型 key、更新提示、发布通知）；启动时、每条命令之后、每分钟以及直接按 Enter 时都会重读。你在两条横线之间的 `❯` 处输入；页脚是 `Tab completes · help · Ctrl-O picks an agent`。按 **Ctrl-O**，或输入不带编号的 `use`，会在抽屉里列出你的 agent：↑↓ 选择，Enter 进入，Esc 关闭。输入的词不是命令时，只回一行，并给出最接近的命令（`unknown command: lsit — did you mean \`list\`? · \`help\` lists the commands`）；会话里的 `/命令` 也一样。其他情况下是 banner 和 readline 提示符，提示符里写着 attestor。
+在终端上（至少 30×12，不在 CI 中，且没有设置 `AGENTDNA_INK=off`），外层的排版与会话层一样。首页单独占一个屏幕（终端之前显示的内容被推进回滚区，从 agent 返回时也一样；回滚记录从不清除）：`0G AgentDNA`、到期的更新提示或发布通知，然后是你的 agent：在跑的排在前面，然后依次是部署中、失败、已停止、离线（在跑的 agent 如果容器超过 7 分钟没有报告，即过了它 5 分钟一次的心跳，列表里显示为 `running · quiet 12 min`，标记变黄；在会话里它的卡片显示 `● running · no report for 12 min`。attestor 要等 15 分钟、并查过它的沙盒后，才把它记为已停止），每组内新的在前（最多 8 个，其余显示为 `… N more — list`）。钱包卡片钉在屏幕底部：钱包和 attestor、sandbox 提供方的版本（`ready`，或 `sandbox provider not acknowledged — ack`）、钱包余额、沙盒预付余额，以及其中还能花的部分（较少时显示为 `(available 3 OG)`，其余是欠费或待扣费用），和按当前在跑的 agent 这部分大约够用多久（一点都不剩时会明说：在你存钱之前，沙盒可能被停掉）、你有几个 agent 在跑，以及需要你处理的事（预付余额不够 2 小时、没有模型 key、更新提示、发布通知）；启动时、每条命令之后、每分钟以及直接按 Enter 时都会重读。你在两条横线之间的 `❯` 处输入；页脚是 `Tab completes · help · Ctrl-O picks an agent`。按 **Ctrl-O**，或输入不带编号的 `use`，会在抽屉里列出你的 agent：↑↓ 选择，Enter 进入，Esc 关闭。输入的词不是命令时，只回一行，并给出最接近的命令（`unknown command: lsit — did you mean \`list\`? · \`help\` lists the commands`）；会话里的 `/命令` 也一样。其他情况下是 banner 和 readline 提示符，提示符里写着 attestor。
 
-banner 写明 attestor、钱包、是否设置了模型 key，以及信任根 ack（或者哪项读取失败：attestor 没应答、链上读取失败，或 4 秒内没有应答）。到期的更新提示和发布通知打印在它之后。shell 的各行，以及一次性命令在终端上的输出，都在终端宽度处按词换行。在命令提出的提问处（向导的选项、一个金额、一把 key），Tab 不提供 shell 命令，↑ 也调不出命令，回答不进入命令历史；命令运行期间（一笔交易，start、reset、deploy、retry，或等模型 key 被接收、等登录完成），除 Esc 和 Ctrl-C 外的按键都不起作用，命令提出的提问除外：输入的内容不显示，也不留给下一条命令，下一个提示符之前有一行说明（`(what was typed during the wait is not kept — type it again)`）；等待行显示 `Esc stops the wait, not the agent`，Ctrl-C 也能停止等待。正在进行的交易或写入无法停止：这时 Ctrl-C 只说明一次（`(still working — this can't be stopped now)`），并且不计入退出——退出要在提示符处按两次 Ctrl-C。会话里使用 readline 提示符时，`/start`、`/reset` 和 `/topup` 期间同样如此；在带边框的会话视图（见下文）里，这期间输入的内容留在输入框中，可以继续编辑或发送。错误显示为 `error: …`，有修复办法时还有 `→ <remedy>`，给出在这个提示符下输入的命令；未知的词看起来像拼写错误时，给出最接近的命令。
+banner 写明 attestor、钱包、是否设置了模型 key，以及 sandbox 提供方的版本是否已确认——从 deposit 付费的钱包唯一需要确认的一项（或者哪项读取失败：attestor 没应答、链上读取失败，或 4 秒内没有应答）。到期的更新提示和发布通知打印在它之后。shell 的各行，以及一次性命令在终端上的输出，都在终端宽度处按词换行。在命令提出的提问处（向导的选项、一个金额、一把 key），Tab 不提供 shell 命令，↑ 也调不出命令，回答不进入命令历史；命令运行期间（一笔交易，start、reset、deploy、retry，或等模型 key 被接收、等登录完成），除 Esc 和 Ctrl-C 外的按键都不起作用，命令提出的提问除外：输入的内容不显示，也不留给下一条命令，下一个提示符之前有一行说明（`(what was typed during the wait is not kept — type it again)`）；等待行显示 `Esc stops the wait, not the agent`，Ctrl-C 也能停止等待。正在进行的交易或写入无法停止：这时 Ctrl-C 只说明一次（`(still working — this can't be stopped now)`），并且不计入退出——退出要在提示符处按两次 Ctrl-C。会话里使用 readline 提示符时，`/start`、`/reset` 和 `/topup` 期间同样如此；在带边框的会话视图（见下文）里，这期间输入的内容留在输入框中，可以继续编辑或发送。错误显示为 `error: …`，有修复办法时还有 `→ <remedy>`，给出在这个提示符下输入的命令；未知的词看起来像拼写错误时，给出最接近的命令。
 
 | 命令 | 作用 |
 |---|---|
@@ -171,10 +171,10 @@ banner 写明 attestor、钱包、是否设置了模型 key，以及信任根 ac
 | `settings <id> [k=v …]` | 与同名子命令语义相同 |
 | `cred <id> [sub …]`、`cred pending`、`cred notify` | 与同名子命令语义相同；`login` 打印链接后直接返回，不等待 |
 | `balance` / `deposit [og]` / `withdraw [og]` | 预付费账户：余额 + 消耗速率 / 充值 / 退款提取（有时间锁；不带参数时领取全部）。金额是大于 0 的 OG 数，在发起任何交易之前检查（充值还会对照钱包持有的金额）；不带参数的 `deposit` / `withdraw` 会询问金额，没有默认值——回车即取消，并会说明；涉及资金的提问都不会因为直接回车而执行（不带参数的 `withdraw` 提议领取已到期的退款时问 `[y/N]`，deploy/start/reset 之前的余额不足检查也以同样方式询问金额）；`withdraw <og>` 会并入一笔待处理的退款时，先询问，再重启它的时间锁 |
-| `ack` | 确认 TEE 信任根（deploy/start/reset 时隐式完成） |
+| `ack` | 确认 sandbox 提供方的版本（只有从 deposit 付费才需要；需要时 deploy/start/reset 会自动完成） |
 | `login [provider]` | 引导式设置：attestor URL（必填；没设置就一直再问）→ owner 私钥（管理你的 agent 需要它）→ 平台列出的每个 provider 的模型 key（可选；Enter 保留已设的 key，或跳过未设的）→ 新 agent 的默认 provider（多于一个 provider 有 key 时才问）→ 已设置内容的汇总。每个回答保存前都会检查：URL 必须是 `/config` 有应答的 attestor，owner 私钥必须是 64 个十六进制字符（会显示钱包地址）；不对就再问。Ctrl-C 或 Esc 不保存当前这一步；之前完成的步骤保持已保存，取消时会说明是哪些。在模型 key 这一步 attestor 不应答时，按内置的 provider 列表询问。输入 key 时回显 `*`。`login <provider>` 只问这个 provider 的 key。其他各步首先提供的就是这些 key（见 `cred <agent> set model`） |
 | `status <id>` / `doctor` / `providers` / `releases` | 即一次性命令，在提示符下运行 |
-| `whoami` / `help` / `quit` | `whoami`：attestor、你的钱包、provider（平台列出的每个 provider 一行，`key set` 或 `no key` 表示本机有没有 deploy 能找到的这个 provider 的模型 key（`login` 保存的，或环境变量设置的；从不显示 key 的值），deploy 默认选的那个后面标 `(default)`）、是否已确认信任根，以及预付费余额。`login` 结束时的汇总也显示同样的 provider 行。agent 自己的 key 用 `cred <agent>` 查看（会话里是 `/cred`）。`help` 按分组列出命令；`help <命令>` 打印一条命令的说明，`help all` 打印全部说明，都适应终端宽度（不足 80 列时，每条说明换行显示在命令下方）。在提示符处按 Ctrl-C 会提示再按一次退出；按两次 Ctrl-C，或按 Ctrl-D，退出 |
+| `whoami` / `help` / `quit` | `whoami`：attestor、你的钱包、provider（平台列出的每个 provider 一行，`key set` 或 `no key` 表示本机有没有 deploy 能找到的这个 provider 的模型 key（`login` 保存的，或环境变量设置的；从不显示 key 的值），deploy 默认选的那个后面标 `(default)`）、sandbox 提供方的版本是否已确认（deposit 付费方式的那一项），以及预付费余额。`login` 结束时的汇总也显示同样的 provider 行。agent 自己的 key 用 `cred <agent>` 查看（会话里是 `/cred`）。`help` 按分组列出命令；`help <命令>` 打印一条命令的说明，`help all` 打印全部说明，都适应终端宽度（不足 80 列时，每条说明换行显示在命令下方）。在提示符处按 Ctrl-C 会提示再按一次退出；按两次 Ctrl-C，或按 Ctrl-D，退出 |
 
 ### 会话层（`agent 286 ›` 提示符）
 

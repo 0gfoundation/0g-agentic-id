@@ -28,7 +28,7 @@ One entry point: agent, reputation, and admin namespaces + top-level ops.
 | `ag.agent` | agent lifecycle (deploy / clone / transfer), reads (owner, agentSeal, iData…), agent-seal gas top-up |
 | `ag.reputation` | capture a TEE-signed serve-proof, verify it, submit/read on-chain feedback |
 | `ag.credentials` | the owner's credentials for an agent's sealed credential proxy: set, remove, approve requests, MCP login, audit |
-| `ag.ack()` / `ag.ackStatus()` | acknowledge the TEE trust-root component set (attestor + kms + sandbox-provider) |
+| `ag.ack()` / `ag.ackStatus()` | acknowledge the sandbox provider's version (only a wallet that pays from a deposit does) |
 | `ag.deposit()` / `ag.getBalance()` | fund / read the prepaid sandbox balance (pay-as-you-go runtime) |
 | `ag.getBalanceDetail()` / `ag.requestRefund()` / `ag.withdrawRefund()` | full 3-value account view; withdraw prepaid funds (time-locked two-step) |
 
@@ -231,6 +231,7 @@ await ag.agent.topUpAgentSeal(await ag.agent.getAgentSeal(agentId), parseEther('
 
 // runtime lifecycle (owner or appointed operator; on-chain identity preserved)
 await ag.agent.stop(sealId, sandboxId);
+await ag.agent.stop(sealId, sandboxId, { wait: 'stopped' });
 await ag.agent.start(sealId, sandboxId);      // resume a STOPPED container
 await ag.agent.start(sealId, { apiKey });     // owner: resume current sandbox, or first provision if no mapping
 await ag.agent.reset(sealId, { framework, apiKey });   // recreate an EXISTING container
@@ -238,6 +239,13 @@ await ag.agent.reset(sealId, { framework, apiKey });   // recreate an EXISTING c
 // provisioned before first store the default model (0g-compute) as its settings
 // (one more owner signature), so it does not boot without a model.
 await ag.agent.retry(sealId, { apiKey });     // resume a 'failed' deploy (do NOT redeploy — that orphans the mint)
+Stop only asks the attestor: it answers 202 and its worker carries the stop
+out, so the call above returns as soon as the request is taken on — the stop
+has not happened yet. With `wait: 'stopped'` the call blocks until the public
+row says it landed: it resolves on any phase but `running`, throws
+`StopRefusedError` when the row records a new `stop refused: …`, and after
+`timeoutMs` (90 s) an error saying the agent has not stopped yet and still
+runs.
 await ag.agent.listDeployments();             // public listing; sandboxId/lastProvisionError/containerStatus null (owner+agentSeal present on minted rows)
 await ag.agent.listMyDeployments();           // owner-signed; full detail
 // row → { agentId, sealId, phase, sandboxId, url, owner, agentSeal, name, createdAt, lastProvisionError, containerStatus, migrate }
@@ -394,8 +402,8 @@ Two distinct balances: **`ag.deposit()`** funds the prepaid sandbox balance (com
 ```ts
 import { parseEther } from 'viem';
 
-// trust-root acknowledgment (TappRegistry — spans attestor + kms + sandbox-provider)
-await ag.ackStatus(owner);   // → { allAcked, missing }
+// the deposit payer's acknowledgment of the sandbox provider's version
+await ag.ackStatus(owner);   // → { allAcked, missing }   on the deposit way; nothing on the 0G-account way
 await ag.components(owner);  // → per-component detail
 const ackTx = await ag.ack();   // → "0x…", or null if nothing was missing
 if (ackTx) await ag.waitForTransaction(ackTx);
@@ -406,7 +414,7 @@ const depositTx = await ag.deposit({ amountWei: parseEther('0.5') });
 await ag.waitForTransaction(depositTx);
 ```
 
-`deploy()`/`clone()` **preflight** both prerequisites (all components acked + balance ≥ 0.1 OG). Bare writes (`ack`/`deposit`/`topUpAgentSeal`) return before mining — `await ag.waitForTransaction(tx)` before reading state back; `giveFeedback` mines the canonical write internally and returns a pending `attestTx` to wait on (more in the [guide](./GUIDE.md#top-level-ops-not-scoped-to-one-agent)).
+`deploy()`/`clone()` **preflight** both prerequisites (what the pay way needs acknowledged + balance ≥ 0.1 OG). Bare writes (`ack`/`deposit`/`topUpAgentSeal`) return before mining — `await ag.waitForTransaction(tx)` before reading state back; `giveFeedback` mines the canonical write internally and returns a pending `attestTx` to wait on (more in the [guide](./GUIDE.md#top-level-ops-not-scoped-to-one-agent)).
 
 ## iData & framework
 
@@ -428,6 +436,70 @@ await ag.agent.runtimeCosts(agentId);    // + that agent's evolution-gas balance
 //     costPerMinWei, estimatedRunwayMinutes }
 // Pass { cpu, memGb } if the container spec differs.
 ```
+
+## Paying from a 0G account
+
+An attestor that names a `sandbox_broker` in `GET /config` can also buy a
+sandbox through that broker, paid from a 0G account key of your wallet instead
+of the prepaid sandbox deposit. That way the SDK reads no balance and shows no
+figure of it: what the attestor says about the account (`AccountRefusedError`,
+with the attestor's own sentence) is what you see. A grant on this way always
+ends — days are the caller's to name, at most 366.
+
+```ts
+// one grant: for this wallet's 0G account, this attestor may create, start,
+// stop and delete sandboxes for 90 days — one signature, replaced on renewal
+const until = Math.floor(Date.now() / 1000) + 90 * 86400;
+await ag.sandboxGrant.allow({ payFrom: '0g-account', actions: ['create', 'start', 'stop', 'delete'], validUntil: until });
+await ag.sandboxGrant.status(undefined, { payFrom: '0g-account' }); // what holds now (grant: actions, valid_until)
+
+// every row says the way: '0g-account' | 'deposit' | null
+const rows = await ag.agent.listMyDeployments();                    // rows[0].payFrom, rows[0].placement
+const { sandboxId, payFrom } = await ag.agent.deployment(rows[0].sealId);
+
+// deploy names the way it pays from; start/stop of an existing sandbox
+// follow the way it was bought on (naming the other one is refused unsigned)
+await ag.agent.deploy({ name: 'Sage', description: 'helps', idempotencyKey: 'sage-1',
+  sandbox: { payFrom: '0g-account' } }, { wait: 'minted' });
+await ag.agent.start(rows[0].sealId, { payFrom: payFrom ?? 'deposit' });
+await ag.agent.stop(rows[0].sealId, sandboxId ?? rows[0].sandboxId!);
+```
+
+A deploy on this way needs a living grant naming `create`, and no acknowledgment (the broker checks the providers); a start
+needs the grant that names `start`; a stop needs none. In the CLI `deploy`
+asks once who pays, `reset <id> [pay=0g-account|deposit]` moves an agent
+between the ways (only a reset moves it), and `account [allow <days>|revoke]`
+manages the permission. Only a wallet that pays from a deposit acknowledges
+an app — the sandbox provider's; nobody acknowledges the attestor or the KMS
+([what that means](https://github.com/0gfoundation/0g-agentic-id/blob/main/sealed/TRUST_MODEL.md#tapp-as-the-trust-ground)).
+
+### The price and the highest one signed for
+
+`ag.sandboxOffer({ snapshot? })` (or the standalone `sandboxOffer(attestorUrl, { snapshot? })`)
+reads what an agent costs on this way now: both prices in millionths of a
+dollar per hour and how many providers carry the image; `null` prices mean
+nobody does at the moment. Every create that this way pays names the highest
+price it signs for, `maxHourlyMicros` in `deploy({ sandbox: { … } })`, `start`,
+`reset` and `retry`: given a whole number from 1 to 2^53-1 it is signed;
+otherwise the offer for the very snapshot is read and the lowest price and a
+half more, rounded up, is signed. Nobody offers the image: `SandboxOfferError`,
+nothing signed. Rows also carry what the placement locked: `rows[0].placement.hourlyMicros`
+and `stoppedHourlyMicros`, when the broker named them.
+
+### What the last request refused
+
+A start, stop or reset the attestor refused without changing anything is on
+the row as `rows[0].lastRefused` — `{ request, reason, at } | null`, for any
+phase, until the row moves on — and the waits (`waitForRunning`, `waitForMint`
+with a `before`) end with `RequestRefusedError` (`request`, `reason`) for a
+fresh one. `StopRefusedError` is one of these: its request is `stop`. A grant
+request that timed out or lost its answer is never guessed: the permission is
+read back up to three times, and what does not hold is
+`SandboxGrantUnknownError`. `SandboxOfferError`, `RequestRefusedError` and
+`SandboxGrantUnknownError` are exported from the package root and the browser
+entry.
+
+---
 
 ## Interacting with a running agent
 

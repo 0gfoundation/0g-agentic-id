@@ -47,7 +47,14 @@ export type ErrorCode =
   // exit 4 — timeout
   | 'TIMEOUT'
   // exit 5 — auth/ownership
-  | 'AUTH_REJECTED';
+  | 'AUTH_REJECTED'
+  /** The 0G account way of a sandbox: its refusals and answers. */
+  | 'ACCOUNT_REFUSED'
+  | 'SELLER_WRONG_SELLER'
+  | 'SELLER_NOT_THE_PAYER'
+  | 'SELLER_SANDBOX_BROKER_UNAVAILABLE'
+  | 'GRANT_SUPERSEDED'
+  | 'SANDBOX_GRANT_MISSING';
 
 /** Semantic exit codes (see file header for caller guidance). */
 export const EXIT = {
@@ -87,6 +94,12 @@ const EXIT_BY_CODE: Record<ErrorCode, number> = {
   AGENT_NOT_RUNNING: EXIT.REMEDIABLE,
   TIMEOUT: EXIT.TIMEOUT,
   AUTH_REJECTED: EXIT.AUTH,
+  ACCOUNT_REFUSED: EXIT.REMEDIABLE,
+  SELLER_WRONG_SELLER: EXIT.REMEDIABLE,
+  SELLER_NOT_THE_PAYER: EXIT.REMEDIABLE,
+  SELLER_SANDBOX_BROKER_UNAVAILABLE: EXIT.REMEDIABLE,
+  GRANT_SUPERSEDED: EXIT.REMEDIABLE,
+  SANDBOX_GRANT_MISSING: EXIT.REMEDIABLE,
 };
 
 /**

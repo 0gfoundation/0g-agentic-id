@@ -46,10 +46,6 @@ export interface AgenticIDConfig {
    * usually you just pass `account`. When set, its account is used for writes.
    */
   walletClient?: WalletClient;
-  /**
-   * Trust-root component appIds acknowledged by `sandbox.ack()`. Defaults to
-   * the standard set (attestor / kms / sandbox provider).
-   */
   componentAppIds?: string[];
   /**
    * LEGACY(model-key): only the request copy of a model key is sealed with
@@ -87,6 +83,26 @@ export interface AgenticIDConfig {
     signature: `0x${string}`;
     holderKey: `0x${string}`;
   };
+  /**
+   * The default seller new sandboxes are bought from: `'0g-account'` (the
+   * sandbox broker places them, paid from a 0G account) or `'deposit'`
+   * (today's way, the owner's deposit at the sandbox provider). A call that
+   * names its own `payFrom` wins over this.
+   */
+  payFrom?: SandboxPayFrom;
+}
+
+/** How a sandbox is paid for: `'0g-account'` (the sandbox broker places it,
+ *  paid from a 0G account) or `'deposit'` (the owner's deposit at the
+ *  sandbox provider — today's way). */
+export type SandboxPayFrom = '0g-account' | 'deposit';
+
+/** What a sandbox broker is, as GET /config states it: `signer` is null while
+ *  the broker cannot be authenticated. */
+export interface SandboxBrokerConfig {
+  app_id: string;
+  url: string;
+  signer: Address | null;
 }
 
 /** The slice of the attestor's GET /config the SDK auto-configures from. */
@@ -112,6 +128,17 @@ export interface AttestorPublicConfig {
   provider_registry_schema?: number;
   provider_registry_version?: number;
   provider_registry_digest?: string;
+  deposit_ack_app_ids?: string[];
+  /** Present when this attestor orders account-way sandboxes through a
+   *  broker; absent when none is configured. `signer` is null while the
+   *  broker cannot be authenticated. */
+  sandbox_broker?: SandboxBrokerConfig;
+}
+
+export function depositAckAppIds(cfg: AttestorPublicConfig | null): string[] | null {
+  const raw = cfg?.deposit_ack_app_ids;
+  if (!Array.isArray(raw)) return null;
+  return raw.every((id) => typeof id === 'string') ? (raw as string[]) : null;
 }
 
 /** Resolved context shared by the internal clients. */
@@ -139,6 +166,8 @@ export interface Ctx {
    *  callers don't hand-copy them per deployment — the hardcoded-default
    *  footgun that made ack() revert "app not found" on non-prod envs. */
   attestorConfig: () => Promise<AttestorPublicConfig | null>;
+  /** See {@link AgenticIDConfig.payFrom}. */
+  payFrom?: SandboxPayFrom;
   /** See {@link AgenticIDConfig.secretEnvPin}. */
   secretEnvPin?: {
     seen(attestorUrl: string): boolean | Promise<boolean>;
@@ -206,6 +235,7 @@ export function buildCtx(config: AgenticIDConfig): Ctx {
     componentAppIds: config.componentAppIds ?? DEFAULT_COMPONENT_APP_IDS,
     componentAppIdsExplicit: config.componentAppIds !== undefined,
     attestorConfig,
+    payFrom: config.payFrom,
     secretEnvPin: config.secretEnvPin,
     credentialMarks: config.credentialMarks,
     publicClient: createPublicClient({ chain, transport: http(rpcUrl) }),

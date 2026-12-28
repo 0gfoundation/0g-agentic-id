@@ -27,8 +27,14 @@ if (typeof (globalThis as { fetch?: unknown }).fetch !== 'function') {
 
 // ── Facade + namespaces ──
 export { AgenticID as AgentDNA, AgenticID, AgentApi, AdminApi, ReputationApi } from './AgenticID';
-export type { DelegationsApi } from './AgenticID';
+export type { DelegationsApi, SandboxPlacement } from './AgenticID';
 export type { ContainerStatus, DeployAccepted, WaitLevel, ModelKeyLifecycleOpts } from './AgenticID';
+export { SandboxSellerError, AccountRefusedError } from './SandboxSeller';
+export { sandboxOffer, SandboxOfferError } from './SandboxOffer';
+export type { SandboxOffer } from './SandboxOffer';
+export { StopRefusedError, RequestRefusedError } from './AgenticID';
+export type { LastRefused } from './AgenticID';
+export type { SandboxPayFrom, SandboxBrokerConfig, AttestorPublicConfig } from './context';
 export { fetchReleases, releaseNoticeOf, agentMigrationOf } from './Releases';
 export type { ReleaseNotice, ReleaseMigration, AgentMigration, MigrationState } from './Releases';
 export { makeAgentClient } from './AgentClient';
@@ -36,9 +42,15 @@ export {
   sandboxCanonical,
   sandboxGrantBody,
   sandboxGrantRequest,
+  sandboxGrantStatus,
   ensureSandboxGrant,
   SandboxGrantUnavailableError,
   SandboxGrantMissingError,
+  SandboxGrantSupersededError,
+  SandboxGrantUnknownError,
+  GRANT_RELAY_TIMEOUT_MS,
+  GRANT_STATUS_RETRY_DELAY_MS,
+  GRANT_STATUS_ATTEMPTS,
 } from './SandboxGrant';
 export type {
   SandboxGrantInfo, SandboxGrantStatus, SandboxCanonicalInput, SandboxEnvelope,

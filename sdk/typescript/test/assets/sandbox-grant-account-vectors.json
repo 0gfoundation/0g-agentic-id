@@ -1,0 +1,49 @@
+{
+  "about": "Grants that allow an app to order sandboxes for a key of a 0G account, as a client signs them for the sandbox broker (POST and DELETE /api/grants). internal/acctbroker of 0gfoundation/0g-sandbox takes these exact bytes (TestAGrantAsClientsSignIt); the AgentDNA SDK signs them.",
+  "cases": [
+    {
+      "name": "account-grant-create",
+      "method": "POST",
+      "path": "/api/grants",
+      "body": "{\"actions\":[\"create\",\"start\",\"stop\",\"delete\"],\"valid_until\":1901226000}",
+      "bodySha256": "0x734c7d6af673722a170d19d9c5d76f63b0bc84684be1445e86978bef077c0939",
+      "action": "POST:/api/grants",
+      "resourceId": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+      "payload": {
+        "actions": [
+          "create",
+          "start",
+          "stop",
+          "delete"
+        ],
+        "valid_until": 1901226000
+      },
+      "provider": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+      "nonce": "000102030405060708090a0b0c0d0e0f",
+      "nowSec": 1893450000,
+      "expiresAt": 1893450180,
+      "message": "{\"action\":\"POST:/api/grants\",\"body_sha256\":\"0x734c7d6af673722a170d19d9c5d76f63b0bc84684be1445e86978bef077c0939\",\"expires_at\":1893450180,\"nonce\":\"000102030405060708090a0b0c0d0e0f\",\"payload\":{\"actions\":[\"create\",\"start\",\"stop\",\"delete\"],\"valid_until\":1901226000},\"provider\":\"0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC\",\"resource_id\":\"0x70997970C51812dc3A010C7d01b50e0d17dc79C8\"}",
+      "messageB64": "eyJhY3Rpb24iOiJQT1NUOi9hcGkvZ3JhbnRzIiwiYm9keV9zaGEyNTYiOiIweDczNGM3ZDZhZjY3MzcyMmExNzBkMTlkOWM1ZDc2ZjYzYjBiYzg0Njg0YmUxNDQ1ZTg2OTc4YmVmMDc3YzA5MzkiLCJleHBpcmVzX2F0IjoxODkzNDUwMTgwLCJub25jZSI6IjAwMDEwMjAzMDQwNTA2MDcwODA5MGEwYjBjMGQwZTBmIiwicGF5bG9hZCI6eyJhY3Rpb25zIjpbImNyZWF0ZSIsInN0YXJ0Iiwic3RvcCIsImRlbGV0ZSJdLCJ2YWxpZF91bnRpbCI6MTkwMTIyNjAwMH0sInByb3ZpZGVyIjoiMHgzQzQ0Q2REZEI2YTkwMGZhMmI1ODVkZDI5OWUwM2QxMkZBNDI5M0JDIiwicmVzb3VyY2VfaWQiOiIweDcwOTk3OTcwQzUxODEyZGMzQTAxMEM3ZDAxYjUwZTBkMTdkYzc5QzgifQ==",
+      "signature": "0xb590700d24d4e26efc1056a1f381b4372ef289b9b532c09bf9e192a201cc40f524cabeb78c2cbd481b1e36c8d9d3f844726403b28dbcf4ce4f4d28fc9ab1ec1f1c",
+      "address": "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
+    },
+    {
+      "name": "account-grant-revoke",
+      "method": "DELETE",
+      "path": "/api/grants/0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+      "body": "",
+      "bodySha256": "0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "action": "DELETE:/api/grants/0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+      "resourceId": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+      "payload": {},
+      "provider": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+      "nonce": "000102030405060708090a0b0c0d0e0f",
+      "nowSec": 1893450000,
+      "expiresAt": 1893450180,
+      "message": "{\"action\":\"DELETE:/api/grants/0x70997970C51812dc3A010C7d01b50e0d17dc79C8\",\"body_sha256\":\"0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\",\"expires_at\":1893450180,\"nonce\":\"000102030405060708090a0b0c0d0e0f\",\"payload\":{},\"provider\":\"0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC\",\"resource_id\":\"0x70997970C51812dc3A010C7d01b50e0d17dc79C8\"}",
+      "messageB64": "eyJhY3Rpb24iOiJERUxFVEU6L2FwaS9ncmFudHMvMHg3MDk5Nzk3MEM1MTgxMmRjM0EwMTBDN2QwMWI1MGUwZDE3ZGM3OUM4IiwiYm9keV9zaGEyNTYiOiIweGUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJleHBpcmVzX2F0IjoxODkzNDUwMTgwLCJub25jZSI6IjAwMDEwMjAzMDQwNTA2MDcwODA5MGEwYjBjMGQwZTBmIiwicGF5bG9hZCI6e30sInByb3ZpZGVyIjoiMHgzQzQ0Q2REZEI2YTkwMGZhMmI1ODVkZDI5OWUwM2QxMkZBNDI5M0JDIiwicmVzb3VyY2VfaWQiOiIweDcwOTk3OTcwQzUxODEyZGMzQTAxMEM3ZDAxYjUwZTBkMTdkYzc5QzgifQ==",
+      "signature": "0x9ed3d6b0442f80fd4d1bfdb7df54136387c07b92f99c7f128b24e62ca9609c076136a26fbd4ba6196b9ff585af095820ee7912d8280a0a9970786239634a07ac1c",
+      "address": "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
+    }
+  ]
+}

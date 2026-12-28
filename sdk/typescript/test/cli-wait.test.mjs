@@ -49,7 +49,7 @@ test('a reset of a running agent waits for the new container, not the old one', 
   ]);
   try {
     const baseline = await lifecycleBaseline(a.url, SEAL);
-    assert.deepEqual(baseline, { at: T0 + 5000, state: 'confirmed', sandboxId: 'sb-old' });
+    assert.deepEqual(baseline, { at: T0 + 5000, state: 'confirmed', sandboxId: 'sb-old', refusedAt: null });
     const r = await quiet(() => pollRunning(a.url, SEAL, '7', 5000, undefined, fast(baseline)));
     assert.match(r.url, /sb-new/);
   } finally {
