@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use attestor_shared::agent_storage::{AgentFile, AgentFiles};
 use attestor_shared::commits::{
     did_not_get_on_chain, is_on_v2, saves_a_day, share_of, version_of, AgentCommit, BadCommit, BootSeen,
-    CommitStore, FilesOnChain, Handed, InMemoryCommitStore, KnownBoot, Loss, OpenCommit, Outcome,
+    CommitStore, FilesOnChain, Going, Handed, InMemoryCommitStore, KnownBoot, Loss, Needed, OpenCommit, Outcome,
     PostgresCommitStore, Question, Standing, Submitted, Waiting, AT_ONCE, CHANGED_MEANWHILE,
     CLAIM_LOST_AFTER_SECS, CLOSED_BOOT_SAVES_SECS, DAY_IS_FULL_SECS, ENDED_WITHOUT_A_WORD,
     FOR_NOTHING_SECS, GAS_OF_A_SAVE, KEEP_UNDONE_DAYS, KEPT_TEXTS, LAST_ONES_AHEAD,
@@ -17,6 +17,7 @@ use attestor_shared::{DeploymentRepo, IntelligentData, SentUpdate, StageStatus};
 use chrono::{DateTime, Duration, Utc};
 use serde_json::json;
 use sqlx::PgPool;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 const OWN: &str = "01a2aca3-507e-7766-93af-0bffe322d384";
@@ -1462,6 +1463,8 @@ async fn all(store: &dyn CommitStore, boots: &dyn Boots) {
     what_a_save_goes_on_from_does_not_pile_up(store, boots).await;
     accounts_with_many_files(store, boots).await;
     one_that_gives_its_place_has_its_price(store, boots).await;
+    what_nobody_needs_goes(store, boots).await;
+    what_is_gone_comes_back_when_it_is_uploaded_again(store, boots).await;
 }
 
 #[tokio::test]
@@ -2033,6 +2036,212 @@ async fn postgres_and_the_mock_answer_alike_whatever_happens() {
     }
 }
 
+#[derive(Default)]
+struct Watched {
+    done: Vec<(String, BTreeSet<&'static str>)>,
+    seen: BTreeMap<&'static str, DateTime<Utc>>,
+    marked: BTreeMap<&'static str, bool>,
+}
+
+impl Watched {
+    fn names(&self, file: &str) -> bool {
+        self.done.last().is_some_and(|(_, files)| files.contains(file))
+    }
+
+    fn ended(&mut self, done: bool, name: &str, files: &[&'static str], loose: &[&'static str], at: DateTime<Utc>) {
+        let mut told: Vec<_> = loose.to_vec();
+        if done {
+            let last = self.done.last().map(|(_, files)| files.clone()).unwrap_or_default();
+            let out_of_use = last.into_iter().filter(|f| !files.contains(f));
+            self.seen.extend(out_of_use.map(|f| (f, at)));
+            self.done.push((name.into(), files.iter().copied().collect()));
+        } else {
+            told.extend(files);
+        }
+        for file in told {
+            if !self.marked.contains_key(file) && !self.names(file) {
+                self.seen.insert(file, at);
+            }
+        }
+    }
+
+    fn may_go(&self, file: &str, needed: &[String], at: DateTime<Utc>) -> bool {
+        let stays = |(name, files): &(String, BTreeSet<&str>)| needed.contains(name) && files.contains(file);
+        !self.marked.contains_key(file)
+            && !self.done.iter().rev().take(6).any(|(_, files)| files.contains(file))
+            && !self.done.iter().any(stays)
+            && self.seen.get(file).is_some_and(|seen| *seen <= at - hours(24))
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+async fn postgres_and_the_mock_let_go_what_nobody_needs_and_nothing_else() {
+    use rand::rngs::StdRng;
+    use rand::seq::SliceRandom;
+    use rand::{Rng, SeedableRng};
+    const FILES: [&str; 9] = ["a", "b", "c", "d", "e", "f", "g", "h", "i"];
+    let histories: u64 = std::env::var("HISTORIES").ok().and_then(|n| n.parse().ok()).unwrap_or(40);
+    let first: u64 = std::env::var("FIRST").ok().and_then(|n| n.parse().ok()).unwrap_or(1);
+    let pool = empty_db().await;
+    let pg = PostgresCommitStore::new(pool.clone());
+    let (mut went, mut refused, mut came_back) = (0, 0, 0);
+    for seed in first..first + histories {
+        for table in ["agent_commits", "agent_files"] {
+            sqlx::query(&format!("DELETE FROM {table}")).execute(&pool).await.unwrap();
+        }
+        let mut rng = StdRng::seed_from_u64(seed);
+        let mock = InMemoryCommitStore::new();
+        let boots = Pg(pool.clone());
+        let seal = boots.agent().await;
+        boots.boot(seal, ONE).await;
+        let some = |rng: &mut StdRng, of: &[&'static str], chance: f64| -> Vec<&'static str> {
+            of.iter().copied().filter(|_| rng.gen_bool(chance)).collect()
+        };
+        let stores: [&dyn CommitStore; 2] = [pg.as_ref(), mock.as_ref()];
+        let account = stored(seal, &["a"])[0].account.clone();
+        let mut lists: BTreeMap<String, Vec<&'static str>> = BTreeMap::new();
+        let mut watched = Watched::default();
+        let mut open: Option<(String, Vec<&'static str>, Vec<&'static str>, i64, [OpenCommit; 2])> = None;
+        let (mut t, mut history) = (now(), vec![]);
+        for step in 0..80 {
+            t += [secs(1), secs(600), hours(1), hours(7), hours(23), hours(24), hours(25)][rng.gen_range(0..7)];
+            let what = rng.gen_range(0..12);
+            history.push((step, what));
+            let context = || format!("seed {seed}, {history:?}");
+            match what {
+                0..=5 if open.is_none() => {
+                    let known: Vec<_> = lists.keys().cloned().collect();
+                    let name = match known.choose(&mut rng) {
+                        Some(known) if rng.gen_bool(0.25) => known.clone(),
+                        _ => format!("v{step}"),
+                    };
+                    let files = lists.entry(name.clone()).or_insert_with(|| some(&mut rng, &FILES, 0.4)).clone();
+                    let others: Vec<_> = FILES.into_iter().filter(|f| !files.contains(f)).collect();
+                    let loose = some(&mut rng, &others, 0.15);
+                    let gone: Vec<_> = watched.marked.iter().filter(|(_, gone)| **gone).map(|(f, _)| *f).collect();
+                    let again = [some(&mut rng, &gone, 0.7), some(&mut rng, &FILES, 0.05)].concat();
+                    let c = save(seal, &on_the_old_storage(&name), &files, &loose, &again);
+                    let is_back = |f: &&str| watched.marked.get(*f) == Some(&true) && again.contains(f);
+                    let blocked: Vec<_> = files.iter().copied().filter(|f| watched.marked.contains_key(f) && !is_back(f)).collect();
+                    let said = pg.submit(&c, ONE, OWNER, t).await.unwrap();
+                    assert_eq!(said, mock.submit(&c, ONE, OWNER, t).await.unwrap(), "{}", context());
+                    let number = match said {
+                        Submitted::TooSoon { .. } => continue,
+                        Submitted::Gone(told) => {
+                            let mut going: Vec<_> = blocked.iter().map(|f| Going { hash: hash(f), gone: watched.marked[f] }).collect();
+                            going.sort_by_key(|g| g.hash);
+                            assert!(!going.is_empty(), "{}", context());
+                            assert_eq!(told, going, "{}", context());
+                            refused += 1;
+                            continue;
+                        }
+                        Submitted::Open(number) => number,
+                        other => panic!("{other:?}: {}", context()),
+                    };
+                    assert_eq!(blocked, Vec::<&str>::new(), "{}", context());
+                    let back: Vec<_> = files.iter().chain(&loose).copied().filter(|f| is_back(&f)).collect();
+                    came_back += back.len();
+                    watched.marked.retain(|f, _| !back.contains(f));
+                    let claims = [pg.claim("w", t).await.unwrap().unwrap(), mock.claim("w", t).await.unwrap().unwrap()];
+                    open = Some((name, files, loose, number, claims));
+                }
+                6 | 7 if open.is_some() => {
+                    let (name, files, loose, number, claims) = open.take().unwrap();
+                    let outcome = match rng.gen_range(0..5) {
+                        0 => Outcome::Stale,
+                        1 => Outcome::Failed("no".into()),
+                        _ => nothing_sent(1),
+                    };
+                    for (store, claim) in stores.iter().zip(&claims) {
+                        assert!(store.settle(seal, number, &claim.claim, &outcome, false, t).await.unwrap());
+                    }
+                    watched.ended(matches!(outcome, Outcome::Done { .. }), &name, &files, &loose, t);
+                }
+                8 | 9 => {
+                    let Some((newest, _)) = watched.done.last().cloned() else { continue };
+                    let of = |name: &str| version_of(&memory(name, None));
+                    let is_there = rng.gen_bool(0.9);
+                    let on_chain = if is_there { of(&newest) } else { of("elsewhere") };
+                    let some_names = |rng: &mut StdRng| -> Vec<String> {
+                        (0..rng.gen_range(0..3)).filter_map(|_| Some(watched.done.choose(rng)?.0.clone())).collect()
+                    };
+                    let (made_from, has_merged) = (some_names(&mut rng), some_names(&mut rng));
+                    let needed = Needed {
+                        versions: made_from.iter().map(|name| of(name)).collect(),
+                        digests: has_merged.iter().map(|name| keccak256(hash(name))).collect(),
+                    };
+                    let names = [made_from, has_merged].concat();
+                    let at_most = rng.gen_range(1..8);
+                    let before = watched.marked.clone();
+                    let waits = before.values().filter(|gone| !**gone).count();
+                    let could: Vec<_> = FILES.into_iter().filter(|f| watched.may_go(f, &names, t)).collect();
+                    let listed = pg.with_files_to_go(B256::ZERO, 1000, t).await.unwrap().contains(&seal);
+                    assert_eq!(listed, mock.with_files_to_go(B256::ZERO, 1000, t).await.unwrap().contains(&seal), "{}", context());
+                    assert!(listed || could.is_empty() && waits == 0, "{}", context());
+                    let chosen = pg.choose_what_goes(seal, on_chain, &needed, at_most, t).await.unwrap();
+                    assert_eq!(chosen, mock.choose_what_goes(seal, on_chain, &needed, at_most, t).await.unwrap(), "{}", context());
+                    let name_of = |file: &AgentFile| FILES.into_iter().find(|f| hash(f) == file.hash).unwrap();
+                    let new: Vec<_> = chosen.iter().map(name_of).filter(|f| !before.contains_key(f)).collect();
+                    assert!(new.iter().all(|f| could.contains(f)), "{new:?} of {could:?}: {}", context());
+                    let room = (at_most as usize).saturating_sub(waits);
+                    let expected = if is_there && open.is_none() { could.len().min(room) } else { 0 };
+                    assert_eq!(new.len(), expected, "{}", context());
+                    let still: Vec<_> = before.iter().filter(|(_, gone)| !**gone).map(|(f, _)| *f).collect();
+                    if still.len() < at_most as usize {
+                        assert!(still.iter().all(|f| chosen.iter().map(name_of).any(|c| c == *f)), "{}", context());
+                    }
+                    went += new.len();
+                    watched.marked.extend(new.into_iter().map(|f| (f, false)));
+                    let kept = pg.kept_bytes(seal, on_chain, &needed).await.unwrap();
+                    assert_eq!(kept, mock.kept_bytes(seal, on_chain, &needed).await.unwrap(), "{}", context());
+                    let stays = |f: &&str| {
+                        !watched.marked.contains_key(*f)
+                            && (watched.done.iter().rev().take(6).any(|(_, files)| files.contains(*f))
+                                || watched.done.iter().any(|(name, files)| names.contains(name) && files.contains(*f)))
+                    };
+                    let files: Vec<_> = FILES.into_iter().filter(stays).collect();
+                    let bytes: u64 = stored(seal, &files).iter().map(|f| f.size).sum();
+                    assert_eq!(kept, is_there.then_some(bytes), "{}", context());
+                }
+                10 | 11 => {
+                    let file = *FILES.choose(&mut rng).unwrap();
+                    let row = &stored(seal, &[file])[0];
+                    let is_gone = rng.gen_bool(0.8);
+                    for store in stores {
+                        if is_gone {
+                            store.is_gone(seal, row, t).await.unwrap();
+                        } else {
+                            store.stay(seal, std::slice::from_ref(row)).await.unwrap();
+                        }
+                    }
+                    match watched.marked.get_mut(file) {
+                        Some(gone) if is_gone => *gone = true,
+                        Some(false) => drop(watched.marked.remove(file)),
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+            for (name, files) in &lists {
+                let version = version_of(&memory(name, None));
+                let list = pg.files_of(seal, version).await.unwrap();
+                assert_eq!(list, mock.files_of(seal, version).await.unwrap(), "{name}: {}", context());
+                let was_done = watched.done.iter().any(|(done, _)| done == name);
+                let is_open = open.as_ref().is_some_and(|(open, ..)| open == name);
+                if was_done && !is_open {
+                    let is_whole = !files.iter().any(|f| watched.marked.contains_key(f));
+                    assert_eq!(list, is_whole.then(|| stored(seal, files)), "{name}: {}", context());
+                }
+            }
+            assert_eq!(pg.held_bytes(&account).await.unwrap(), mock.held_bytes(&account).await.unwrap(), "{}", context());
+            assert_eq!(pg.files_held(&account).await.unwrap(), mock.files_held(&account).await.unwrap(), "{}", context());
+        }
+    }
+    println!("{histories} histories: {went} files went, {refused} saves refused, {came_back} files came back");
+    assert!(histories < 40 || went > 100 && refused > 20 && came_back > 20);
+}
+
 #[tokio::test]
 #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
 async fn postgres_what_an_account_may_hold_is_counted_in_rows() {
@@ -2097,6 +2306,29 @@ async fn postgres_a_save_costs_the_same_however_many_came_before() {
     );
     store.held_bytes(OWN).await.unwrap();
     assert!(start.elapsed() < std::time::Duration::from_millis(500), "{:?}", start.elapsed());
+    let counting = || async {
+        let mut took = vec![];
+        for _ in 0..9 {
+            let start = std::time::Instant::now();
+            store.held_with(OWN, &files(&[("new", 1)])).await.unwrap();
+            store.files_held(OWN).await.unwrap();
+            took.push(start.elapsed());
+        }
+        median(&took)
+    };
+    let before = counting().await;
+    sqlx::query(
+        r#"INSERT INTO agent_files (seal_id, account, hash, size, since, until, going, gone)
+           SELECT $1, $2, sha256(n::text::bytea), 100, 1, 2, now(), now() FROM generate_series(1, 100000) n"#,
+    )
+    .bind(seal.as_slice())
+    .bind(OWN)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("VACUUM ANALYZE agent_files").execute(&pool).await.unwrap();
+    let after = counting().await;
+    assert!(after < before * 4, "what is held took {before:?} to count, and {after:?} once 100,000 files were gone");
     sqlx::query("DELETE FROM deployments WHERE seal_id = $1")
         .bind(seal.as_slice())
         .execute(&pool)
@@ -2274,10 +2506,344 @@ fn the_saves_a_day_are_a_setting() {
     }
 }
 
+fn memory(name: &str, upstream: Option<B256>) -> Vec<IntelligentData> {
+    let mut entries = vec![entry(name), entry("framework")];
+    entries[0].description = on_v2("memory/");
+    if let Some(digest) = upstream {
+        let description = json!({"role": "upstream", "upstream": {"source": "5", "digest": digest, "merge": "m"}});
+        entries.push(IntelligentData { description: description.to_string(), data_hash: hash("record") });
+    }
+    entries
+}
+
+fn on_the_old_storage(name: &str) -> Vec<IntelligentData> {
+    let mut entries = memory(name, None);
+    entries[0].description = "{\"role\":\"memory/\"}".into();
+    entries[1].description = "{\"role\":\"framework\"}".into();
+    entries
+}
+
+fn stored(seal: SealId, names: &[&str]) -> Vec<AgentFile> {
+    let account = &seal.to_string()[..40];
+    let mut files: Vec<_> = names
+        .iter()
+        .map(|f| AgentFile {
+            account: account.into(),
+            hash: hash(f),
+            size: f.bytes().map(u64::from).sum(),
+        })
+        .collect();
+    files.sort_by_key(|f| f.hash);
+    files
+}
+
+fn save(seal: SealId, entries: &[IntelligentData], files: &[&str], loose: &[&str], again: &[&str]) -> AgentCommit {
+    save_from(seal, B256::ZERO, entries, files, loose, again)
+}
+
+fn save_from(
+    seal: SealId,
+    base: B256,
+    entries: &[IntelligentData],
+    files: &[&str],
+    loose: &[&str],
+    again: &[&str],
+) -> AgentCommit {
+    let named = |files: &[&str]| {
+        let files = stored(seal, files).into_iter();
+        files.map(|f| json!({"account": f.account, "hash": f.hash, "size": f.size})).collect::<Vec<_>>()
+    };
+    let payload = json!({
+        "v": 1, "seal_id": seal, "agent_id": "42", "base": base,
+        "entries": entries.iter().map(|e| json!({"description": e.description, "hash": e.data_hash})).collect::<Vec<_>>(),
+        "sealed_keys": entries.iter().map(|_| "0xaa").collect::<Vec<_>>(),
+        "files": named(files),
+        "loose": named(loose),
+        "again": again.iter().map(|f| hash(f)).collect::<Vec<_>>(),
+    });
+    AgentCommit::parse(&payload.to_string()).unwrap()
+}
+
+fn remembers(seal: SealId, name: &str, loose: &[&str], again: &[&str]) -> AgentCommit {
+    save(seal, &memory(name, None), &["framework", "skill", name], loose, again)
+}
+
+fn hours(n: i64) -> Duration {
+    Duration::hours(n)
+}
+
+async fn goes(store: &dyn CommitStore, newest: &AgentCommit, needed: &Needed, at_most: i64, at: DateTime<Utc>) -> Vec<AgentFile> {
+    store.choose_what_goes(newest.seal_id, newest.version(), needed, at_most, at).await.unwrap()
+}
+
+async fn eight_saves(store: &dyn CommitStore, seal: SealId, t: DateTime<Utc>) -> Vec<AgentCommit> {
+    let mut saves = vec![];
+    for n in 0..8 {
+        let loose: &[&str] = if n == 0 { &["loose"] } else { &[] };
+        saves.push(remembers(seal, &format!("m{}", n + 1), loose, &[]));
+        done(store, &saves[n], t + hours(n as i64)).await;
+    }
+    saves
+}
+
+async fn what_nobody_needs_goes(store: &dyn CommitStore, boots: &dyn Boots) {
+    let (seal, t, nobody) = (boots.agent().await, now(), Needed::default());
+    boots.boot(seal, ONE).await;
+    let saves = eight_saves(store, seal, t).await;
+    let newest = &saves[7];
+    let files = |names: &[&str]| stored(seal, names);
+    let bytes = |names: &[&str]| stored(seal, names).iter().map(|f| f.size).sum::<u64>();
+    let account = files(&["skill"])[0].account.clone();
+    let first = Needed { versions: vec![saves[0].version()], digests: vec![] };
+    let second = Needed { versions: vec![], digests: vec![keccak256(hash("m2"))] };
+    let on_chain = newest.version();
+    let last_six = ["framework", "skill", "m3", "m4", "m5", "m6", "m7", "m8"];
+    let with = |more: &[&'static str]| [&last_six[..], more].concat();
+
+    let day = t + hours(24) - secs(1);
+    assert!(!store.with_files_to_go(B256::ZERO, 1000, day).await.unwrap().contains(&seal));
+    assert_eq!(goes(store, newest, &nobody, 100, day).await, vec![], "nothing goes on the day it was last told");
+    let day = day + secs(1);
+    let listed = store.with_files_to_go(B256::ZERO, 1000, day).await.unwrap();
+    assert!(listed.contains(&seal) && listed.is_sorted());
+    assert!(!store.with_files_to_go(seal, 1000, day).await.unwrap().contains(&seal), "only those after it");
+    assert_eq!(store.with_files_to_go(B256::ZERO, 1, day).await.unwrap(), listed[..1]);
+
+    assert_eq!(store.kept_bytes(seal, on_chain, &nobody).await.unwrap(), Some(bytes(&last_six)));
+    assert_eq!(store.kept_bytes(seal, on_chain, &first).await.unwrap(), Some(bytes(&with(&["m1"]))));
+    assert_eq!(store.kept_bytes(seal, on_chain, &second).await.unwrap(), Some(bytes(&with(&["m2"]))));
+    assert_eq!(store.kept_bytes(seal, saves[6].version(), &nobody).await.unwrap(), None);
+    let later = t + hours(26);
+    assert_eq!(goes(store, &saves[6], &nobody, 100, later).await, vec![], "the chain is not at its newest save");
+    let more = take(store, &remembers(seal, "never", &[], &[]), t + hours(8)).await;
+    assert_eq!(goes(store, newest, &nobody, 100, later).await, vec![], "a save is under way");
+    settle(store, &more, &Outcome::Stale, t + hours(8)).await;
+
+    assert_eq!(goes(store, newest, &nobody, 100, day).await, files(&["loose"]), "m1 went out of use an hour later");
+    assert_eq!(goes(store, newest, &nobody, 1, later).await, files(&["loose"]), "it has not gone yet");
+    assert_eq!(goes(store, newest, &first, 100, later).await, files(&["loose", "m2"]));
+    store.stay(seal, &files(&["m2", "m3"])).await.unwrap();
+    assert_eq!(goes(store, newest, &second, 100, later).await, files(&["loose", "m1"]));
+    assert_eq!(goes(store, newest, &nobody, 100, later).await, files(&["loose", "m1", "m2"]));
+    assert_eq!(store.files_of(seal, saves[1].version()).await.unwrap(), None, "one of its files is on its way out");
+    assert_eq!(store.files_of(seal, saves[2].version()).await.unwrap(), Some(saves[2].files.clone()));
+    assert_eq!(store.kept_bytes(seal, on_chain, &first).await.unwrap(), Some(bytes(&last_six)), "m1 cannot be kept any more");
+    assert_eq!(store.held_bytes(&account).await.unwrap(), bytes(&with(&["loose", "m1", "m2", "never"])));
+    for file in files(&["loose", "m1", "m2", "m3"]) {
+        store.is_gone(seal, &file, later).await.unwrap();
+    }
+    let left = with(&["never"]);
+    assert_eq!(store.held_bytes(&account).await.unwrap(), bytes(&left), "m3 was never marked");
+    assert_eq!(store.files_held(&account).await.unwrap(), left.len() as u64);
+    assert!(store.crowded(9).await.unwrap().contains(&(account.clone(), 9)));
+    assert!(!store.crowded(10).await.unwrap().iter().any(|(of, _)| *of == account));
+    assert_eq!(goes(store, newest, &nobody, 100, later).await, vec![]);
+    assert!(!store.with_files_to_go(B256::ZERO, 1000, later).await.unwrap().contains(&seal));
+    let year = t + hours(24 * 365);
+    assert_eq!(goes(store, newest, &nobody, 100, year).await, files(&["never"]), "the present one and the five before it stay");
+    store.stay(seal, &files(&["m1"])).await.unwrap();
+    assert_eq!(store.files_of(seal, saves[0].version()).await.unwrap(), None, "what is gone does not come back by a word");
+}
+
+async fn what_is_gone_comes_back_when_it_is_uploaded_again(store: &dyn CommitStore, boots: &dyn Boots) {
+    let (seal, t, nobody) = (boots.agent().await, now(), Needed::default());
+    boots.boot(seal, ONE).await;
+    let saves = eight_saves(store, seal, t).await;
+    let files = |names: &[&str]| stored(seal, names);
+    let refused = |gone: &[&str], going: &[&str]| {
+        let told = files(&[gone, going].concat()).into_iter();
+        Submitted::Gone(told.map(|f| Going { hash: f.hash, gone: gone.iter().any(|name| hash(name) == f.hash) }).collect())
+    };
+    let names = |loose: &[&str], again: &[&str]| save(seal, &memory("m2", None), &["framework", "m1", "m2"], loose, again);
+    let at = t + hours(30);
+    assert_eq!(goes(store, &saves[7], &nobody, 100, at).await, files(&["loose", "m1", "m2"]));
+    let hand_in = |c: AgentCommit| async move { store.submit(&c, ONE, OWNER, at).await.unwrap() };
+    assert_eq!(hand_in(names(&[], &[])).await, refused(&[], &["m1", "m2"]));
+    assert_eq!(hand_in(names(&[], &["m1", "m2"])).await, refused(&[], &["m1", "m2"]), "what is there now may go still");
+    for file in files(&["loose", "m1"]) {
+        store.is_gone(seal, &file, at).await.unwrap();
+    }
+    assert_eq!(hand_in(names(&["loose"], &["m1"])).await, refused(&[], &["m2"]));
+    store.is_gone(seal, &files(&["m2"])[0], at).await.unwrap();
+    assert_eq!(hand_in(names(&["loose"], &[])).await, refused(&["m1", "m2"], &[]));
+    assert_eq!(hand_in(names(&["loose"], &["m1"])).await, refused(&["m2"], &[]));
+    let left = ["framework", "skill", "m3", "m4", "m5", "m6", "m7", "m8"];
+    let bytes = files(&left).iter().map(|f| f.size).sum::<u64>();
+    let account = files(&["m1"])[0].account.clone();
+    assert_eq!(store.held_bytes(&account).await.unwrap(), bytes, "a save that was refused changes nothing");
+
+    let open = take(store, &names(&["loose"], &["m1", "m2", "loose"]), at).await;
+    assert_eq!(goes(store, &saves[7], &nobody, 100, at).await, vec![]);
+    settle(store, &open, &Outcome::Failed("no".into()), at).await;
+    assert_eq!(store.files_of(seal, saves[0].version()).await.unwrap(), Some(saves[0].files.clone()), "all of it is there again");
+    let next = at + hours(24) - secs(1);
+    assert_eq!(goes(store, &saves[7], &nobody, 100, next).await, vec![], "told less than a day ago");
+    let told_again = take(store, &names(&[], &[]), next).await;
+    settle(store, &told_again, &Outcome::Failed("no".into()), next).await;
+    assert_eq!(goes(store, &saves[7], &nobody, 100, next + secs(1)).await, files(&["loose"]), "the others were told again");
+    done(store, &names(&[], &[]), next + hours(1)).await;
+    assert_eq!(goes(store, &names(&[], &[]), &nobody, 100, next + hours(100)).await, files(&["loose", "m3"]));
+}
+
 fn entry(name: &str) -> IntelligentData {
     IntelligentData {
         description: on_v2(name),
         data_hash: hash(name),
+    }
+}
+
+struct Family {
+    store: Arc<InMemoryCommitStore>,
+    deployments: Arc<InMemoryDeploymentRepo>,
+    chain: Arc<MockChain>,
+    known: FilesOnChain,
+}
+
+impl Family {
+    fn new() -> Self {
+        let (store, chain) = (InMemoryCommitStore::new(), Arc::new(MockChain::new()));
+        let deployments = Arc::new(InMemoryDeploymentRepo::new());
+        chain.updates.head.store(1_000, std::sync::atomic::Ordering::SeqCst);
+        let known = FilesOnChain {
+            commits: store.clone(),
+            chain: chain.clone(),
+            deployments: deployments.clone(),
+        };
+        Self { store, deployments, chain, known }
+    }
+
+    fn agent(&self, n: u8, id: Option<u64>, from: Option<SealId>, age: Duration) -> SealId {
+        let mut d = deployment_fixture(B256::repeat_byte(n));
+        d.agent_id = id.map(U256::from);
+        d.created_at = Utc::now() - age;
+        d.clone_params = from.map(|source_seal_id| CloneRetryParams {
+            source_seal_id,
+            name: "c".into(),
+            description: String::new(),
+            image: None,
+            authorization: Default::default(),
+            owner_signer: None,
+        });
+        self.deployments.seed(d.clone());
+        d.seal_id
+    }
+
+    fn shows(&self, id: u64, entries: Vec<IntelligentData>) {
+        self.chain.idata_of.lock().unwrap().insert(U256::from(id), entries);
+    }
+
+    async fn stays(&self, agent: SealId) -> Result<Needed, String> {
+        let (_, mut needed) = self.known.what_stays(agent).await.map_err(|e| e.to_string())?;
+        needed.versions.sort();
+        needed.versions.dedup();
+        needed.digests.sort();
+        Ok(needed)
+    }
+}
+
+fn version_with(name: &str, upstream: Option<B256>) -> B256 {
+    version_of(&memory(name, upstream))
+}
+
+fn needed(versions: &[B256], digests: &[B256]) -> Result<Needed, String> {
+    let mut needed = Needed { versions: versions.to_vec(), digests: digests.to_vec() };
+    needed.versions.sort();
+    needed.digests.sort();
+    Ok(needed)
+}
+
+#[tokio::test]
+async fn what_the_clones_of_an_agent_need_stays() {
+    let (f, young, old) = (Family::new(), hours(1), hours(24 * 8));
+    let source = f.agent(1, Some(1), None, old);
+    let from = |seal, base, name, upstream| save_from(seal, base, &memory(name, upstream), &[name, "framework"], &[], &[]);
+    for name in ["s1", "s2", "s3"] {
+        done(f.store.as_ref(), &from(source, B256::ZERO, name, None), now()).await;
+    }
+    f.shows(1, memory("s3", None));
+    assert_eq!(f.known.what_stays(source).await.unwrap().0, version_with("s3", None));
+    assert_eq!(f.stays(source).await, needed(&[], &[]));
+
+    let clone = f.agent(2, None, Some(source), young);
+    assert!(f.stays(source).await.unwrap_err().contains("not minted yet"));
+    assert!(f.known.kept_bytes(source).await.is_err());
+    f.agent(2, None, Some(source), old);
+    assert_eq!(f.stays(source).await, needed(&[], &[]), "it never came to be");
+    f.agent(2, Some(2), Some(source), young);
+    f.shows(2, vec![]);
+    assert!(f.stays(source).await.is_err(), "a node that has not seen its mint");
+    f.shows(2, vec![IntelligentData { description: "{\"role\":\"memory/\"}".into(), data_hash: hash("s1") }]);
+    assert_eq!(f.stays(source).await, needed(&[], &[]), "its data is on the old storage");
+    f.shows(2, memory("s1", None));
+    assert_eq!(f.stays(source).await, needed(&[version_with("s1", None)], &[]), "it reads what it was made from");
+    let kept: u64 = stored(source, &["framework", "s1", "s2", "s3"]).iter().map(|f| f.size).sum();
+    assert_eq!(f.known.kept_bytes(source).await.unwrap(), kept);
+
+    let grandchild = f.agent(3, Some(3), Some(clone), young);
+    f.shows(3, memory("s2", None));
+    assert_eq!(f.stays(source).await, needed(&[version_with("s1", None), version_with("s2", None)], &[]));
+    assert_eq!(f.stays(clone).await.unwrap_err(), "nobody knows where the data of a clone of it is", "it is its source's");
+    f.shows(3, memory("s9", None));
+    assert!(f.stays(source).await.is_err());
+
+    done(f.store.as_ref(), &from(clone, version_with("s1", None), "c1", None), now()).await;
+    f.shows(2, memory("c1", None));
+    f.shows(3, memory("c1", None));
+    assert_eq!(f.stays(source).await, needed(&[version_with("s1", None)], &[]), "the base of its next merge");
+    assert_eq!(f.stays(clone).await, needed(&[version_with("c1", None)], &[]));
+    let (second, third) = (keccak256(hash("s2")), keccak256(hash("s3")));
+    done(f.store.as_ref(), &from(clone, version_with("c1", None), "c2", Some(second)), now()).await;
+    done(f.store.as_ref(), &from(clone, version_with("c2", Some(second)), "c3", Some(second)), now()).await;
+    done(f.store.as_ref(), &from(clone, version_with("c3", Some(second)), "c4", Some(third)), now()).await;
+    let all = needed(&[version_with("s1", None)], &[second, third]);
+    assert_eq!(f.stays(source).await, all, "every version it has merged");
+    done(f.store.as_ref(), &from(grandchild, version_with("c1", None), "g1", None), now()).await;
+    let with_its_own = needed(&[version_with("s1", None), version_with("c1", None)], &[second, third]);
+    assert_eq!(f.stays(source).await, with_its_own);
+    let fourth = B256::repeat_byte(4);
+    f.deployments.note_merging(clone, fourth).await.unwrap();
+    let while_it_merges = needed(&[version_with("s1", None), version_with("c1", None)], &[second, third, fourth]);
+    assert_eq!(f.stays(source).await, while_it_merges, "a merge can wait for the owner for days");
+    assert_eq!(f.stays(grandchild).await, needed(&[], &[]));
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+async fn postgres_knows_the_clones_of_an_agent() {
+    let pool = empty_db().await;
+    let repo = PostgresDeploymentRepo::new(pool.clone());
+    let mock = InMemoryDeploymentRepo::new();
+    let [source, one, two, other] = [(); 4].map(|_| B256::from(rand::random::<[u8; 32]>()));
+    let id = U256::from(rand::random::<u64>());
+    for (seal, from, id) in [(source, None, None), (one, Some(source), Some(id)), (two, Some(source), None), (other, Some(one), None)] {
+        let mut d = deployment_fixture(seal);
+        d.agent_id = id;
+        d.created_at = now();
+        d.clone_params = from.map(|source_seal_id| CloneRetryParams {
+            source_seal_id,
+            name: "c".into(),
+            description: String::new(),
+            image: None,
+            authorization: Default::default(),
+            owner_signer: None,
+        });
+        mock.seed(d.clone());
+        repo.insert(&d).await.unwrap();
+        if let Some(id) = id {
+            sqlx::query("UPDATE deployments SET agent_id = $2 WHERE seal_id = $1").bind(seal.as_slice()).bind(id.to_string()).execute(&pool).await.unwrap();
+        }
+    }
+    for repo in [repo.as_ref() as &dyn DeploymentRepo, &mock] {
+        repo.note_merging(one, hash("then")).await.unwrap();
+        repo.note_merging(one, hash("now")).await.unwrap();
+    }
+    assert_eq!(repo.clones_of(source).await.unwrap().iter().filter_map(|c| c.merging).collect::<Vec<_>>(), [hash("now")]);
+    for (of, clones) in [(source, 2), (one, 1), (two, 0)] {
+        let known = repo.clones_of(of).await.unwrap();
+        assert_eq!(known.len(), clones);
+        let seen = |list: Vec<attestor_shared::types::CloneOf>| list.into_iter().map(|c| (c.seal_id, c.agent_id, c.merging)).collect::<Vec<_>>();
+        assert!(known.iter().all(|c| (c.created_at - now()).num_seconds().abs() < 60));
+        assert_eq!(seen(known), seen(mock.clones_of(of).await.unwrap()));
     }
 }
 

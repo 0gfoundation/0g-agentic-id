@@ -26,6 +26,7 @@ pub const LINEAGE_BACKFILL_LOCK_ID: i64 = 0x4154_5445_4c49_4e45; // "ATTELINE"
 /// The same for the hourly look at who pays for storage
 /// ([`crate::agent_storage::AgentStorage::tend`]).
 pub const STORAGE_TEND_LOCK_ID: i64 = 0x4154_5445_5354_4f52; // "ATTESTOR"
+pub const CLEAN_UP_LOCK_ID: i64 = 0x4154_5445_434c_4541;
 
 /// A session advisory lock held on a connection of its own, detached from
 /// the pool: no transaction stays open while it is held, and no pooled
@@ -1062,6 +1063,36 @@ impl DeploymentRepo for PostgresDeploymentRepo {
             .fetch_optional(&self.pool)
             .await?;
         Ok(row.as_ref().map(row_to_deployment).transpose()?)
+    }
+
+    async fn clones_of(&self, source: SealId) -> anyhow::Result<Vec<CloneOf>> {
+        let rows = sqlx::query(
+            r#"SELECT seal_id, agent_id, created_at, merging FROM deployments
+                WHERE clone_params->>'source_seal_id' = $1 AND clone_params IS NOT NULL ORDER BY seal_id"#,
+        )
+        .bind(source.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                let agent_id: Option<String> = row.try_get("agent_id")?;
+                Ok(CloneOf {
+                    seal_id: B256::try_from(row.try_get::<&[u8], _>("seal_id")?)?,
+                    agent_id: agent_id.as_deref().map(agent_id_from_text).transpose()?,
+                    created_at: row.try_get("created_at")?,
+                    merging: row.try_get::<Option<&[u8]>, _>("merging")?.map(B256::try_from).transpose()?,
+                })
+            })
+            .collect()
+    }
+
+    async fn note_merging(&self, clone: SealId, digest: B256) -> anyhow::Result<()> {
+        sqlx::query("UPDATE deployments SET merging = $2 WHERE seal_id = $1")
+            .bind(clone.as_slice())
+            .bind(digest.as_slice())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     async fn list_by_owner(&self, owner: Address) -> anyhow::Result<Vec<Deployment>> {

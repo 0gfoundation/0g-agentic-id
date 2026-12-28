@@ -20,6 +20,7 @@ use alloy::primitives::Bytes;
 use attestor_shared::{
     auth::merge::verify_merge_keys_request,
     auth::status::binding_hash,
+    commits::{digest_of, is_merged_role},
     data_key, AgentId, IntelligentData, MergeKeyEntry,
     MergeKeysRequest, MergeKeysResponse,
 };
@@ -97,7 +98,13 @@ pub async fn handle_keys(
             ApiError::not_found("the clone's source is not an agent of this attestor")
         })?;
     let (idatas, sealed) = match req.block {
-        None => current_version(&state, source_agent_id).await?,
+        None => {
+            let current = current_version(&state, source_agent_id).await?;
+            if let Some(digest) = digest_of(&current.0) {
+                state.deployments.note_merging(req.seal_id, digest).await?;
+            }
+            current
+        }
         // LEGACY(ecies-data-key)
         Some(block) => past_version(&state, clone_agent_id, source_agent_id, block).await?,
     };
@@ -254,19 +261,6 @@ async fn past_version(
 /// source commits between the reads.
 const MERGE_KEYS_READS: usize = 3;
 
-/// The roles an upstream merge takes. A copy of sealed `merge.TrackedRoles`
-/// (the SDK's `MERGED_ROLES` is another): change all of them together. sealed needs a key for every tracked role the
-/// source holds; one missing here fails every merge of a source holding it
-/// ("the attestor gave no key for … <role>").
-const MERGED_ROLES: [&str; 4] = ["APPEND_SYSTEM.md", "skills/", "memory/", "memory-public/"];
-
-fn is_merged_role(description: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(description)
-        .ok()
-        .and_then(|v| v.get("role").and_then(|r| r.as_str()).map(str::to_owned))
-        .is_some_and(|role| MERGED_ROLES.contains(&role.as_str()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -399,6 +393,8 @@ mod tests {
         let Json(resp) = call(&s, request(&s.clone_kp.priv_key)).await.unwrap();
         assert_eq!(resp.source_agent_id, U256::from(5u64));
         assert_eq!(resp.entries.len(), 1, "config roles are not handed out");
+        let merges = alloy::primitives::keccak256(B256::repeat_byte(0x33));
+        assert_eq!(s.deployments.merging.lock().unwrap().get(&CLONE_SEAL), Some(&merges));
         assert_eq!(resp.entries[0].data_description, r#"{"role":"skills/"}"#);
         assert_eq!(resp.entries[0].data_hash, B256::repeat_byte(0x33));
         let key = s
@@ -489,6 +485,7 @@ mod tests {
             .ecies_decrypt(&resp.entries[0].sealed_key, &s.clone_kp.priv_key)
             .unwrap();
         assert_eq!(key, vec![0x7u8; 32]);
+        assert!(s.deployments.merging.lock().unwrap().is_empty());
 
         for block in [90, 95, 97] {
             assert_eq!(at(block).await.unwrap_err().status, StatusCode::FORBIDDEN);

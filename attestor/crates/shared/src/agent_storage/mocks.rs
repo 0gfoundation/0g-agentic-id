@@ -259,6 +259,10 @@ impl AgentFiles for MockAgentFiles {
             .copied()
             .unwrap_or_default())
     }
+
+    async fn kept_bytes(&self, agent: SealId) -> anyhow::Result<u64> {
+        Ok(self.current_files(agent).await?.iter().map(|f| f.size).sum())
+    }
 }
 
 /// Whom each agent belongs to, as the test says.

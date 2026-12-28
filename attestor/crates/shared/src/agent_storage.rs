@@ -320,6 +320,11 @@ pub trait AgentFiles: Send + Sync {
     /// The size of all files that any commit has put into this storage account
     /// and nobody has deleted since, each file once.
     async fn held_bytes(&self, account: &str) -> anyhow::Result<u64>;
+
+    /// The size of what stays once the clean-up has run: the version on chain,
+    /// the ones before it that are kept, and what clones of the agent need, each
+    /// file once.
+    async fn kept_bytes(&self, agent: SealId) -> anyhow::Result<u64>;
 }
 
 /// Whom an agent belongs to at the moment.
@@ -359,6 +364,10 @@ impl AgentFiles for NoFiles {
     }
 
     async fn held_bytes(&self, _account: &str) -> anyhow::Result<u64> {
+        Ok(0)
+    }
+
+    async fn kept_bytes(&self, _agent: SealId) -> anyhow::Result<u64> {
         Ok(0)
     }
 }

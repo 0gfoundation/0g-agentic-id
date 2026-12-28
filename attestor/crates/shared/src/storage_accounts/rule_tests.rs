@@ -1748,6 +1748,9 @@ impl AgentFiles for AChainThatSaysNothing {
     async fn held_bytes(&self, _account: &str) -> anyhow::Result<u64> {
         Ok(0)
     }
+    async fn kept_bytes(&self, _agent: SealId) -> anyhow::Result<u64> {
+        Ok(0)
+    }
 }
 
 /// The reviewer's 8: a chain read is five seconds, and a start that never

@@ -5,6 +5,7 @@
 mod failed_deploy_tests;
 #[cfg(test)]
 mod stop_tests;
+mod clean_up;
 mod commits;
 mod jobs;
 mod lineage;
@@ -290,24 +291,24 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
-    storage_pass::spawn(
-        attestor_shared::storage_accounts::from_config(
-            &cfg,
-            kms.clone(),
-            &pool,
-            Arc::new(attestor_shared::commits::FilesOnChain {
-                commits: saved.clone(),
-                chain: ctx.chain.clone(),
-                deployments: ctx.deployments.clone(),
-            }),
-            Arc::new(attestor_shared::agent_storage::OwnersOnChain {
-                chain: ctx.chain.clone(),
-                deployments: ctx.deployments.clone(),
-            }),
-        )
-        .await?,
-        pool.clone(),
-    );
+    let files = Arc::new(attestor_shared::commits::FilesOnChain {
+        commits: saved.clone(),
+        chain: ctx.chain.clone(),
+        deployments: ctx.deployments.clone(),
+    });
+    let storage = attestor_shared::storage_accounts::from_config(
+        &cfg,
+        kms.clone(),
+        &pool,
+        files.clone(),
+        Arc::new(attestor_shared::agent_storage::OwnersOnChain {
+            chain: ctx.chain.clone(),
+            deployments: ctx.deployments.clone(),
+        }),
+    )
+    .await?;
+    storage_pass::spawn(storage.clone(), pool.clone());
+    clean_up::spawn(files, storage, pool.clone());
 
     // background sweep task — four responsibilities, same 60s tick:
     //  (a) job-queue retention (delete done/failed older than threshold)

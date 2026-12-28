@@ -292,6 +292,7 @@ pub struct MockChain {
     /// `sealed_keys_of` (for any agent_id). Seed via `seed_idata` to exercise
     /// clone reading the authoritative chain state.
     idata: Mutex<Vec<IntelligentData>>,
+    pub idata_of: Mutex<HashMap<AgentId, Vec<IntelligentData>>>,
     sealed_keys: Mutex<Vec<Bytes>>,
     /// Authorizer returned by `clone_authorizer_of` (0 = none). Seed via
     /// `set_clone_authorizer` (issue #133 contract-mode clone tests).
@@ -449,6 +450,7 @@ impl MockChain {
             owner_of_calls: AtomicUsize::new(0),
             block_timestamp_calls: AtomicUsize::new(0),
             idata: Mutex::new(Vec::new()),
+            idata_of: Mutex::default(),
             sealed_keys: Mutex::new(Vec::new()),
             authorizer: Mutex::new(Address::ZERO),
             can_clone_verdict: Mutex::new(None),
@@ -789,11 +791,14 @@ impl ChainClient for MockChain {
 
     async fn intelligent_datas_of(
         &self,
-        _agent_id: AgentId,
+        agent_id: AgentId,
     ) -> anyhow::Result<Vec<IntelligentData>> {
         let mut first = self.updates.reads.lock().unwrap();
         if !first.is_empty() {
             return first.remove(0);
+        }
+        if let Some(entries) = self.idata_of.lock().unwrap().get(&agent_id) {
+            return Ok(entries.clone());
         }
         Ok(self.idata.lock().unwrap().clone())
     }
@@ -2156,6 +2161,7 @@ pub struct InMemoryDeploymentRepo {
     settings_attempt_boots: Mutex<HashMap<SealId, (Option<i64>, SettingsBoot)>>,
     pub by_seal: Mutex<HashMap<SealId, Deployment>>,
     pub by_agent: Mutex<HashMap<AgentId, SealId>>,
+    pub merging: Mutex<HashMap<SealId, B256>>,
     /// Mirror of `last_heartbeat` (DB column not surfaced on the
     /// `Deployment` struct). Tests checking heartbeat freshness read
     /// from this map directly.
@@ -2471,6 +2477,7 @@ impl InMemoryDeploymentRepo {
             boot_authorizations: Mutex::new(HashMap::new()),
             by_seal: Mutex::new(HashMap::new()),
             by_agent: Mutex::new(HashMap::new()),
+            merging: Mutex::default(),
             heartbeats: Mutex::new(HashMap::new()),
             set_storage_stage_calls: AtomicU64::new(0),
             set_mint_stage_calls: AtomicU64::new(0),
@@ -3028,6 +3035,29 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
             "deployments unavailable"
         );
         Ok(self.by_seal.lock().unwrap().get(&seal_id).cloned())
+    }
+
+    async fn clones_of(&self, source: SealId) -> anyhow::Result<Vec<CloneOf>> {
+        let mut clones: Vec<_> = self
+            .by_seal
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|d| d.clone_params.as_ref().is_some_and(|c| c.source_seal_id == source))
+            .map(|d| CloneOf {
+                seal_id: d.seal_id,
+                agent_id: d.agent_id,
+                created_at: d.created_at,
+                merging: self.merging.lock().unwrap().get(&d.seal_id).copied(),
+            })
+            .collect();
+        clones.sort_by_key(|c| c.seal_id);
+        Ok(clones)
+    }
+
+    async fn note_merging(&self, clone: SealId, digest: B256) -> anyhow::Result<()> {
+        self.merging.lock().unwrap().insert(clone, digest);
+        Ok(())
     }
 
     async fn get_by_agent_id(&self, agent_id: AgentId) -> anyhow::Result<Option<Deployment>> {

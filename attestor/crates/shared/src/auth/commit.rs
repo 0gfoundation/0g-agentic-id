@@ -111,6 +111,8 @@ mod tests {
                 .collect();
             assert_eq!(told, files);
         }
+        assert_eq!(serde_json::json!(commit.again), v["again"]);
+        assert!(!commit.again.is_empty());
         let before: Vec<_> = v["base_entries"]
             .as_array()
             .unwrap()
