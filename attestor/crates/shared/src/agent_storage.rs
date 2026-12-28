@@ -8,6 +8,7 @@
 //! invites the agent to move at its next boot. Whoever has neither is asked
 //! for nothing.
 
+pub use crate::account_service::Deletion;
 use crate::types::SealId;
 use alloy::primitives::{Address, B256};
 use async_trait::async_trait;
@@ -199,6 +200,21 @@ pub struct OwnAccount {
     pub max_bytes: u64,
 }
 
+/// What deletes in one agent's storage account.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CleanUpKey {
+    pub account: String,
+    pub private_key: [u8; 32],
+}
+
+impl std::fmt::Debug for CleanUpKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CleanUpKey")
+            .field("account", &self.account)
+            .finish_non_exhaustive()
+    }
+}
+
 /// What one pass of [`AgentStorage::tend`] did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Tended {
@@ -262,6 +278,14 @@ pub trait AgentStorage: Send + Sync {
         &self,
         agents: &[(SealId, Address)],
     ) -> Result<HashMap<SealId, ListedStorage>, StorageError>;
+
+    /// The key to delete with in the agent's own storage account, made when it
+    /// is asked for the first time. None: it has no storage account.
+    async fn clean_up_key(&self, agent: SealId) -> Result<Option<CleanUpKey>, StorageError>;
+
+    /// Deletes one file there, at once and for everybody who reads it.
+    /// [`Deletion::NotServed`] is the same for every other file of the account.
+    async fn delete_file(&self, key: &CleanUpKey, hash: B256) -> Result<Deletion, StorageError>;
 
     /// The operator's own two steps, once for a network: the e-mail address
     /// without which the storage service takes no upload.
@@ -387,6 +411,14 @@ impl AgentStorage for NoStorage {
         _: &[(SealId, Address)],
     ) -> Result<HashMap<SealId, ListedStorage>, StorageError> {
         Ok(HashMap::new())
+    }
+
+    async fn clean_up_key(&self, _: SealId) -> Result<Option<CleanUpKey>, StorageError> {
+        Ok(None)
+    }
+
+    async fn delete_file(&self, _: &CleanUpKey, _: B256) -> Result<Deletion, StorageError> {
+        Err(StorageError::Off)
     }
 
     async fn send_notices_code(&self, _: &str) -> Result<(), StorageError> {

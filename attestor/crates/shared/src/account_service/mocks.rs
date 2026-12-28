@@ -5,11 +5,11 @@
 
 pub use super::address_of;
 use super::{
-    AccountError, AccountService, AddedKey, Card, CardState, KeyRole, NewKey, Standing,
+    AccountError, AccountService, AddedKey, Card, CardState, Deletion, KeyRole, NewKey, Standing,
     StorageMoney,
 };
 use crate::types::SealId;
-use alloy::primitives::Address;
+use alloy::primitives::{Address, B256};
 use async_trait::async_trait;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -36,6 +36,7 @@ pub enum AccountCall {
     LeaveCard(String, String),
     Money(String),
     Standing(Address),
+    DeleteFile(Address, B256),
     NoticesReady,
     SendNoticesCode(String),
     BindNotices(String),
@@ -66,6 +67,8 @@ struct State {
     /// With the storage account each one is for; the newest last.
     cards: Vec<(String, Card)>,
     poor: BTreeSet<String>,
+    /// What lies in each storage account.
+    files: BTreeMap<String, BTreeSet<B256>>,
     refusals: HashMap<&'static str, AccountError>,
     takes: HashMap<&'static str, Duration>,
     notices: Option<String>,
@@ -73,6 +76,29 @@ struct State {
 }
 
 impl State {
+    /// What the storage service says of a key, empty when it serves it.
+    fn verdict(&self, address: Address, now: i64) -> &'static str {
+        let Some(key) = self.keys.values().find(|k| k.address == address) else {
+            return "key_unknown";
+        };
+        if key.revoked || key.expires_at.is_some_and(|at| at <= now) {
+            return "key_revoked";
+        }
+        let card = self.cards.iter().rev().find(|(account, card)| {
+            *account == key.account_id
+                && matches!(card.state, CardState::Active | CardState::HandingBack)
+        });
+        match card {
+            None => "no_funds",
+            Some((_, card)) if card.state == CardState::HandingBack => "sponsor_ending",
+            Some((_, card)) if self.poor.contains(&card.sponsor_id) => "no_funds",
+            Some((account, card)) if self.accounts[account].used_micros >= card.cap_micros => {
+                "sponsor_cap"
+            }
+            Some(_) => "",
+        }
+    }
+
     fn only_own_key(&mut self, asked: &NewKey, live: &AddedKey) {
         if asked.role != KeyRole::Own {
             return;
@@ -220,6 +246,18 @@ impl MockAccountService {
         state.accounts.get_mut(account_id).unwrap().used_micros = micros;
     }
 
+    /// A file comes to lie in a storage account.
+    pub fn stores(&self, account_id: &str, hash: B256) {
+        let mut state = self.state.lock().unwrap();
+        state.files.entry(account_id.into()).or_default().insert(hash);
+    }
+
+    pub fn files_in(&self, account_id: &str) -> Vec<B256> {
+        let state = self.state.lock().unwrap();
+        let files = state.files.get(account_id);
+        files.map(|f| f.iter().copied().collect()).unwrap_or_default()
+    }
+
     pub fn key(&self, private_key: &[u8; 32]) -> Option<MockKey> {
         let address = address_of(private_key);
         let state = self.state.lock().unwrap();
@@ -323,7 +361,12 @@ impl AccountService for MockAccountService {
         let now = self.at();
         if let Some((id, known)) = state.keys.iter_mut().find(|(_, k)| k.address == address) {
             let live = !known.revoked && known.expires_at.map_or(true, |at| at > now);
-            if !live || known.account_id != key.account_id || known.holder != key.holder {
+            let cleans = |role: KeyRole| role == KeyRole::Cleaner;
+            if !live
+                || known.account_id != key.account_id
+                || known.holder != key.holder
+                || cleans(known.role) != cleans(key.role)
+            {
                 return Err(AccountError::KeyTaken);
             }
             known.role = key.role;
@@ -337,12 +380,15 @@ impl AccountService for MockAccountService {
             return Ok(added);
         }
         let expires_at = match key.role {
-            KeyRole::Own => None,
+            KeyRole::Own | KeyRole::Cleaner => None,
             KeyRole::Guest { expires_at, .. } => Some(expires_at),
         };
         state.made += 1;
         let key_id = format!("key-{}", state.made);
-        let principal_id = format!("principal-{}-{:#x}", key.account_id, key.holder);
+        let principal_id = match key.role {
+            KeyRole::Cleaner => format!("principal-{}-clean-up", key.account_id),
+            _ => format!("principal-{}-{:#x}", key.account_id, key.holder),
+        };
         let added = AddedKey {
             key_id: key_id.clone(),
             principal_id: principal_id.clone(),
@@ -484,37 +530,37 @@ impl AccountService for MockAccountService {
         self.take("standing", AccountCall::Standing(address))
             .await?;
         let now = self.at();
-        let state = self.state.lock().unwrap();
-        let stop = |reason: &str| {
-            Ok(Standing {
-                serves: false,
-                reason: reason.into(),
-                resets_at: None,
-            })
-        };
-        let Some(key) = state.keys.values().find(|k| k.address == address) else {
-            return stop("key_unknown");
-        };
-        if key.revoked || key.expires_at.is_some_and(|at| at <= now) {
-            return stop("key_revoked");
+        let reason = self.state.lock().unwrap().verdict(address, now);
+        Ok(Standing {
+            serves: reason.is_empty(),
+            reason: reason.into(),
+            resets_at: None,
+        })
+    }
+
+    async fn delete_file(
+        &self,
+        private_key: &[u8; 32],
+        hash: B256,
+    ) -> Result<Deletion, AccountError> {
+        let address = address_of(private_key);
+        self.take("delete_file", AccountCall::DeleteFile(address, hash))
+            .await?;
+        let now = self.at();
+        let mut state = self.state.lock().unwrap();
+        let reason = state.verdict(address, now);
+        if !reason.is_empty() {
+            return Ok(Deletion::NotServed(reason.into()));
         }
-        let card = state.cards.iter().rev().find(|(account, card)| {
-            *account == key.account_id
-                && matches!(card.state, CardState::Active | CardState::HandingBack)
-        });
-        match card {
-            None => stop("no_funds"),
-            Some((_, card)) if card.state == CardState::HandingBack => stop("sponsor_ending"),
-            Some((_, card)) if state.poor.contains(&card.sponsor_id) => stop("no_funds"),
-            Some((account, card)) if state.accounts[account].used_micros >= card.cap_micros => {
-                stop("sponsor_cap")
-            }
-            Some(_) => Ok(Standing {
-                serves: true,
-                reason: String::new(),
-                resets_at: None,
-            }),
+        let key = state.keys.values().find(|k| k.address == address);
+        let key = key.expect("it is served").clone();
+        if key.role != KeyRole::Cleaner {
+            return Ok(Deletion::NotServed("limit_delete".into()));
         }
+        if let Some(files) = state.files.get_mut(&key.account_id) {
+            files.remove(&hash);
+        }
+        Ok(Deletion::Gone)
     }
 
     async fn notices_ready(&self) -> Result<bool, AccountError> {
@@ -688,6 +734,50 @@ mod tests {
         assert_eq!(money.kept_until, Some(ends + GRACE_SECS));
         assert_eq!(reason(&s, 3).await, "key_revoked");
         assert_eq!(s.add_key(&asked).await, Err(AccountError::KeyTaken));
+    }
+
+    #[tokio::test]
+    async fn only_the_clean_up_deletes_and_only_while_somebody_pays() {
+        let s = MockAccountService::new();
+        let account = s.open(AGENT).await.unwrap();
+        let elsewhere = s.open(OTHER).await.unwrap();
+        s.add_key(&own(&account, 1)).await.unwrap();
+        let cleaner = |account: &str, secret: u8| NewKey {
+            role: KeyRole::Cleaner,
+            ..own(account, secret)
+        };
+        let key = s.add_key(&cleaner(&account, 2)).await.unwrap();
+        assert_eq!(s.add_key(&cleaner(&account, 2)).await.unwrap(), key);
+        assert_eq!(
+            s.add_key(&own(&account, 2)).await,
+            Err(AccountError::KeyTaken)
+        );
+        assert_eq!(
+            s.add_key(&cleaner(&elsewhere, 2)).await,
+            Err(AccountError::KeyTaken)
+        );
+        let (old, new) = (B256::repeat_byte(0xa1), B256::repeat_byte(0xa2));
+        for hash in [old, new] {
+            s.stores(&account, hash);
+            s.stores(&elsewhere, hash);
+        }
+        let said = |word: &str| Ok(Deletion::NotServed(word.into()));
+        assert_eq!(s.delete_file(&[9; 32], old).await, said("key_unknown"));
+        assert_eq!(s.delete_file(&[2; 32], old).await, said("no_funds"));
+        let card = s.offer(&account, "wang", 1_000_000);
+        s.take_card(&account, &card).await.unwrap();
+        assert_eq!(s.delete_file(&[1; 32], old).await, said("limit_delete"));
+        assert_eq!(s.files_in(&account), [old, new]);
+        for _ in 0..2 {
+            assert_eq!(s.delete_file(&[2; 32], old).await, Ok(Deletion::Gone));
+            assert_eq!(s.files_in(&account), [new]);
+        }
+        s.hand_back(&card);
+        assert_eq!(s.delete_file(&[2; 32], new).await, said("sponsor_ending"));
+        s.revoke(&key.key_id);
+        assert_eq!(s.delete_file(&[2; 32], new).await, said("key_revoked"));
+        assert_eq!(s.files_in(&account), [new]);
+        assert_eq!(s.files_in(&elsewhere), [old, new]);
     }
 
     #[tokio::test]

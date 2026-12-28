@@ -127,6 +127,25 @@ async fn the_store_protects_its_writers(
             .unwrap(),
         "the account is set only while it is null"
     );
+    let before = store.get(a).await.unwrap().unwrap();
+    let cleaner = RowWrite::Cleaner {
+        number: 3,
+        address: owner(0x7c),
+    };
+    assert!(!store.write(a, &second.id, &cleaner).await.unwrap());
+    assert_eq!(store.get(a).await.unwrap().unwrap(), before);
+    assert!(store.write(a, &third.id, &cleaner).await.unwrap());
+    let with_a_cleaner = StorageRow {
+        cleaner_number: 3,
+        cleaner_address: Some(owner(0x7c)),
+        ..before
+    };
+    assert_eq!(store.get(a).await.unwrap().unwrap(), with_a_cleaner);
+    assert_eq!(
+        store.get_many(&[a]).await.unwrap().remove(&a),
+        Some(with_a_cleaner),
+        "the clean-up's key is beside the agent's own"
+    );
     assert!(
         !store.is_empty().await.unwrap(),
         "an agent with an account is not nobody"
@@ -2339,6 +2358,21 @@ impl AccountService for Losing {
         if self.lost("standing") {
             return Err(AccountError::Unavailable {
                 op: "standing",
+                why: "the answer was lost".into(),
+            });
+        }
+        answer
+    }
+
+    async fn delete_file(
+        &self,
+        private_key: &[u8; 32],
+        hash: B256,
+    ) -> Result<crate::account_service::Deletion, AccountError> {
+        let answer = self.inner.delete_file(private_key, hash).await;
+        if self.lost("delete_file") {
+            return Err(AccountError::Unavailable {
+                op: "delete_file",
                 why: "the answer was lost".into(),
             });
         }

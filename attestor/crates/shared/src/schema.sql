@@ -640,6 +640,8 @@ CREATE TABLE IF NOT EXISTS storage_accounts (
     turn text, turn_until timestamptz,
     created_at timestamptz not null default now()
 );
+ALTER TABLE storage_accounts ADD COLUMN IF NOT EXISTS cleaner_number integer not null default 0;
+ALTER TABLE storage_accounts ADD COLUMN IF NOT EXISTS cleaner_address text;
 CREATE TABLE IF NOT EXISTS storage_guests (
     account_id text not null, seal_id bytea not null, owner text not null,
     key_number integer not null, key_id text not null, key_address text not null, key_principal text not null,

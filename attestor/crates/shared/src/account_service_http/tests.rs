@@ -1144,6 +1144,14 @@ fn add_key_routes() -> Vec<((&'static str, &'static str), Vec<(u16, String)>)> {
             vec![(204, String::new())],
         ),
         (
+            ("PUT", "/v1/principals/*/limits/storage/read"),
+            vec![(204, String::new())],
+        ),
+        (
+            ("PUT", "/v1/principals/*/limits/storage/hot"),
+            vec![(204, String::new())],
+        ),
+        (
             ("PUT", "/v1/principals/*/budgets/*"),
             vec![(204, String::new())],
         ),
@@ -1309,6 +1317,60 @@ async fn add_key_registers_a_guest_key_with_upload_off_and_a_budget() {
         .unwrap();
     let body: serde_json::Value = serde_json::from_slice(&register.body).unwrap();
     assert_eq!(body["expires_at"], 1800784714);
+}
+
+#[tokio::test]
+async fn the_clean_ups_key_may_delete_and_nothing_else() {
+    let mut routes = add_key_routes();
+    routes.push((
+        ("GET", "/v1/accounts/*/services"),
+        vec![(200, services_answer(&[&format!("agent {AGENT:#x}")]))],
+    ));
+    let rig = rig(&routes);
+    let service = service(&rig);
+    let cleaner = crate::account_service::NewKey {
+        role: crate::account_service::KeyRole::Cleaner,
+        ..registered_key()
+    };
+    let added = service.inner.add_key(&cleaner).await.unwrap();
+    assert_eq!(added.principal_id, SERVICE_ID, "not the agent's own");
+    assert_eq!(added.expires_at, None);
+    let mut puts = paths_of(&rig, "PUT");
+    puts.sort();
+    assert_eq!(
+        puts,
+        ["hot", "publish", "read", "upload"].map(|what| format!(
+            "/v1/principals/01a2aca3-50e3-7864-981e-640e4dded01f/limits/storage/{what}"
+        ))
+    );
+    assert_eq!(deletes(&rig), Vec::<String>::new());
+    let requests = rig.server.requests.lock().unwrap();
+    let body_of = |method: &str, tail: &str| {
+        let sent = requests
+            .iter()
+            .find(|r| r.method == method && r.path.ends_with(tail))
+            .unwrap();
+        serde_json::from_slice::<serde_json::Value>(&sent.body).unwrap()
+    };
+    for what in ["hot", "publish", "read", "upload"] {
+        assert_eq!(
+            body_of("PUT", &format!("/{what}")),
+            serde_json::json!({"value": 0})
+        );
+    }
+    assert_eq!(body_of("POST", "/services")["name"], "clean-up");
+    let create = requests
+        .iter()
+        .find(|r| r.path.ends_with("/services") && r.method == "POST")
+        .unwrap();
+    assert_eq!(
+        create.headers["idempotency-key"],
+        format!("agentdna-svc-{ORG_ID}-clean-up")
+    );
+    let register = body_of("POST", "/keys");
+    assert_eq!(register["name"], "clean-up");
+    assert_eq!(register["principal_id"], SERVICE_ID);
+    assert!(register.get("expires_at").is_none());
 }
 
 #[tokio::test]
@@ -2138,6 +2200,184 @@ async fn anything_else_from_the_relayer_is_unavailable() {
             "{status}"
         );
     }
+}
+
+const DELETED: &str =
+    r#"{"fileId":"7421","deletedAt":1798190004,"deletedNow":true,"erasing":12}"#;
+
+fn a_hash() -> alloy::primitives::B256 {
+    alloy::primitives::B256::repeat_byte(0xab)
+}
+
+fn payouts() -> alloy::primitives::Address {
+    settings("http://127.0.0.1:9").payouts
+}
+
+fn file_path() -> String {
+    format!("/v1/files/{}", "ab".repeat(32))
+}
+
+#[test]
+fn a_delete_is_signed_as_the_storage_sdk_signs_it() {
+    let digest = standing::delete_digest(payouts(), 16602, a_hash(), 1798190000);
+    assert_eq!(
+        hex::encode(digest),
+        "9d5e9a45f1e9ff498d63f286dac717cd27fe2600a3c3169607a545852a0e2397"
+    );
+    assert_eq!(
+        standing::standing_signature(&[0x42; 32], &digest),
+        "0x24add48b76923d6774f441c464673b5aac6ee25b60369ca52bddf05300586bed406bae975bd161ea42e4d4e9addad51421fad3dbafa7041ec15bc294401c173601"
+    );
+    for other in [
+        standing::delete_digest(payouts(), 16661, a_hash(), 1798190000),
+        standing::delete_digest(payouts(), 16602, a_hash(), 1798190001),
+        standing::delete_digest(payouts(), 16602, Default::default(), 1798190000),
+        standing::delete_digest(Default::default(), 16602, a_hash(), 1798190000),
+    ] {
+        assert_ne!(other, digest);
+    }
+}
+
+#[tokio::test]
+async fn a_delete_names_one_file_and_carries_the_keys_own_signature() {
+    let path = file_path();
+    let rig = rig(&[(("DELETE", &path), vec![(200, DELETED.into())])]);
+    let service = standing_service(&rig.server.url);
+    let said = service.inner.delete_file(&[0x42; 32], a_hash()).await;
+    assert_eq!(said, Ok(crate::account_service::Deletion::Gone));
+    let requests = rig.server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let sent = &requests[0];
+    assert_eq!((sent.method.as_str(), &sent.path), ("DELETE", &path));
+    let signed_at: u64 = sent.headers["x-0g-signed-at"].parse().unwrap();
+    assert!(signed_at.abs_diff(unix_now() as u64) <= 60);
+    let digest = standing::delete_digest(payouts(), 16602, a_hash(), signed_at);
+    assert_eq!(
+        sent.headers["x-0g-signature"],
+        standing::standing_signature(&[0x42; 32], &digest)
+    );
+    assert!(!sent.headers.contains_key("authorization"));
+    assert!(sent.body.is_empty());
+}
+
+#[tokio::test]
+async fn what_the_storage_service_says_to_a_delete() {
+    use crate::account_service::Deletion;
+    let flat = |code: &str, reason: &str, word: &str, retry: bool| {
+        format!(
+            r#"{{"code":"{code}","reason":"{reason}","message":"m","retry":{retry},"accountReason":"{word}","consoleUrl":"https://console.test/x"}}"#
+        )
+    };
+    let not_served = |word: &str| Ok(Deletion::NotServed(word.into()));
+    let no_answer = |why: &str| {
+        Err(AccountError::Unavailable {
+            op: "delete_file",
+            why: why.into(),
+        })
+    };
+    let nothing_there =
+        r#"{"code":"NotFound","reason":"","message":"0xabc has no file","retry":false}"#;
+    let another_route = r#"{"error":{"code":"not_found","message":"no such route"}}"#;
+    let cases: Vec<(u16, String, Result<Deletion, AccountError>)> = vec![
+        (200, DELETED.into(), Ok(Deletion::Gone)),
+        (
+            200,
+            DELETED.replace("true", "false").replace("12", "0"),
+            Ok(Deletion::Gone),
+        ),
+        (404, nothing_there.into(), Ok(Deletion::Gone)),
+        (
+            402,
+            flat("FailedPrecondition", "ACCOUNT", "no_funds", false),
+            not_served("no_funds"),
+        ),
+        (
+            402,
+            flat("FailedPrecondition", "ACCOUNT", "sponsor_cap", false),
+            not_served("sponsor_cap"),
+        ),
+        (
+            403,
+            flat("PermissionDenied", "ACCOUNT", "limit_delete", false),
+            not_served("limit_delete"),
+        ),
+        (
+            401,
+            flat("Unauthenticated", "ACCOUNT", "key_unknown", false),
+            not_served("key_unknown"),
+        ),
+        (
+            503,
+            flat("Unavailable", "ACCOUNT", "account_unavailable", true),
+            no_answer("status 503"),
+        ),
+        (
+            503,
+            flat("Aborted", "ACCOUNT", "contention", true),
+            no_answer("status 503"),
+        ),
+        (
+            401,
+            flat("Unauthenticated", "AUTHORIZATION_MISMATCH", "", false),
+            no_answer("status 401"),
+        ),
+        (404, "<html>no</html>".into(), no_answer("status 404")),
+        (404, another_route.into(), no_answer("status 404")),
+        (200, "{}".into(), no_answer("the answer cannot be read")),
+        (200, "<html>".into(), no_answer("the answer cannot be read")),
+        (429, String::new(), no_answer("status 429")),
+        (302, String::new(), no_answer("status 302")),
+    ];
+    let path = file_path();
+    for (status, body, wanted) in cases {
+        let rig = rig(&[(("DELETE", &path), vec![(status, body.clone())])]);
+        let service = standing_service(&rig.server.url);
+        let said = service.inner.delete_file(&[0x42; 32], a_hash()).await;
+        assert_eq!(said, wanted, "{status} {body}");
+        assert_eq!(count(&rig, "DELETE", &path), 1, "{status} {body}");
+    }
+    let said = standing_service("http://127.0.0.1:9")
+        .inner
+        .delete_file(&[0x42; 32], a_hash())
+        .await;
+    assert!(matches!(said, Err(AccountError::Unavailable { .. })));
+}
+
+#[tokio::test]
+async fn a_delete_goes_by_the_storage_services_clock() {
+    let server_time = unix_now() as u64 + 3600;
+    let date = chrono::DateTime::from_timestamp(server_time as i64, 0)
+        .unwrap()
+        .format("%a, %d %b %Y %H:%M:%S GMT")
+        .to_string();
+    let (url, seen) = standing_rig(Arc::new(move |signed_at| {
+        if signed_at.abs_diff(server_time) <= 300 {
+            (200, DELETED.into(), None)
+        } else {
+            (
+                401,
+                r#"{"code":"Unauthenticated","reason":"AUTHORIZATION_EXPIRED","message":"clock","retry":true}"#.into(),
+                Some(date.clone()),
+            )
+        }
+    }))
+    .await;
+    let service = standing_service(&url);
+    let said = service.inner.delete_file(&[0x42; 32], a_hash()).await;
+    assert_eq!(said, Ok(crate::account_service::Deletion::Gone));
+    let seen = seen.lock().unwrap();
+    assert_eq!((seen.len(), seen[1]), (2, server_time));
+}
+
+#[tokio::test]
+async fn standing_takes_a_page_that_is_missing_for_no_answer() {
+    let body = r#"{"code":"NotFound","reason":"","message":"no such route","retry":false}"#;
+    let (url, _) = standing_rig(Arc::new(move |_| (404, body.into(), None))).await;
+    let said = standing_service(&url).inner.standing(&[0x42; 32]).await;
+    assert!(
+        matches!(&said, Err(AccountError::Unavailable { why, .. }) if why == "status 404"),
+        "{said:?}"
+    );
 }
 
 const MAIL: &str = "storage-notices-1798192713@agentdna.example.com";

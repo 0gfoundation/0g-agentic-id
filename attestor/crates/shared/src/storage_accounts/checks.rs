@@ -7,8 +7,9 @@ use crate::account_service::{
     AccountError, AccountService, Card, CardState, Standing, StorageMoney,
 };
 use crate::agent_storage::{
-    AgentFile, AgentFiles, AgentOwners, AgentStorage, CardStanding, ListedStorage, Offer,
-    OwnAccount, OwnStorage, ReadKey, StorageAccess, StorageError, StorageView, Tended, Whose,
+    AgentFile, AgentFiles, AgentOwners, AgentStorage, CardStanding, CleanUpKey, Deletion,
+    ListedStorage, Offer, OwnAccount, OwnStorage, ReadKey, StorageAccess, StorageError,
+    StorageView, Tended, Whose,
 };
 use crate::config::StorageAccounts;
 use crate::kms::KmsClient;
@@ -17,15 +18,15 @@ use alloy::primitives::{Address, B256};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-const AWAY: &str = "the 0G account service cannot be reached at the moment; try again";
+pub(super) const AWAY: &str = "the 0G account service cannot be reached at the moment; try again";
 const NOT_READ: &str = "the attestor cannot read its records at the moment; try again";
 const NO_LIST: &str = "the attestor cannot read the agent's list of files at the moment; try again";
 const NO_OWNER: &str =
     "the attestor cannot tell at the moment whom the agent belongs to; try again";
-const KEYMAKER: &str = "the key maker cannot be reached at the moment; try again";
+pub(super) const KEYMAKER: &str = "the key maker cannot be reached at the moment; try again";
 const KEYS_NOT_READY: &str =
     "the keys to this agent's storage are not ready; start the agent again";
-const BROKEN_KEY: &str =
+pub(super) const BROKEN_KEY: &str =
     "a key to this agent's storage does not work; AgentDNA has to repair it";
 const SWITCHED_OFF: &str =
     "storage from 0G accounts is switched off here at the moment; try again later";
@@ -589,6 +590,14 @@ impl AgentStorage for AccountStorage {
                 ))
             })
             .collect())
+    }
+
+    async fn clean_up_key(&self, agent: SealId) -> Result<Option<CleanUpKey>, StorageError> {
+        self.cleaner_of(agent).await
+    }
+
+    async fn delete_file(&self, key: &CleanUpKey, hash: B256) -> Result<Deletion, StorageError> {
+        self.delete_with(key, hash).await
     }
 
     async fn send_notices_code(&self, address: &str) -> Result<(), StorageError> {

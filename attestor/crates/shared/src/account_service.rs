@@ -13,7 +13,7 @@
 //! the storage service; [`mocks::MockAccountService`] is the one for tests.
 
 use crate::types::SealId;
-use alloy::primitives::Address;
+use alloy::primitives::{Address, B256};
 use async_trait::async_trait;
 
 /// Who gets a key in a storage account.
@@ -24,6 +24,9 @@ pub enum KeyRole {
     /// Another agent that has to read what lies there. It stores nothing, its
     /// key ends by itself, and it may cost its host this much a month.
     Guest { expires_at: i64, month_micros: i64 },
+    /// The attestor's own, for the files nobody needs any more. It deletes and
+    /// does nothing else. `holder` is the agent whose storage account it is.
+    Cleaner,
 }
 
 /// A key to be registered. Whoever asks for it derived it and keeps nothing
@@ -32,7 +35,8 @@ pub enum KeyRole {
 pub struct NewKey {
     pub account_id: String,
     /// The agent that gets it. An agent has one principal in an account, found
-    /// by its seal id, whatever number of keys it has had there.
+    /// by its seal id, whatever number of keys it has had there. The clean-up
+    /// has one too, which is no agent's.
     pub holder: SealId,
     pub role: KeyRole,
     pub private_key: [u8; 32],
@@ -98,6 +102,17 @@ pub struct Standing {
     /// `no_funds`, `sponsor_ending`, …), empty when it does.
     pub reason: String,
     pub resets_at: Option<i64>,
+}
+
+/// What came of asking for a file to be deleted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Deletion {
+    /// It is not there any more: deleted now, deleted before, or never there.
+    Gone,
+    /// The storage service does nothing for this account now, and nothing was
+    /// deleted. Its word: `no_funds`, `sponsor_cap`, `sponsor_ending`, … when
+    /// nobody pays, `key_unknown`, `limit_delete`, … about the key.
+    NotServed(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -179,6 +194,15 @@ pub trait AccountService: Send + Sync {
     /// Asks the storage service with the key itself.
     async fn standing(&self, private_key: &[u8; 32]) -> Result<Standing, AccountError>;
 
+    /// Deletes the file with these bytes from the account of a
+    /// [`KeyRole::Cleaner`] key, at once and for everybody who reads there.
+    /// Asked for again it is gone too.
+    async fn delete_file(
+        &self,
+        private_key: &[u8; 32],
+        hash: B256,
+    ) -> Result<Deletion, AccountError>;
+
     /// Whether the notices user has its e-mail address now. Without one no
     /// agent can store anything.
     async fn notices_ready(&self) -> Result<bool, AccountError>;
@@ -213,6 +237,24 @@ pub fn storage_key_material(
     m.extend_from_slice(account_id.as_bytes());
     m.extend_from_slice(holder.as_slice());
     m.extend_from_slice(owner.as_slice());
+    m.extend_from_slice(&number.to_be_bytes());
+    m
+}
+
+/// What the clean-up's key in a storage account is derived from. It belongs to
+/// nobody's agent and never leaves the attestor, so it is the same one
+/// whoever owns the agent.
+pub fn cleaner_key_material(
+    chain_id: u64,
+    contract: Address,
+    account_id: &str,
+    number: u32,
+) -> Vec<u8> {
+    let mut m = Vec::with_capacity(16 + 8 + 20 + 36 + 4);
+    m.extend_from_slice(b"0g-storage-clean");
+    m.extend_from_slice(&chain_id.to_be_bytes());
+    m.extend_from_slice(contract.as_slice());
+    m.extend_from_slice(account_id.as_bytes());
     m.extend_from_slice(&number.to_be_bytes());
     m
 }
@@ -279,6 +321,11 @@ mod tests {
             storage_key_material(16602, Address::repeat_byte(0x5c), a, seal, wang, 1),
             account_user_material(AccountUser::Owner, 16602, contract),
             account_user_material(AccountUser::Notices, 16602, contract),
+            cleaner_key_material(16602, contract, a, 1),
+            cleaner_key_material(16602, contract, a, 2),
+            cleaner_key_material(16602, contract, b, 1),
+            cleaner_key_material(16661, contract, a, 1),
+            cleaner_key_material(16602, Address::repeat_byte(0x5c), a, 1),
             seal_material(16602, contract, seal),
         ];
         for (i, one) in all.iter().enumerate() {
@@ -290,7 +337,11 @@ mod tests {
         assert_eq!(&all[0][..14], b"0g-storage-key");
         assert_eq!(&all[0][110..130], wang.as_slice());
         assert_eq!(&all[0][130..], [0, 0, 0, 1]);
-        assert!(all[..9].iter().all(|m| m.len() != all[9].len()));
+        assert_eq!(all[9].len(), 84);
+        assert_eq!(&all[9][..16], b"0g-storage-clean");
+        assert_eq!(&all[9][44..80], a.as_bytes());
+        assert_eq!(&all[9][80..], [0, 0, 0, 1]);
+        assert!(all[..14].iter().all(|m| m.len() != all[14].len()));
     }
 
     #[test]

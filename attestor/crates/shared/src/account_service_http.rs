@@ -1,5 +1,5 @@
 use crate::account_service::{
-    account_user_material, AccountService, AccountUser, AddedKey, Card, NewKey, Standing,
+    account_user_material, AccountService, AccountUser, AddedKey, Card, Deletion, NewKey, Standing,
     StorageMoney,
 };
 use crate::config::{Config, StorageAccounts};
@@ -175,6 +175,14 @@ impl AccountService for HttpAccountService {
         private_key: &[u8; 32],
     ) -> Result<Standing, crate::account_service::AccountError> {
         self.inner.standing(private_key).await
+    }
+
+    async fn delete_file(
+        &self,
+        private_key: &[u8; 32],
+        hash: alloy::primitives::B256,
+    ) -> Result<Deletion, crate::account_service::AccountError> {
+        self.inner.delete_file(private_key, hash).await
     }
 
     async fn notices_ready(&self) -> Result<bool, crate::account_service::AccountError> {

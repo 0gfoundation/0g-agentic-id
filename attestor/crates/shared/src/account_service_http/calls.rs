@@ -750,19 +750,28 @@ impl Inner {
         if !id_is_uuid(&key.account_id) {
             return Err(refused(OP, "not_found"));
         }
-        let name = format!("agent {:#x}", key.holder);
-        let address = super::session::address_of(&key.private_key);
-        let principal_id = self
-            .principal_of(&key.account_id, &name, format!("{:#x}", key.holder))
-            .await?;
-        let mut puts = vec!["publish", "delete"];
-        let budget = match key.role {
-            crate::account_service::KeyRole::Own => None,
-            crate::account_service::KeyRole::Guest { month_micros, .. } => {
-                puts.push("upload");
-                Some(month_micros)
-            }
+        let (name, tail, puts, budget) = match key.role {
+            crate::account_service::KeyRole::Own => (
+                format!("agent {:#x}", key.holder),
+                format!("{:#x}", key.holder),
+                vec!["publish", "delete"],
+                None,
+            ),
+            crate::account_service::KeyRole::Guest { month_micros, .. } => (
+                format!("agent {:#x}", key.holder),
+                format!("{:#x}", key.holder),
+                vec!["publish", "delete", "upload"],
+                Some(month_micros),
+            ),
+            crate::account_service::KeyRole::Cleaner => (
+                "clean-up".to_string(),
+                "clean-up".to_string(),
+                vec!["publish", "upload", "read", "hot"],
+                None,
+            ),
         };
+        let address = super::session::address_of(&key.private_key);
+        let principal_id = self.principal_of(&key.account_id, &name, tail).await?;
         let mut calls: Vec<
             std::pin::Pin<
                 Box<dyn std::future::Future<Output = Result<Vec<u8>, AccountError>> + Send + '_>,
@@ -821,7 +830,8 @@ impl Inner {
             address: format!("{address:#x}"),
             expires_at: match key.role {
                 crate::account_service::KeyRole::Guest { expires_at, .. } => Some(expires_at),
-                crate::account_service::KeyRole::Own => None,
+                crate::account_service::KeyRole::Own
+                | crate::account_service::KeyRole::Cleaner => None,
             },
             name: name.clone(),
             nonce: nonce.nonce,

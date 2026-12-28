@@ -11,10 +11,13 @@ use sqlx::PgPool;
 use std::sync::Arc;
 
 mod checks;
+mod clean;
 mod rows;
 mod settle;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod clean_tests;
 #[cfg(test)]
 mod owner_tests;
 #[cfg(test)]

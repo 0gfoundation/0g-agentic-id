@@ -193,6 +193,18 @@ impl AccountService for Net {
         self.call("standing", async move { inner.standing(&key).await })
             .await
     }
+
+    async fn delete_file(
+        &self,
+        private_key: &[u8; 32],
+        hash: alloy::primitives::B256,
+    ) -> Result<crate::account_service::Deletion, AccountError> {
+        let (inner, key) = (self.inner.clone(), *private_key);
+        self.call("delete_file", async move {
+            inner.delete_file(&key, hash).await
+        })
+        .await
+    }
     async fn notices_ready(&self) -> Result<bool, AccountError> {
         Ok(true)
     }

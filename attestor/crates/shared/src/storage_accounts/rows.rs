@@ -72,6 +72,10 @@ pub struct StorageRow {
     /// When it was last attempted, successful or not. The pass reads the rows
     /// that were attempted last first.
     pub tried_at: i64,
+    /// The clean-up's key in this account: the number it was derived with, 0
+    /// while there is none, and its address.
+    pub cleaner_number: u32,
+    pub cleaner_address: Option<Address>,
 }
 
 impl StorageRow {
@@ -93,6 +97,8 @@ impl StorageRow {
             ends_at: None,
             read_ms: 0,
             tried_at: 0,
+            cleaner_number: 0,
+            cleaner_address: None,
         }
     }
 }
@@ -148,6 +154,11 @@ pub enum RowWrite {
     },
     /// The number that was reached, so the next request goes on from there.
     NumberReached(u32),
+    /// The clean-up's key that was made.
+    Cleaner {
+        number: u32,
+        address: Address,
+    },
 }
 
 /// What one reading of the cards says, for the row's `state`, `ends_at`,
@@ -307,6 +318,10 @@ fn apply_write(kept: &mut Kept, what: &RowWrite) -> bool {
             kept.row.key_owner = Some(*owner);
         }
         RowWrite::NumberReached(number) => kept.row.key_number = *number,
+        RowWrite::Cleaner { number, address } => {
+            kept.row.cleaner_number = *number;
+            kept.row.cleaner_address = Some(*address);
+        }
     }
     true
 }
@@ -506,9 +521,11 @@ struct RawAccount {
     ends_at: Option<i64>,
     read_ms: i64,
     tried_at: i64,
+    cleaner_number: i32,
+    cleaner_address: Option<String>,
 }
 
-const ACCOUNT_COLUMNS: &str = "seal_id,account_id,key_number,key_id,key_address,key_principal,key_owner,card_id,card_owner,cap_micros,wanted_card,wanted_owner,state,ends_at,read_ms,tried_at";
+const ACCOUNT_COLUMNS: &str = "seal_id,account_id,key_number,key_id,key_address,key_principal,key_owner,card_id,card_owner,cap_micros,wanted_card,wanted_owner,state,ends_at,read_ms,tried_at,cleaner_number,cleaner_address";
 
 impl TryFrom<RawAccount> for StorageRow {
     type Error = anyhow::Error;
@@ -532,6 +549,8 @@ impl TryFrom<RawAccount> for StorageRow {
             ends_at: raw.ends_at,
             read_ms: raw.read_ms,
             tried_at: raw.tried_at,
+            cleaner_number: raw.cleaner_number.max(0) as u32,
+            cleaner_address: raw.cleaner_address.and_then(|a| a.parse().ok()),
         })
     }
 }
@@ -746,6 +765,17 @@ impl StorageStore for PostgresStorageStore {
             .bind(agent.as_slice())
             .bind(turn)
             .bind(*number as i32)
+            .execute(&self.pool)
+            .await?
+            .rows_affected(),
+            RowWrite::Cleaner { number, address } => sqlx::query(
+                "UPDATE storage_accounts SET cleaner_number=$3, cleaner_address=$4 \
+                 WHERE seal_id=$1 AND turn=$2",
+            )
+            .bind(agent.as_slice())
+            .bind(turn)
+            .bind(*number as i32)
+            .bind(format!("{address:#x}"))
             .execute(&self.pool)
             .await?
             .rows_affected(),

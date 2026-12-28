@@ -24,6 +24,8 @@ pub enum StorageCall {
         reader: SealId,
     },
     Listed(Vec<(SealId, Address)>),
+    CleanUpKey(SealId),
+    DeleteFile(String, B256),
     SendNoticesCode(String),
     BindNotices(String, String),
     Tend,
@@ -35,6 +37,10 @@ pub struct MockAgentStorage {
     pub boot: Mutex<Option<StorageAccess>>,
     pub merge: Mutex<Option<StorageAccess>>,
     pub list: Mutex<HashMap<SealId, ListedStorage>>,
+    /// The agents that have something to delete with, and in which account.
+    pub cleaners: Mutex<HashMap<SealId, CleanUpKey>>,
+    /// The word with which the storage service serves an account no more.
+    pub not_served: Mutex<HashMap<String, String>>,
     refusals: Mutex<HashMap<&'static str, StorageError>>,
     takes: Mutex<HashMap<&'static str, Duration>>,
     calls: Mutex<Vec<StorageCall>>,
@@ -60,6 +66,8 @@ impl MockAgentStorage {
             boot: Default::default(),
             merge: Default::default(),
             list: Default::default(),
+            cleaners: Default::default(),
+            not_served: Default::default(),
             refusals: Default::default(),
             takes: Default::default(),
             calls: Default::default(),
@@ -165,6 +173,19 @@ impl AgentStorage for MockAgentStorage {
         let mut list = self.list.lock().unwrap().clone();
         list.retain(|agent, _| agents.iter().any(|(asked, _)| asked == agent));
         Ok(list)
+    }
+
+    async fn clean_up_key(&self, agent: SealId) -> Result<Option<CleanUpKey>, StorageError> {
+        self.take("clean_up_key", StorageCall::CleanUpKey(agent))
+            .await?;
+        Ok(self.cleaners.lock().unwrap().get(&agent).cloned())
+    }
+
+    async fn delete_file(&self, key: &CleanUpKey, hash: B256) -> Result<Deletion, StorageError> {
+        let call = StorageCall::DeleteFile(key.account.clone(), hash);
+        self.take("delete_file", call).await?;
+        let word = self.not_served.lock().unwrap().get(&key.account).cloned();
+        Ok(word.map_or(Deletion::Gone, Deletion::NotServed))
     }
 
     async fn send_notices_code(&self, address: &str) -> Result<(), StorageError> {
