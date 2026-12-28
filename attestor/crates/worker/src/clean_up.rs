@@ -79,7 +79,10 @@ async fn clean(
     let commits: &dyn CommitStore = files.commits.as_ref();
     let now = clock::now();
     let going = commits.choose_what_goes(agent, on_chain, &needed, MOST_FILES_IN_A_PASS, now).await?;
-    anyhow::ensure!(going.iter().all(|f| f.account == key.account), "some of its files are in another account");
+    if going.iter().any(|f| f.account != key.account) {
+        commits.stay(agent, &going, now).await?;
+        anyhow::bail!("some of its files are on record in another account");
+    }
     let (mut left, mut silent) = (going.as_slice(), None);
     while !left.is_empty() {
         let (some, rest) = left.split_at(left.len().min(AT_ONCE));
@@ -312,6 +315,22 @@ mod tests {
         assert_eq!(w.pass().await, Cleaned { agents: 1, files: 3, bytes: 30, held_back: 1 }, "what is new goes first");
         w.storage.silent.lock().unwrap().clear();
         assert_eq!(w.pass().await, Cleaned { agents: 1, files: 3, bytes: 30, held_back: 0 });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_is_on_record_in_another_account_is_not_deleted() {
+        let w = world();
+        let agent = w.agent(1, None);
+        w.eight_saves(agent).await;
+        tokio::time::sleep(A_DAY).await;
+        let key = CleanUpKey { account: "account 2".into(), private_key: [7; 32] };
+        let own = w.storage.cleaners.lock().unwrap().insert(agent, key).unwrap();
+        assert_eq!(w.pass().await, Cleaned { held_back: 1, ..Cleaned::default() });
+        assert_eq!(w.deleted(), []);
+        let first = w.save(agent, "v1", &[]).version();
+        assert!(w.store.files_of(agent, first).await.unwrap().is_some(), "nothing is marked");
+        w.storage.cleaners.lock().unwrap().insert(agent, own);
+        assert_eq!(w.pass().await, Cleaned { agents: 1, files: 2, bytes: 20, held_back: 0 });
     }
 
     #[tokio::test(start_paused = true)]

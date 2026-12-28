@@ -88,6 +88,7 @@ async fn postgres_keeps_the_wallets_book_like_the_mock() {
                 pg.known(from).await.unwrap(),
                 "seed {seed}, step {step}"
             );
+            assert_eq!(mock.open().await.unwrap(), pg.open().await.unwrap(), "seed {seed}, step {step}");
             let since = now - Duration::seconds(rng.gen_range(0..2000));
             assert_eq!(
                 mock.raised_since(since).await.unwrap(),

@@ -331,6 +331,10 @@ pub trait ChainClient: Send + Sync {
         anyhow::bail!("update_i_data: not supported by this chain client")
     }
 
+    async fn update_out(&self, _update: &Update) -> anyhow::Result<Option<SentUpdate>> {
+        Ok(None)
+    }
+
     async fn updates_left(&self) -> anyhow::Result<Option<u64>> {
         Ok(None)
     }

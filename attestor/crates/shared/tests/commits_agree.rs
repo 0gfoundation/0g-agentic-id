@@ -1464,6 +1464,7 @@ async fn all(store: &dyn CommitStore, boots: &dyn Boots) {
     accounts_with_many_files(store, boots).await;
     one_that_gives_its_place_has_its_price(store, boots).await;
     what_nobody_needs_goes(store, boots).await;
+    an_agent_is_looked_at_as_soon_as_something_may_go(store, boots).await;
     what_is_gone_comes_back_when_it_is_uploaded_again(store, boots).await;
 }
 
@@ -2647,6 +2648,20 @@ async fn what_nobody_needs_goes(store: &dyn CommitStore, boots: &dyn Boots) {
     assert_eq!(store.files_of(seal, saves[0].version()).await.unwrap(), None, "what is gone does not come back by a word");
 }
 
+async fn an_agent_is_looked_at_as_soon_as_something_may_go(store: &dyn CommitStore, boots: &dyn Boots) {
+    let (seal, t) = (boots.agent().await, now());
+    boots.boot(seal, ONE).await;
+    let year = t + hours(24 * 365);
+    for n in 1..=7 {
+        let save = remembers(seal, &format!("m{n}"), &[]);
+        done(store, &save, t + hours(n)).await;
+        let listed = store.with_files_to_go(B256::ZERO, 1000, year).await.unwrap().contains(&seal);
+        let goes = goes(store, &save, &[], 100, year).await;
+        assert_eq!(goes, if n == 7 { stored(seal, &["m1"]) } else { vec![] }, "after {n} saves");
+        assert_eq!(listed, n == 7, "after {n} saves");
+    }
+}
+
 async fn what_is_gone_comes_back_when_it_is_uploaded_again(store: &dyn CommitStore, boots: &dyn Boots) {
     let (seal, t, nobody) = (boots.agent().await, now(), []);
     boots.boot(seal, ONE).await;
@@ -2751,27 +2766,36 @@ async fn what_stays_is_said_by_the_chain_and_by_the_clones() {
 #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
 async fn postgres_knows_the_versions_that_clones_use() {
     let pool = empty_db().await;
-    let (pg, mock) = (PostgresDeploymentRepo::new(pool.clone()), InMemoryDeploymentRepo::new());
     sqlx::query("DELETE FROM deployments").execute(&pool).await.unwrap();
-    let [source, one, two, other, found, nobody] = [(); 6].map(|_| B256::from(rand::random::<[u8; 32]>()));
-    for (seal, from) in [(source, None), (one, Some(source)), (two, Some(source)), (other, Some(one)), (found, None)] {
+    let (pg, mock) = (PostgresDeploymentRepo::new(pool.clone()), InMemoryDeploymentRepo::new());
+    let (store, boots) = (PostgresCommitStore::new(pool.clone()), Pg(pool.clone()));
+    let source = boots.agent().await;
+    boots.boot(source, ONE).await;
+    mock.seed(deployment_fixture(source));
+    let [one, two, other, found, nobody] = [(); 5].map(|_| B256::from(rand::random::<[u8; 32]>()));
+    for (seal, from) in [(one, Some(source)), (two, Some(source)), (other, Some(one)), (found, None)] {
         mock.seed(made_from(seal, from));
         pg.insert(&made_from(seal, from)).await.unwrap();
     }
-    for repo in [pg.as_ref() as &dyn DeploymentRepo, &mock] {
+    let made = |name: &str| commit(source, &[name], &[(name, 1)]);
+    let version = |name: &str| made(name).version();
+    for name in ["a", "b", "c", "d", "e", "f"] {
+        done(store.as_ref(), &made(name), now()).await;
+    }
+    let given_up = take(store.as_ref(), &made("g"), now()).await;
+    settle(store.as_ref(), &given_up, &Outcome::Failed("no".into()), now()).await;
+    let sorted = |names: &[&str]| BTreeSet::from_iter(names.iter().map(|n| version(n))).into_iter().collect::<Vec<_>>();
+    for (repo, more) in [(pg.as_ref() as &dyn DeploymentRepo, vec![]), (&mock, vec!["g", "x"])] {
         assert!(repo.versions_used_by_clones(source).await.unwrap().is_empty());
-        for (clone, version) in [(one, "a"), (one, "b"), (one, "a"), (two, "b"), (two, "c"), (other, "d")] {
-            repo.note_source_version(clone, hash(version)).await.unwrap();
+        for (clone, name) in [(one, "a"), (one, "b"), (one, "a"), (two, "b"), (two, "x"), (two, "g"), (source, "f")] {
+            repo.note_source_version(clone, version(name)).await.unwrap();
         }
-        let sorted = |names: &[&str]| BTreeSet::from_iter(names.iter().map(|n| hash(n))).into_iter().collect::<Vec<_>>();
-        assert_eq!(repo.versions_used_by_clones(source).await.unwrap(), sorted(&["a", "b", "c"]));
-        assert_eq!(repo.versions_used_by_clones(one).await.unwrap(), sorted(&["d"]));
-        assert!(repo.versions_used_by_clones(two).await.unwrap().is_empty());
-        assert!(repo.note_source_version(nobody, hash("a")).await.is_err());
-        repo.note_source_version(found, hash("e")).await.unwrap();
-        assert_eq!(repo.versions_used_by_clones(source).await.unwrap(), sorted(&["a", "b", "c", "e"]), "its source is not known");
-        assert_eq!(repo.versions_used_by_clones(one).await.unwrap(), sorted(&["d", "e"]));
-        assert!(repo.versions_used_by_clones(found).await.unwrap().is_empty(), "it is not its own clone");
+        let used = |names: &[&'static str]| sorted(&[names, &more[..]].concat());
+        assert_eq!(repo.versions_used_by_clones(source).await.unwrap(), used(&["a", "b"]), "it is not its own clone");
+        repo.note_source_version(other, version("d")).await.unwrap();
+        repo.note_source_version(found, version("e")).await.unwrap();
+        assert_eq!(repo.versions_used_by_clones(source).await.unwrap(), used(&["a", "b", "d", "e"]), "whoever says so");
+        assert!(repo.note_source_version(nobody, version("a")).await.is_err());
     }
     let noted: i64 = sqlx::query_scalar("SELECT cardinality(source_versions)::bigint FROM deployments WHERE seal_id = $1")
         .bind(one.as_slice())

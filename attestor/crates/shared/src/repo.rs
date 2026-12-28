@@ -1081,11 +1081,12 @@ impl DeploymentRepo for PostgresDeploymentRepo {
 
     async fn versions_used_by_clones(&self, source: SealId) -> anyhow::Result<Vec<B256>> {
         let versions: Vec<Vec<u8>> = sqlx::query_scalar(
-            r#"SELECT DISTINCT unnest(source_versions) AS version FROM deployments
-                WHERE COALESCE(clone_params->>'source_seal_id', '') IN ($1, '') AND source_versions <> '{}'
-                  AND seal_id <> $2 ORDER BY version"#,
+            r#"SELECT DISTINCT version FROM agent_commits
+                WHERE seal_id = $1 AND state = 'done'
+                  AND version IN (SELECT unnest(source_versions) FROM deployments
+                                   WHERE source_versions <> '{}' AND seal_id <> $1)
+                ORDER BY version"#,
         )
-        .bind(source.to_string())
         .bind(source.as_slice())
         .fetch_all(&self.pool)
         .await?;

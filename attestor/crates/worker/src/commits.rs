@@ -87,9 +87,8 @@ enum Ended {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Trouble {
-    IsOut,
+    MayLand,
     NoRoom,
-    Unread,
     Outside,
     TooDear,
 }
@@ -166,8 +165,8 @@ fn given_up(
     let is_old = (now - taken_at).num_seconds() > GIVE_UP_FOR_A_GONE_CONTAINER_SECS;
     (now - tried_at).num_seconds() > GIVE_UP_TRYING_SECS
         && match trouble {
-            Trouble::IsOut => false,
-            Trouble::NoRoom | Trouble::Unread => !of_present_boot && is_old,
+            Trouble::MayLand => false,
+            Trouble::NoRoom => !of_present_boot && is_old,
             Trouble::Outside => of_present_boot || is_old,
             Trouble::TooDear => true,
         }
@@ -208,11 +207,41 @@ async fn drive(chain: &dyn ChainClient, commits: &dyn CommitStore, open: OpenCom
         why,
         trouble,
     };
+    let mut update = Update {
+        agent_id: commit.agent_id,
+        entries: commit.entries,
+        sealed_keys: commit.sealed_keys,
+        base: commit.base,
+        owner: open.owner,
+        not_before: open.not_before,
+    };
     let mut sent = open.tx_hash.zip(open.sent_at);
     let (mut elsewhere, mut refusals, mut looks, mut reverts) = (0, 0, 0, open.reverts);
     loop {
+        if sent.is_none() {
+            match chain.update_out(&update).await {
+                Ok(None) => {}
+                Ok(Some(out)) => {
+                    let now = clock::now();
+                    if !write_down(seal_id, number, || commits.sent(seal_id, number, claim, out, now)).await {
+                        return Ended::Lost;
+                    }
+                    sent = Some((out.tx_hash, now));
+                }
+                Err(error) => {
+                    return again(
+                        format!("the wallet's own calls could not be looked up: {error:#}"),
+                        Trouble::MayLand,
+                    )
+                }
+            }
+        }
         if let Some((tx_hash, at)) = sent {
             match chain.transaction_outcome(tx_hash).await {
+                Ok(TransactionOutcome::Mined(receipt)) if receipt.block_number < open.not_before => {
+                    tracing::warn!(?seal_id, number, ?tx_hash, "commit: that was the transaction of an older one with the same content");
+                    sent = None;
+                }
                 Ok(TransactionOutcome::Mined(receipt)) if receipt.success => {
                     return Ended::Mined(Outcome::Done {
                         tx_hash: Some(receipt.tx_hash),
@@ -250,7 +279,7 @@ async fn drive(chain: &dyn ChainClient, commits: &dyn CommitStore, open: OpenCom
                         return Ended::Again {
                             after: PENDING_PAUSE,
                             why: format!("its transaction {tx_hash:#x} is not mined yet"),
-                            trouble: Trouble::IsOut,
+                            trouble: Trouble::MayLand,
                         };
                     }
                     tokio::time::sleep(IDLE).await;
@@ -258,7 +287,7 @@ async fn drive(chain: &dyn ChainClient, commits: &dyn CommitStore, open: OpenCom
                 Err(error) => {
                     return again(
                         format!("its transaction could not be looked up: {error:#}"),
-                        Trouble::IsOut,
+                        Trouble::MayLand,
                     )
                 }
             }
@@ -269,7 +298,7 @@ async fn drive(chain: &dyn ChainClient, commits: &dyn CommitStore, open: OpenCom
             Err(error) => {
                 return again(
                     format!("the agent's entries could not be read: {error:#}"),
-                    Trouble::Unread,
+                    Trouble::MayLand,
                 )
             }
         };
@@ -289,21 +318,14 @@ async fn drive(chain: &dyn ChainClient, commits: &dyn CommitStore, open: OpenCom
             Err(error) => {
                 return again(
                     format!("the agent's owner could not be read: {error:#}"),
-                    Trouble::Unread,
+                    Trouble::Outside,
                 )
             }
         };
-        let update = Update {
-            agent_id: commit.agent_id,
-            entries: commit.entries.clone(),
-            sealed_keys: commit.sealed_keys.clone(),
-            base: live,
-            owner: open.owner,
-            not_before: open.not_before,
-        };
+        update.base = live;
         let answer = match refused {
             Some(refused) => Err(refused.into()),
-            None => chain.update_i_data(update).await,
+            None => chain.update_i_data(update.clone()).await,
         };
         match answer {
             Ok(update) => {
@@ -354,11 +376,15 @@ async fn drive(chain: &dyn ChainClient, commits: &dyn CommitStore, open: OpenCom
                         again(why.into(), Trouble::TooDear)
                     };
                 }
-                None => {
+                None if matches!(chain.update_out(&update).await, Ok(None)) => {
                     return again(
                         format!("its transaction could not be sent: {error:#}"),
                         Trouble::Outside,
                     )
+                }
+                None => {
+                    tracing::warn!(?seal_id, number, "commit: its transaction may be out all the same: {error:#}");
+                    tokio::time::sleep(IDLE).await;
                 }
             },
         }
@@ -926,14 +952,11 @@ mod tests {
         let ago = |seconds| now - Age::seconds(seconds);
         let (long, very_long) = (GIVE_UP_TRYING_SECS + 1, GIVE_UP_FOR_A_GONE_CONTAINER_SECS + 1);
         for (trouble, present, tried, taken, over) in [
-            (IsOut, true, very_long, very_long, false),
-            (IsOut, false, very_long, very_long, false),
+            (MayLand, true, very_long, very_long, false),
+            (MayLand, false, very_long, very_long, false),
             (NoRoom, true, very_long, very_long, false),
             (NoRoom, false, long, long, false),
             (NoRoom, false, long, very_long, true),
-            (Unread, true, very_long, very_long, false),
-            (Unread, false, long, long, false),
-            (Unread, false, long, very_long, true),
             (Outside, true, long, long, true),
             (Outside, false, long, long, false),
             (Outside, false, long, very_long, true),
@@ -968,6 +991,24 @@ mod tests {
             let mut open = w.store.claim("w", clock::now()).await.unwrap().unwrap();
             open.of_present_boot = present;
             assert_eq!(w.work_on(open).await, None, "the worker was away for hours");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_is_out_already_is_followed_unless_it_is_an_older_one_with_the_same_content() {
+        for (not_before, is_ours) in [(9, true), (10, false)] {
+            let w = world("a");
+            w.chain.updates.head.store(30, Ordering::SeqCst);
+            let mut open = w.take(&commit("a", "b"), clock::now()).await;
+            open.not_before = not_before;
+            let out = SentUpdate { tx_hash: B256::repeat_byte(7), gas: GAS_OF_A_SAVE };
+            w.chain.updates.out.lock().unwrap().push(out);
+            w.chain.mined_in(out.tx_hash, 9);
+            let Some(Outcome::Done { tx_hash, block }) = w.work_on(open).await else {
+                panic!("not done: {not_before}");
+            };
+            assert_eq!((tx_hash == Some(out.tx_hash), block), (is_ours, if is_ours { 9 } else { 31 }));
+            assert_eq!(w.sent(), usize::from(!is_ours));
         }
     }
 

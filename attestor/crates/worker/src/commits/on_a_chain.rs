@@ -558,6 +558,30 @@ async fn what_went_out_unnoticed_is_not_given_up_while_no_node_answers() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn what_was_cut_off_while_it_was_sent_is_not_given_up() {
+    for (agents, last, hangs) in [(3, false, 45), (4, false, 45), (12, false, 45), (6, true, 45), (6, true, 500)] {
+        let net = Net::new(agents, 1, |w| w.writes_hang = true);
+        for n in 0..agents {
+            net.hand_in(&save_from(n, "a", "b", last, 0)).await;
+            if last {
+                net.store.know(seal(n), gone());
+            }
+        }
+        let work = net.work((4, 10));
+        sleep(minutes(hangs)).await;
+        net.sim.set(|w| w.writes_hang = false);
+        net.all_settled_within(minutes(10)).await;
+        sleep(minutes(30)).await;
+        for n in 0..agents {
+            let is_there = net.on_chain(n) == version("b");
+            let outcome = net.outcome(n, 1).await.unwrap();
+            assert_eq!(matches!(outcome, Outcome::Done { .. }), is_there, "{agents} saves, {hangs} min, {n}: {outcome:?}");
+        }
+        work.abort();
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn workers_that_are_killed_at_any_moment_pay_nothing_twice() {
     for (workers, seed) in [(1, 1), (1, 2), (2, 3), (2, 4)] {
         let (agents, each) = (20, 6);
@@ -962,7 +986,11 @@ fn troubles() -> u64 {
 
 fn trouble(w: &mut World, rng: &mut StdRng, agents: usize) -> String {
     let node = rng.gen_range(0..w.pools.len());
-    match rng.gen_range(0..13) {
+    match rng.gen_range(0..14) {
+        13 => {
+            w.writes_hang = !w.writes_hang;
+            format!("no answer to what is sent: {}", w.writes_hang)
+        }
         11 => {
             w.suggested = [1, 4, 9, 40][rng.gen_range(0..4)] * GWEI;
             format!("the nodes recommend {} gwei", w.suggested / GWEI)
@@ -1042,6 +1070,7 @@ fn all_is_well_again(w: &mut World) {
     (w.min_tip, w.balance, w.producing, w.paused) = (3 * GWEI, 1000 * OG, true, false);
     (w.refuses, w.answers_lost, w.reverts, w.version) = (None, 0, 0, "1.5.0".into());
     (w.suggested, w.slots, w.answers_only) = (4 * GWEI, None, vec![false; w.pools.len()]);
+    w.writes_hang = false;
 }
 
 async fn give_up_by_hand(net: &Net) -> Option<Sent> {
@@ -1055,13 +1084,19 @@ fn nth_save(k: usize) -> String {
     if k == 0 { "a".into() } else { format!("v{k}") }
 }
 
-async fn a_container(net: Arc<Net>, n: usize, seed: u64, until: Instant) -> usize {
+async fn a_container(net: Arc<Net>, n: usize, seed: u64, until: Instant) -> Vec<B256> {
     let mut rng = StdRng::seed_from_u64(seed * 1000 + n as u64);
-    let (mut made, mut on_chain) = (0, 0);
+    let (mut made, mut on_chain, mut landed) = (0, 0, vec![]);
     while Instant::now() < until {
         sleep(Duration::from_secs(rng.gen_range(20..1200))).await;
-        made += 1;
-        let c = save(n, &nth_save(on_chain), &nth_save(made));
+        let next = match rng.gen_range(0..3) {
+            0 => rng.gen_range(0..=made),
+            _ => {
+                made += 1;
+                made
+            }
+        };
+        let c = save(n, &nth_save(on_chain), &nth_save(next));
         let number = loop {
             match net.store.submit(&c, BOOT, OWNER, clock::now()).await.unwrap() {
                 Submitted::Open(number) => break number,
@@ -1076,25 +1111,29 @@ async fn a_container(net: Arc<Net>, n: usize, seed: u64, until: Instant) -> usiz
             }
         };
         let live = net.on_chain(n);
-        on_chain = (0..=made).rev().find(|k| version(&nth_save(*k)) == live).unwrap();
+        let before = std::mem::replace(&mut on_chain, (0..=made).find(|k| version(&nth_save(*k)) == live).unwrap());
         if matches!(outcome, Outcome::Done { .. }) {
-            assert_eq!(on_chain, made, "agent {n}: it is told as saved, and it is not");
+            assert_eq!(on_chain, next, "agent {n}: it is told as saved, and it is not");
+            landed.extend((before != next).then_some(live));
+        } else {
+            assert_eq!(on_chain, before, "agent {n}: {outcome:?}, and the chain has moved");
         }
     }
-    made
+    landed
 }
 
-async fn cards(sim: Sim, agent: usize, seed: u64, until: Instant) -> Option<String> {
+async fn cards(sim: Sim, agent: usize, seed: u64, until: Instant) -> (Option<String>, Vec<String>) {
     let (chain, mut rng) = (sim.client((4, 10)), StdRng::seed_from_u64(seed + 99));
-    let mut newest = None;
+    let (mut newest, mut unclear) = (None, vec![]);
     while Instant::now() < until {
         sleep(Duration::from_secs(rng.gen_range(60..1800))).await;
         let card = format!("https://cards/{}.json", rng.gen::<u32>());
-        if chain.set_agent_uri(id(agent), card.clone()).await.is_ok() {
-            newest = Some(card);
+        match chain.set_agent_uri(id(agent), card.clone()).await {
+            Ok(_) => (newest, unclear) = (Some(card), vec![]),
+            Err(_) => unclear.push(card),
         }
     }
-    newest
+    (newest, unclear)
 }
 
 #[tokio::test(start_paused = true)]
@@ -1138,24 +1177,20 @@ async fn whatever_happens_every_save_lands_once_or_not_at_all_and_nothing_stays_
             let made_by = tokio::time::timeout(minutes(120), container).await;
             made.push(made_by.unwrap_or_else(|_| panic!("a save is stuck, {}", context())).unwrap());
         }
-        let newest_card = tokio::time::timeout(minutes(60), card).await.unwrap().unwrap();
+        let (newest_card, unclear) = tokio::time::timeout(minutes(60), card).await.unwrap().unwrap();
         sleep(minutes(45)).await;
         if net.mined("empty") == 0 {
             let there = net.sim.set(|w| w.state().uris.get(&id(agents)).cloned());
-            assert_eq!(there, newest_card, "{}", context());
+            assert!(there == newest_card || unclear.iter().any(|c| Some(c) == there.as_ref()), "{there:?}, {}", context());
         }
         let open = net.sim.book.all().into_iter().filter(|s| s.settled_at.is_none()).count();
         assert_eq!(open, 0, "{}", context());
-        for (n, made) in made.iter().enumerate() {
+        for (n, told) in made.iter().enumerate() {
             let landed: Vec<B256> = net.sim.set(|w| {
                 let theirs = w.history.iter().filter(|(agent, ..)| *agent == id(n));
                 theirs.map(|(_, version, _)| *version).collect()
             });
-            let order: Vec<usize> = landed
-                .iter()
-                .map(|l| (1..=*made).find(|k| version(&nth_save(*k)) == *l).unwrap())
-                .collect();
-            assert!(order.windows(2).all(|w| w[0] < w[1]), "agent {n}: {order:?}, {}", context());
+            assert_eq!(&landed, told, "agent {n}: what is on chain is what was told, in its order, {}", context());
         }
         let (mined, dearest) = net.sim.set(|w| {
             let calls = w.mined.iter().filter(|m| m.what != "empty");

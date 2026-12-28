@@ -122,13 +122,18 @@ another one. It ends without being carried out only when
   for the third time (each is counted), or it would take more than 12M gas;
 - it has been tried for 30 minutes without a transaction and its container still
   runs, or has started again: that one makes it anew (it only waits while the wallet
-  has too many calls open or the agent's entries cannot be read);
+  has too many calls open);
 - it has been tried for 30 minutes and costs more than the wallet holds, while the
   wallet could pay others;
 - it was taken 6 hours ago, has been tried for 30 minutes, and its container is gone.
   The agent's row then says that what it saved last was lost, or that its stopped
   sandbox still has it;
 - a later commit of the same container has taken its place.
+
+It is not given up while it may still land. Before each try the worker looks into
+`wallet_transactions` for a call of it that is under way and was never noted, because a
+worker was killed or a node gave no answer: that one is followed. While the agent's
+entries cannot be read, it waits, however long.
 
 **The wallet** (`crates/shared/src/wallet.rs`). `wallet_transactions` holds every call
 the attestor sends itself (mints, clones, agent URIs, commits), from before it goes
@@ -198,8 +203,11 @@ commits that came to nothing included. These lists are nowhere else: when the
 database is restored to an earlier moment, an agent that has committed since then has
 no list for its version on chain. Restore to the last moment, not to the last nightly
 copy. A clone made since then comes back without its source: it cannot start before you
-write `clone_params` into its row. The clean-up below keeps what it came with all the
-same: the indexer notes that version (`source_versions`) when it sees the mint.
+write that into its row, `UPDATE deployments SET clone_params =
+'{"source_seal_id":"0x<source>","name":"","description":""}' WHERE seal_id = '\x<clone>'`
+(all three fields, or no list of agents can be read), and for a clone of such a clone into
+both rows. The clean-up below keeps what it came with all the same: the indexer notes that
+version (`source_versions`) when it sees the mint.
 
 Watch the attestor's wallet. The uploads to storage v1 go through it, too, and hold it
 for up to 750 s each; commits wait meanwhile. The worker logs an error every minute
@@ -226,9 +234,10 @@ its own in the account that can do nothing else. A file goes when
 - the agent's newest save is the version on chain, and none is open;
 - neither that version nor the 5 different ones before it name the file;
 - for 24 hours no version has named it and no commit has told it;
-- no clone of the agent uses a version that names it. `deployments.source_versions` of the
-  clone keeps those: the version it was made from, written before its mint goes out, and
-  each one it was given the keys of for a merge.
+- no clone uses a version that names it. `deployments.source_versions` of the clone keeps
+  those: the version it was made from, written before its mint goes out, and each one it
+  was given the keys of for a merge. A version that any other agent's row names stays,
+  whatever source that row has.
 
 `agent_files` has two more columns: `going`, when a file was marked, and `gone`, since when
 it is deleted. A mark is set under the lock that a commit takes, before the storage is

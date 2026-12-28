@@ -388,6 +388,22 @@ where
     T: Transport + Clone + Send + Sync + 'static,
     P: Provider<T> + Clone + Send + Sync + 'static,
 {
+    fn call_of(&self, update: &Update) -> TransactionRequest {
+        let data = |d: &IntelligentData| AgenticID::IntelligentData {
+            dataDescription: d.description.clone(),
+            dataHash: d.data_hash,
+        };
+        let call = AgenticID::updateCall {
+            tokenId: update.agent_id,
+            newDatas: update.entries.iter().map(data).collect(),
+            sealedKeys: update.sealed_keys.clone(),
+        };
+        TransactionRequest::default()
+            .with_from(self.wallet.address())
+            .with_to(self.contract_addr)
+            .with_input(call.abi_encode())
+    }
+
     async fn ask_whether_attestors_may_update(&self) -> anyhow::Result<bool> {
         let c = AgenticID::new(self.contract_addr, self.provider.clone());
         let version = c.VERSION().call().await?._0;
@@ -1120,27 +1136,19 @@ where
         ))
     }
 
+    async fn update_out(&self, update: &Update) -> anyhow::Result<Option<SentUpdate>> {
+        let out = self.wallet.is_out(&self.call_of(update)).await?;
+        Ok(out.map(|(tx_hash, limit)| SentUpdate {
+            tx_hash,
+            gas: (limit * GAS_LIMIT_BUFFER_DENOMINATOR / GAS_LIMIT_BUFFER_NUMERATOR) as u64,
+        }))
+    }
+
     async fn update_i_data(&self, update: Update) -> anyhow::Result<SentUpdate> {
+        let mut tx = self.call_of(&update);
         let Update {
             agent_id, base, owner, not_before, ..
         } = update;
-        let call_data = AgenticID::updateCall {
-            tokenId: agent_id,
-            newDatas: update
-                .entries
-                .into_iter()
-                .map(|d| AgenticID::IntelligentData {
-                    dataDescription: d.description,
-                    dataHash: d.data_hash,
-                })
-                .collect(),
-            sealedKeys: update.sealed_keys,
-        }
-        .abi_encode();
-        let mut tx = TransactionRequest::default()
-            .with_from(self.wallet.address())
-            .with_to(self.contract_addr)
-            .with_input(call_data);
         let gas = match self.provider.estimate_gas(&tx).await {
             Ok(gas) => gas as u128,
             Err(e) if is_execution_revert(&e) => {

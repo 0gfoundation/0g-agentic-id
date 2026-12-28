@@ -327,6 +327,7 @@ pub struct MockUpdates {
     pub gas: AtomicU64,
     pub unreadable: AtomicBool,
     pub left: Mutex<Option<u64>>,
+    pub out: Mutex<Vec<SentUpdate>>,
     pub errors: Mutex<Vec<anyhow::Error>>,
     pub sent: Mutex<Vec<(AgentId, Vec<IntelligentData>, Vec<Bytes>)>>,
     pub next: Mutex<Vec<UpdateFate>>,
@@ -348,6 +349,11 @@ pub enum UpdateFate {
 }
 
 impl MockChain {
+    pub fn mined_in(&self, tx_hash: TxHash, block_number: u64) {
+        let receipt = ReceiptSummary { tx_hash, block_number, success: true, agent_id: None };
+        self.tx_to_receipt.lock().unwrap().insert(tx_hash, receipt);
+    }
+
     pub fn mine(&self, tx_hash: TxHash, success: bool) {
         self.tx_to_receipt.lock().unwrap().insert(
             tx_hash,
@@ -1029,6 +1035,10 @@ impl ChainClient for MockChain {
             tx_hash,
             gas: self.updates.gas.load(Ordering::SeqCst),
         })
+    }
+
+    async fn update_out(&self, _: &Update) -> anyhow::Result<Option<SentUpdate>> {
+        Ok(self.updates.out.lock().unwrap().pop())
     }
 
     async fn updates_left(&self) -> anyhow::Result<Option<u64>> {
@@ -3044,10 +3054,9 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
     }
 
     async fn versions_used_by_clones(&self, source: SealId) -> anyhow::Result<Vec<B256>> {
-        let of_it = |d: &&Deployment| d.seal_id != source && d.clone_params.as_ref().is_none_or(|c| c.source_seal_id == source);
-        let clones: Vec<_> = self.by_seal.lock().unwrap().values().filter(of_it).map(|d| d.seal_id).collect();
         let noted = self.source_versions.lock().unwrap();
-        let versions: BTreeSet<_> = clones.iter().filter_map(|c| noted.get(c)).flatten().copied().collect();
+        let of_others = noted.iter().filter(|(clone, _)| **clone != source);
+        let versions: BTreeSet<_> = of_others.flat_map(|(_, versions)| versions).copied().collect();
         Ok(versions.into_iter().collect())
     }
 

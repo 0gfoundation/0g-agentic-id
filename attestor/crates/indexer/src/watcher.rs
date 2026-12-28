@@ -612,13 +612,7 @@ impl Watcher {
                     agent_id = %ev.agentId,
                     "reconstructing missing deployment"
                 );
-                if let Err(e) = self
-                    .reconstruct_deployment(ev.sealId, ev.agentId, ev.agentSeal)
-                    .await
-                {
-                    tracing::warn!(error = %e, "reconstruct_deployment failed");
-                    return Ok(());
-                }
+                self.reconstruct_deployment(ev.sealId, ev.agentId, ev.agentSeal).await?;
             }
         }
         self.note_what_it_came_with(ev.sealId, ev.agentId).await
@@ -2244,9 +2238,7 @@ mod tests {
             let mut watcher =
                 test_watcher(deployments.clone(), Arc::new(InMemoryEventBus::new()), Arc::new(InMemoryJobQueue::new()));
             let event = seen(&watcher).await;
-            if row != "missing" {
-                assert!(watcher.on_agent_seal_set(event.clone(), 100).await.is_err(), "without a node it is seen again");
-            }
+            assert!(watcher.on_agent_seal_set(event.clone(), 100).await.is_err(), "without a node it is seen again");
             let (provider, rpc) = serve_an_agent(vec![on_storage(storage)]).await;
             watcher.provider = provider;
             watcher.on_agent_seal_set(event, 100).await.unwrap();

@@ -84,6 +84,7 @@ pub struct World {
     pub history: Vec<(U256, B256, Duration)>,
     pub down: bool,
     pub answers_lost: usize,
+    pub writes_hang: bool,
     pub version: String,
     pub gossip: Duration,
     pub refuses: Option<Arc<dyn Fn(&PoolTx) -> Option<String> + Send + Sync>>,
@@ -506,6 +507,7 @@ impl Sim {
             history: vec![],
             down: false,
             answers_lost: 0,
+            writes_hang: false,
             version: "1.5.0".into(),
             gossip: Duration::ZERO,
             refuses: None,
@@ -564,6 +566,10 @@ impl tower::Service<RequestPacket> for Sim {
                 .params()
                 .map_or(Value::Null, |p| serde_json::from_str(p.get()).unwrap());
             let id = serde_json::to_value(request.id()).unwrap();
+            if method == "eth_sendRawTransaction" && sim.set(|w| w.writes_hang) {
+                tokio::time::sleep(crate::nonce_submit::RPC_TIMEOUT).await;
+                return Err(TransportErrorKind::custom_str("operation timed out"));
+            }
             let answer = sim.set(|w| {
                 if w.down {
                     return None;

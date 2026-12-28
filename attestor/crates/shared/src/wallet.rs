@@ -76,6 +76,7 @@ pub trait WalletBook: Send + Sync {
     async fn write(&self, sent: &Sent) -> anyhow::Result<()>;
     async fn strike(&self, nonce: u64) -> anyhow::Result<()>;
     async fn known(&self, from: u64) -> anyhow::Result<Vec<Sent>>;
+    async fn open(&self) -> anyhow::Result<Vec<Sent>>;
     async fn find(&self, hash: TxHash) -> anyhow::Result<Option<Sent>>;
     async fn settle(&self, below: u64, block: u64, now: DateTime<Utc>) -> anyhow::Result<()>;
     async fn reopen(&self, from: u64, settled_by: u64) -> anyhow::Result<u64>;
@@ -225,6 +226,12 @@ where
             })
             .await?;
         Ok(sent?)
+    }
+
+    pub async fn is_out(&self, tx: &TransactionRequest) -> anyhow::Result<Option<(TxHash, u128)>> {
+        let open = self.book.open().await?;
+        let same = open.iter().rev().find(|s| is_the_same_call(s, tx));
+        Ok(same.and_then(|s| Some((*s.hashes.last()?, unsigned(&s.raw).ok()?.gas?.into()))))
     }
 
     pub async fn tip_now(&self) -> anyhow::Result<u128> {
@@ -729,6 +736,10 @@ impl WalletBook for InMemoryBook {
             .collect())
     }
 
+    async fn open(&self) -> anyhow::Result<Vec<Sent>> {
+        Ok(self.all().into_iter().filter(|s| s.settled_at.is_none()).collect())
+    }
+
     async fn find(&self, hash: TxHash) -> anyhow::Result<Option<Sent>> {
         Ok(self
             .sent
@@ -862,6 +873,18 @@ impl WalletBook for PostgresBook {
         ))
         .bind(self.sender.as_slice())
         .bind(i64::try_from(from)?)
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .map(sent_of)
+        .collect()
+    }
+
+    async fn open(&self) -> anyhow::Result<Vec<Sent>> {
+        sqlx::query(&format!(
+            "SELECT {COLUMNS} FROM wallet_transactions WHERE sender = $1 AND settled_at IS NULL ORDER BY nonce"
+        ))
+        .bind(self.sender.as_slice())
         .fetch_all(&self.pool)
         .await?
         .into_iter()
