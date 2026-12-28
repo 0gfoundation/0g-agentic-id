@@ -5,7 +5,7 @@ use attestor_shared::auth::operator::{
     authorize_runtime, create_permission, revalidate_runtime_principal, validate_operator_snapshot,
     LifecyclePermission, OperatorVersionMismatch, RuntimeAuthorizationError, RuntimePrincipal,
 };
-use attestor_shared::commits::LAST_SAVE_WITHIN_SECS;
+use attestor_shared::commits::{version_of, LAST_SAVE_WITHIN_SECS};
 use attestor_shared::{
     agent_card::{build_agent_card, AgentCardInputs},
     auth::delegation::PresentedDelegation,
@@ -3619,6 +3619,8 @@ async fn read_and_reseal(
             sealed.len()
         );
     }
+
+    ctx.deployments.note_source_version(new_seal_id, version_of(&idatas)).await?;
 
     // Re-seal every dataKey from the source agentSeal to the clone's new
     // agentSeal (KMS re-derives the source priv to unseal). Storage roots and

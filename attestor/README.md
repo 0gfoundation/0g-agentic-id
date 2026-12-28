@@ -198,8 +198,10 @@ commits that came to nothing included. These lists are nowhere else: when the
 database is restored to an earlier moment, an agent that has committed since then has
 no list for its version on chain. Restore to the last moment, not to the last nightly
 copy. A clone made since then comes back without its source (`clone_params`), and the
-clean-up below would not know that it needs files: write the source into its row before
-the worker starts.
+clean-up below cannot know which files it needs. So it deletes nothing at all, and says so in
+the log every hour, while there is an agent whose data is on v2 and of which neither a
+commit nor a source is known. Write `clone_params` and `source_versions` into the row of
+such a clone; any other agent only has to save once.
 
 Watch the attestor's wallet. The uploads to storage v1 go through it, too, and hold it
 for up to 750 s each; commits wait meanwhile. The worker logs an error every minute
@@ -226,15 +228,14 @@ its own in the account that can do nothing else. A file goes when
 - the agent's newest save is the version on chain, and none is open;
 - neither that version nor the 5 different ones before it name the file;
 - for 24 hours no version has named it and no commit has told it;
-- no clone of the agent needs it. The version a clone was made from stays, those it has
-  merged, and the one it is merging now; a clone without a save of its own reads its
-  version from the agent's account.
+- no clone of the agent uses a version that names it. `deployments.source_versions` of the
+  clone keeps those: the version it was made from, written before its mint goes out, and
+  each one it was given the keys of for a merge.
 
-When a clone cannot be judged (not minted yet, no answer from the chain) nothing of the
-agent goes that hour, and the log names the agent. `agent_files` has two more columns:
-`going`, since when a file is marked, and `gone`, since when it is deleted. A mark is set
-under the lock that a commit takes, before the storage is asked; it comes off when the
-storage does not serve the account (nobody pays), and stays when there was no answer. A
+`agent_files` has two more columns: `going`, when a file was marked, and `gone`, since when
+it is deleted. A mark is set under the lock that a commit takes, before the storage is
+asked. It stays when there was no answer, and the next pass asks again. When the storage
+does not serve the account (nobody pays), the marks of that pass come off. A
 commit that names a marked file gets `409 files_gone`, and the container uploads that
 content anew. What an account holds is told without the files that are `gone`.
 

@@ -700,8 +700,8 @@ pub trait DeploymentRepo: Send + Sync {
     async fn insert(&self, deployment: &Deployment) -> anyhow::Result<()>;
     async fn get(&self, seal_id: SealId) -> anyhow::Result<Option<Deployment>>;
     async fn get_by_agent_id(&self, agent_id: AgentId) -> anyhow::Result<Option<Deployment>>;
-    async fn clones_of(&self, source: SealId) -> anyhow::Result<Vec<CloneOf>>;
-    async fn note_merging(&self, clone: SealId, digest: B256) -> anyhow::Result<()>;
+    async fn note_source_version(&self, clone: SealId, version: B256) -> anyhow::Result<()>;
+    async fn versions_used_by_clones(&self, source: SealId) -> anyhow::Result<Vec<B256>>;
     async fn list_by_owner(&self, owner: Address) -> anyhow::Result<Vec<Deployment>>;
 
     /// List every deployment this attestor has handled, newest first.

@@ -282,7 +282,7 @@ type modelWire struct {
 	SealedKeys []string        `json:"sealed_keys"`
 	Files      []uploader.File `json:"files"`
 	Loose      []uploader.File `json:"loose"`
-	Again      []string        `json:"again"`
+	Again      []uploader.Mark `json:"again"`
 	Last       bool            `json:"last"`
 	Ask        bool            `json:"ask"`
 	Left       string          `json:"left"`
@@ -297,6 +297,11 @@ func (p modelWire) entries() []chain.IntelligentData {
 		out = append(out, chain.IntelligentData{DataDescription: e.Description, DataHash: [32]byte(h)})
 	}
 	return out
+}
+
+type modelMark struct {
+	mark int64
+	gone bool
 }
 
 type modelAttestor struct {
@@ -320,7 +325,8 @@ type modelAttestor struct {
 	said     int
 	lists    map[string][]uploader.File
 	told     map[string]int64
-	going    map[string]bool
+	going    map[string]modelMark
+	marks    int64
 	cleaned  int
 	refusals int
 	max      int64
@@ -506,9 +512,10 @@ func (a *modelAttestor) clean(rnd *rand.Rand) {
 	for _, f := range a.lists[live] {
 		named[f.Hash] = true
 	}
+	a.marks++
 	for _, hash := range slices.Sorted(maps.Keys(a.told)) {
-		if !named[hash] && rnd.Intn(4) > 0 {
-			a.going[hash] = false
+		if _, marked := a.going[hash]; !marked && !named[hash] && rnd.Intn(4) > 0 {
+			a.going[hash] = modelMark{mark: a.marks}
 		}
 	}
 	a.w.rel.mu.Lock()
@@ -517,36 +524,50 @@ func (a *modelAttestor) clean(rnd *rand.Rand) {
 		if named[hash] {
 			a.w.fail("%s is named, and about to be deleted", hash)
 		}
-		switch k := rnd.Intn(8); {
-		case a.going[hash], k == 0:
-		case k == 1:
-			delete(a.going, hash)
+		mark := a.going[hash]
+		if mark.gone {
+			continue
+		}
+		switch rnd.Intn(8) {
+		case 0:
+		case 1:
+			delete(a.w.rel.files["mine"], common.HexToHash(hash))
+		case 2:
+			if mark.mark == a.marks {
+				delete(a.going, hash)
+			}
 		default:
 			delete(a.w.rel.files["mine"], common.HexToHash(hash))
 			delete(a.told, hash)
-			a.going[hash] = true
+			a.going[hash] = modelMark{mark.mark, true}
 			a.cleaned++
 		}
 	}
 }
 
 func (a *modelAttestor) refusesDeleted(p modelWire) string {
-	told := map[bool][]string{true: {}, false: {}}
+	gone, going := []uploader.Mark{}, []string{}
 	for _, f := range p.Files {
-		if gone, marked := a.going[f.Hash]; marked && !(gone && slices.Contains(p.Again, f.Hash)) {
-			told[gone] = append(told[gone], f.Hash)
+		mark, marked := a.going[f.Hash]
+		told := uploader.Mark{Hash: f.Hash, Mark: mark.mark}
+		switch {
+		case !marked, mark.gone && slices.Contains(p.Again, told):
+		case mark.gone:
+			gone = append(gone, told)
+		default:
+			going = append(going, f.Hash)
 		}
 	}
-	if len(told[true])+len(told[false]) == 0 {
-		for _, hash := range p.Again {
-			if a.going[hash] {
-				delete(a.going, hash)
+	if len(gone)+len(going) == 0 {
+		for _, m := range p.Again {
+			if a.going[m.Hash] == (modelMark{m.Mark, true}) {
+				delete(a.going, m.Hash)
 			}
 		}
 		return ""
 	}
 	a.refusals++
-	body, _ := json.Marshal(map[string]any{"error": map[string]string{"code": "files_gone", "message": "m"}, "gone": told[true], "going": told[false]})
+	body, _ := json.Marshal(map[string]any{"error": map[string]string{"code": "files_gone", "message": "m"}, "gone": gone, "going": going})
 	return string(body)
 }
 
@@ -1359,7 +1380,7 @@ func newModelWorld(t *testing.T, seed int64, rnd *rand.Rand, wallet, clone bool)
 		w.rel.accounts[crypto.PubkeyToAddress(k.PublicKey)] = name
 	}
 	w.chain = &modelChain{abi: a, rnd: rand.New(rand.NewSource(seed + 1)), head: 100, mined: map[common.Hash]uint64{}}
-	w.att = &modelAttestor{w: w, disks: map[string]int{}, lists: map[string][]uploader.File{}, told: map[string]int64{}, going: map[string]bool{}, max: 1 << 20}
+	w.att = &modelAttestor{w: w, disks: map[string]int{}, lists: map[string][]uploader.File{}, told: map[string]int64{}, going: map[string]modelMark{}, max: 1 << 20}
 	if rnd.Intn(4) == 0 {
 		w.att.max = 14_000
 	}
@@ -2362,6 +2383,13 @@ func (w *modelWorld) calm() {
 		w.say("look: %v", w.save(w.proc, true))
 	}
 	w.erased = false
+	if w.onlyTheRecordIsOnV1() {
+		w.died("between two steps, and the next start moves the record of the merge")
+		w.boot(0, false)
+		for range 4 {
+			w.say("look: %v", w.save(w.proc, true))
+		}
+	}
 	w.check("everything is calm")
 	if w.failed {
 		return
@@ -2406,6 +2434,11 @@ func (w *modelWorld) calm() {
 	if more := w.unexplained(); more > 0 {
 		w.fail("the account holds %d bytes more than the attestor knows of and crashes explain", more)
 	}
+}
+
+func (w *modelWorld) onlyTheRecordIsOnV1() bool {
+	onV1 := slices.DeleteFunc(slices.Clone(w.chain.tip().entries), isOnV2)
+	return w.v1 != nil && !w.wallet && len(onV1) == 1 && strings.Contains(onV1[0].DataDescription, `"merge":`)
 }
 
 func (w *modelWorld) unexplained() int64 {

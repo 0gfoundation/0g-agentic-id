@@ -66,7 +66,7 @@ type payload struct {
 	SealedKeys []string        `json:"sealed_keys"`
 	Files      []uploader.File `json:"files"`
 	Loose      []uploader.File `json:"loose,omitempty"`
-	Again      []string        `json:"again,omitempty"`
+	Again      []uploader.Mark `json:"again,omitempty"`
 	Last       bool            `json:"last,omitempty"`
 }
 
@@ -128,15 +128,15 @@ type answer struct {
 	raw    []byte
 	after  time.Duration
 
-	Commit int64    `json:"commit"`
-	TxHash string   `json:"tx_hash"`
-	Block  uint64   `json:"block"`
-	NextIn int64    `json:"next_in"`
-	Open   bool     `json:"open"`
-	Held   int64    `json:"held_bytes"`
-	Max    int64    `json:"max_bytes"`
-	Gone   []string `json:"gone"`
-	Going  []string `json:"going"`
+	Commit int64           `json:"commit"`
+	TxHash string          `json:"tx_hash"`
+	Block  uint64          `json:"block"`
+	NextIn int64           `json:"next_in"`
+	Open   bool            `json:"open"`
+	Held   int64           `json:"held_bytes"`
+	Max    int64           `json:"max_bytes"`
+	Gone   []uploader.Mark `json:"gone"`
+	Going  []string        `json:"going"`
 	Error  struct {
 		Code    string `json:"code"`
 		Message string `json:"message"`

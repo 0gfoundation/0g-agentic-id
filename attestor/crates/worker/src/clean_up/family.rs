@@ -2,11 +2,11 @@ use super::tests::{hash, world, World, BOOT};
 use super::*;
 use alloy::primitives::{Address, B256, U256};
 use attestor_shared::agent_storage::mocks::StorageCall;
-use attestor_shared::agent_storage::{AgentFile, AgentFiles, CleanUpKey};
-use attestor_shared::commits::{digest_of, version_of, AgentCommit, Outcome, Submitted};
+use attestor_shared::agent_storage::{AgentFile, AgentFiles, CleanUpKey, StorageError};
+use attestor_shared::commits::{version_of, AgentCommit, Outcome, Submitted};
 use attestor_shared::mocks::deployment_fixture;
 use attestor_shared::types::CloneRetryParams;
-use attestor_shared::{DeploymentRepo, IntelligentData};
+use attestor_shared::IntelligentData;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
@@ -26,7 +26,7 @@ struct Role {
 struct Version {
     account: String,
     roles: Vec<Role>,
-    upstream: Option<(B256, B256)>,
+    record: Option<B256>,
 }
 
 impl Version {
@@ -36,23 +36,26 @@ impl Version {
             description: json!({"role": r.name, "storage_ptr": on_v2}).to_string(),
             data_hash: r.entry,
         });
-        let record = self.upstream.iter().map(|(digest, record)| IntelligentData {
-            description: json!({"role": "upstream", "storage_ptr": on_v2, "upstream": {"digest": digest}}).to_string(),
+        let record = self.record.iter().map(|record| IntelligentData {
+            description: json!({"role": "upstream", "storage_ptr": on_v2}).to_string(),
             data_hash: *record,
         });
         roles.chain(record).collect()
     }
 
+    fn id(&self) -> B256 {
+        version_of(&self.entries())
+    }
+
     fn files(&self) -> Stored {
-        let record = self.upstream.iter().map(|(_, record)| *record);
         let all = self.roles.iter().flat_map(|r| [vec![r.entry], r.children.clone()].concat());
-        all.chain(record).map(|h| (self.account.clone(), h)).collect()
+        all.chain(self.record).map(|h| (self.account.clone(), h)).collect()
     }
 
     fn merged(&self) -> Stored {
         let mut merged = self.clone();
         merged.roles.retain(|r| r.name != "framework");
-        merged.upstream = None;
+        merged.record = None;
         merged.files()
     }
 }
@@ -116,7 +119,7 @@ impl Family {
             roles: ["framework", "memory/", "skills/"]
                 .map(|name| Role { name, entry: B256::ZERO, children: vec![] })
                 .to_vec(),
-            upstream: None,
+            record: None,
         };
         f.born(None, present, Duration::ZERO);
         for at in 0..3 {
@@ -159,7 +162,12 @@ impl Family {
             untold: Stored::new(),
         });
         self.seed_row(n as usize - 1, clock::now());
+        self.uses(n as usize - 1, self.lives[n as usize - 1].present.id());
         self.mint(n as usize - 1);
+    }
+
+    fn uses(&self, i: usize, version: B256) {
+        self.w.deployments.source_versions.lock().unwrap().entry(self.lives[i].seal).or_default().insert(version);
     }
 
     fn seed_row(&self, i: usize, created_at: chrono::DateTime<chrono::Utc>) {
@@ -229,7 +237,7 @@ impl Family {
             let loose: Vec<_> = self.lives[i].untold.iter().filter(|f| !files.contains(f)).cloned().collect();
             let payload = json!({
                 "v": 1, "seal_id": seal, "agent_id": (i + 1).to_string(),
-                "base": version_of(&self.lives[i].present.entries()),
+                "base": self.lives[i].present.id(),
                 "entries": entries.iter().map(|e| json!({"description": e.description, "hash": e.data_hash})).collect::<Vec<_>>(),
                 "sealed_keys": entries.iter().map(|_| "0xaa").collect::<Vec<_>>(),
                 "files": list(&files),
@@ -243,7 +251,7 @@ impl Family {
                 }
                 Submitted::Gone(told) => {
                     self.refused += 1;
-                    let told: BTreeSet<_> = told.into_iter().map(|g| g.hash).collect();
+                    let told: BTreeSet<_> = told.into_iter().map(|g| g.mark.hash).collect();
                     for at in 0..next.roles.len() {
                         let mut role = next.roles[at].clone();
                         if role.children.iter().chain([&role.entry]).any(|h| told.contains(h)) {
@@ -281,8 +289,7 @@ impl Family {
         match self.lives[i].merging.clone() {
             None => {
                 let theirs = self.lives[from].present.clone();
-                let digest = digest_of(&theirs.entries()).unwrap();
-                self.w.deployments.note_merging(self.lives[i].seal, digest).await.unwrap();
+                self.uses(i, theirs.id());
                 let waits = Duration::from_secs(3600 * [0, 1, 30, 100, 250][self.rng.gen_range(0..5)]);
                 self.log.push(format!("{i} begins to merge from {from}, for {} h", waits.as_secs() / 3600));
                 self.lives[i].ever.push(theirs.clone());
@@ -290,7 +297,7 @@ impl Family {
             }
             Some((theirs, until)) if now >= until => {
                 let mut next = self.changed(i);
-                next.upstream = Some((digest_of(&theirs.entries()).unwrap(), self.new_file(i)));
+                next.record = Some(self.new_file(i));
                 if self.hand_in(i, next).await {
                     let defers = self.rng.gen_bool(0.4);
                     self.log.push(format!("{i} has merged, and defers {defers}"));
@@ -309,15 +316,22 @@ impl Family {
         }
     }
 
-    async fn clean(&mut self) -> Cleaned {
+    async fn clean(&mut self, storage: &str) -> Cleaned {
+        let accounts = self.lives.iter().map(|l| (l.account.clone(), "no_funds".to_string()));
+        *self.w.storage.not_served.lock().unwrap() = accounts.filter(|_| storage == "not served").collect();
+        if storage == "no answer" {
+            self.w.storage.refuse("delete_file", StorageError::Unavailable("no answer".into()));
+        }
         let cleaned = self.w.pass().await;
+        self.w.storage.allow("delete_file");
         for call in self.w.storage.calls().into_iter().skip(self.told) {
             self.told += 1;
-            if let StorageCall::DeleteFile(account, hash) = call {
-                assert!(self.there.remove(&(account.clone(), hash)), "{hash} of {account} is deleted twice: {:?}", self.log);
+            let StorageCall::DeleteFile(account, hash) = call else { continue };
+            if storage == "well" || storage == "no answer" && self.rng.gen_bool(0.5) {
+                self.there.remove(&(account, hash));
             }
         }
-        self.log.push(format!("{cleaned:?}"));
+        self.log.push(format!("{storage}: {cleaned:?}"));
         cleaned
     }
 
@@ -341,13 +355,13 @@ impl Family {
     fn nothing_else_is_left(&self) {
         let mut needed = Stored::new();
         let ever = || self.lives.iter().flat_map(|l| &l.ever);
-        let digests: Vec<_> = ever().map(|v| digest_of(&v.entries())).collect();
+        let used: Vec<_> = ever().map(Version::id).collect();
         for life in &self.lives {
-            let merged = life.past.iter().filter(|v| digests.contains(&digest_of(&v.entries())));
-            needed.extend(merged.flat_map(Version::files));
+            let used = life.past.iter().filter(|v| used.contains(&v.id()));
+            needed.extend(used.flat_map(Version::files));
             let mut versions: Vec<B256> = vec![];
             for v in life.past.iter().rev() {
-                let version = version_of(&v.entries());
+                let version = v.id();
                 if !versions.contains(&version) && versions.len() < 6 {
                     versions.push(version);
                 }
@@ -391,7 +405,10 @@ async fn whoever_reads_an_agents_files_finds_them() {
                     f.born(Some(i), present, after);
                 }
                 5 | 6 if f.lives[i].minted => f.merge(i).await,
-                7..=9 => files += f.clean().await.files,
+                7..=9 => {
+                    let storage = ["well", "well", "no answer", "not served"][f.rng.gen_range(0..4)];
+                    files += f.clean(storage).await.files;
+                }
                 _ => {}
             }
             f.everybody_finds_what_they_read().await;
@@ -401,7 +418,7 @@ async fn whoever_reads_an_agents_files_finds_them() {
             f.mint(i);
         }
         tokio::time::sleep(Duration::from_secs(40 * 24 * 3600)).await;
-        while f.clean().await.files > 0 {}
+        while f.clean("well").await.files > 0 {}
         f.everybody_finds_what_they_read().await;
         f.nothing_else_is_left();
         refused += f.refused;

@@ -1089,25 +1089,22 @@ mod tests {
         async fn files_on_their_way(&self, _: B256) -> anyhow::Result<Vec<attestor_shared::agent_storage::AgentFile>> {
             unimplemented!()
         }
-        async fn needs_of(&self, _: B256) -> anyhow::Result<Option<attestor_shared::commits::Needed>> {
-            unimplemented!()
-        }
-        async fn has_version(&self, _: B256, _: B256) -> anyhow::Result<bool> {
+        async fn of_unknown_origin(&self) -> anyhow::Result<Vec<B256>> {
             unimplemented!()
         }
         async fn with_files_to_go(&self, _: B256, _: i64, _: DateTime<Utc>) -> anyhow::Result<Vec<B256>> {
             unimplemented!()
         }
-        async fn choose_what_goes(&self, _: B256, _: B256, _: &attestor_shared::commits::Needed, _: i64, _: DateTime<Utc>) -> anyhow::Result<Vec<attestor_shared::agent_storage::AgentFile>> {
+        async fn choose_what_goes(&self, _: B256, _: B256, _: &[B256], _: i64, _: DateTime<Utc>) -> anyhow::Result<Vec<attestor_shared::agent_storage::AgentFile>> {
             unimplemented!()
         }
         async fn is_gone(&self, _: B256, _: &attestor_shared::agent_storage::AgentFile, _: DateTime<Utc>) -> anyhow::Result<()> {
             unimplemented!()
         }
-        async fn stay(&self, _: B256, _: &[attestor_shared::agent_storage::AgentFile]) -> anyhow::Result<()> {
+        async fn stay(&self, _: B256, _: &[attestor_shared::agent_storage::AgentFile], _: DateTime<Utc>) -> anyhow::Result<()> {
             unimplemented!()
         }
-        async fn kept_bytes(&self, _: B256, _: B256, _: &attestor_shared::commits::Needed) -> anyhow::Result<Option<u64>> {
+        async fn kept_bytes(&self, _: B256, _: B256, _: &[B256]) -> anyhow::Result<Option<u64>> {
             unimplemented!()
         }
         async fn holds_up_a_start(&self, _: B256, _: [u8; 32], _: Option<DateTime<Utc>>) -> anyhow::Result<bool> {

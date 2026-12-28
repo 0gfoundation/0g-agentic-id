@@ -26,7 +26,7 @@ type vector struct {
 	Entries     []vectorEntry   `json:"entries"`
 	Files       []uploader.File `json:"files"`
 	Loose       []uploader.File `json:"loose"`
-	Again       []string        `json:"again"`
+	Again       []uploader.Mark `json:"again"`
 	Last        bool            `json:"last"`
 	BaseVersion string          `json:"base_version"`
 	Block       uint64          `json:"block"`

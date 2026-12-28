@@ -2,11 +2,11 @@ use crate::agent_storage::{AgentFile, AgentFiles};
 use crate::clock;
 use crate::repo::deployment_tx;
 use crate::traits::{ChainClient, DeploymentRepo, SentUpdate};
-use crate::types::{AgentId, CloneOf, IntelligentData, SealId};
+use crate::types::{AgentId, IntelligentData, SealId};
 use alloy::primitives::{keccak256, Address, Bytes, B256, U256};
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::postgres::PgRow;
 use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
@@ -48,7 +48,7 @@ pub struct AgentCommit {
     pub sealed_keys: Vec<Bytes>,
     pub files: Vec<AgentFile>,
     pub loose: Vec<AgentFile>,
-    pub again: Vec<B256>,
+    pub again: Vec<Mark>,
     pub last: bool,
     pub block: u64,
     payload: String,
@@ -186,7 +186,7 @@ impl AgentCommit {
             #[serde(default)]
             loose: Vec<File>,
             #[serde(default)]
-            again: Vec<B256>,
+            again: Vec<Mark>,
             #[serde(default)]
             last: bool,
             #[serde(default)]
@@ -284,46 +284,18 @@ pub fn version_of(entries: &[IntelligentData]) -> B256 {
     keccak256(entries.iter().flat_map(|e| e.data_hash.0).collect::<Vec<u8>>())
 }
 
-pub const MERGED_ROLES: [&str; 4] = ["APPEND_SYSTEM.md", "skills/", "memory/", "memory-public/"];
-
-fn role_of(description: &str) -> Option<String> {
-    let description: Value = serde_json::from_str(description).ok()?;
-    description["role"].as_str().map(str::to_owned)
-}
-
-pub fn is_merged_role(description: &str) -> bool {
-    role_of(description).is_some_and(|role| MERGED_ROLES.contains(&role.as_str()))
-}
-
-pub fn digest_of(entries: &[IntelligentData]) -> Option<B256> {
-    let merged: Vec<u8> = entries
-        .iter()
-        .filter(|e| is_merged_role(&e.description))
-        .flat_map(|e| e.data_hash.0)
-        .collect();
-    (!merged.is_empty()).then(|| keccak256(merged))
-}
-
-pub fn upstream_of(entries: &[IntelligentData]) -> Option<B256> {
-    entries.iter().find_map(|e| {
-        let description: Value = serde_json::from_str(&e.description).ok()?;
-        description["upstream"]["digest"].as_str()?.parse().ok()
-    })
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Mark {
+    pub hash: B256,
+    pub mark: i64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Going {
-    pub hash: B256,
+    pub mark: Mark,
     pub gone: bool,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Needed {
-    pub versions: Vec<B256>,
-    pub digests: Vec<B256>,
-}
-
-const UNMINTED_DAYS: i64 = 7;
 pub const FORMER_VERSIONS_KEPT: usize = 5;
 pub const FRESH_HOURS: i64 = 24;
 
@@ -454,8 +426,7 @@ pub trait CommitStore: Send + Sync {
     ) -> anyhow::Result<bool>;
     async fn is_open(&self, seal_id: SealId) -> anyhow::Result<bool>;
     async fn files_on_their_way(&self, seal_id: SealId) -> anyhow::Result<Vec<AgentFile>>;
-    async fn needs_of(&self, seal_id: SealId) -> anyhow::Result<Option<Needed>>;
-    async fn has_version(&self, seal_id: SealId, version: B256) -> anyhow::Result<bool>;
+    async fn of_unknown_origin(&self) -> anyhow::Result<Vec<SealId>>;
     async fn with_files_to_go(
         &self,
         after: SealId,
@@ -466,17 +437,17 @@ pub trait CommitStore: Send + Sync {
         &self,
         seal_id: SealId,
         on_chain: B256,
-        needed: &Needed,
+        needed: &[B256],
         at_most: i64,
         now: DateTime<Utc>,
     ) -> anyhow::Result<Vec<AgentFile>>;
     async fn is_gone(&self, seal_id: SealId, file: &AgentFile, now: DateTime<Utc>) -> anyhow::Result<()>;
-    async fn stay(&self, seal_id: SealId, files: &[AgentFile]) -> anyhow::Result<()>;
+    async fn stay(&self, seal_id: SealId, files: &[AgentFile], chosen_at: DateTime<Utc>) -> anyhow::Result<()>;
     async fn kept_bytes(
         &self,
         seal_id: SealId,
         on_chain: B256,
-        needed: &Needed,
+        needed: &[B256],
     ) -> anyhow::Result<Option<u64>>;
     async fn has_open(&self, commit: &AgentCommit) -> anyhow::Result<bool>;
     async fn holds_up_a_start(
@@ -586,57 +557,17 @@ impl AgentFiles for FilesOnChain {
 }
 
 impl FilesOnChain {
-    pub async fn what_stays(&self, agent: SealId) -> anyhow::Result<(B256, Needed)> {
+    pub async fn what_stays(&self, agent: SealId) -> anyhow::Result<(B256, Vec<B256>)> {
         let known = self
             .deployments
             .get(agent)
             .await?
             .ok_or_else(|| anyhow::anyhow!("no such agent"))?;
         let agent_id = known.agent_id.ok_or_else(|| anyhow::anyhow!("the agent is not minted"))?;
-        let mut needed = Needed::default();
-        for clone in self.deployments.clones_of(agent).await? {
-            self.needed_by(agent, &clone, &mut needed).await?;
-        }
-        Ok((version_of(&self.entries_of(agent, agent_id).await?), needed))
-    }
-
-    async fn entries_of(&self, seal_id: SealId, agent_id: AgentId) -> anyhow::Result<Vec<IntelligentData>> {
-        let seen = self.commits.last_block(seal_id).await?;
-        Ok(self.chain.entries_since(agent_id, seen).await?.0)
-    }
-
-    async fn needed_by(&self, agent: SealId, clone: &CloneOf, needed: &mut Needed) -> anyhow::Result<()> {
-        needed.digests.extend(clone.merging);
-        if let Some(own) = self.commits.needs_of(clone.seal_id).await? {
-            needed.versions.extend(own.versions);
-            needed.digests.extend(own.digests);
-            return Ok(());
-        }
-        let Some(agent_id) = clone.agent_id else {
-            anyhow::ensure!(
-                clone.created_at < clock::now() - Duration::days(UNMINTED_DAYS),
-                "a clone of it is not minted yet"
-            );
-            return Ok(());
-        };
-        let entries = self.entries_of(clone.seal_id, agent_id).await?;
-        anyhow::ensure!(!entries.is_empty(), "the chain shows nothing of a clone of it");
-        if !entries.iter().any(|e| is_on_v2(&e.description)) {
-            return Ok(());
-        }
-        let version = version_of(&entries);
-        let mut holder = clone.seal_id;
-        for _ in 0..CLONES_OF_CLONES {
-            let Some(from) = self.deployments.get(holder).await?.and_then(|d| d.clone_params) else {
-                break;
-            };
-            holder = from.source_seal_id;
-            if self.commits.has_version(holder, version).await? {
-                needed.versions.extend((holder == agent).then_some(version));
-                return Ok(());
-            }
-        }
-        anyhow::bail!("nobody knows where the data of a clone of it is")
+        let needed = self.deployments.versions_used_by_clones(agent).await?;
+        let seen = self.commits.last_block(agent).await?;
+        let (entries, _) = self.chain.entries_since(agent_id, seen).await?;
+        Ok((version_of(&entries), needed))
     }
 }
 
@@ -1075,38 +1006,46 @@ async fn note_loose(
 }
 
 async fn what_is_gone(tx: &mut Transaction<'_, Postgres>, commit: &AgentCommit) -> anyhow::Result<Vec<Going>> {
-    let raw = |hashes: &[B256]| hashes.iter().map(|h| h.to_vec()).collect::<Vec<_>>();
+    let again: Vec<&[u8]> = commit.again.iter().map(|m| m.hash.as_slice()).collect();
+    let marks: Vec<i64> = commit.again.iter().map(|m| m.mark).collect();
     let (accounts, hashes, _) = columns(&commit.files)?;
-    let marked: Vec<(Vec<u8>, bool)> = sqlx::query_as(
-        r#"SELECT DISTINCT f.hash, f.gone IS NOT NULL FROM agent_files f
+    let marked: Vec<(Vec<u8>, DateTime<Utc>, bool)> = sqlx::query_as(
+        r#"SELECT DISTINCT f.hash, f.going, f.gone IS NOT NULL FROM agent_files f
              JOIN UNNEST($2::text[], $3::bytea[]) AS n(account, hash) USING (account, hash)
-            WHERE f.seal_id = $1 AND f.going IS NOT NULL AND NOT (f.gone IS NOT NULL AND f.hash = ANY($4))
+            WHERE f.seal_id = $1 AND f.going IS NOT NULL
             ORDER BY f.hash"#,
     )
     .bind(commit.seal_id.as_slice())
     .bind(&accounts)
     .bind(&hashes)
-    .bind(raw(&commit.again))
     .fetch_all(&mut **tx)
     .await?;
-    if marked.is_empty() && !commit.again.is_empty() {
+    let mut going = Vec::new();
+    for (hash, at, gone) in marked {
+        let mark = Mark { hash: B256::try_from(hash.as_slice())?, mark: at.timestamp_micros() };
+        if !(gone && commit.again.contains(&mark)) {
+            going.push(Going { mark, gone });
+        }
+    }
+    if going.is_empty() && !commit.again.is_empty() {
         let uploaded = commit.uploaded();
         let (accounts, hashes, _) = columns(&uploaded)?;
         sqlx::query(
             r#"UPDATE agent_files f SET going = NULL, gone = NULL
                  FROM UNNEST($2::text[], $3::bytea[]) AS n(account, hash)
-                WHERE f.seal_id = $1 AND f.account = n.account AND f.hash = n.hash
-                  AND f.gone IS NOT NULL AND f.hash = ANY($4)"#,
+                 JOIN UNNEST($4::bytea[], $5::bigint[]) AS a(hash, mark) USING (hash)
+                WHERE f.seal_id = $1 AND f.account = n.account AND f.hash = n.hash AND f.gone IS NOT NULL
+                  AND f.going = to_timestamp(0) + a.mark * interval '1 microsecond'"#,
         )
         .bind(commit.seal_id.as_slice())
         .bind(&accounts)
         .bind(&hashes)
-        .bind(raw(&commit.again))
+        .bind(&again)
+        .bind(&marks)
         .execute(&mut **tx)
         .await?;
     }
-    let going = |(hash, gone): (Vec<u8>, bool)| Ok(Going { hash: B256::try_from(hash.as_slice())?, gone });
-    marked.into_iter().map(going).collect()
+    Ok(going)
 }
 
 fn hashes_from(rows: Vec<Vec<u8>>) -> anyhow::Result<Vec<B256>> {
@@ -1122,7 +1061,7 @@ async fn kept_numbers(
     on: &mut PgConnection,
     seal_id: SealId,
     on_chain: B256,
-    needed: &Needed,
+    needed: &[B256],
 ) -> anyhow::Result<Option<KeptNumbers>> {
     let newest: Vec<(i64, Vec<u8>)> = sqlx::query_as(
         r#"SELECT max(number), version FROM agent_commits
@@ -1135,14 +1074,11 @@ async fn kept_numbers(
     if newest.first().is_none_or(|(_, version)| version.as_slice() != on_chain.as_slice()) {
         return Ok(None);
     }
-    let raw = |list: &[B256]| list.iter().map(|h| h.to_vec()).collect::<Vec<_>>();
     let pinned = sqlx::query_scalar(
-        r#"SELECT number FROM agent_commits
-            WHERE seal_id = $1 AND state = 'done' AND (version = ANY($2) OR digest = ANY($3))"#,
+        "SELECT number FROM agent_commits WHERE seal_id = $1 AND state = 'done' AND version = ANY($2)",
     )
     .bind(seal_id.as_slice())
-    .bind(raw(&needed.versions))
-    .bind(raw(&needed.digests))
+    .bind(needed.iter().map(|v| v.to_vec()).collect::<Vec<_>>())
     .fetch_all(&mut *on)
     .await?;
     Ok(Some(KeptNumbers {
@@ -1234,8 +1170,8 @@ impl CommitStore for PostgresCommitStore {
         let bases: Vec<&[u8]> = bases.iter().map(|b| b.as_slice()).collect();
         sqlx::query(
             r#"INSERT INTO agent_commits
-                 (seal_id, number, state, boot, last, payload_hash, payload, version, paid_until, created_at, owner, ticket, bases, digest, upstream)
-               VALUES ($1, $2, 'queued', $3, $9, $4, $5, $6, $7, $8, $10, $11, $12, $13, $14)"#,
+                 (seal_id, number, state, boot, last, payload_hash, payload, version, paid_until, created_at, owner, ticket, bases)
+               VALUES ($1, $2, 'queued', $3, $9, $4, $5, $6, $7, $8, $10, $11, $12)"#,
         )
         .bind(seal.as_slice())
         .bind(place.number)
@@ -1249,8 +1185,6 @@ impl CommitStore for PostgresCommitStore {
         .bind(owner.as_slice())
         .bind(ticket.map(|t| t.to_vec()))
         .bind(&bases)
-        .bind(digest_of(&commit.entries).map(|d| d.to_vec()))
-        .bind(upstream_of(&commit.entries).map(|d| d.to_vec()))
         .execute(&mut *tx)
         .await?;
         note_that_it_ran(&mut tx, seal, boot).await?;
@@ -1686,35 +1620,17 @@ impl CommitStore for PostgresCommitStore {
         files_from(rows).map(Some)
     }
 
-    async fn needs_of(&self, seal_id: SealId) -> anyhow::Result<Option<Needed>> {
-        let first = sqlx::query(
-            "SELECT bases FROM agent_commits WHERE seal_id = $1 AND state = 'done' ORDER BY number LIMIT 1",
+    async fn of_unknown_origin(&self) -> anyhow::Result<Vec<SealId>> {
+        let seals = sqlx::query_scalar(
+            r#"SELECT d.seal_id FROM deployments d
+                WHERE d.clone_params IS NULL AND d.agent_id IS NOT NULL AND d.i_data::text LIKE '%' || $1 || '%'
+                  AND NOT EXISTS (SELECT 1 FROM agent_commits c WHERE c.seal_id = d.seal_id AND c.state = 'done')
+                ORDER BY d.seal_id LIMIT 20"#,
         )
-        .bind(seal_id.as_slice())
-        .fetch_optional(&self.pool)
-        .await?;
-        let Some(first) = first else { return Ok(None) };
-        let digests: Vec<Vec<u8>> = sqlx::query_scalar(
-            r#"SELECT DISTINCT upstream FROM agent_commits
-                WHERE seal_id = $1 AND state = 'done' AND upstream IS NOT NULL ORDER BY upstream"#,
-        )
-        .bind(seal_id.as_slice())
+        .bind(STORAGE_V2)
         .fetch_all(&self.pool)
         .await?;
-        Ok(Some(Needed {
-            versions: bases_of(&first)?,
-            digests: hashes_from(digests)?,
-        }))
-    }
-
-    async fn has_version(&self, seal_id: SealId, version: B256) -> anyhow::Result<bool> {
-        Ok(sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM agent_commits WHERE seal_id = $1 AND state = 'done' AND version = $2)",
-        )
-        .bind(seal_id.as_slice())
-        .bind(version.as_slice())
-        .fetch_one(&self.pool)
-        .await?)
+        hashes_from(seals)
     }
 
     async fn with_files_to_go(
@@ -1726,12 +1642,11 @@ impl CommitStore for PostgresCommitStore {
         let seals = sqlx::query_scalar(
             r#"SELECT DISTINCT f.seal_id FROM agent_files f
                 WHERE f.until IS NOT NULL AND f.gone IS NULL AND f.seal_id > $1
-                  AND (f.going IS NOT NULL OR NOT EXISTS
-                        (SELECT 1 FROM agent_commits c
-                          WHERE c.seal_id = f.seal_id AND c.number = f.until AND c.settled_at > $3))
-                  AND (f.going IS NOT NULL OR f.since = f.until OR $4 <
-                        (SELECT count(DISTINCT c.version) FROM agent_commits c
-                          WHERE c.seal_id = f.seal_id AND c.number >= f.until AND c.state = 'done'))
+                  AND (f.going IS NOT NULL
+                       OR (f.since = f.until OR f.until + $4 <=
+                             (SELECT max(c.number) FROM agent_commits c WHERE c.seal_id = f.seal_id))
+                          AND NOT EXISTS (SELECT 1 FROM agent_commits c
+                                WHERE c.seal_id = f.seal_id AND c.number = f.until AND c.settled_at > $3))
                 ORDER BY f.seal_id LIMIT $2"#,
         )
         .bind(after.as_slice())
@@ -1747,7 +1662,7 @@ impl CommitStore for PostgresCommitStore {
         &self,
         seal_id: SealId,
         on_chain: B256,
-        needed: &Needed,
+        needed: &[B256],
         at_most: i64,
         now: DateTime<Utc>,
     ) -> anyhow::Result<Vec<AgentFile>> {
@@ -1768,7 +1683,8 @@ impl CommitStore for PostgresCommitStore {
             true => None,
             false => kept_numbers(&mut tx, seal_id, on_chain, needed).await?,
         };
-        if let Some(kept) = kept.filter(|_| going < at_most) {
+        let Some(kept) = kept else { return Ok(Vec::new()) };
+        if going < at_most {
             sqlx::query(&format!(
                 r#"WITH spans AS (
                      SELECT f.account, f.hash, f.until, {IS_NEEDED}
@@ -1793,7 +1709,7 @@ impl CommitStore for PostgresCommitStore {
         let rows = sqlx::query(
             r#"SELECT account, hash, MAX(size) AS size FROM agent_files
                 WHERE seal_id = $1 AND going IS NOT NULL AND gone IS NULL
-                GROUP BY account, hash ORDER BY account, hash LIMIT $2"#,
+                GROUP BY account, hash ORDER BY MAX(going) DESC, account, hash LIMIT $2"#,
         )
         .bind(seal_id.as_slice())
         .bind(at_most)
@@ -1817,16 +1733,18 @@ impl CommitStore for PostgresCommitStore {
         Ok(())
     }
 
-    async fn stay(&self, seal_id: SealId, files: &[AgentFile]) -> anyhow::Result<()> {
+    async fn stay(&self, seal_id: SealId, files: &[AgentFile], chosen_at: DateTime<Utc>) -> anyhow::Result<()> {
         let (accounts, hashes, _) = columns(files)?;
         sqlx::query(
             r#"UPDATE agent_files f SET going = NULL
                  FROM UNNEST($2::text[], $3::bytea[]) AS n(account, hash)
-                WHERE f.seal_id = $1 AND f.account = n.account AND f.hash = n.hash AND f.gone IS NULL"#,
+                WHERE f.seal_id = $1 AND f.account = n.account AND f.hash = n.hash
+                  AND f.going = $4 AND f.gone IS NULL"#,
         )
         .bind(seal_id.as_slice())
         .bind(&accounts)
         .bind(&hashes)
+        .bind(chosen_at)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -1836,7 +1754,7 @@ impl CommitStore for PostgresCommitStore {
         &self,
         seal_id: SealId,
         on_chain: B256,
-        needed: &Needed,
+        needed: &[B256],
     ) -> anyhow::Result<Option<u64>> {
         let mut on = self.pool.acquire().await?;
         let Some(kept) = kept_numbers(&mut on, seal_id, on_chain, needed).await? else {
@@ -2052,8 +1970,6 @@ struct Kept {
     payload_hash: B256,
     commit: Option<AgentCommit>,
     version: B256,
-    digest: Option<B256>,
-    upstream: Option<B256>,
     bases: Vec<B256>,
     files: Vec<AgentFile>,
     outcome: Option<Outcome>,
@@ -2072,7 +1988,7 @@ struct Kept {
 struct StoredFile {
     size: u64,
     spans: Vec<(i64, Option<i64>)>,
-    going: bool,
+    going: Option<DateTime<Utc>>,
     gone: bool,
 }
 
@@ -2101,7 +2017,7 @@ fn name_in(stored: &mut Stored, number: i64, files: &[AgentFile]) {
 fn note_loose_in(stored: &mut Stored, number: i64, files: &[AgentFile]) {
     for f in files {
         let file = stored.entry((f.account.clone(), f.hash)).or_default();
-        if file.going {
+        if file.going.is_some() {
             continue;
         }
         if let Some(told) = file.spans.iter_mut().find(|(since, until)| *until == Some(*since)) {
@@ -2130,19 +2046,16 @@ impl KeptRows {
     }
 }
 
-fn kept_of(rows: &[Kept], on_chain: B256, needed: &Needed) -> Option<KeptRows> {
+fn kept_of(rows: &[Kept], on_chain: B256, needed: &[B256]) -> Option<KeptRows> {
     let done: Vec<_> = rows.iter().rev().filter(|r| r.state == "done").collect();
     if done.first()?.version != on_chain {
         return None;
     }
     let mut versions = HashSet::new();
     let newest = done.iter().filter(|r| versions.insert(r.version)).take(FORMER_VERSIONS_KEPT + 1);
-    let is_pinned = |r: &&&Kept| {
-        needed.versions.contains(&r.version) || r.digest.is_some_and(|d| needed.digests.contains(&d))
-    };
     Some(KeptRows {
         from: newest.last().map_or(0, |r| r.number),
-        pinned: done.iter().filter(is_pinned).map(|r| r.number).collect(),
+        pinned: done.iter().filter(|r| needed.contains(&r.version)).map(|r| r.number).collect(),
     })
 }
 
@@ -2230,6 +2143,7 @@ pub struct InMemoryCommitStore {
     pub starts_held_up: Mutex<Vec<SealId>>,
     pub saves_a_day: Mutex<Option<i64>>,
     stored: Mutex<HashMap<SealId, Stored>>,
+    pub of_unknown_origin: Mutex<Vec<SealId>>,
 }
 
 impl InMemoryCommitStore {
@@ -2389,19 +2303,21 @@ impl CommitStore for InMemoryCommitStore {
         };
         let mut stored = self.stored.lock().unwrap();
         let stored = stored.entry(commit.seal_id).or_default();
-        let is_back = |hash: &B256, f: &StoredFile| f.gone && commit.again.contains(hash);
-        let marked: BTreeMap<_, _> = commit
-            .files
-            .iter()
-            .filter_map(|f| Some((f.hash, stored.get(&(f.account.clone(), f.hash))?)))
-            .filter(|(hash, f)| f.going && !is_back(hash, f))
-            .collect();
-        if !marked.is_empty() {
-            return Ok(Submitted::Gone(marked.into_iter().map(|(hash, f)| Going { hash, gone: f.gone }).collect()));
+        let mark_of = |hash: B256, f: &StoredFile| {
+            f.going.map(|at| Going { mark: Mark { hash, mark: at.timestamp_micros() }, gone: f.gone })
+        };
+        let is_back = |g: &Going| g.gone && commit.again.contains(&g.mark);
+        let named = commit.files.iter().filter_map(|f| mark_of(f.hash, stored.get(&(f.account.clone(), f.hash))?));
+        let mut going: Vec<_> = named.filter(|g| !is_back(g)).collect();
+        if !going.is_empty() {
+            going.sort_by_key(|g| g.mark.hash);
+            return Ok(Submitted::Gone(going));
         }
         for f in commit.uploaded() {
-            if let Some(file) = stored.get_mut(&(f.account, f.hash)).filter(|file| is_back(&f.hash, file)) {
-                (file.going, file.gone) = (false, false);
+            if let Some(file) = stored.get_mut(&(f.account, f.hash)) {
+                if mark_of(f.hash, file).is_some_and(|g| is_back(&g)) {
+                    (file.going, file.gone) = (None, false);
+                }
             }
         }
         let mut agents = self.agents.lock().unwrap();
@@ -2426,8 +2342,6 @@ impl CommitStore for InMemoryCommitStore {
             payload_hash: commit.payload_hash(),
             commit: Some(commit.clone()),
             version: commit.version(),
-            digest: digest_of(&commit.entries),
-            upstream: upstream_of(&commit.entries),
             bases: bases(commit, &place),
             files: vec![],
             outcome: None,
@@ -2808,24 +2722,12 @@ impl CommitStore for InMemoryCommitStore {
             return Ok(Some(commit.files.clone()));
         }
         let stored = self.stored.lock().unwrap();
-        let goes = |f: &AgentFile| stored.get(&seal_id)?.get(&(f.account.clone(), f.hash)).filter(|f| f.going);
+        let goes = |f: &AgentFile| stored.get(&seal_id)?.get(&(f.account.clone(), f.hash)).filter(|f| f.going.is_some());
         Ok((!row.files.iter().any(|f| goes(f).is_some())).then(|| row.files.clone()))
     }
 
-    async fn needs_of(&self, seal_id: SealId) -> anyhow::Result<Option<Needed>> {
-        let agents = self.agents.lock().unwrap();
-        let rows = agents.get(&seal_id).map_or(&[][..], Vec::as_slice);
-        let done = || rows.iter().filter(|r| r.state == "done");
-        let mut digests: Vec<_> = done().filter_map(|r| r.upstream).collect();
-        digests.sort();
-        digests.dedup();
-        Ok(done().next().map(|r| Needed { versions: r.bases.clone(), digests }))
-    }
-
-    async fn has_version(&self, seal_id: SealId, version: B256) -> anyhow::Result<bool> {
-        let agents = self.agents.lock().unwrap();
-        let rows = agents.get(&seal_id).map_or(&[][..], Vec::as_slice);
-        Ok(rows.iter().any(|r| r.state == "done" && r.version == version))
+    async fn of_unknown_origin(&self) -> anyhow::Result<Vec<SealId>> {
+        Ok(self.of_unknown_origin.lock().unwrap().clone())
     }
 
     async fn with_files_to_go(
@@ -2837,16 +2739,13 @@ impl CommitStore for InMemoryCommitStore {
         let (agents, stored) = (self.agents.lock().unwrap(), self.stored.lock().unwrap());
         let has_some = |seal: &SealId| {
             let rows = agents.get(seal).map_or(&[][..], Vec::as_slice);
-            let done_since = |n: i64| {
-                let done = rows.iter().filter(|r| r.state == "done" && r.number >= n);
-                done.map(|r| r.version).collect::<HashSet<_>>().len()
-            };
+            let newest = rows.last().map_or(0, |r| r.number);
             stored[seal].values().filter(|f| !f.gone).any(|f| {
                 f.spans.iter().any(|&(since, until)| {
                     until.is_some_and(|until| {
-                        f.going
+                        f.going.is_some()
                             || !is_fresh(rows, Some(until), now)
-                                && (since == until || done_since(until) > FORMER_VERSIONS_KEPT)
+                                && (since == until || until + FORMER_VERSIONS_KEPT as i64 <= newest)
                     })
                 })
             })
@@ -2861,7 +2760,7 @@ impl CommitStore for InMemoryCommitStore {
         &self,
         seal_id: SealId,
         on_chain: B256,
-        needed: &Needed,
+        needed: &[B256],
         at_most: i64,
         now: DateTime<Utc>,
     ) -> anyhow::Result<Vec<AgentFile>> {
@@ -2869,10 +2768,13 @@ impl CommitStore for InMemoryCommitStore {
         let rows = agents.get(&seal_id).map_or(&[][..], Vec::as_slice);
         let stored = stored.entry(seal_id).or_default();
         let at_most = usize::try_from(at_most)?;
-        let room = at_most.saturating_sub(stored.values().filter(|f| f.going && !f.gone).count());
-        if let Some(kept) = kept_of(rows, on_chain, needed).filter(|_| !rows.iter().any(Kept::is_open)) {
+        let waits = |f: &StoredFile| f.going.is_some() && !f.gone;
+        let room = at_most.saturating_sub(stored.values().filter(|f| waits(f)).count());
+        let kept = kept_of(rows, on_chain, needed).filter(|_| !rows.iter().any(Kept::is_open));
+        let Some(kept) = kept else { return Ok(Vec::new()) };
+        {
             let goes = |f: &StoredFile| {
-                !f.going && !f.spans.iter().any(|s| kept.needs(s) || is_fresh(rows, s.1, now))
+                f.going.is_none() && !f.spans.iter().any(|s| kept.needs(s) || is_fresh(rows, s.1, now))
             };
             let mut chosen: Vec<_> = stored
                 .iter()
@@ -2881,23 +2783,26 @@ impl CommitStore for InMemoryCommitStore {
                 .collect();
             chosen.sort();
             for (_, name) in chosen.into_iter().take(room) {
-                stored.entry(name).or_default().going = true;
+                stored.entry(name).or_default().going = Some(now);
             }
         }
-        let going = stored.iter().filter(|(_, f)| f.going && !f.gone);
+        let mut going: Vec<_> = stored.iter().filter(|(_, f)| waits(f)).collect();
+        going.sort_by_key(|(_, f)| std::cmp::Reverse(f.going));
         Ok(going
+            .into_iter()
             .take(at_most)
             .map(|((account, hash), f)| AgentFile { account: account.clone(), hash: *hash, size: f.size })
             .collect())
     }
 
     async fn is_gone(&self, seal_id: SealId, file: &AgentFile, _: DateTime<Utc>) -> anyhow::Result<()> {
-        self.mark(seal_id, file, |f| f.gone = f.going);
+        self.mark(seal_id, file, |f| f.gone = f.going.is_some());
         Ok(())
     }
 
-    async fn stay(&self, seal_id: SealId, files: &[AgentFile]) -> anyhow::Result<()> {
-        files.iter().for_each(|file| self.mark(seal_id, file, |f| f.going = f.gone));
+    async fn stay(&self, seal_id: SealId, files: &[AgentFile], chosen_at: DateTime<Utc>) -> anyhow::Result<()> {
+        let unmark = |f: &mut StoredFile| f.going = f.going.filter(|at| f.gone || *at != chosen_at);
+        files.iter().for_each(|file| self.mark(seal_id, file, unmark));
         Ok(())
     }
 
@@ -2905,13 +2810,13 @@ impl CommitStore for InMemoryCommitStore {
         &self,
         seal_id: SealId,
         on_chain: B256,
-        needed: &Needed,
+        needed: &[B256],
     ) -> anyhow::Result<Option<u64>> {
         let (agents, stored) = (self.agents.lock().unwrap(), self.stored.lock().unwrap());
         let rows = agents.get(&seal_id).map_or(&[][..], Vec::as_slice);
         Ok(kept_of(rows, on_chain, needed).map(|kept| {
             let stored = stored.get(&seal_id).into_iter().flat_map(BTreeMap::values);
-            let stays = stored.filter(|f| !f.going && f.spans.iter().any(|s| kept.needs(s)));
+            let stays = stored.filter(|f| f.going.is_none() && f.spans.iter().any(|s| kept.needs(s)));
             stays.map(|f| f.size).sum()
         }))
     }

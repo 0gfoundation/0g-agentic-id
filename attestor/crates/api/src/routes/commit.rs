@@ -194,13 +194,14 @@ async fn take(
             ))
         }
         Submitted::Gone(files) => {
-            let told = |gone| files.iter().filter(|f| f.gone == gone).map(|f| f.hash).collect::<Vec<_>>();
+            let gone: Vec<_> = files.iter().filter(|f| f.gone).map(|f| f.mark).collect();
+            let going: Vec<_> = files.iter().filter(|f| !f.gone).map(|f| f.mark.hash).collect();
             return Err(ApiError::with_code(
                 StatusCode::CONFLICT,
                 "files_gone",
                 "files that this save names are deleted: no version had named them for a day",
             )
-            .with_details(json!({"gone": told(true), "going": told(false)})));
+            .with_details(json!({"gone": gone, "going": going})));
         }
         Submitted::NotTheCurrentBoot => return Err(another_boot()),
     };
@@ -370,7 +371,7 @@ mod tests {
     use attestor_shared::auth::commit::canonical_message;
     use attestor_shared::auth::status::{new_status_token, BootAuthorization};
     use attestor_shared::commits::{
-        did_not_get_on_chain, CommitStore, InMemoryCommitStore, KnownBoot, Loss, Needed, OpenCommit,
+        did_not_get_on_chain, CommitStore, InMemoryCommitStore, KnownBoot, Loss, OpenCommit,
         ENDED_WITHOUT_A_WORD, LONGEST_LAST_WORD, NOT_SAVED_YET,
     };
     use attestor_shared::mocks::{deployment_fixture, InMemoryDeploymentRepo, MockChain};
@@ -619,30 +620,33 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_save_that_names_deleted_files_is_told_which() {
         let w = world();
-        let save = |name: &str, files: &[&str], again: &[&str]| {
+        let save = |name: &str, files: &[&str], again: serde_json::Value| {
             let files: Vec<_> = files.iter().map(|f| ("own", *f, 10)).collect();
             let mut payload = payload(name, &files);
-            payload["again"] = again.iter().map(|f| json!(keccak256(f.as_bytes()))).collect();
+            payload["again"] = again;
             payload
         };
+        let none = || json!([]);
         for name in ["a", "b", "c", "d", "e", "f", "g"] {
             let files = if name == "a" { vec!["x", "y", "z"] } else { vec!["z"] };
-            assert_eq!(w.hand_in(save(name, &files, &[])).await.status, StatusCode::ACCEPTED);
+            assert_eq!(w.hand_in(save(name, &files, none())).await.status, StatusCode::ACCEPTED);
             w.settle(DONE).await;
         }
-        let newest = AgentCommit::parse(&save("g", &["z"], &[]).to_string()).unwrap().version();
+        let newest = AgentCommit::parse(&save("g", &["z"], none()).to_string()).unwrap().version();
         let later = Utc::now() + chrono::Duration::days(2);
-        let going = w.commits.choose_what_goes(SEAL, newest, &Needed::default(), 10, later).await.unwrap();
+        let going = w.commits.choose_what_goes(SEAL, newest, &[], 10, later).await.unwrap();
         assert_eq!(going.len(), 2);
         let [x, y] = ["x", "y"].map(|f| keccak256(f.as_bytes()));
         w.commits.is_gone(SEAL, going.iter().find(|f| f.hash == x).unwrap(), later).await.unwrap();
 
-        let said = w.hand_in(save("a", &["x", "y", "z"], &[])).await;
+        let said = w.hand_in(save("a", &["x", "y", "z"], none())).await;
         assert_eq!((said.status, said.code()), (StatusCode::CONFLICT, "files_gone"));
-        assert_eq!((&said.body["gone"], &said.body["going"]), (&json!([x]), &json!([y])));
-        assert_eq!(w.hand_in(save("a", &["x", "z"], &[])).await.body["going"], json!([]));
-        assert_eq!(w.hand_in(save("a", &["x", "z"], &["x"])).await.status, StatusCode::ACCEPTED);
-        assert_eq!(w.hand_in(save("a", &["x", "z"], &["x"])).await.status, StatusCode::ACCEPTED, "the same save");
+        let gone = json!([{"hash": x, "mark": later.timestamp_micros()}]);
+        assert_eq!((&said.body["gone"], &said.body["going"]), (&gone, &json!([y])));
+        assert_eq!(w.hand_in(save("a", &["x", "z"], none())).await.body["going"], json!([]));
+        for _ in 0..2 {
+            assert_eq!(w.hand_in(save("a", &["x", "z"], gone.clone())).await.status, StatusCode::ACCEPTED);
+        }
     }
 
     #[tokio::test(start_paused = true)]

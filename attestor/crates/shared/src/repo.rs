@@ -1065,34 +1065,29 @@ impl DeploymentRepo for PostgresDeploymentRepo {
         Ok(row.as_ref().map(row_to_deployment).transpose()?)
     }
 
-    async fn clones_of(&self, source: SealId) -> anyhow::Result<Vec<CloneOf>> {
-        let rows = sqlx::query(
-            r#"SELECT seal_id, agent_id, created_at, merging FROM deployments
-                WHERE clone_params->>'source_seal_id' = $1 AND clone_params IS NOT NULL ORDER BY seal_id"#,
+    async fn note_source_version(&self, clone: SealId, version: B256) -> anyhow::Result<()> {
+        let noted = sqlx::query(
+            r#"UPDATE deployments SET source_versions =
+                      CASE WHEN $2 = ANY(source_versions) THEN source_versions ELSE source_versions || $2 END
+                WHERE seal_id = $1"#,
+        )
+        .bind(clone.as_slice())
+        .bind(version.as_slice())
+        .execute(&self.pool)
+        .await?;
+        anyhow::ensure!(noted.rows_affected() == 1, "no such clone");
+        Ok(())
+    }
+
+    async fn versions_used_by_clones(&self, source: SealId) -> anyhow::Result<Vec<B256>> {
+        let versions: Vec<Vec<u8>> = sqlx::query_scalar(
+            r#"SELECT DISTINCT unnest(source_versions) AS version FROM deployments
+                WHERE clone_params->>'source_seal_id' = $1 AND clone_params IS NOT NULL ORDER BY version"#,
         )
         .bind(source.to_string())
         .fetch_all(&self.pool)
         .await?;
-        rows.iter()
-            .map(|row| {
-                let agent_id: Option<String> = row.try_get("agent_id")?;
-                Ok(CloneOf {
-                    seal_id: B256::try_from(row.try_get::<&[u8], _>("seal_id")?)?,
-                    agent_id: agent_id.as_deref().map(agent_id_from_text).transpose()?,
-                    created_at: row.try_get("created_at")?,
-                    merging: row.try_get::<Option<&[u8]>, _>("merging")?.map(B256::try_from).transpose()?,
-                })
-            })
-            .collect()
-    }
-
-    async fn note_merging(&self, clone: SealId, digest: B256) -> anyhow::Result<()> {
-        sqlx::query("UPDATE deployments SET merging = $2 WHERE seal_id = $1")
-            .bind(clone.as_slice())
-            .bind(digest.as_slice())
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        versions.iter().map(|v| Ok(B256::try_from(v.as_slice())?)).collect()
     }
 
     async fn list_by_owner(&self, owner: Address) -> anyhow::Result<Vec<Deployment>> {

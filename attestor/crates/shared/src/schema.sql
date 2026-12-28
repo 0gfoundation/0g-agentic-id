@@ -187,7 +187,7 @@ CREATE TABLE IF NOT EXISTS indexer_checkpoints (
 -- Clone retry recipe (issue #147): the static params needed to re-drive a
 -- failed clone under the same sealId. NULL on deploy rows.
 ALTER TABLE deployments ADD COLUMN IF NOT EXISTS clone_params JSONB;
-ALTER TABLE deployments ADD COLUMN IF NOT EXISTS merging BYTEA;
+ALTER TABLE deployments ADD COLUMN IF NOT EXISTS source_versions BYTEA[] NOT NULL DEFAULT '{}';
 CREATE INDEX IF NOT EXISTS idx_deployments_made_from ON deployments ((clone_params->>'source_seal_id')) WHERE clone_params IS NOT NULL;
 
 -- ── Owner settings document (issue: owner configuration channel) ────────
@@ -617,8 +617,6 @@ ALTER TABLE agent_files ADD COLUMN IF NOT EXISTS going TIMESTAMPTZ;
 ALTER TABLE agent_files ADD COLUMN IF NOT EXISTS gone TIMESTAMPTZ;
 CREATE INDEX IF NOT EXISTS agent_files_there ON agent_files (account, hash) INCLUDE (size) WHERE gone IS NULL;
 CREATE INDEX IF NOT EXISTS agent_files_former ON agent_files (seal_id) WHERE until IS NOT NULL AND gone IS NULL;
-ALTER TABLE agent_commits ADD COLUMN IF NOT EXISTS digest BYTEA;
-ALTER TABLE agent_commits ADD COLUMN IF NOT EXISTS upstream BYTEA;
 
 CREATE TABLE IF NOT EXISTS wallet_transactions (
     sender     BYTEA NOT NULL,

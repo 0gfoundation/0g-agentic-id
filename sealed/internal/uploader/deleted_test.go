@@ -10,28 +10,30 @@ import (
 )
 
 type cleaner struct {
-	hs          *houses
-	gone, going map[string]bool
+	hs    *houses
+	marks int64
+	gone  map[string]int64
+	going map[string]bool
 }
 
 func cleans(hs *houses, c *taken) *cleaner {
-	cl := &cleaner{hs: hs, gone: map[string]bool{}, going: map[string]bool{}}
+	cl := &cleaner{hs: hs, gone: map[string]int64{}, going: map[string]bool{}}
 	c.during = func() {
 		last, d := c.commits[len(c.commits)-1], &Deleted{}
 		for _, f := range last.Files {
 			switch {
 			case cl.going[f.Hash]:
 				d.Going = append(d.Going, f.Hash)
-			case cl.gone[f.Hash] && !slices.Contains(last.Again, f.Hash):
-				d.Gone = append(d.Gone, f.Hash)
+			case cl.gone[f.Hash] != 0 && !slices.Contains(last.Again, Mark{Hash: f.Hash, Mark: cl.gone[f.Hash]}):
+				d.Gone = append(d.Gone, Mark{Hash: f.Hash, Mark: cl.gone[f.Hash]})
 			}
 		}
 		if len(d.Gone)+len(d.Going) > 0 {
 			c.next = []error{&Answered{Err: d, Over: true}}
 			return
 		}
-		for _, hash := range last.Again {
-			delete(cl.gone, hash)
+		for _, m := range last.Again {
+			delete(cl.gone, m.Hash)
 		}
 	}
 	return cl
@@ -45,7 +47,8 @@ func (cl *cleaner) delete(t *testing.T, files []File) {
 			t.Fatal(err)
 		}
 		delete(cl.hs.accounts[cl.hs.mine], hash)
-		cl.gone[f.Hash] = true
+		cl.marks++
+		cl.gone[f.Hash] = cl.marks
 		delete(cl.going, f.Hash)
 	}
 }
@@ -154,6 +157,11 @@ func TestDeleted_AFileCopiedAsItIsIsSaidToBeThereAgain(t *testing.T) {
 		t.Fatalf("%d files, again %d", len(last.Files), len(last.Again))
 	}
 	cl.allThere(t, last.Files)
+	cl.delete(t, source)
+	apply(t, h)
+	h.stubLeafRole("APPEND_SYSTEM.md", []byte("persona 6"))
+	apply(t, h)
+	cl.allThere(t, c.commits[len(c.commits)-1].Files)
 	h.stubLeafRole("APPEND_SYSTEM.md", []byte("persona 7"))
 	apply(t, h)
 	if again := c.commits[len(c.commits)-1].Again; len(again) != 0 {
@@ -194,11 +202,11 @@ func TestDeleted_AFileThatIsBackAndNamedByNothingIsToldToo(t *testing.T) {
 	h, hs, c := moved(t)
 	old := [32]byte{7}
 	hs.accounts["mine"][old] = []byte("copied once more, and changed before the save")
-	h.up.deleted[old], h.up.loose[old] = true, 45
+	h.up.deleted[old], h.up.loose[old] = 12, 45
 	h.stubLeafRole("APPEND_SYSTEM.md", []byte("persona 9"))
 	apply(t, h)
 	last := c.commits[len(c.commits)-1]
-	if name := "0x" + hex.EncodeToString(old[:]); len(last.Loose) != 1 || last.Loose[0].Hash != name || !slices.Equal(last.Again, []string{name}) {
+	if name := "0x" + hex.EncodeToString(old[:]); len(last.Loose) != 1 || last.Loose[0].Hash != name || !slices.Equal(last.Again, []Mark{{Hash: name, Mark: 12}}) {
 		t.Fatalf("loose %v, again %v", last.Loose, last.Again)
 	}
 }

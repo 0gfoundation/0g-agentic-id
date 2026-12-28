@@ -2102,14 +2102,6 @@ impl Default for JobCloneAuth {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CloneOf {
-    pub seal_id: SealId,
-    pub agent_id: Option<AgentId>,
-    pub created_at: DateTime<Utc>,
-    pub merging: Option<B256>,
-}
-
 /// The static recipe of a clone, persisted on the clone's deployment row at
 /// accept (issue #147). Everything here is immutable INTENT — source, target
 /// metadata, and the verified authorization fact. The perishable half (live

@@ -2,6 +2,7 @@
 //! remembers who asked.
 
 use super::*;
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -41,6 +42,8 @@ pub struct MockAgentStorage {
     pub cleaners: Mutex<HashMap<SealId, CleanUpKey>>,
     /// The word with which the storage service serves an account no more.
     pub not_served: Mutex<HashMap<String, String>>,
+    /// The files whose deletion is never answered.
+    pub silent: Mutex<HashSet<B256>>,
     refusals: Mutex<HashMap<&'static str, StorageError>>,
     takes: Mutex<HashMap<&'static str, Duration>>,
     calls: Mutex<Vec<StorageCall>>,
@@ -68,6 +71,7 @@ impl MockAgentStorage {
             list: Default::default(),
             cleaners: Default::default(),
             not_served: Default::default(),
+            silent: Default::default(),
             refusals: Default::default(),
             takes: Default::default(),
             calls: Default::default(),
@@ -77,6 +81,10 @@ impl MockAgentStorage {
     /// Answers every `op` with this. An op is called like the method.
     pub fn refuse(&self, op: &'static str, error: StorageError) {
         self.refusals.lock().unwrap().insert(op, error);
+    }
+
+    pub fn allow(&self, op: &'static str) {
+        self.refusals.lock().unwrap().remove(op);
     }
 
     pub fn slow_down(&self, op: &'static str, takes: Duration) {
@@ -184,6 +192,9 @@ impl AgentStorage for MockAgentStorage {
     async fn delete_file(&self, key: &CleanUpKey, hash: B256) -> Result<Deletion, StorageError> {
         let call = StorageCall::DeleteFile(key.account.clone(), hash);
         self.take("delete_file", call).await?;
+        if self.silent.lock().unwrap().contains(&hash) {
+            return Err(StorageError::Unavailable("no answer".into()));
+        }
         let word = self.not_served.lock().unwrap().get(&key.account).cloned();
         Ok(word.map_or(Deletion::Gone, Deletion::NotServed))
     }

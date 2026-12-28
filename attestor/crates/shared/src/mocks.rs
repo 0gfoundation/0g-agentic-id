@@ -15,7 +15,7 @@ use alloy::primitives::{keccak256, Address, Bytes, TxHash, B256, U256};
 use async_trait::async_trait;
 use base64::Engine as _;
 use k256::ecdsa::{signature::hazmat::PrehashSigner, RecoveryId, Signature, SigningKey};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
@@ -2161,7 +2161,7 @@ pub struct InMemoryDeploymentRepo {
     settings_attempt_boots: Mutex<HashMap<SealId, (Option<i64>, SettingsBoot)>>,
     pub by_seal: Mutex<HashMap<SealId, Deployment>>,
     pub by_agent: Mutex<HashMap<AgentId, SealId>>,
-    pub merging: Mutex<HashMap<SealId, B256>>,
+    pub source_versions: Mutex<HashMap<SealId, BTreeSet<B256>>>,
     /// Mirror of `last_heartbeat` (DB column not surfaced on the
     /// `Deployment` struct). Tests checking heartbeat freshness read
     /// from this map directly.
@@ -2477,7 +2477,7 @@ impl InMemoryDeploymentRepo {
             boot_authorizations: Mutex::new(HashMap::new()),
             by_seal: Mutex::new(HashMap::new()),
             by_agent: Mutex::new(HashMap::new()),
-            merging: Mutex::default(),
+            source_versions: Mutex::default(),
             heartbeats: Mutex::new(HashMap::new()),
             set_storage_stage_calls: AtomicU64::new(0),
             set_mint_stage_calls: AtomicU64::new(0),
@@ -3037,27 +3037,18 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         Ok(self.by_seal.lock().unwrap().get(&seal_id).cloned())
     }
 
-    async fn clones_of(&self, source: SealId) -> anyhow::Result<Vec<CloneOf>> {
-        let mut clones: Vec<_> = self
-            .by_seal
-            .lock()
-            .unwrap()
-            .values()
-            .filter(|d| d.clone_params.as_ref().is_some_and(|c| c.source_seal_id == source))
-            .map(|d| CloneOf {
-                seal_id: d.seal_id,
-                agent_id: d.agent_id,
-                created_at: d.created_at,
-                merging: self.merging.lock().unwrap().get(&d.seal_id).copied(),
-            })
-            .collect();
-        clones.sort_by_key(|c| c.seal_id);
-        Ok(clones)
+    async fn note_source_version(&self, clone: SealId, version: B256) -> anyhow::Result<()> {
+        anyhow::ensure!(self.by_seal.lock().unwrap().contains_key(&clone), "no such clone");
+        self.source_versions.lock().unwrap().entry(clone).or_default().insert(version);
+        Ok(())
     }
 
-    async fn note_merging(&self, clone: SealId, digest: B256) -> anyhow::Result<()> {
-        self.merging.lock().unwrap().insert(clone, digest);
-        Ok(())
+    async fn versions_used_by_clones(&self, source: SealId) -> anyhow::Result<Vec<B256>> {
+        let of_it = |d: &&Deployment| d.clone_params.as_ref().is_some_and(|c| c.source_seal_id == source);
+        let clones: Vec<_> = self.by_seal.lock().unwrap().values().filter(of_it).map(|d| d.seal_id).collect();
+        let noted = self.source_versions.lock().unwrap();
+        let versions: BTreeSet<_> = clones.iter().filter_map(|c| noted.get(c)).flatten().copied().collect();
+        Ok(versions.into_iter().collect())
     }
 
     async fn get_by_agent_id(&self, agent_id: AgentId) -> anyhow::Result<Option<Deployment>> {

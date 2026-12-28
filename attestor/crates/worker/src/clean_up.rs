@@ -39,13 +39,18 @@ pub fn spawn(files: Arc<FilesOnChain>, storage: Arc<dyn AgentStorage>, pool: PgP
                 Ok(Cleaned { agents, files, bytes, held_back }) => {
                     tracing::info!(agents, files, bytes, held_back, "clean-up: files that nobody needs are deleted")
                 }
-                Err(error) => tracing::error!(%error, "clean-up: the files of the agents cannot be read"),
+                Err(error) => tracing::error!("clean-up: {error:#}"),
             }
         }
     });
 }
 
 async fn pass(files: &FilesOnChain, storage: &dyn AgentStorage) -> anyhow::Result<Cleaned> {
+    let unknown = files.commits.of_unknown_origin().await?;
+    anyhow::ensure!(
+        unknown.is_empty(),
+        "nothing is deleted while nobody knows where the data of these agents lies: {unknown:?} (README, Commits of agents)"
+    );
     let mut all = Cleaned::default();
     let mut after = SealId::ZERO;
     loop {
@@ -76,35 +81,35 @@ async fn clean(
         return Ok(());
     };
     let commits: &dyn CommitStore = files.commits.as_ref();
-    let going = commits
-        .choose_what_goes(agent, on_chain, &needed, MOST_FILES_IN_A_PASS, clock::now())
-        .await?;
-    let mut left = going.as_slice();
+    let now = clock::now();
+    let going = commits.choose_what_goes(agent, on_chain, &needed, MOST_FILES_IN_A_PASS, now).await?;
+    let (mut left, mut silent) = (going.as_slice(), None);
     while !left.is_empty() {
         let (some, rest) = left.split_at(left.len().min(AT_ONCE));
         left = rest;
-        let mut trouble = None;
+        let (mut refused, mut answered) = (None, false);
         let answers = join_all(some.iter().map(|file| storage.delete_file(&key, file.hash))).await;
         for (file, answer) in some.iter().zip(answers) {
             match answer {
                 Ok(Deletion::Gone) => {
                     commits.is_gone(agent, file, clock::now()).await?;
+                    answered = true;
                     cleaned.files += 1;
                     cleaned.bytes += file.size;
                 }
                 Ok(Deletion::NotServed(word)) => {
-                    commits.stay(agent, std::slice::from_ref(file)).await?;
-                    trouble = Some(format!("the storage does not serve its account: {word}"));
+                    commits.stay(agent, std::slice::from_ref(file), now).await?;
+                    refused = Some(format!("the storage does not serve its account: {word}"));
                 }
-                Err(error) => trouble = Some(error.to_string()),
+                Err(error) => silent = Some(error.to_string()),
             }
         }
-        if let Some(trouble) = trouble {
-            commits.stay(agent, left).await?;
-            anyhow::bail!(trouble);
+        if let Some(why) = refused.or_else(|| silent.clone().filter(|_| !answered)) {
+            commits.stay(agent, left, now).await?;
+            anyhow::bail!(why);
         }
     }
-    Ok(())
+    silent.map_or(Ok(()), |why| Err(anyhow::anyhow!(why)))
 }
 
 #[cfg(test)]
@@ -119,6 +124,7 @@ mod tests {
     use attestor_shared::commits::{AgentCommit, InMemoryCommitStore, Outcome, Submitted};
     use attestor_shared::mocks::{deployment_fixture, InMemoryDeploymentRepo, MockChain};
     use attestor_shared::types::CloneRetryParams;
+    use attestor_shared::DeploymentRepo;
     use serde_json::json;
 
     pub(super) const BOOT: [u8; 32] = [1; 32];
@@ -263,9 +269,11 @@ mod tests {
             panic!("nobody knows whether those that were asked for are there");
         };
         assert!(going.len() <= AT_ONCE && going.iter().all(|f| !f.gone), "{going:?}");
-        let answers = MockAgentStorage::new();
-        *answers.cleaners.lock().unwrap() = w.storage.cleaners.lock().unwrap().clone();
-        let w = World { storage: answers, ..w };
+        w.storage.allow("delete_file");
+        w.storage.not_served.lock().unwrap().insert("account 1".into(), "sponsor_cap".into());
+        assert_eq!(w.pass().await.files, 0);
+        assert_eq!(w.hands_in(agent, "back", &back(2)).await, Submitted::Gone(going), "they may have been deleted then");
+        w.storage.not_served.lock().unwrap().clear();
         assert_eq!(w.pass().await, Cleaned { agents: 1, files: 21, bytes: 210, held_back: 0 });
     }
 
@@ -276,11 +284,65 @@ mod tests {
         w.eight_saves(one).await;
         w.eight_saves(two).await;
         tokio::time::sleep(A_DAY).await;
-        let clone = w.agent(3, Some(one));
-        w.chain.idata_of.lock().unwrap().insert(U256::from(3), vec![]);
+        w.storage.not_served.lock().unwrap().insert("account 1".into(), "no_funds".into());
         assert_eq!(w.pass().await, Cleaned { agents: 1, files: 2, bytes: 20, held_back: 1 });
-        assert_eq!(w.deleted(), of("account 2", &["f1", "f2"]));
-        w.saves(clone, "mine", &["mine".into()]).await;
+        assert_eq!(w.store.held_bytes("account 2").await.unwrap(), 70);
+        w.storage.not_served.lock().unwrap().clear();
+        let clone = w.agent(3, Some(one));
+        let first = w.save(one, "v1", &["stays".into(), "f1".into()]).version();
+        w.deployments.note_source_version(clone, first).await.unwrap();
+        assert_eq!(w.pass().await, Cleaned { agents: 1, files: 1, bytes: 10, held_back: 0 }, "a clone was made from the first");
+        assert_eq!(w.store.held_bytes("account 1").await.unwrap(), 80);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_file_the_storage_never_answers_for_holds_no_other_up() {
+        let w = world();
+        let agent = w.agent(1, None);
+        let files: Vec<_> = (0..400).map(|n| format!("old {n}")).collect();
+        w.saves(agent, "v0", &files).await;
+        w.eight_saves(agent).await;
+        tokio::time::sleep(A_DAY).await;
+        let mut silent: Vec<_> = files.iter().map(|f| hash(f)).collect();
+        silent.sort();
+        w.storage.silent.lock().unwrap().extend(&silent[..3]);
+        assert_eq!(w.pass().await, Cleaned { agents: 1, files: 399, bytes: 3990, held_back: 1 });
+        for n in 9..=11 {
+            w.saves(agent, &format!("v{n}"), &["stays".into(), format!("f{n}")]).await;
+        }
+        tokio::time::sleep(A_DAY).await;
+        assert_eq!(w.pass().await, Cleaned { agents: 1, files: 3, bytes: 30, held_back: 1 }, "what is new goes first");
+        w.storage.silent.lock().unwrap().clear();
+        assert_eq!(w.pass().await, Cleaned { agents: 1, files: 3, bytes: 30, held_back: 0 });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nothing_goes_while_an_agent_of_unknown_origin_may_need_it() {
+        let w = world();
+        w.eight_saves(w.agent(1, None)).await;
+        tokio::time::sleep(A_DAY).await;
+        w.store.of_unknown_origin.lock().unwrap().push(SealId::repeat_byte(9));
+        let error = pass(&w.files, w.storage.as_ref()).await.unwrap_err().to_string();
+        assert!(error.contains(&SealId::repeat_byte(9).to_string()), "{error}");
+        assert_eq!(w.storage.calls(), []);
+        w.store.of_unknown_origin.lock().unwrap().clear();
+        assert_eq!(w.pass().await.files, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_mark_waits_while_nobody_knows_what_stays() {
+        let w = world();
+        let agent = w.agent(1, None);
+        w.eight_saves(agent).await;
+        tokio::time::sleep(A_DAY).await;
+        w.storage.refuse("delete_file", StorageError::Unavailable("no answer".into()));
+        assert_eq!(w.pass().await, Cleaned { held_back: 1, ..Cleaned::default() });
+        w.storage.allow("delete_file");
+        let asked = w.deleted().len();
+        let newest = w.chain.idata_of.lock().unwrap().insert(U256::from(1), w.save(agent, "v1", &[]).entries);
+        assert_eq!(w.pass().await, Cleaned::default(), "the chain is at the version whose files are marked");
+        assert_eq!(w.deleted().len(), asked);
+        w.chain.idata_of.lock().unwrap().insert(U256::from(1), newest.unwrap());
         assert_eq!(w.pass().await, Cleaned { agents: 1, files: 2, bytes: 20, held_back: 0 });
     }
 

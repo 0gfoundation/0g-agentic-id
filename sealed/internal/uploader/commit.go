@@ -31,7 +31,7 @@ type Commit struct {
 	SealedKeys [][]byte
 	Files      []File
 	Loose      []File
-	Again      []string
+	Again      []Mark
 	Last       bool
 }
 
@@ -75,25 +75,37 @@ type Later struct {
 
 func (l *Later) Error() string { return fmt.Sprintf("%s; again in %s", l.Why, l.After) }
 
-type Deleted struct{ Gone, Going []string }
+type Mark struct {
+	Hash string `json:"hash"`
+	Mark int64  `json:"mark"`
+}
+
+type Deleted struct {
+	Gone  []Mark
+	Going []string
+}
 
 func (d *Deleted) Error() string {
 	return fmt.Sprintf("files_gone: of the files that this save names %d are deleted and %d about to be", len(d.Gone), len(d.Going))
 }
 
 func (u *Uploader) lose(d *Deleted) {
-	for i, name := range slices.Concat(d.Gone, d.Going) {
-		if hash, err := hashOf(name); err == nil {
-			u.deleted[hash] = i < len(d.Gone)
+	told := slices.Clone(d.Gone)
+	for _, name := range d.Going {
+		told = append(told, Mark{Hash: name})
+	}
+	for _, m := range told {
+		if hash, err := hashOf(m.Hash); err == nil {
+			u.deleted[hash] = m.Mark
 			u.home.Lost(hash)
 		}
 	}
 }
 
-func (u *Uploader) uploadedAgain(files []File) (again []string) {
+func (u *Uploader) uploadedAgain(files []File) (again []Mark) {
 	for _, f := range files {
-		if hash, err := hashOf(f.Hash); err == nil && u.deleted[hash] {
-			again = append(again, f.Hash)
+		if hash, err := hashOf(f.Hash); err == nil && u.deleted[hash] != 0 {
+			again = append(again, Mark{Hash: f.Hash, Mark: u.deleted[hash]})
 		}
 	}
 	return again
@@ -300,8 +312,8 @@ func (u *Uploader) told(c Commit) {
 			delete(u.loose, hash)
 		}
 	}
-	for _, name := range c.Again {
-		if hash, err := hashOf(name); err == nil {
+	for _, m := range c.Again {
+		if hash, err := hashOf(m.Hash); err == nil {
 			delete(u.deleted, hash)
 		}
 	}
