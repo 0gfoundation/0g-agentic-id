@@ -587,6 +587,30 @@ async fn what_was_cut_off_while_it_was_sent_is_not_given_up() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn what_is_out_is_known_without_a_node() {
+    let net = Net::new(2, 1, |w| w.producing = false);
+    let chain = net.sim.client((4, 10));
+    let update = |n: usize, to: &str| Update {
+        agent_id: id(n),
+        entries: entries(to),
+        sealed_keys: save(n, "a", to).sealed_keys,
+        base: version("a"),
+        owner: OWNER,
+        not_before: 0,
+    };
+    let sent = chain.update_i_data(update(0, "b")).await.unwrap();
+    net.sim.set(|w| w.down = true);
+    assert_eq!(chain.update_out(&update(0, "b")).await.unwrap(), Some(sent));
+    assert_eq!(chain.update_out(&update(0, "c")).await.unwrap(), None);
+    assert_eq!(chain.update_out(&update(1, "b")).await.unwrap(), None);
+    let open = net.sim.book.all().remove(0);
+    for over in [Sent { void: true, ..open.clone() }, Sent { settled_at: Some(clock::now()), ..open }] {
+        net.sim.book.write(&over).await.unwrap();
+        assert_eq!(chain.update_out(&update(0, "b")).await.unwrap(), None);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn old_calls_that_are_open_again_are_not_taken_for_a_new_save() {
     for what in ["the chain has gone back", "it has caught up", "the book is from a backup"] {
         let net = Net::new(1, 1, |_| {});
