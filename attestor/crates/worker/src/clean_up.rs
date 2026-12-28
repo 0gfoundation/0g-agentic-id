@@ -22,6 +22,7 @@ struct Cleaned {
 pub fn spawn(files: Arc<FilesOnChain>, storage: Arc<dyn AgentStorage>, pool: PgPool) {
     tokio::spawn(async move {
         let mut every = tokio::time::interval(EVERY);
+        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             every.tick().await;
             let lock = match repo::try_session_lock(&pool, repo::CLEAN_UP_LOCK_ID).await {
@@ -46,11 +47,6 @@ pub fn spawn(files: Arc<FilesOnChain>, storage: Arc<dyn AgentStorage>, pool: PgP
 }
 
 async fn pass(files: &FilesOnChain, storage: &dyn AgentStorage) -> anyhow::Result<Cleaned> {
-    let unknown = files.commits.of_unknown_origin().await?;
-    anyhow::ensure!(
-        unknown.is_empty(),
-        "nothing is deleted while nobody knows where the data of these agents lies: {unknown:?} (README, Commits of agents)"
-    );
     let mut all = Cleaned::default();
     let mut after = SealId::ZERO;
     loop {
@@ -83,6 +79,7 @@ async fn clean(
     let commits: &dyn CommitStore = files.commits.as_ref();
     let now = clock::now();
     let going = commits.choose_what_goes(agent, on_chain, &needed, MOST_FILES_IN_A_PASS, now).await?;
+    anyhow::ensure!(going.iter().all(|f| f.account == key.account), "some of its files are in another account");
     let (mut left, mut silent) = (going.as_slice(), None);
     while !left.is_empty() {
         let (some, rest) = left.split_at(left.len().min(AT_ONCE));
@@ -270,6 +267,7 @@ mod tests {
         };
         assert!(going.len() <= AT_ONCE && going.iter().all(|f| !f.gone), "{going:?}");
         w.storage.allow("delete_file");
+        tokio::time::sleep(EVERY).await;
         w.storage.not_served.lock().unwrap().insert("account 1".into(), "sponsor_cap".into());
         assert_eq!(w.pass().await.files, 0);
         assert_eq!(w.hands_in(agent, "back", &back(2)).await, Submitted::Gone(going), "they may have been deleted then");
@@ -314,19 +312,6 @@ mod tests {
         assert_eq!(w.pass().await, Cleaned { agents: 1, files: 3, bytes: 30, held_back: 1 }, "what is new goes first");
         w.storage.silent.lock().unwrap().clear();
         assert_eq!(w.pass().await, Cleaned { agents: 1, files: 3, bytes: 30, held_back: 0 });
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn nothing_goes_while_an_agent_of_unknown_origin_may_need_it() {
-        let w = world();
-        w.eight_saves(w.agent(1, None)).await;
-        tokio::time::sleep(A_DAY).await;
-        w.store.of_unknown_origin.lock().unwrap().push(SealId::repeat_byte(9));
-        let error = pass(&w.files, w.storage.as_ref()).await.unwrap_err().to_string();
-        assert!(error.contains(&SealId::repeat_byte(9).to_string()), "{error}");
-        assert_eq!(w.storage.calls(), []);
-        w.store.of_unknown_origin.lock().unwrap().clear();
-        assert_eq!(w.pass().await.files, 2);
     }
 
     #[tokio::test(start_paused = true)]

@@ -17,12 +17,13 @@ use alloy::sol_types::SolEvent;
 use alloy::transports::http::{Client, Http};
 use attestor_shared::{
     chain::AgenticID,
+    commits::{is_on_v2, version_of},
     repo::{load_checkpoint, save_checkpoint},
     types::{
         derive_phase, AgentId, ChainIDataArtifact, Deployment, DeploymentPhase, IDataArtifact,
         SealId, StageStatus, StorageRoot,
     },
-    Config, CryptoModule, DeploymentRepo, EventBus, JobPayload, JobQueue, WsEvent,
+    Config, CryptoModule, DeploymentRepo, EventBus, IntelligentData, JobPayload, JobQueue, WsEvent,
 };
 use chrono::Utc;
 use sqlx::PgPool;
@@ -616,8 +617,25 @@ impl Watcher {
                     .await
                 {
                     tracing::warn!(error = %e, "reconstruct_deployment failed");
+                    return Ok(());
                 }
             }
+        }
+        self.note_what_it_came_with(ev.sealId, ev.agentId).await
+    }
+
+    async fn note_what_it_came_with(&self, seal_id: SealId, agent_id: AgentId) -> anyhow::Result<()> {
+        let c = AgenticID::new(self.contract_addr, self.provider.clone());
+        let entries: Vec<_> = c
+            .intelligentDatasOf(agent_id)
+            .call()
+            .await?
+            ._0
+            .into_iter()
+            .map(|d| IntelligentData { description: d.dataDescription, data_hash: d.dataHash })
+            .collect();
+        if entries.iter().any(|e| is_on_v2(&e.description)) {
+            self.deployments.note_source_version(seal_id, version_of(&entries)).await?;
         }
         Ok(())
     }
@@ -2150,6 +2168,94 @@ mod tests {
             ProviderBuilder::new().on_http(format!("http://{address}").parse().unwrap()),
             task,
         )
+    }
+
+    async fn serve_an_agent(datas: Vec<(String, B256)>) -> (HttpProvider, tokio::task::JoinHandle<()>) {
+        use alloy::sol_types::{SolCall, SolValue};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut raw = Vec::new();
+                let request = loop {
+                    let mut buf = [0; 4096];
+                    let n = stream.read(&mut buf).await.unwrap();
+                    assert!(n > 0);
+                    raw.extend_from_slice(&buf[..n]);
+                    let end = raw.windows(4).position(|x| x == b"\r\n\r\n");
+                    let body = end.and_then(|end| serde_json::from_slice::<serde_json::Value>(&raw[end + 4..]).ok());
+                    if let Some(request) = body {
+                        break request;
+                    }
+                };
+                let call = &request["params"][0];
+                let input = call["input"].as_str().or(call["data"].as_str()).unwrap();
+                let selector: [u8; 4] = hex::decode(&input[2..10]).unwrap().try_into().unwrap();
+                let answer = match selector {
+                    AgenticID::ownerOfCall::SELECTOR => (Address::repeat_byte(0x11),).abi_encode_sequence(),
+                    AgenticID::tokenURICall::SELECTOR => (String::new(),).abi_encode_sequence(),
+                    AgenticID::intelligentDatasOfCall::SELECTOR => (datas.clone(),).abi_encode_sequence(),
+                    other => panic!("nobody asked for {other:?}"),
+                };
+                let body = serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":format!("0x{}", hex::encode(answer))}).to_string();
+                stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).as_bytes()).await.unwrap();
+            }
+        });
+        (ProviderBuilder::new().on_http(format!("http://{address}").parse().unwrap()), task)
+    }
+
+    fn on_storage(name: &str) -> (String, B256) {
+        let ptr = serde_json::json!({"storage": name, "root_hash": B256::repeat_byte(3)});
+        let words = serde_json::json!({"role": "memory/", "extra": {"note": "0g-storage-v2"}, "storage_ptr": ptr});
+        (words.to_string(), B256::repeat_byte(4))
+    }
+
+    #[tokio::test]
+    async fn what_an_agent_came_with_is_noted_when_its_mint_is_seen() {
+        let seal = B256::repeat_byte(0xb7);
+        let agent = U256::from(87);
+        let seen = |watcher: &Watcher| {
+            let crypto = watcher.crypto.clone();
+            async move {
+                let agent_seal = crypto.derive_agent_seal(seal).await.unwrap().address;
+                AgenticID::AgentSealSet { agentId: agent, agentSeal: agent_seal, sealId: seal }
+            }
+        };
+        let version = attestor_shared::commits::version_of(&[attestor_shared::IntelligentData {
+            description: String::new(),
+            data_hash: B256::repeat_byte(4),
+        }]);
+        for (row, storage, noted) in [
+            ("missing", "0g-storage-v2", vec![version]),
+            ("without its id", "0g-storage-v2", vec![version]),
+            ("complete", "0g-storage-v2", vec![version]),
+            ("missing", "0g-storage", vec![]),
+            ("complete", "0g-storage", vec![]),
+        ] {
+            let deployments = Arc::new(InMemoryDeploymentRepo::new());
+            if row != "missing" {
+                seed_bound(&deployments, seal, agent, Address::repeat_byte(0x11));
+            }
+            if row == "without its id" {
+                deployments.by_seal.lock().unwrap().get_mut(&seal).unwrap().agent_id = None;
+            }
+            let mut watcher =
+                test_watcher(deployments.clone(), Arc::new(InMemoryEventBus::new()), Arc::new(InMemoryJobQueue::new()));
+            let event = seen(&watcher).await;
+            if row != "missing" {
+                assert!(watcher.on_agent_seal_set(event.clone(), 100).await.is_err(), "without a node it is seen again");
+            }
+            let (provider, rpc) = serve_an_agent(vec![on_storage(storage)]).await;
+            watcher.provider = provider;
+            watcher.on_agent_seal_set(event, 100).await.unwrap();
+            rpc.abort();
+            let d = deployments.get(seal).await.unwrap().unwrap();
+            assert_eq!(d.agent_id, Some(agent), "{row}");
+            let of_it: Vec<_> = deployments.source_versions.lock().unwrap().get(&seal).into_iter().flatten().copied().collect();
+            assert_eq!(of_it, noted, "{row}, {storage}");
+        }
     }
 
     #[tokio::test]

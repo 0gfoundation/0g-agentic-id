@@ -122,7 +122,7 @@ another one. It ends without being carried out only when
   for the third time (each is counted), or it would take more than 12M gas;
 - it has been tried for 30 minutes without a transaction and its container still
   runs, or has started again: that one makes it anew (it only waits while the wallet
-  has too many calls open);
+  has too many calls open or the agent's entries cannot be read);
 - it has been tried for 30 minutes and costs more than the wallet holds, while the
   wallet could pay others;
 - it was taken 6 hours ago, has been tried for 30 minutes, and its container is gone.
@@ -197,11 +197,9 @@ past version can be told, and how much an account holds, what was uploaded for
 commits that came to nothing included. These lists are nowhere else: when the
 database is restored to an earlier moment, an agent that has committed since then has
 no list for its version on chain. Restore to the last moment, not to the last nightly
-copy. A clone made since then comes back without its source (`clone_params`), and the
-clean-up below cannot know which files it needs. So it deletes nothing at all, and says so in
-the log every hour, while there is an agent whose data is on v2 and of which neither a
-commit nor a source is known. Write `clone_params` and `source_versions` into the row of
-such a clone; any other agent only has to save once.
+copy. A clone made since then comes back without its source: it cannot start before you
+write `clone_params` into its row. The clean-up below keeps what it came with all the
+same: the indexer notes that version (`source_versions`) when it sees the mint.
 
 Watch the attestor's wallet. The uploads to storage v1 go through it, too, and hold it
 for up to 750 s each; commits wait meanwhile. The worker logs an error every minute

@@ -426,7 +426,6 @@ pub trait CommitStore: Send + Sync {
     ) -> anyhow::Result<bool>;
     async fn is_open(&self, seal_id: SealId) -> anyhow::Result<bool>;
     async fn files_on_their_way(&self, seal_id: SealId) -> anyhow::Result<Vec<AgentFile>>;
-    async fn of_unknown_origin(&self) -> anyhow::Result<Vec<SealId>>;
     async fn with_files_to_go(
         &self,
         after: SealId,
@@ -1620,19 +1619,6 @@ impl CommitStore for PostgresCommitStore {
         files_from(rows).map(Some)
     }
 
-    async fn of_unknown_origin(&self) -> anyhow::Result<Vec<SealId>> {
-        let seals = sqlx::query_scalar(
-            r#"SELECT d.seal_id FROM deployments d
-                WHERE d.clone_params IS NULL AND d.agent_id IS NOT NULL AND d.i_data::text LIKE '%' || $1 || '%'
-                  AND NOT EXISTS (SELECT 1 FROM agent_commits c WHERE c.seal_id = d.seal_id AND c.state = 'done')
-                ORDER BY d.seal_id LIMIT 20"#,
-        )
-        .bind(STORAGE_V2)
-        .fetch_all(&self.pool)
-        .await?;
-        hashes_from(seals)
-    }
-
     async fn with_files_to_go(
         &self,
         after: SealId,
@@ -2143,7 +2129,6 @@ pub struct InMemoryCommitStore {
     pub starts_held_up: Mutex<Vec<SealId>>,
     pub saves_a_day: Mutex<Option<i64>>,
     stored: Mutex<HashMap<SealId, Stored>>,
-    pub of_unknown_origin: Mutex<Vec<SealId>>,
 }
 
 impl InMemoryCommitStore {
@@ -2724,10 +2709,6 @@ impl CommitStore for InMemoryCommitStore {
         let stored = self.stored.lock().unwrap();
         let goes = |f: &AgentFile| stored.get(&seal_id)?.get(&(f.account.clone(), f.hash)).filter(|f| f.going.is_some());
         Ok((!row.files.iter().any(|f| goes(f).is_some())).then(|| row.files.clone()))
-    }
-
-    async fn of_unknown_origin(&self) -> anyhow::Result<Vec<SealId>> {
-        Ok(self.of_unknown_origin.lock().unwrap().clone())
     }
 
     async fn with_files_to_go(

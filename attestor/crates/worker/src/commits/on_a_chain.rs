@@ -535,6 +535,29 @@ async fn three_hundred_at_once() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn what_went_out_unnoticed_is_not_given_up_while_no_node_answers() {
+    for hours in [1, 30] {
+        let net = Net::new(1, 1, |_| {});
+        let work = net.work((4, 10));
+        let number = net.hand_in(&save(0, "a", "b")).await;
+        while net.sim.set(|w| w.sent.is_empty()) {
+            sleep(Duration::from_millis(5)).await;
+        }
+        work.abort();
+        net.sim.set(|w| w.down = true);
+        let work = net.work((4, 10));
+        sleep(minutes(60 * hours)).await;
+        assert_eq!(net.outcome(0, number).await, None, "after {hours} h without a node");
+        net.sim.set(|w| w.down = false);
+        net.all_settled_within(minutes(5)).await;
+        assert!(matches!(net.outcome(0, number).await, Some(Outcome::Done { .. })), "after {hours} h");
+        net.all_are_at("b");
+        assert_eq!(net.mined("update"), 1);
+        work.abort();
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn workers_that_are_killed_at_any_moment_pay_nothing_twice() {
     for (workers, seed) in [(1, 1), (1, 2), (2, 3), (2, 4)] {
         let (agents, each) = (20, 6);

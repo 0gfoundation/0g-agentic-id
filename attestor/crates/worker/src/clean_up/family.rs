@@ -317,6 +317,7 @@ impl Family {
     }
 
     async fn clean(&mut self, storage: &str) -> Cleaned {
+        tokio::time::sleep(Duration::from_secs(1)).await;
         let accounts = self.lives.iter().map(|l| (l.account.clone(), "no_funds".to_string()));
         *self.w.storage.not_served.lock().unwrap() = accounts.filter(|_| storage == "not served").collect();
         if storage == "no answer" {

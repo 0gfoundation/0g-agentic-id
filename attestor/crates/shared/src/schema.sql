@@ -188,7 +188,7 @@ CREATE TABLE IF NOT EXISTS indexer_checkpoints (
 -- failed clone under the same sealId. NULL on deploy rows.
 ALTER TABLE deployments ADD COLUMN IF NOT EXISTS clone_params JSONB;
 ALTER TABLE deployments ADD COLUMN IF NOT EXISTS source_versions BYTEA[] NOT NULL DEFAULT '{}';
-CREATE INDEX IF NOT EXISTS idx_deployments_made_from ON deployments ((clone_params->>'source_seal_id')) WHERE clone_params IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_deployments_made_from ON deployments (COALESCE(clone_params->>'source_seal_id', '')) WHERE source_versions <> '{}';
 
 -- ── Owner settings document (issue: owner configuration channel) ────────
 --

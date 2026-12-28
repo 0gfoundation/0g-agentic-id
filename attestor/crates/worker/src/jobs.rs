@@ -6292,6 +6292,16 @@ pub(crate) mod tests {
         assert_eq!(clone.phase, DeploymentPhase::Offline, "clone lands Offline");
         assert!(clone.agent_id.is_some(), "clone must be minted");
         assert_eq!(t.chain.set_uri_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(uses_of_its_source(&t, new_seal), [one_entry(0x33)]);
+    }
+
+    fn one_entry(byte: u8) -> B256 {
+        alloy::primitives::keccak256(B256::repeat_byte(byte))
+    }
+
+    fn uses_of_its_source(t: &TestCtx, clone: SealId) -> Vec<B256> {
+        let noted = t.deployments.source_versions.lock().unwrap();
+        noted.get(&clone).into_iter().flatten().copied().collect()
     }
 
     #[tokio::test]
@@ -6526,6 +6536,9 @@ pub(crate) mod tests {
             vec![B256::repeat_byte(0x44)],
             "the live version"
         );
+        let mut either = [one_entry(0x33), one_entry(0x44)];
+        either.sort();
+        assert_eq!(uses_of_its_source(&t, B256::repeat_byte(0x22)), either);
         let new_kp = t
             .ctx
             .crypto
@@ -6565,6 +6578,7 @@ pub(crate) mod tests {
             .crypto
             .ecies_encrypt(&[0x9u8; 32], &source_kp.pub_key)
             .unwrap();
+        seed_fresh_row(&t.deployments, new_seal, new_kp.address, Address::ZERO);
         // On chain now: the version the source committed after the read.
         t.chain.seed_idata(
             vec![IntelligentData {

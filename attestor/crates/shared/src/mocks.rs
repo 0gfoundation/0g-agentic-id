@@ -3044,7 +3044,7 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
     }
 
     async fn versions_used_by_clones(&self, source: SealId) -> anyhow::Result<Vec<B256>> {
-        let of_it = |d: &&Deployment| d.clone_params.as_ref().is_some_and(|c| c.source_seal_id == source);
+        let of_it = |d: &&Deployment| d.seal_id != source && d.clone_params.as_ref().is_none_or(|c| c.source_seal_id == source);
         let clones: Vec<_> = self.by_seal.lock().unwrap().values().filter(of_it).map(|d| d.seal_id).collect();
         let noted = self.source_versions.lock().unwrap();
         let versions: BTreeSet<_> = clones.iter().filter_map(|c| noted.get(c)).flatten().copied().collect();

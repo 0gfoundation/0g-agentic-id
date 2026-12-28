@@ -2752,8 +2752,9 @@ async fn what_stays_is_said_by_the_chain_and_by_the_clones() {
 async fn postgres_knows_the_versions_that_clones_use() {
     let pool = empty_db().await;
     let (pg, mock) = (PostgresDeploymentRepo::new(pool.clone()), InMemoryDeploymentRepo::new());
-    let [source, one, two, other, nobody] = [(); 5].map(|_| B256::from(rand::random::<[u8; 32]>()));
-    for (seal, from) in [(source, None), (one, Some(source)), (two, Some(source)), (other, Some(one))] {
+    sqlx::query("DELETE FROM deployments").execute(&pool).await.unwrap();
+    let [source, one, two, other, found, nobody] = [(); 6].map(|_| B256::from(rand::random::<[u8; 32]>()));
+    for (seal, from) in [(source, None), (one, Some(source)), (two, Some(source)), (other, Some(one)), (found, None)] {
         mock.seed(made_from(seal, from));
         pg.insert(&made_from(seal, from)).await.unwrap();
     }
@@ -2767,6 +2768,10 @@ async fn postgres_knows_the_versions_that_clones_use() {
         assert_eq!(repo.versions_used_by_clones(one).await.unwrap(), sorted(&["d"]));
         assert!(repo.versions_used_by_clones(two).await.unwrap().is_empty());
         assert!(repo.note_source_version(nobody, hash("a")).await.is_err());
+        repo.note_source_version(found, hash("e")).await.unwrap();
+        assert_eq!(repo.versions_used_by_clones(source).await.unwrap(), sorted(&["a", "b", "c", "e"]), "its source is not known");
+        assert_eq!(repo.versions_used_by_clones(one).await.unwrap(), sorted(&["d", "e"]));
+        assert!(repo.versions_used_by_clones(found).await.unwrap().is_empty(), "it is not its own clone");
     }
     let noted: i64 = sqlx::query_scalar("SELECT cardinality(source_versions)::bigint FROM deployments WHERE seal_id = $1")
         .bind(one.as_slice())
@@ -2774,42 +2779,6 @@ async fn postgres_knows_the_versions_that_clones_use() {
         .await
         .unwrap();
     assert_eq!(noted, 2, "each once");
-}
-
-#[tokio::test]
-#[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
-async fn postgres_knows_the_agents_whose_data_nobody_knows() {
-    let pool = empty_db().await;
-    sqlx::query("DELETE FROM deployments").execute(&pool).await.unwrap();
-    let (store, repo) = (PostgresCommitStore::new(pool.clone()), PostgresDeploymentRepo::new(pool.clone()));
-    let on_chain = |description: String| attestor_shared::types::IDataArtifact {
-        role: "memory/".into(),
-        description,
-        storage_root: attestor_shared::StorageRoot { root_hash: B256::ZERO, indexer: String::new(), size: 0 },
-        sealed_key: Default::default(),
-        data_hash: B256::ZERO,
-        ciphertext: Default::default(),
-    };
-    let [rebuilt, saved, clone, old, unminted] = [1u8, 2, 3, 4, 5].map(B256::repeat_byte);
-    for (seal, id, from, description) in [
-        (rebuilt, Some(1), None, on_v2("memory/")),
-        (saved, Some(2), None, on_v2("memory/")),
-        (clone, Some(3), Some(saved), on_v2("memory/")),
-        (old, Some(4), None, "{\"role\":\"memory/\"}".into()),
-        (unminted, None, None, on_v2("memory/")),
-    ] {
-        let mut d = made_from(seal, from);
-        d.agent_id = id.map(U256::from);
-        d.i_data = vec![on_chain(description)];
-        repo.insert(&d).await.unwrap();
-    }
-    assert_eq!(store.of_unknown_origin().await.unwrap(), [rebuilt, saved]);
-    repo.prepare_status_boot(saved, Some(FIRST_DISK), OWNER).await.unwrap().unwrap();
-    repo.set_sandbox_id(saved, "sb".into(), None).await.unwrap();
-    Pg(pool.clone()).boot(saved, ONE).await;
-    done(store.as_ref(), &save(saved, &memory("m"), &["framework", "m"], &[], &[]), now()).await;
-    assert_eq!(store.of_unknown_origin().await.unwrap(), [rebuilt]);
-    sqlx::query("DELETE FROM deployments").execute(&pool).await.unwrap();
 }
 
 #[tokio::test]

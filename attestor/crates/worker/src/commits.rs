@@ -89,6 +89,7 @@ enum Ended {
 enum Trouble {
     IsOut,
     NoRoom,
+    Unread,
     Outside,
     TooDear,
 }
@@ -166,7 +167,7 @@ fn given_up(
     (now - tried_at).num_seconds() > GIVE_UP_TRYING_SECS
         && match trouble {
             Trouble::IsOut => false,
-            Trouble::NoRoom => !of_present_boot && is_old,
+            Trouble::NoRoom | Trouble::Unread => !of_present_boot && is_old,
             Trouble::Outside => of_present_boot || is_old,
             Trouble::TooDear => true,
         }
@@ -268,7 +269,7 @@ async fn drive(chain: &dyn ChainClient, commits: &dyn CommitStore, open: OpenCom
             Err(error) => {
                 return again(
                     format!("the agent's entries could not be read: {error:#}"),
-                    Trouble::Outside,
+                    Trouble::Unread,
                 )
             }
         };
@@ -288,7 +289,7 @@ async fn drive(chain: &dyn ChainClient, commits: &dyn CommitStore, open: OpenCom
             Err(error) => {
                 return again(
                     format!("the agent's owner could not be read: {error:#}"),
-                    Trouble::Outside,
+                    Trouble::Unread,
                 )
             }
         };
@@ -930,6 +931,9 @@ mod tests {
             (NoRoom, true, very_long, very_long, false),
             (NoRoom, false, long, long, false),
             (NoRoom, false, long, very_long, true),
+            (Unread, true, very_long, very_long, false),
+            (Unread, false, long, long, false),
+            (Unread, false, long, very_long, true),
             (Outside, true, long, long, true),
             (Outside, false, long, long, false),
             (Outside, false, long, very_long, true),
@@ -1087,9 +1091,6 @@ mod tests {
             unimplemented!()
         }
         async fn files_on_their_way(&self, _: B256) -> anyhow::Result<Vec<attestor_shared::agent_storage::AgentFile>> {
-            unimplemented!()
-        }
-        async fn of_unknown_origin(&self) -> anyhow::Result<Vec<B256>> {
             unimplemented!()
         }
         async fn with_files_to_go(&self, _: B256, _: i64, _: DateTime<Utc>) -> anyhow::Result<Vec<B256>> {
