@@ -593,32 +593,16 @@ impl FilesOnChain {
             .await?
             .ok_or_else(|| anyhow::anyhow!("no such agent"))?;
         let agent_id = known.agent_id.ok_or_else(|| anyhow::anyhow!("the agent is not minted"))?;
-        let needed = self.needed_by_clones(agent).await?;
+        let mut needed = Needed::default();
+        for clone in self.deployments.clones_of(agent).await? {
+            self.needed_by(agent, &clone, &mut needed).await?;
+        }
         Ok((version_of(&self.entries_of(agent, agent_id).await?), needed))
     }
 
     async fn entries_of(&self, seal_id: SealId, agent_id: AgentId) -> anyhow::Result<Vec<IntelligentData>> {
         let seen = self.commits.last_block(seal_id).await?;
         Ok(self.chain.entries_since(agent_id, seen).await?.0)
-    }
-
-    async fn needed_by_clones(&self, agent: SealId) -> anyhow::Result<Needed> {
-        let mut needed = Needed::default();
-        let mut layer = vec![agent];
-        for _ in 0..CLONES_OF_CLONES {
-            let mut next = Vec::new();
-            for source in layer {
-                for clone in self.deployments.clones_of(source).await? {
-                    self.needed_by(agent, &clone, &mut needed).await?;
-                    next.push(clone.seal_id);
-                }
-            }
-            if next.is_empty() {
-                return Ok(needed);
-            }
-            layer = next;
-        }
-        anyhow::bail!("clones of clones, deeper than {CLONES_OF_CLONES}")
     }
 
     async fn needed_by(&self, agent: SealId, clone: &CloneOf, needed: &mut Needed) -> anyhow::Result<()> {

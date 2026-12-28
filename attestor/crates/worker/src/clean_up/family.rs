@@ -385,7 +385,7 @@ async fn whoever_reads_an_agents_files_finds_them() {
                     f.hand_in(i, next).await;
                 }
                 4 if f.lives[i].minted && f.lives.len() < 8 => {
-                    let after = Duration::from_secs(60 * [1, 5, 60, 1500, 4000][f.rng.gen_range(0..5)]);
+                    let after = Duration::from_secs(60 * [1, 5, 60, 1500, 9000][f.rng.gen_range(0..5)]);
                     f.log.push(format!("{i} is cloned, minted in {} min", after.as_secs() / 60));
                     let present = f.lives[i].present.clone();
                     f.born(Some(i), present, after);

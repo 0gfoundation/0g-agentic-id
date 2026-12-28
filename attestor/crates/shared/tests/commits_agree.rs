@@ -2010,6 +2010,7 @@ async fn postgres_and_the_mock_answer_alike_whatever_happens() {
                     "{}",
                     context()
                 );
+                assert_eq!(pg_store.needs_of(*seal).await.unwrap(), mock.needs_of(*seal).await.unwrap(), "{}", context());
                 for name in ["n1", "n2", "n3"] {
                     let version = version(name);
                     assert_eq!(
@@ -2168,7 +2169,7 @@ async fn postgres_and_the_mock_let_go_what_nobody_needs_and_nothing_else() {
                 }
                 8 | 9 => {
                     let Some((newest, _)) = watched.done.last().cloned() else { continue };
-                    let of = |name: &str| version_of(&memory(name, None));
+                    let of = |name: &str| version_of(&on_the_old_storage(name));
                     let is_there = rng.gen_bool(0.9);
                     let on_chain = if is_there { of(&newest) } else { of("elsewhere") };
                     let some_names = |rng: &mut StdRng| -> Vec<String> {
@@ -2232,7 +2233,7 @@ async fn postgres_and_the_mock_let_go_what_nobody_needs_and_nothing_else() {
                 _ => {}
             }
             for (name, files) in &lists {
-                let version = version_of(&memory(name, None));
+                let version = version_of(&on_the_old_storage(name));
                 let list = pg.files_of(seal, version).await.unwrap();
                 assert_eq!(list, mock.files_of(seal, version).await.unwrap(), "{name}: {}", context());
                 let was_done = watched.done.iter().any(|(done, _)| done == name);
@@ -2242,6 +2243,10 @@ async fn postgres_and_the_mock_let_go_what_nobody_needs_and_nothing_else() {
                     assert_eq!(list, is_whole.then(|| stored(seal, files)), "{name}: {}", context());
                 }
             }
+            let needs = pg.needs_of(seal).await.unwrap();
+            assert_eq!(needs, mock.needs_of(seal).await.unwrap(), "{}", context());
+            let merged: BTreeSet<_> = watched.done.iter().filter_map(|(name, _)| merged_by(name)).collect();
+            assert_eq!(needs.map_or(vec![], |n| n.digests), Vec::from_iter(merged), "{}", context());
             assert_eq!(pg.held_bytes(&account).await.unwrap(), mock.held_bytes(&account).await.unwrap(), "{}", context());
             assert_eq!(pg.files_held(&account).await.unwrap(), mock.files_held(&account).await.unwrap(), "{}", context());
         }
@@ -2524,8 +2529,13 @@ fn memory(name: &str, upstream: Option<B256>) -> Vec<IntelligentData> {
     entries
 }
 
+fn merged_by(name: &str) -> Option<B256> {
+    let last = name.chars().last()?.to_digit(10)?;
+    (last < 4).then(|| hash(&format!("upstream {last}")))
+}
+
 fn on_the_old_storage(name: &str) -> Vec<IntelligentData> {
-    let mut entries = memory(name, None);
+    let mut entries = memory(name, merged_by(name));
     entries[0].description = "{\"role\":\"memory/\"}".into();
     entries[1].description = "{\"role\":\"framework\"}".into();
     entries
@@ -2682,6 +2692,9 @@ async fn what_is_gone_comes_back_when_it_is_uploaded_again(store: &dyn CommitSto
     let bytes = files(&left).iter().map(|f| f.size).sum::<u64>();
     let account = files(&["m1"])[0].account.clone();
     assert_eq!(store.held_bytes(&account).await.unwrap(), bytes, "a save that was refused changes nothing");
+    let tells = take(store, &save(seal, &memory("m8", None), &["framework", "m8"], &["m1"], &[]), at).await;
+    settle(store, &tells, &Outcome::Failed("no".into()), at).await;
+    assert_eq!(store.held_bytes(&account).await.unwrap(), bytes, "it is gone as long as nobody says that it is back");
 
     let open = take(store, &names(&["loose"], &["m1", "m2", "loose"]), at).await;
     assert_eq!(goes(store, &saves[7], &nobody, 100, at).await, vec![]);
@@ -2791,11 +2804,11 @@ async fn what_the_clones_of_an_agent_need_stays() {
     assert_eq!(f.known.kept_bytes(source).await.unwrap(), kept);
 
     let grandchild = f.agent(3, Some(3), Some(clone), young);
-    f.shows(3, memory("s2", None));
-    assert_eq!(f.stays(source).await, needed(&[version_with("s1", None), version_with("s2", None)], &[]));
-    assert_eq!(f.stays(clone).await, needed(&[], &[]), "its clone reads from the source");
+    f.shows(3, memory("s1", None));
+    assert_eq!(f.stays(source).await, needed(&[version_with("s1", None)], &[]), "what it has came through the clone");
+    assert_eq!(f.stays(clone).await, needed(&[], &[]), "its own clone reads from the source");
     f.shows(3, memory("s9", None));
-    assert!(f.stays(source).await.is_err());
+    assert_eq!(f.stays(clone).await.unwrap_err(), "nobody knows where the data of a clone of it is");
 
     done(f.store.as_ref(), &from(clone, version_with("s1", None), "c1", None), now()).await;
     f.shows(2, memory("c1", None));
@@ -2809,11 +2822,12 @@ async fn what_the_clones_of_an_agent_need_stays() {
     let all = needed(&[version_with("s1", None)], &[second, third]);
     assert_eq!(f.stays(source).await, all, "every version it has merged");
     done(f.store.as_ref(), &from(grandchild, version_with("c1", None), "g1", None), now()).await;
-    let with_its_own = needed(&[version_with("s1", None), version_with("c1", None)], &[second, third]);
-    assert_eq!(f.stays(source).await, with_its_own);
+    assert_eq!(f.stays(source).await, all);
+    assert_eq!(f.stays(clone).await, needed(&[version_with("c1", None)], &[]));
+    assert_eq!(f.stays(grandchild).await, needed(&[], &[]));
     let fourth = B256::repeat_byte(4);
     f.deployments.note_merging(clone, fourth).await.unwrap();
-    let while_it_merges = needed(&[version_with("s1", None), version_with("c1", None)], &[second, third, fourth]);
+    let while_it_merges = needed(&[version_with("s1", None)], &[second, third, fourth]);
     assert_eq!(f.stays(source).await, while_it_merges, "a merge can wait for the owner for days");
     assert_eq!(f.stays(grandchild).await, needed(&[], &[]));
 }
