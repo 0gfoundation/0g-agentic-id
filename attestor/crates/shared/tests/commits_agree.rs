@@ -1465,6 +1465,7 @@ async fn all(store: &dyn CommitStore, boots: &dyn Boots) {
     one_that_gives_its_place_has_its_price(store, boots).await;
     what_nobody_needs_goes(store, boots).await;
     an_agent_is_looked_at_as_soon_as_something_may_go(store, boots).await;
+    nothing_goes_before_a_save_of_its_own_is_done(store, boots).await;
     what_is_gone_comes_back_when_it_is_uploaded_again(store, boots).await;
 }
 
@@ -2662,6 +2663,14 @@ async fn an_agent_is_looked_at_as_soon_as_something_may_go(store: &dyn CommitSto
     }
 }
 
+async fn nothing_goes_before_a_save_of_its_own_is_done(store: &dyn CommitStore, boots: &dyn Boots) {
+    let (seal, t) = (boots.agent().await, now());
+    boots.boot(seal, ONE).await;
+    let first = take(store, &remembers(seal, "m1", &["loose"]), t).await;
+    settle(store, &first, &Outcome::Failed("no".into()), t).await;
+    assert_eq!(goes(store, &first.commit, &[], 100, t + hours(24 * 365)).await, vec![]);
+}
+
 async fn what_is_gone_comes_back_when_it_is_uploaded_again(store: &dyn CommitStore, boots: &dyn Boots) {
     let (seal, t, nobody) = (boots.agent().await, now(), []);
     boots.boot(seal, ONE).await;
@@ -2883,4 +2892,40 @@ async fn the_files_are_those_of_the_version_on_chain() {
     assert_eq!(known.current_files(clone).await.unwrap(), own.files, "its own list goes before its source's");
     assert_eq!(known.held_bytes(OWN).await.unwrap(), 19);
     assert_eq!(version_of(&[entry("a1")]), own.version());
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+async fn postgres_a_save_and_the_clean_up_at_the_same_moment() {
+    use rand::Rng;
+    let pool = empty_db().await;
+    let (store, boots) = (PostgresCommitStore::new(pool.clone()), Pg(pool.clone()));
+    let store = store.as_ref() as &dyn CommitStore;
+    let (mut refused, mut taken) = (0, 0);
+    for _ in 0..80 {
+        let (seal, t) = (boots.agent().await, now());
+        boots.boot(seal, ONE).await;
+        let saves = eight_saves(store, seal, t).await;
+        let names = save(seal, &memory("m2"), &["framework", "m1", "m2"], &[], &[]);
+        let waits = [0, 0].map(|_| std::time::Duration::from_micros(rand::thread_rng().gen_range(0..4000)));
+        let (said, going) = tokio::join!(
+            async {
+                tokio::time::sleep(waits[0]).await;
+                store.submit(&names, ONE, OWNER, t + hours(30)).await.unwrap()
+            },
+            async {
+                tokio::time::sleep(waits[1]).await;
+                goes(store, &saves[7], &[], 100, t + hours(30)).await
+            },
+        );
+        match said {
+            Submitted::Gone(_) => refused += 1,
+            Submitted::Open(_) => {
+                assert_eq!(going, vec![], "the save was taken, and its files were marked");
+                taken += 1;
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(refused > 0 && taken > 0, "{refused} refused, {taken} taken");
 }

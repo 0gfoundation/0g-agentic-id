@@ -1002,7 +1002,7 @@ mod tests {
             let mut open = w.take(&commit("a", "b"), clock::now()).await;
             open.not_before = not_before;
             let out = SentUpdate { tx_hash: B256::repeat_byte(7), gas: GAS_OF_A_SAVE };
-            w.chain.updates.out.lock().unwrap().push(out);
+            w.chain.updates.out.lock().unwrap().push_back(Some(out));
             w.chain.mined_in(out.tx_hash, 9);
             let Some(Outcome::Done { tx_hash, block }) = w.work_on(open).await else {
                 panic!("not done: {not_before}");
@@ -1010,6 +1010,20 @@ mod tests {
             assert_eq!((tx_hash == Some(out.tx_hash), block), (is_ours, if is_ours { 9 } else { 31 }));
             assert_eq!(w.sent(), usize::from(!is_ours));
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_that_is_cut_off_after_half_an_hour_of_trying_is_followed() {
+        let w = world("a");
+        let mut open = w.take(&commit("a", "b"), clock::now()).await;
+        w.started_long_ago(&mut open, GIVE_UP_TRYING_SECS + 5);
+        w.fails("update timed out; broadcast status is unknown");
+        let out = SentUpdate { tx_hash: B256::repeat_byte(7), gas: GAS_OF_A_SAVE };
+        w.chain.mined_in(out.tx_hash, 9);
+        w.chain.updates.out.lock().unwrap().extend([None, Some(out), Some(out)]);
+        let done = Outcome::Done { tx_hash: Some(out.tx_hash), block: 9 };
+        assert_eq!(w.work_on(open).await, Some(done));
+        assert_eq!(w.sent(), 0);
     }
 
     #[tokio::test(start_paused = true)]

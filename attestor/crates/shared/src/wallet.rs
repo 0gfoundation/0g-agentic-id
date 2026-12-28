@@ -228,10 +228,12 @@ where
         Ok(sent?)
     }
 
-    pub async fn is_out(&self, tx: &TransactionRequest) -> anyhow::Result<Option<(TxHash, u128)>> {
+    pub async fn is_out(&self, what: &str, tx: &TransactionRequest) -> anyhow::Result<Option<(TxHash, u128)>> {
         let open = self.book.open().await?;
-        let same = open.iter().rev().find(|s| is_the_same_call(s, tx));
-        Ok(same.and_then(|s| Some((*s.hashes.last()?, unsigned(&s.raw).ok()?.gas?.into()))))
+        let concerns = |s: &Sent| unsigned(&s.raw).ok().as_ref().and_then(first_argument);
+        let mut of_it = open.iter().filter(|s| s.what == what && concerns(s) == first_argument(tx));
+        let newest = of_it.next_back().filter(|s| is_the_same_call(s, tx));
+        Ok(newest.and_then(|s| Some((*s.hashes.last()?, unsigned(&s.raw).ok()?.gas?.into()))))
     }
 
     pub async fn tip_now(&self) -> anyhow::Result<u128> {

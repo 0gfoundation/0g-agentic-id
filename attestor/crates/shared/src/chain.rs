@@ -1137,7 +1137,7 @@ where
     }
 
     async fn update_out(&self, update: &Update) -> anyhow::Result<Option<SentUpdate>> {
-        let out = self.wallet.is_out(&self.call_of(update)).await?;
+        let out = self.wallet.is_out("update", &self.call_of(update)).await?;
         Ok(out.map(|(tx_hash, limit)| SentUpdate {
             tx_hash,
             gas: (limit * GAS_LIMIT_BUFFER_DENOMINATOR / GAS_LIMIT_BUFFER_NUMERATOR) as u64,

@@ -15,7 +15,7 @@ use alloy::primitives::{keccak256, Address, Bytes, TxHash, B256, U256};
 use async_trait::async_trait;
 use base64::Engine as _;
 use k256::ecdsa::{signature::hazmat::PrehashSigner, RecoveryId, Signature, SigningKey};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
@@ -327,7 +327,7 @@ pub struct MockUpdates {
     pub gas: AtomicU64,
     pub unreadable: AtomicBool,
     pub left: Mutex<Option<u64>>,
-    pub out: Mutex<Vec<SentUpdate>>,
+    pub out: Mutex<VecDeque<Option<SentUpdate>>>,
     pub errors: Mutex<Vec<anyhow::Error>>,
     pub sent: Mutex<Vec<(AgentId, Vec<IntelligentData>, Vec<Bytes>)>>,
     pub next: Mutex<Vec<UpdateFate>>,
@@ -1038,7 +1038,7 @@ impl ChainClient for MockChain {
     }
 
     async fn update_out(&self, _: &Update) -> anyhow::Result<Option<SentUpdate>> {
-        Ok(self.updates.out.lock().unwrap().pop())
+        Ok(self.updates.out.lock().unwrap().pop_front().flatten())
     }
 
     async fn updates_left(&self) -> anyhow::Result<Option<u64>> {

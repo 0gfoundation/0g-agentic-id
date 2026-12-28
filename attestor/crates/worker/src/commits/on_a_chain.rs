@@ -536,7 +536,7 @@ async fn three_hundred_at_once() {
 
 #[tokio::test(start_paused = true)]
 async fn what_went_out_unnoticed_is_not_given_up_while_no_node_answers() {
-    for hours in [1, 30] {
+    for (hours, is_settled) in [(1, false), (30, false), (1, true)] {
         let net = Net::new(1, 1, |_| {});
         let work = net.work((4, 10));
         let number = net.hand_in(&save(0, "a", "b")).await;
@@ -544,6 +544,11 @@ async fn what_went_out_unnoticed_is_not_given_up_while_no_node_answers() {
             sleep(Duration::from_millis(5)).await;
         }
         work.abort();
+        if is_settled {
+            sleep(Duration::from_secs(5)).await;
+            net.sim.client((4, 10)).tend_wallet(None).await.unwrap();
+            assert!(net.sim.book.open().await.unwrap().is_empty());
+        }
         net.sim.set(|w| w.down = true);
         let work = net.work((4, 10));
         sleep(minutes(60 * hours)).await;
@@ -577,6 +582,44 @@ async fn what_was_cut_off_while_it_was_sent_is_not_given_up() {
             let outcome = net.outcome(n, 1).await.unwrap();
             assert_eq!(matches!(outcome, Outcome::Done { .. }), is_there, "{agents} saves, {hangs} min, {n}: {outcome:?}");
         }
+        work.abort();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn old_calls_that_are_open_again_are_not_taken_for_a_new_save() {
+    for what in ["the chain has gone back", "it has caught up", "the book is from a backup"] {
+        let net = Net::new(1, 1, |_| {});
+        let work = net.work((4, 10));
+        for (from, to) in [("a", "b"), ("b", "c")] {
+            net.hand_in(&save(0, from, to)).await;
+            net.all_settled_within(minutes(5)).await;
+        }
+        sleep(minutes(5)).await;
+        if what == "the book is from a backup" {
+            for sent in net.sim.book.all() {
+                net.sim.book.write(&Sent { settled_at: None, settled_block: None, ..sent }).await.unwrap();
+            }
+        } else {
+            net.sim.set(|w| {
+                let first = w.blocks.iter().position(|b| b.nonce > 0).unwrap();
+                let before = w.blocks[first - 1].clone();
+                w.blocks.iter_mut().skip(first).for_each(|b| *b = before.clone());
+                w.receipts.clear();
+            });
+            while net.sim.book.all().iter().all(|s| s.settled_at.is_some()) {
+                sleep(Duration::from_millis(100)).await;
+            }
+            while what == "it has caught up" && net.on_chain(0) != version("c") {
+                sleep(Duration::from_millis(100)).await;
+            }
+        }
+        assert!(net.sim.book.all().iter().any(|s| s.settled_at.is_none()), "{what}");
+        let number = net.hand_in(&save(0, "c", "b")).await;
+        sleep(minutes(10)).await;
+        let outcome = net.outcome(0, number).await.unwrap();
+        let is_done = matches!(outcome, Outcome::Done { .. });
+        assert_eq!(is_done, net.on_chain(0) == version("b"), "{what}: {outcome:?}");
         work.abort();
     }
 }
