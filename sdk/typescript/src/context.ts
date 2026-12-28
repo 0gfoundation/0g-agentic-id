@@ -90,6 +90,11 @@ export interface AgenticIDConfig {
    * names its own `payFrom` wins over this.
    */
   payFrom?: SandboxPayFrom;
+  /** The 0G account service this client signs in at when it gives a storage
+   *  card: the user's own, when the known one for the chain is not the right
+   *  one. The one the attestor's /config names is compared against it and
+   *  never trusted. */
+  accountService?: { url: string; signinDomain: string };
 }
 
 /** How a sandbox is paid for: `'0g-account'` (the sandbox broker places it,
@@ -133,6 +138,11 @@ export interface AttestorPublicConfig {
    *  broker; absent when none is configured. `signer` is null while the
    *  broker cannot be authenticated. */
   sandbox_broker?: SandboxBrokerConfig;
+  /** Present when this attestor keeps agent data on 0G Storage v2, paid by a
+   *  card from a 0G account: the account service its owners sign in at, the
+   *  card amount it proposes, and the confirm page it names (null when the
+   *  account team has published none). Absent: storage stays as today. */
+  storage?: import('./AgentStorage').StorageConfig;
 }
 
 export function depositAckAppIds(cfg: AttestorPublicConfig | null): string[] | null {
@@ -168,6 +178,8 @@ export interface Ctx {
   attestorConfig: () => Promise<AttestorPublicConfig | null>;
   /** See {@link AgenticIDConfig.payFrom}. */
   payFrom?: SandboxPayFrom;
+  /** See {@link AgenticIDConfig.accountService}. */
+  accountService?: AgenticIDConfig['accountService'];
   /** See {@link AgenticIDConfig.secretEnvPin}. */
   secretEnvPin?: {
     seen(attestorUrl: string): boolean | Promise<boolean>;
@@ -236,6 +248,7 @@ export function buildCtx(config: AgenticIDConfig): Ctx {
     componentAppIdsExplicit: config.componentAppIds !== undefined,
     attestorConfig,
     payFrom: config.payFrom,
+    accountService: config.accountService,
     secretEnvPin: config.secretEnvPin,
     credentialMarks: config.credentialMarks,
     publicClient: createPublicClient({ chain, transport: http(rpcUrl) }),

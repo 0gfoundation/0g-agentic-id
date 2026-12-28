@@ -701,6 +701,46 @@ await ag.agent.runtimeCosts(agentId);    // = estimateCosts + that agent's evolu
 // spend needs provider-side usage records — not on chain yet.
 ```
 
+## Storage paid from a 0G account
+
+On an attestor whose `GET /config` names a `storage` block, an agent's data
+can sit on 0G Storage, paid by a **card**: a sponsorship of product `storage`
+to the agent's own storage account, given by any 0G account. The attestor
+makes the account, the paying wallet signs in at the 0G account service and
+offers, the attestor accepts in the agent's name; from then on every start
+needs a live card that the present owner brought.
+
+```ts
+const s = await ag.storage.status('0x<seal id>');           // account, state, cap, offers…
+const after = await ag.storage.giveCard('0x<seal id>', { capMicros: 1_000_000 });
+```
+
+The amount is a ceiling per month (20 GiB per 1 USD at the storage service),
+not a cut-off: once it is used up nothing new is written or read, but what is
+stored already goes on costing beyond it, until 30 days after the card has
+ended. When the giver ends the card, what is stored stays on the giver's bill for 30 days more and is then kept for another 30 days that nobody pays for; when the giver's money runs out, only those last 30 days remain. After that it may be erased. `listMyDeployments()` rows carry
+`storage: { state, capMicros, endsAt } | null` for the CLI to list.
+
+To pay for somebody else's agent, the giver offers and the owner accepts:
+
+```ts
+const { offerId } = await offerStorageCard({ account, capMicros: 1_000_000, giver: wallet, chainId: 16602 });
+await ag.storage.accept('0x<seal id>', offerId);
+```
+
+A sign-in at the account service opens the whole 0G account of the wallet
+that signs it, so the SDK signs one only for a service it knows (chain
+16602's) or one you set in the config (`accountService: { url, signinDomain }`);
+the one the attestor's `/config` names is compared against it and never
+trusted. The wallet signs `AgenticID.Storage.v1:<seal id>:<unix>:<read|open|
+accept-<offer id>>` for the attestor's routes; refusals are
+`StorageCardMissingError`, `StorageRefusedError` (`reason`, `resetsAt`,
+`whose`) and `StorageCardRefusedError`, whose message is the attestor's
+sentence and whose reason the words table (`storageReasonWords`) maps to one
+line. In the browser, `giveCard` and `offerStorageCard` refuse before
+anything is signed — the account service takes a sign-in only for its own
+console's page.
+
 ## Interacting with a running agent (no console needed)
 
 **You usually don't need the URL** — `ag.agent.client(agentId)` (and

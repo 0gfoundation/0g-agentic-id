@@ -40,6 +40,7 @@ import { SecretEnvRefusedError, type SecretEnvMode } from './secretEnv';
 import { assertOperatorComputeOptions, type OperatorOptions, type OperatorState } from './Operators';
 import { ServeSession, captureProof, proofFromResponse, parseServeProofHeader, taskRevealOf, type TaskExchange } from './ServeSession';
 import { taskHashOf } from './taskHash';
+import { AgentStorage, storageOfRow } from './AgentStorage';
 import { listedHashes, trustRegistryOf } from './TrustRegistry';
 import { mergeStatusOf, mergedRoleHashes, upstreamDigest, upstreamRecordOf, type MergeStatus, type UpstreamInfo } from './UpstreamMerge';
 import { SEALED_TAG_PERMISSIONS, type DelegationRecord, type ListedDelegation } from './Delegations';
@@ -1469,6 +1470,7 @@ export class AgentApi {
     payFrom: import('./context').SandboxPayFrom | null;
     placement: SandboxPlacement | null;
     lastRefused: LastRefused | null;
+    storage: import('./AgentStorage').StorageRowOfDeployment | null;
   }>> {
     // slim=1 drops the embedded avatar data-URIs (~95% of the payload); servers
     // predating the param ignore it.
@@ -1532,6 +1534,7 @@ export class AgentApi {
     payFrom: import('./context').SandboxPayFrom | null;
     placement: SandboxPlacement | null;
     lastRefused: LastRefused | null;
+    storage: import('./AgentStorage').StorageRowOfDeployment | null;
   } {
     const card = (r.agent_card as Record<string, unknown>) ?? {};
     // The card's url points at the /hello card endpoint; the base (origin)
@@ -1596,6 +1599,7 @@ export class AgentApi {
       // sandbox but no placement is the deposit way; no sandbox, no way.
       payFrom: placement ? '0g-account' : ((r.sandbox_id as string) ? 'deposit' : null),
       placement,
+      storage: storageOfRow(r.storage),
     };
   }
 
@@ -2075,11 +2079,13 @@ export class AgenticID {
    *  endpoint) are paid once per session, not per call. */
   private readonly attestor: AttestorClient;
   private readonly ctx: Ctx;
+  readonly storage: import('./AgentStorage').AgentStorage;
 
   constructor(config: AgenticIDConfig, initialConfig?: import('./context').AttestorPublicConfig) {
     const ctx = buildCtx(config);
     this.ctx = ctx;
     this.attestor = new AttestorClient(ctx, initialConfig);
+    this.storage = new AgentStorage(ctx);
     this.credentials = new CredentialsApi(ctx, this.attestor);
     this.agent = new AgentApi(ctx, initialConfig, this.credentials);
     this.reputation = new ReputationApi(ctx);

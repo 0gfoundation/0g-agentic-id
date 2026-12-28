@@ -1,4 +1,5 @@
 import type { SandboxPayFrom } from './context';
+import { storageAnswerOf } from './AgentStorage';
 
 export class SandboxSellerError extends Error {
   readonly code: 'wrong_seller' | 'not_the_payer' | 'sandbox_broker_unavailable';
@@ -42,6 +43,10 @@ export function accountAnswerOf(
   const code = parsed?.error?.code;
   const message = typeof parsed.error?.message === 'string' ? parsed.error.message : String(code ?? '');
   if (typeof code !== 'string') return null;
+  if (code === 'storage_card_missing' || code === 'storage_refused') {
+    const storage = storageAnswerOf(status, text);
+    if (storage) return storage;
+  }
   if (code === 'account_refused' && status === 402) {
     return new AccountRefusedError(typeof parsed.reason === 'string' ? parsed.reason : '', message);
   }

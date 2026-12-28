@@ -54,7 +54,13 @@ export type ErrorCode =
   | 'SELLER_NOT_THE_PAYER'
   | 'SELLER_SANDBOX_BROKER_UNAVAILABLE'
   | 'GRANT_SUPERSEDED'
-  | 'SANDBOX_GRANT_MISSING';
+  | 'SANDBOX_GRANT_MISSING'
+  /** Storage v2, paid by a card from a 0G account: its refusals. */
+  | 'STORAGE_CARD_MISSING'
+  | 'STORAGE_REFUSED'
+  | 'STORAGE_CARD_REFUSED';
+
+
 
 /** Semantic exit codes (see file header for caller guidance). */
 export const EXIT = {
@@ -67,6 +73,9 @@ export const EXIT = {
 } as const;
 
 const EXIT_BY_CODE: Record<ErrorCode, number> = {
+  STORAGE_CARD_MISSING: EXIT.REMEDIABLE,
+  STORAGE_REFUSED: EXIT.REMEDIABLE,
+  STORAGE_CARD_REFUSED: EXIT.REMEDIABLE,
   UNKNOWN: EXIT.UNKNOWN,
   NOT_IMPLEMENTED: EXIT.UNKNOWN,
   UNKNOWN_COMMAND: EXIT.USAGE,

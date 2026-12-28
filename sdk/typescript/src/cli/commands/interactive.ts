@@ -59,11 +59,14 @@ import { MODEL_KEY_PREFIX } from '../../Credentials';
 import { elapsedText, pickTurnWord, stepTokens, tokensText } from '../turnWords';
 import { configuredInferenceKey, requireConfiguredInferenceKey, resetInferencePlan, applyResetInference, readDeploymentFacts, requiresProviderReset, deployWithInference } from '../inference';
 import { burnAndRunway, ensureAccountPermission, parsePayArg, pickPayFrom, agentUrlOf, accountDaysToValidUntil, accountPriceLine, accountPhasePrice, accountAgentsPriceLine, usdPerHour } from '../payFrom';
+import { storageWarningWords } from '../../StorageWords';
+import { storageOp, askStorageCardAtDeploy, deployCardEnd } from '../storage';
+import { accountServiceFromEnv } from '../storage';
 import { grantCoversAction } from '../../SandboxGrant';
 
 // Tab-completion candidates for the active REPL level (canonical names only —
 // aliases like link//unuse still work typed out but don't clutter the list).
-export const L1_WORDS = ['list', 'use ', 'hello ', 'call ', 'rate ', 'deploy', 'start ', 'stop ', 'reset ', 'retry ', 'settings ', 'cred ', 'clone ', 'transfer ', 'authorizer ', 'grant ', 'revoke ', 'account', 'balance', 'deposit', 'withdraw', 'ack', 'login', 'whoami', 'status ', 'doctor', 'providers', 'releases', 'help', 'quit'];
+export const L1_WORDS = ['list', 'use ', 'hello ', 'call ', 'rate ', 'deploy', 'start ', 'stop ', 'reset ', 'retry ', 'settings ', 'cred ', 'clone ', 'transfer ', 'authorizer ', 'grant ', 'revoke ', 'account', 'storage ', 'balance', 'deposit', 'withdraw', 'ack', 'login', 'whoami', 'status ', 'doctor', 'providers', 'releases', 'help', 'quit'];
 const L2_WORDS = ['/hello', '/balance', '/topup', '/start', '/stop', '/reset', '/settings', '/cred', '/think', '/clear', '/compact', '/restart', '/merge', '/sessions', '/activities', '/tasks', '/answer', '/proposals', '/result', '/steps', '/output', '/cancel', '/inbox', '/notices', '/schedules', '/attach', '/files', '/download', '/agentlog', '/startuplog', '/signatures', '/use', '/back', '/help', '/quit'];
 let activeCompletions: string[] = L1_WORDS;
 // First-argument completion per command (Tab after the command word).
@@ -1139,6 +1142,7 @@ function prefetchModelIds(ag: AgenticID): void {
 }
 const CRED_SUBS = ['ls', 'set ', 'rm ', 'connect ', 'disconnect ', 'reveal ', 'pending', 'approve ', 'deny ', 'log', 'presets'];
 const L1_ARGS: Record<string, string[] | (() => string[])> = {
+  storage: () => [...AGENT(), 'offer '],
   use: AGENT, hello: AGENT, start: AGENT, stop: AGENT, reset: AGENT, status: AGENT,
   retry: AGENT, clone: AGENT, transfer: AGENT, call: AGENT, rate: AGENT,
   grant: AGENT, revoke: AGENT, authorizer: AGENT, settings: AGENT,
@@ -4325,7 +4329,7 @@ function sealPrefixOf(sealId: string): string {
 // ── L1: manager REPL ─────────────────────────────────────────────────────────
 
 const L1_HELP =
-  'commands: list [--all] [--running] · use [id] · hello <id> [full] · call <id> · rate <id> · deploy · start/stop/reset <id> [pay=0g-account|deposit] · settings <id> · cred <id> · status <id> · account [allow <days>|revoke] · balance · deposit · withdraw · ack · login · whoami · doctor · providers · releases · help [command] · quit';
+  'commands: list [--all] [--running] · use [id] · hello <id> [full] · call <id> · rate <id> · deploy · start/stop/reset <id> [pay=0g-account|deposit] · settings <id> · cred <id> · status <id> · account [allow <days>|revoke] · storage [id] [card [dollars]] · balance · deposit · withdraw · ack · login · whoami · doctor · providers · releases · help [command] · quit';
 
 /** A `·`-separated list wrapped to `width` between items, never inside one. */
 export function fitItems(text: string, width: number | undefined): string {
@@ -4412,6 +4416,15 @@ const L1_HELP_FULL = `manager commands
                           366 days) permits create, start, stop and delete;
                           revoke ends it — what runs goes on until it is
                           stopped
+  storage [id] [card [dollars] [from=…]]
+                          your agents whose data sits on 0G Storage, paid by
+                          a card from a 0G account; storage <id> shows one
+                          agent's card and offers; storage <id> card
+                          [dollars] gives the card or changes its amount
+                          (a question first; Enter gives nothing);
+                          storage offer <storage account id> [dollars]
+                          [from=…] offers a card for somebody else's agent,
+                          storage <id> accept <offer id> takes one
   balance                 prepaid sandbox balance, burn rate, runway
   deposit [og]            fund the prepaid balance (bare: asks how much;
                           Enter cancels)
@@ -4448,7 +4461,7 @@ export function managerHelp(width?: number): string {
 const L1_HELP_GROUPS: ReadonlyArray<readonly [string, string]> = [
   ['agents', 'list [--all] [--running] · use [id] · status <id> · deploy · start/stop/reset <id> · retry <id> · settings <id> · cred <id> · clone <id> · transfer <id> <to>'],
   ['others', 'hello <id> · call <id> · rate <id> · authorizer <id> · grant/revoke <id> <buyer>'],
-  ['money', 'account [allow <days> | revoke] · balance · deposit · withdraw'],
+  ['money', 'account [allow <days> | revoke] · storage [id] [card [dollars]] · balance · deposit · withdraw'],
   ['setup', 'login · whoami · ack · doctor · providers · releases · quit'],
 ];
 
@@ -4955,6 +4968,23 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
             prefetchModelIds(ag);
           }).catch(() => { /* completions only */ });
         }
+        continue;
+      }
+
+      if (cmd === 'storage') {
+        const ag = await withWallet(ctx);
+        const wallet = ctx.env.privateKey
+          ? await import('viem/accounts').then(({ privateKeyToAccount }) => {
+              const account = privateKeyToAccount(ctx.env.privateKey as `0x${string}`);
+              return { account, signMessage: (a: { message: string }) => account.signMessage(a) };
+            })
+          : undefined;
+        await storageOp({
+          ag, ask, say,
+          findRow: async (ref) => (await findAgentRow(ag, ref)) ?? null,
+          ...(wallet ? { wallet } : {}),
+          accountServiceFromEnv,
+        }, args);
         continue;
       }
 
@@ -6600,6 +6630,7 @@ async function deployWizard(ag: AgenticID, attestorUrl: string, ask: (q: string)
 
   const payFrom: '0g-account' | 'deposit' | null = provision ? await deployPayFrom(ag, ask) : null;
   if (provision && !payFrom) { say('deploy cancelled — nothing was created\n'); return null; }
+  const storageCardMicros = provision ? await askStorageCardAtDeploy({ ask, attestorConfig: () => ag.attestorConfig() }) : null;
   const apiKey = provision ? (await pickModelKey(provider, keyPrompt(ask), { optional: mayGoKeyless(provider) })) ?? undefined : undefined;
   if (provision && !(await ensureOwnerReady(ag, ask, payFrom ?? undefined, 'create', 'deploy'))) {
     if (payFrom === '0g-account') return null;
@@ -6615,6 +6646,12 @@ async function deployWizard(ag: AgenticID, attestorUrl: string, ask: (q: string)
   if (!provision) {
     say(`minted agentId ${agentId} — offline (no container). Bring it online with: reset ${agentId}\n`);
     return null;
+  }
+  if (storageCardMicros) {
+    void deployCardEnd({ say }, ag.storage.giveCard(dep.sealId, {
+      capMicros: storageCardMicros,
+      ...(accountServiceFromEnv() ? { accountService: accountServiceFromEnv()! } : {}),
+    }), { agentId: String(agentId), sealId: dep.sealId, capMicros: storageCardMicros });
   }
   say(`minted agentId ${agentId} — waiting for the container (can take minutes; Esc stops waiting, not the deploy)…\n`);
   const r = await waitRunningInterruptible(irq, attestorUrl, dep.sealId, agentId);
@@ -6634,7 +6671,9 @@ async function deployWizard(ag: AgenticID, attestorUrl: string, ask: (q: string)
 export function warningOf(status: { level: string; reason: string | null } | null | undefined): string | null {
   if (!status || status.level !== 'warning' || !status.reason) return null;
   const line = status.reason.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim();
-  return line.length > 200 ? `${line.slice(0, 199)}…` : line;
+  const refused = storageWarningWords(line, { id: '<id>' });
+  const shown = refused ? refused.lead : line;
+  return shown.length > 200 ? `${shown.slice(0, 199)}…` : shown;
 }
 
 /**
