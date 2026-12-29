@@ -1557,10 +1557,12 @@ impl CommitStore for PostgresCommitStore {
     ) -> anyhow::Result<bool> {
         Ok(sqlx::query_scalar(
             r#"SELECT EXISTS (SELECT 1 FROM container_status_bindings b
-                WHERE b.seal_id = $1 AND b.closed_hash IS NOT NULL
-                  AND b.saving_hash IS DISTINCT FROM b.closed_hash
-                  AND b.closed_ticket IS DISTINCT FROM b.ticket_hash
-                  AND b.closed_at > now() - make_interval(secs => $2))"#,
+                WHERE b.seal_id = $1
+                  AND (b.own_closed_at > now() - make_interval(secs => $2)
+                    OR (b.closed_hash IS NOT NULL
+                      AND b.saving_hash IS DISTINCT FROM b.closed_hash
+                      AND b.closed_ticket IS DISTINCT FROM b.ticket_hash
+                      AND b.closed_at > now() - make_interval(secs => $2))))"#,
         )
         .bind(seal_id.as_slice())
         .bind(within.num_milliseconds() as f64 / 1000.0)
@@ -2108,6 +2110,15 @@ pub struct KnownBoot {
     pub over: Option<[u8; 32]>,
     pub saving: Option<[u8; 32]>,
     pub ran: Option<([u8; 32], Option<[u8; 32]>)>,
+    pub own_closed: Option<DateTime<Utc>>,
+}
+
+impl KnownBoot {
+    fn own_end(&self) -> Option<DateTime<Utc>> {
+        self.closed
+            .filter(|(boot, _)| self.closed_ticket != self.ticket && self.saving != Some(*boot))
+            .map(|(_, at)| at)
+    }
 }
 
 #[derive(Default)]
@@ -2138,6 +2149,13 @@ impl InMemoryCommitStore {
 
     pub fn know(&self, seal_id: SealId, boot: KnownBoot) {
         self.boots.lock().unwrap().insert(seal_id, boot);
+    }
+
+    pub fn is_bound(&self, seal_id: SealId, boot: [u8; 32]) {
+        let mut boots = self.boots.lock().unwrap();
+        let known = boots.entry(seal_id).or_default();
+        known.own_closed = known.own_end().or(known.own_closed);
+        (known.current, known.closed) = (Some(boot), None);
     }
 
     fn note_that_it_ran(&self, seal_id: SealId, boot: [u8; 32]) {
@@ -2653,14 +2671,13 @@ impl CommitStore for InMemoryCommitStore {
         seal_id: SealId,
         within: Duration,
     ) -> anyhow::Result<bool> {
-        Ok(self
-            .boots
-            .lock()
-            .unwrap()
-            .get(&seal_id)
-            .filter(|b| b.closed_ticket != b.ticket)
-            .and_then(|b| b.closed.filter(|(boot, _)| b.saving != Some(*boot)))
-            .is_some_and(|(_, at)| at > clock::now() - within))
+        let since = clock::now() - within;
+        Ok(self.boots.lock().unwrap().get(&seal_id).is_some_and(|known| {
+            [known.own_closed, known.own_end()]
+                .into_iter()
+                .flatten()
+                .any(|at| at > since)
+        }))
     }
 
     async fn last_block(&self, seal_id: SealId) -> anyhow::Result<u64> {

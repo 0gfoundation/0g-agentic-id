@@ -831,7 +831,13 @@ struct Begun<'a> {
     row: StorageRow,
     looked: Looked,
     cards: Option<Vec<Card>>,
-    standing: Shared<BoxFuture<'a, Option<Option<Standing>>>>,
+    standing: Shared<BoxFuture<'a, Option<FirstWord>>>,
+}
+
+#[derive(Clone)]
+struct FirstWord {
+    told: Option<Standing>,
+    took: std::time::Duration,
 }
 
 /// What one pass over one agent came to.
@@ -1123,11 +1129,16 @@ impl AccountStorage {
         &self,
         row: StorageRow,
         until: tokio::time::Instant,
-    ) -> Option<Option<Standing>> {
+    ) -> Option<FirstWord> {
         let service = self.service.as_deref()?;
         let account = row.account_id.clone()?;
         let secret = self.own_key_of(&row, &account).await.ok().flatten()?;
-        Some(asked_until(service.standing(&secret), until).await)
+        let began = tokio::time::Instant::now();
+        let told = asked_until(service.standing(&secret), until).await;
+        Some(FirstWord {
+            told,
+            took: began.elapsed(),
+        })
     }
 
     async fn ready_on_files(
@@ -1231,12 +1242,15 @@ impl AccountStorage {
         let begun = begun.filter(|begun| begun.row.pays_and_opens() == row.pays_and_opens());
         let own_standing = async {
             let told = match begun {
-                Some(begun) => begun.standing.await.map(|told| (told, begun.at)),
+                Some(begun) => begun.standing.await,
                 None => None,
             };
             match told {
-                Some((Some(told), at)) => self.until_served(&secret, told, at).await,
-                Some((None, _)) => None,
+                Some(FirstWord { told: Some(told), took }) => {
+                    let as_if_asked_now = tokio::time::Instant::now() - took;
+                    self.until_served(&secret, told, as_if_asked_now).await
+                }
+                Some(FirstWord { told: None, .. }) => None,
                 None => self.asked_standing(&secret).await,
             }
         };

@@ -128,7 +128,7 @@ impl Boots for InMemory {
         seal
     }
     async fn boot(&self, seal: SealId, boot: [u8; 32]) {
-        self.change(seal, |k| (k.current, k.closed) = (Some(boot), None));
+        self.0.is_bound(seal, boot);
     }
     async fn stop(&self, seal: SealId) {
         self.change(seal, |k| {
@@ -144,7 +144,8 @@ impl Boots for InMemory {
     }
     async fn ago(&self, seal: SealId, seconds: i64) {
         self.change(seal, |k| {
-            k.closed = k.closed.map(|(b, at)| (b, at - Duration::seconds(seconds)))
+            k.closed = k.closed.map(|(b, at)| (b, at - Duration::seconds(seconds)));
+            k.own_closed = k.own_closed.map(|at| at - Duration::seconds(seconds));
         });
     }
 }
@@ -175,7 +176,10 @@ impl Boots for Pg {
             .await
             .unwrap();
         sqlx::query(
-            "UPDATE container_status_bindings SET binding_hash = $2, enabled = TRUE, closed_hash = NULL WHERE seal_id = $1",
+            "UPDATE container_status_bindings SET binding_hash = $2, enabled = TRUE, closed_hash = NULL,
+                own_closed_at = CASE WHEN closed_hash IS NOT NULL AND saving_hash IS DISTINCT FROM closed_hash
+                    AND closed_ticket IS DISTINCT FROM ticket_hash THEN closed_at ELSE own_closed_at END
+             WHERE seal_id = $1",
         )
         .bind(seal.as_slice())
         .bind(boot.as_slice())
@@ -205,7 +209,7 @@ impl Boots for Pg {
     }
     async fn ago(&self, seal: SealId, seconds: i64) {
         self.run(
-            &format!("UPDATE container_status_bindings SET closed_at = closed_at - make_interval(secs => {seconds}) WHERE seal_id = $1"),
+            &format!("UPDATE container_status_bindings SET closed_at = closed_at - make_interval(secs => {seconds}), own_closed_at = own_closed_at - make_interval(secs => {seconds}) WHERE seal_id = $1"),
             seal,
         )
         .await;

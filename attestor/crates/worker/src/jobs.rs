@@ -957,11 +957,17 @@ async fn is_still_stopping(ctx: &Ctx, seal: SealId, sandbox: &str) -> anyhow::Re
     })
 }
 
+const ASKED_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+
 async fn delete_once_stopped(ctx: Ctx, seal: SealId, sandbox: String) {
-    while is_still_stopping(&ctx, seal, &sandbox).await.unwrap_or(false) {
+    let until = tokio::time::Instant::now() + ASKED_FOR;
+    while tokio::time::Instant::now() < until {
+        if let Ok(false) = is_still_stopping(&ctx, seal, &sandbox).await {
+            return reap_teardowns_of(&ctx, seal, Some(&sandbox)).await;
+        }
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
-    reap_teardowns_of(&ctx, seal, Some(&sandbox)).await;
+    tracing::warn!(?seal, %sandbox, "whether the replaced sandbox has stopped could not be told; it is left to the reaper");
 }
 
 async fn reap(
@@ -3065,10 +3071,11 @@ async fn let_the_replaced_go(ctx: &Ctx, seal_id: SealId, old: String) {
     if let Err(e) = ctx.deployments.teardown_was_told_to_stop(seal_id, &old).await {
         tracing::error!(?seal_id, old_sandbox_id = %old, error = %e, "the replaced sandbox is deleted without waiting for its last save");
     }
-    if is_still_stopping(ctx, seal_id, &old).await.unwrap_or(false) {
-        tokio::spawn(delete_once_stopped(ctx.clone(), seal_id, old));
-    } else {
-        reap_teardowns_of(ctx, seal_id, Some(&old)).await;
+    match is_still_stopping(ctx, seal_id, &old).await {
+        Ok(false) => reap_teardowns_of(ctx, seal_id, Some(&old)).await,
+        _ => {
+            tokio::spawn(delete_once_stopped(ctx.clone(), seal_id, old));
+        }
     }
 }
 
@@ -10803,7 +10810,12 @@ pub(crate) mod tests {
     }
 
     async fn reset_of_an_agent_that_saves_at_its_end() -> TestCtx {
+        reset_while_the_database_is_away_for(0).await
+    }
+
+    async fn reset_while_the_database_is_away_for(looks: u64) -> TestCtx {
         let t = make_test_ctx();
+        t.deployments.teardown_looks_fail_first.store(looks, Ordering::SeqCst);
         seed_deployment(
             &t.deployments,
             dummy_seal(),
@@ -10823,6 +10835,19 @@ pub(crate) mod tests {
     async fn deletes_after(t: &TestCtx, secs: u64) -> u64 {
         tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
         t.sandbox.admin_delete_calls.load(Ordering::SeqCst)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_look_that_fails_deletes_no_sandbox_that_still_saves() {
+        let t = reset_while_the_database_is_away_for(1).await;
+        assert_eq!(deletes_after(&t, 3).await, 0, "nobody could say whether it has saved");
+        t.deployments.teardown_looks_fail_first.store(3, Ordering::SeqCst);
+        assert_eq!(deletes_after(&t, 5).await, 0);
+        t.sandbox.stopped.lock().unwrap().insert("sb-old".into());
+        assert_eq!(deletes_after(&t, 2).await, 1);
+
+        let t = reset_while_the_database_is_away_for(1_000).await;
+        assert_eq!(deletes_after(&t, 90).await, 0, "that is left to the reaper");
     }
 
     #[tokio::test(start_paused = true)]

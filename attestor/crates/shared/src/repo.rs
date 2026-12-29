@@ -2193,7 +2193,7 @@ impl DeploymentRepo for PostgresDeploymentRepo {
         .bind(seal_id.as_slice())
         .fetch_one(&mut *tx)
         .await?;
-        let n=sqlx::query("UPDATE container_status_bindings SET binding_hash=$2,closed_hash=NULL,boot_id=$3,boot_started_at=$4,served_settings_version=$8,served_settings_digest=$9 WHERE seal_id=$1 AND enabled=TRUE AND generation=$5 AND ticket_hash=$6 AND boot_started_at<$4 AND authorized_sandbox_id=$7")
+        let n=sqlx::query("UPDATE container_status_bindings SET binding_hash=$2,own_closed_at=CASE WHEN closed_hash IS NOT NULL AND saving_hash IS DISTINCT FROM closed_hash AND closed_ticket IS DISTINCT FROM ticket_hash THEN closed_at ELSE own_closed_at END,closed_hash=NULL,boot_id=$3,boot_started_at=$4,served_settings_version=$8,served_settings_digest=$9 WHERE seal_id=$1 AND enabled=TRUE AND generation=$5 AND ticket_hash=$6 AND boot_started_at<$4 AND authorized_sandbox_id=$7")
             .bind(seal_id.as_slice()).bind(token_hash.as_slice()).bind(claim.boot_id.as_slice()).bind(claim.started_at).bind(claim.generation).bind(claim.ticket_hash.as_slice()).bind(sandbox.as_deref())
             .bind(served.map(|s| s.version)).bind(served.map(|s| s.digest.to_vec()))
             .execute(&mut *tx).await?.rows_affected();

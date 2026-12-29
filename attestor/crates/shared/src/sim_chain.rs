@@ -1,4 +1,4 @@
-use crate::chain::{connect_over, AgenticID};
+use crate::chain::{connect_over, AgenticID, IMulticall3, MULTICALL3};
 use crate::nonce_submit::NonceLock;
 use crate::traits::ChainClient;
 use crate::wallet::InMemoryBook;
@@ -295,6 +295,21 @@ impl World {
     }
 
     fn call(&self, node: usize, to: Address, data: &[u8], at: &Value) -> Result<Vec<u8>, String> {
+        if to == MULTICALL3 {
+            let asked = IMulticall3::tryBlockAndAggregateCall::abi_decode(data, true).unwrap();
+            let answers: Vec<_> = asked
+                .calls
+                .iter()
+                .map(|question| {
+                    let said = self.call(node, question.target, &question.callData, at);
+                    IMulticall3::Answer {
+                        success: said.is_ok(),
+                        returnData: said.unwrap_or_default().into(),
+                    }
+                })
+                .collect();
+            return Ok((U256::from(self.head(node)), B256::ZERO, answers).abi_encode_params());
+        }
         let state = self.state_at(node, at)?;
         assert_eq!(to, CONTRACT);
         let selector: [u8; 4] = data[..4].try_into().unwrap();

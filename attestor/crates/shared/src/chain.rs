@@ -128,6 +128,17 @@ pub fn trust_kind(name: &str) -> B256 {
     alloy::primitives::keccak256(name.as_bytes())
 }
 
+sol!(
+    #[sol(rpc)]
+    interface IMulticall3 {
+        struct Question { address target; bytes callData; }
+        struct Answer { bool success; bytes returnData; }
+        function tryBlockAndAggregate(bool requireSuccess, Question[] calldata calls) external payable returns (uint256 blockNumber, bytes32 blockHash, Answer[] memory returnData);
+    }
+);
+
+pub(crate) const MULTICALL3: Address = alloy::primitives::address!("cA11bde05977b3631167028862bE2a173976CA11");
+
 // VerifiedFeedbackRegistry — only the anchor read the startup check makes
 // (`check_verified_feedback_anchor`). The attestor never writes to it.
 sol!(
@@ -386,11 +397,40 @@ pub fn is_execution_revert_answer(error: &anyhow::Error) -> bool {
     }
 }
 
+fn entries_of(raw: Vec<AgenticID::IntelligentData>) -> Vec<IntelligentData> {
+    raw.into_iter()
+        .map(|d| IntelligentData {
+            description: d.dataDescription,
+            data_hash: d.dataHash,
+        })
+        .collect()
+}
+
 impl<T, P> AlloyChain<T, P>
 where
     T: Transport + Clone + Send + Sync + 'static,
     P: Provider<T> + Clone + Send + Sync + 'static,
 {
+    async fn entries_and_block(&self, agent_id: AgentId) -> Option<(Vec<IntelligentData>, u64)> {
+        let c = AgenticID::new(self.contract_addr, self.provider.clone());
+        let question = IMulticall3::Question {
+            target: self.contract_addr,
+            callData: c.intelligentDatasOf(agent_id).calldata().clone(),
+        };
+        let told = IMulticall3::new(MULTICALL3, self.provider.clone())
+            .tryBlockAndAggregate(false, vec![question])
+            .call()
+            .await
+            .ok()?;
+        let answer = told.returnData.first().filter(|answer| answer.success)?;
+        let raw = c
+            .intelligentDatasOf(agent_id)
+            .decode_output(answer.returnData.clone(), true)
+            .ok()?
+            ._0;
+        Some((entries_of(raw), told.blockNumber.try_into().ok()?))
+    }
+
     fn call_of(&self, update: &Update) -> TransactionRequest {
         let data = |d: &IntelligentData| AgenticID::IntelligentData {
             dataDescription: d.description.clone(),
@@ -1048,14 +1088,7 @@ where
         agent_id: AgentId,
     ) -> anyhow::Result<Vec<IntelligentData>> {
         let c = AgenticID::new(self.contract_addr, self.provider.clone());
-        let raw = c.intelligentDatasOf(agent_id).call().await?._0;
-        Ok(raw
-            .into_iter()
-            .map(|d| IntelligentData {
-                description: d.dataDescription,
-                data_hash: d.dataHash,
-            })
-            .collect())
+        Ok(entries_of(c.intelligentDatasOf(agent_id).call().await?._0))
     }
 
     async fn sealed_keys_of(&self, agent_id: AgentId) -> anyhow::Result<Vec<Bytes>> {
@@ -1131,11 +1164,19 @@ where
         agent_id: AgentId,
         not_before: u64,
     ) -> anyhow::Result<(Vec<IntelligentData>, u64)> {
+        let in_time = |head: u64| {
+            anyhow::ensure!(
+                head >= not_before,
+                "the chain node is behind: at block {head}, and the agent's last save is in block {not_before}"
+            );
+            Ok(())
+        };
+        if let Some((entries, head)) = self.entries_and_block(agent_id).await {
+            in_time(head)?;
+            return Ok((entries, head));
+        }
         let head = self.provider.get_block_number().await?;
-        anyhow::ensure!(
-            head >= not_before,
-            "the chain node is behind: at block {head}, and the agent's last save is in block {not_before}"
-        );
+        in_time(head)?;
         let c = AgenticID::new(self.contract_addr, self.provider.clone());
         let raw = c
             .intelligentDatasOf(agent_id)
@@ -1143,15 +1184,7 @@ where
             .call()
             .await?
             ._0;
-        Ok((
-            raw.into_iter()
-                .map(|d| IntelligentData {
-                    description: d.dataDescription,
-                    data_hash: d.dataHash,
-                })
-                .collect(),
-            head,
-        ))
+        Ok((entries_of(raw), head))
     }
 
     async fn update_out(&self, update: &Update) -> anyhow::Result<Option<SentUpdate>> {
@@ -1513,6 +1546,63 @@ mod tests {
             requests[2]["params"][1],
             serde_json::json!({"blockHash":checkpoint.hash,"requireCanonical":true})
         );
+    }
+
+    fn told_at_once(block: u64, success: bool, entries: &[(&str, u8)]) -> serde_json::Value {
+        use alloy::sol_types::SolValue;
+        let entries: Vec<_> = entries
+            .iter()
+            .map(|(description, hash)| (description.to_string(), B256::repeat_byte(*hash)))
+            .collect();
+        let answer = (U256::from(block), B256::ZERO, vec![(success, Bytes::from((entries,).abi_encode_params()))]);
+        serde_json::json!({"result": format!("0x{}", hex::encode(answer.abi_encode_params()))})
+    }
+
+    #[tokio::test]
+    async fn an_agents_entries_and_their_block_come_with_one_question() {
+        let (url, served, requests, server) = jsonrpc_peer_with_requests(vec![
+            told_at_once(77, true, &[("persona", 1), ("memory", 2)]),
+            told_at_once(76, true, &[("persona", 1)]),
+        ])
+        .await;
+        let chain = chain_at(url);
+        let (entries, block) = chain.entries_since(U256::from(7), 77).await.unwrap();
+        assert_eq!(block, 77);
+        let told: Vec<_> = entries.iter().map(|e| (e.description.as_str(), e.data_hash[0])).collect();
+        assert_eq!(told, [("persona", 1), ("memory", 2)]);
+        let behind = chain.entries_since(U256::from(7), 77).await.unwrap_err();
+        assert!(behind.to_string().contains("behind"), "{behind}");
+        server.await.unwrap();
+        assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(requests.lock().unwrap()[0]["params"][0]["to"], serde_json::json!(MULTICALL3));
+    }
+
+    #[tokio::test]
+    async fn entries_are_asked_for_one_by_one_where_one_question_has_no_answer() {
+        use alloy::sol_types::SolValue;
+        let one = vec![("persona".to_string(), B256::repeat_byte(1))];
+        let entries = serde_json::json!({"result": format!("0x{}", hex::encode((one,).abi_encode_params()))});
+        let head = serde_json::json!({"result": "0x4d"});
+        for no_answer in [
+            serde_json::json!({"result": "0x"}),
+            serde_json::json!({"error": {"code": -32000, "message": "not now"}}),
+            told_at_once(77, false, &[]),
+        ] {
+            let (url, served, server) = jsonrpc_peer(vec![no_answer, head.clone(), entries.clone()]).await;
+            let (told, block) = chain_at(url).entries_since(U256::from(7), 70).await.unwrap();
+            assert_eq!((told.len(), block), (1, 77));
+            server.await.unwrap();
+            assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 3);
+        }
+        let (url, _, server) = jsonrpc_peer(vec![
+            told_at_once(77, false, &[]),
+            head,
+            serde_json::json!({"error": {"code": 3, "message": "execution reverted", "data": "0x7e273289"}}),
+        ])
+        .await;
+        let refused = chain_at(url).entries_since(U256::from(7), 70).await.unwrap_err();
+        assert!(is_execution_revert_answer(&refused), "{refused:#}");
+        server.await.unwrap();
     }
 
     #[tokio::test]

@@ -551,6 +551,23 @@ async fn a_key_that_stays_refused_is_told_within_three_seconds() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_refusal_from_before_the_cards_were_read_is_not_the_last_word() {
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::new();
+    let files = MockAgentFiles::new();
+    let agent = SealId::repeat_byte(0x49);
+    let owner = Address::repeat_byte(0x76);
+    an_agent_in_order(store.clone(), service.clone(), files.clone(), agent, owner).await;
+    let known = tokio::time::Instant::now() + Duration::from_secs(4);
+    let storage = world_over(store, hears_later(service.clone(), known, "no_funds"), files, None);
+    service.slow_down("cards", Duration::from_millis(2_600));
+    storage
+        .ready(agent, owner)
+        .await
+        .expect("the money is there, and the storage service hears of it while the start waits");
+}
+
+#[tokio::test(start_paused = true)]
 async fn all_questions_about_a_key_together_end_after_five_seconds() {
     let service = MockAccountService::new();
     let store = MemoryStorageStore::new();

@@ -216,7 +216,12 @@ async fn is_held(indexer: &IndexerClient, root: B256) -> Result<bool> {
         .context("the storage index did not answer")?
     {
         Ok(nodes) => {
-            let shards: Vec<_> = nodes.into_iter().flatten().map(|n| n.config).collect();
+            let shards: Vec<_> = nodes
+                .into_iter()
+                .flatten()
+                .map(|n| n.config)
+                .filter(|shard| shard.is_valid())
+                .collect();
             Ok(!shards.is_empty() && check_replica(&shards, 1))
         }
         Err(e) if e.message.to_lowercase().contains("file not found") => Ok(false),
@@ -269,6 +274,8 @@ mod tests {
             (&[(1, 2), (1, 2)], false),
             (&[(0, 2), (1, 4)], false),
             (&[(0, 2), (1, 4), (3, 4)], true),
+            (&[(0, 3), (1, 3), (2, 3)], false),
+            (&[(0, 2), (1, 3), (1, 2), (7, 4), (0, 0)], true),
         ] {
             let index = index_answering("200 OK", nodes(shards)).await;
             assert_eq!(is_held(&index, root).await.unwrap(), whole, "{shards:?}");

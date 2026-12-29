@@ -2257,6 +2257,7 @@ pub struct InMemoryDeploymentRepo {
     pub flip_stale_heartbeats_calls: AtomicU64,
     pub awaited_from_owner: Mutex<HashMap<SealId, crate::AwaitedFromOwner>>,
     pub on_bind: Mutex<Option<Box<dyn Fn(SealId) + Send + Sync>>>,
+    pub teardown_looks_fail_first: AtomicU64,
 }
 
 impl InMemoryDeploymentRepo {
@@ -2571,6 +2572,7 @@ impl InMemoryDeploymentRepo {
             flip_stale_heartbeats_calls: AtomicU64::new(0),
             awaited_from_owner: Mutex::new(HashMap::new()),
             on_bind: Mutex::new(None),
+            teardown_looks_fail_first: AtomicU64::new(0),
         }
     }
 
@@ -2776,6 +2778,10 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         sandbox: &str,
         secs: i64,
     ) -> anyhow::Result<bool> {
+        let fails = self
+            .teardown_looks_fail_first
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1));
+        anyhow::ensure!(fails.is_err(), "the database is away for a moment");
         let told = self.teardowns_told.lock().unwrap();
         Ok(told
             .get(&(seal, sandbox.to_owned()))

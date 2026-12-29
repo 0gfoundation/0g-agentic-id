@@ -27,6 +27,7 @@
 
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
+use attestor_shared::agent_storage::StorageAccess;
 use attestor_shared::auth::status::{self, ServedSettings};
 use attestor_shared::commits::{Loss, LAST_SAVE_WITHIN_SECS, OWN_LAST_SAVE_WITHIN_SECS};
 use attestor_shared::{
@@ -213,7 +214,7 @@ async fn provision(
     let sandbox_id = d.sandbox_id.as_deref().unwrap_or_default();
     let wants_pq_root = state.cfg.pq_keys_enabled && req.kem_key().is_some();
     let checked_at = tokio::time::Instant::now();
-    let (live_owner, operator, identity, image, listed, commits, seal_kp, pq_root) = tokio::join!(
+    let (live_owner, operator, identity, image, listed, commits, seal_kp, pq_root, ahead) = tokio::join!(
         laps.beside("owner", attestor_shared::auth::operator::live_owner(state.chain.as_ref(), &d)),
         laps.beside("operator", async {
             match auth.operator {
@@ -253,6 +254,7 @@ async fn provision(
                 false => Ok(None),
             }
         }),
+        laps.beside("storage", storage_ahead(state, &d, &auth)),
     );
     laps.lap("checks");
     let owner = live_owner?;
@@ -526,7 +528,11 @@ async fn provision(
     // from here on no other boot can save. What it holds counts from now on.
     wait_for_saves(state, req.seal_id, claim.ticket_hash, None).await?;
     let encrypted_storage = if commits {
-        storage_for_boot(state, req.seal_id, owner, later, &sealer).await?
+        let ahead = match ahead.filter(|_| !own_save_may_land && checked_at.elapsed() < CHECKS_STAND) {
+            Some(ahead) if state.commits.last_block(req.seal_id).await? == ahead.saved => Some(ahead.access),
+            _ => None,
+        };
+        storage_for_boot(state, req.seal_id, owner, ahead, later, &sealer).await?
     } else {
         None
     };
@@ -648,20 +654,18 @@ async fn still_allowed(
             }
         },
     );
-    if owner_now? != owner {
-        return Err(ApiError::forbidden(
-            "boot authorization belongs to a previous owner",
-        ));
-    }
-    if !image? {
-        return Err(ApiError::unauthorized("image_hash not in validFrameworkHashes"));
-    }
-    if !listed? {
-        return Err(ApiError::unavailable(
-            "the sealed program was taken off the trust registry's sealed list meanwhile; retry",
-        ));
-    }
-    Ok(())
+    let changed = if owner_now? != owner {
+        "the agent's owner"
+    } else if !image? {
+        "the image list"
+    } else if !listed? {
+        "the sealed list"
+    } else {
+        return Ok(());
+    };
+    Err(ApiError::unavailable(format!(
+        "{changed} has changed while this boot waited; retry"
+    )))
 }
 
 async fn last_save_is_in(
@@ -849,24 +853,44 @@ async fn refuse_an_agent_on_v2(
     Ok(())
 }
 
+struct StorageAhead {
+    saved: u64,
+    access: StorageAccess,
+}
+
+async fn storage_ahead(
+    state: &AppState,
+    d: &attestor_shared::Deployment,
+    auth: &status::BootAuthorization,
+) -> Option<StorageAhead> {
+    let owner = auth.owner.filter(|_| d.agent_id.is_some())?;
+    let saved = state.commits.last_block(d.seal_id).await.ok()?;
+    let access = state.storage.for_boot(d.seal_id, owner).await.ok()??;
+    Some(StorageAhead { saved, access })
+}
+
 async fn storage_for_boot(
     state: &AppState,
     seal_id: SealId,
     owner: alloy::primitives::Address,
+    ahead: Option<StorageAccess>,
     has_a_disk: bool,
     sealer: &Sealer<'_>,
 ) -> ApiResult<Option<alloy::primitives::Bytes>> {
-    let access = state
-        .storage
-        .for_boot(seal_id, owner)
-        .await
-        .map_err(|e| {
-            ApiError::with_code(
-                axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                "storage_unavailable",
-                e.to_string(),
-            )
-        })?;
+    let access = match ahead {
+        Some(access) => Some(access),
+        None => state
+            .storage
+            .for_boot(seal_id, owner)
+            .await
+            .map_err(|e| {
+                ApiError::with_code(
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    "storage_unavailable",
+                    e.to_string(),
+                )
+            })?,
+    };
     let Some(mut access) = access else {
         return Ok(None);
     };
@@ -1009,7 +1033,6 @@ pub(crate) mod tests {
     use alloy::signers::SignerSync;
     use attestor_shared::auth::status::{binding_hash, boot_signing_message};
     use attestor_shared::agent_storage::mocks::MockAgentStorage;
-    use attestor_shared::agent_storage::StorageAccess;
     use attestor_shared::broker::{InMemoryPlacementRepo, Placement, PlacementRepo};
     use attestor_shared::broker_mocks::{account_way, MockBroker, MockProviders, BROKER_APP};
     use attestor_shared::commits::{AgentCommit, CommitStore, InMemoryCommitStore, KnownBoot, Outcome};
@@ -1491,6 +1514,42 @@ pub(crate) mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn the_storage_got_beside_the_checks_counts_while_nothing_was_saved_since() {
+        use attestor_shared::agent_storage::{mocks::StorageCall, FileToRead};
+        use futures::FutureExt;
+        for saves_meanwhile in [false, true] {
+            let (mut state, repo, seal) = setup(None).await;
+            repo.set_agent_id(seal, alloy::primitives::U256::from(7u64)).await.unwrap();
+            let s = saving(&mut state, seal);
+            let with = |size| StorageAccess {
+                files: vec![FileToRead { hash: B256::repeat_byte(3), size }],
+                ..some_storage()
+            };
+            *s.storage.boot.lock().unwrap() = Some(with(1));
+            if saves_meanwhile {
+                let (commits, storage, then) = (s.commits.clone(), s.storage.clone(), with(2));
+                *repo.on_bind.lock().unwrap() = Some(Box::new(move |seal| {
+                    let save = async {
+                        commits.submit(&a_commit(seal), THEN, Address::ZERO, Utc::now()).await.unwrap();
+                        let open = commits.claim("w", Utc::now()).await.unwrap().unwrap();
+                        let done = commit_done(90);
+                        commits.settle(seal, open.number, &open.claim, &done, false, Utc::now()).await.unwrap();
+                    };
+                    save.now_or_never().unwrap();
+                    *storage.boot.lock().unwrap() = Some(then.clone());
+                }));
+            }
+            let resp = call(&state, first(&repo, seal).await).await.unwrap();
+            let sealed = decrypt(&state, &resp.encrypted_storage.unwrap(), CONTAINER_PRIV);
+            let access: serde_json::Value = serde_json::from_slice(&sealed).unwrap();
+            assert_eq!(access["files"][0]["size"], 1 + u64::from(saves_meanwhile));
+            let calls = s.storage.calls();
+            let asked = calls.iter().filter(|c| matches!(c, StorageCall::ForBoot(..))).count();
+            assert_eq!(asked, 1 + usize::from(saves_meanwhile));
+        }
+    }
+
     fn commit_done(block: u64) -> Outcome {
         Outcome::Done { tx_hash: None, block }
     }
@@ -1623,12 +1682,11 @@ pub(crate) mod tests {
             s.commits.know(seal, KnownBoot { saving: None, ..before });
             s.chain.updates.head.store(71, std::sync::atomic::Ordering::SeqCst);
             let store = s.commits.clone();
-            *repo.on_bind.lock().unwrap() = Some(Box::new(move |seal| {
-                let bound = KnownBoot { closed: None, ..store.known(seal).unwrap() };
-                store.know(seal, bound);
-            }));
-            let resp = call(&state, first(&repo, seal).await).await.unwrap();
-            assert_eq!(resp.commit_block, block, "its own save may be in any block up to now, {boots_ago} s after its end");
+            *repo.on_bind.lock().unwrap() = Some(Box::new(move |seal| store.is_bound(seal, [1; 32])));
+            for claim in ["the first", "one whose answer before was lost"] {
+                let resp = call(&state, first(&repo, seal).await).await.unwrap();
+                assert_eq!(resp.commit_block, block, "its own save may be in any block up to now, {boots_ago} s after its end: {claim}");
+            }
         }
 
         let (mut state, repo, seal) = setup(None).await;
@@ -2886,11 +2944,12 @@ pub(crate) mod tests {
     async fn what_was_checked_before_a_long_wait_is_checked_again() {
         use std::time::Duration;
         type Change = fn(&MockChain);
+        let retry = StatusCode::SERVICE_UNAVAILABLE;
         let changes: [(u64, Change, StatusCode); 6] = [
             (8, |_| (), StatusCode::OK),
-            (8, |chain| chain.set_owner_of(Address::repeat_byte(0x99)), StatusCode::FORBIDDEN),
-            (8, |chain| chain.set_valid_framework(false), StatusCode::UNAUTHORIZED),
-            (8, |chain| chain.set_listed("sealed", SEALED, false), StatusCode::SERVICE_UNAVAILABLE),
+            (8, |chain| chain.set_owner_of(Address::repeat_byte(0x99)), retry),
+            (8, |chain| chain.set_valid_framework(false), retry),
+            (8, |chain| chain.set_listed("sealed", SEALED, false), retry),
             (1, |_| (), StatusCode::OK),
             (0, |_| (), StatusCode::OK),
         ];

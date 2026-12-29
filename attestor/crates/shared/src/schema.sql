@@ -329,6 +329,7 @@ ALTER TABLE container_status_bindings ADD COLUMN IF NOT EXISTS served_settings_d
 ALTER TABLE container_status_bindings ADD COLUMN IF NOT EXISTS closed_hash BYTEA;
 ALTER TABLE container_status_bindings ADD COLUMN IF NOT EXISTS closed_at TIMESTAMPTZ;
 ALTER TABLE container_status_bindings ADD COLUMN IF NOT EXISTS closed_ticket BYTEA;
+ALTER TABLE container_status_bindings ADD COLUMN IF NOT EXISTS own_closed_at TIMESTAMPTZ;
 ALTER TABLE container_status_bindings ADD COLUMN IF NOT EXISTS over_hash BYTEA;
 ALTER TABLE container_status_bindings ADD COLUMN IF NOT EXISTS saving_hash BYTEA;
 ALTER TABLE container_status_bindings ADD COLUMN IF NOT EXISTS ran_hash BYTEA;
