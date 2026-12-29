@@ -408,10 +408,15 @@ test('whether the data has moved is asked only where it matters, and once', asyn
   await noteWhoPaysSaves(none, null, true);
   assert.deepEqual([none.reads, none.card.walletPaysSaves], [0, true], 'nor is an agent without a storage account asked about');
   const rich = session(OG, [true]);
-  await noteWhoPaysSaves(rich, { state: 'none' });
-  assert.deepEqual([rich.reads, rich.card.walletPaysSaves], [0, true], 'a full wallet warns of nothing');
-  await noteWhoPaysSaves(rich, { state: 'none' }, true);
+  await noteWhoPaysSaves(rich, { state: 'ending' });
+  assert.deepEqual([rich.reads, rich.card.walletPaysSaves], [0, false], 'a full wallet warns of nothing');
+  await noteWhoPaysSaves(rich, { state: 'ending' }, true);
   assert.deepEqual([rich.reads, rich.card.walletPaysSaves], [1, false], '/balance wants to know');
+  for (const state of ['none', 'waiting']) {
+    const bare = session(OG, [true]);
+    await noteWhoPaysSaves(bare, { state });
+    assert.deepEqual([bare.reads, bare.card.walletPaysSaves], [1, false], `${state}: nobody pays for data that has moved, and only this answer tells`);
+  }
 
   const poor = session(0n, [false, true]);
   await noteWhoPaysSaves(poor, { state: 'none' });

@@ -86,6 +86,23 @@ export function walletPaysSaves(row: { state: string } | null | undefined, neede
   return typeof needed === 'boolean' ? !needed : row.state === 'none' || row.state === 'waiting';
 }
 
+/**
+ * Whether an agent's data is on the new storage already (GET /storage/account,
+ * `needed`), which its row in the listing does not say. Null when no answer
+ * came in time.
+ */
+export async function dataMovedOf(ag: { storage: { status(sealId: string): Promise<{ needed: boolean | null }> } }, sealId: string, limitMs = 4_000): Promise<boolean | null> {
+  return Promise.race([
+    ag.storage.status(sealId).then((r) => r.needed, () => null),
+    new Promise<null>((resolve) => { setTimeout(() => resolve(null), limitMs).unref(); }),
+  ]);
+}
+
+/** Without a card or with an offer nobody took, only where the data is tells who pays: the agent's own wallet, or nobody. */
+export function whereDecides(state: string): boolean {
+  return state === 'none' || state === 'waiting';
+}
+
 /** The data of a running agent moves only at its next start: what that means until then. */
 function untilNextStart(phase: string | undefined, id: string): string {
   return phase === 'running' ? `; until then its saves need OG in its own wallet — stop ${id}, then start ${id} moves it now` : '';
@@ -170,9 +187,14 @@ export async function storageOp(io: StorageIo, args: string[]): Promise<void> {
       return;
     }
     if (!withCards.length) { io.say('none of your agents keep data on 0G Storage\n'); return; }
+    const moved = new Map<string, boolean | null>();
+    const open = withCards.filter((r) => whereDecides(r.storage!.state));
+    await Promise.all(Array.from({ length: 4 }, async () => {
+      for (let r = open.shift(); r; r = open.shift()) moved.set(r.sealId, await dataMovedOf(io.ag, r.sealId));
+    }));
     for (const r of withCards) {
       const ref = r.agentId != null ? String(r.agentId) : r.sealId.slice(0, 10);
-      const watch = storageWatchWords({ id: ref, state: r.storage!.state, endsAt: r.storage!.endsAt, now: io.now?.() });
+      const watch = storageWatchWords({ id: ref, state: r.storage!.state, endsAt: r.storage!.endsAt, needed: moved.get(r.sealId), now: io.now?.() });
       io.say(`${ref}  ${r.name ?? '(no name)'}  ${stateInWords(r.storage!.state)}${watch ? ` — ${watch}` : ''}  $${dollarsOf(r.storage!.capMicros)} a month  ends ${momentOf(r.storage!.endsAt, io.now?.() ?? Date.now())}\n`);
     }
     return;

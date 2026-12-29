@@ -61,7 +61,7 @@ import { configuredInferenceKey, requireConfiguredInferenceKey, resetInferencePl
 import { burnAndRunway, ensureAccountPermission, parsePayArg, pickPayFrom, agentUrlOf, accountDaysToValidUntil, accountPriceLine, accountPhasePrice, accountAgentsPriceLine, usdPerHour } from '../payFrom';
 import { giveCard, signInGiver } from '../account/cards';
 import type { AccountServiceWallet } from '../account/service';
-import { storageOp, askStorageCardAtDeploy, cardBeforeStart, walletPaysSaves } from '../storage';
+import { storageOp, askStorageCardAtDeploy, cardBeforeStart, dataMovedOf, walletPaysSaves, whereDecides } from '../storage';
 import { accountServiceFromEnv } from '../storage';
 import { storageWarningWords, storageWatchWords } from '../storageWords';
 import type { AgentStorageStatus } from '../../AgentStorage';
@@ -2214,18 +2214,15 @@ async function operatorRuns(s: Session): Promise<boolean> {
 /**
  * Whether the agent's own wallet pays for its saves. The row says how its card
  * stands, not whether its data has moved: that is asked where the answer
- * matters (a low wallet, /balance), once for each state and phase, and not
- * again once it has, as the data never goes back. Exported for the tests.
+ * matters (a low wallet, /balance, no card), once for each state and phase, and
+ * not again once it has, as the data never goes back. Exported for the tests.
  */
 export async function noteWhoPaysSaves(s: Pick<Session, 'ag' | 'sealId' | 'phase' | 'card' | 'dataMoved'>, storage: { state: string } | null, always = false): Promise<void> {
   const card = (s.card ??= {});
   const at = `${storage?.state} ${s.phase}`;
   const low = card.gasWei != null && card.gasWei < LOW_GAS_WEI;
-  if (storage && storage.state !== 'active' && (always || low) && !s.dataMoved?.needed && s.dataMoved?.at !== at) {
-    const needed = await Promise.race([
-      s.ag.storage.status(s.sealId).then((r) => r.needed, () => null),
-      new Promise<null>((resolve) => { setTimeout(() => resolve(null), 4_000).unref(); }),
-    ]);
+  if (storage && storage.state !== 'active' && (always || low || whereDecides(storage.state)) && !s.dataMoved?.needed && s.dataMoved?.at !== at) {
+    const needed = await dataMovedOf(s.ag, s.sealId);
     if (needed !== null) s.dataMoved = { at, needed };
   }
   const known = s.dataMoved?.needed || s.dataMoved?.at === at ? s.dataMoved?.needed : null;
@@ -6776,7 +6773,7 @@ export function sessionCardFields(c: {
   ];
   if (c.gasWei != null) fields.push(`gas      ${og(c.gasWei)} (agentSeal — ${c.walletPaysSaves === false ? 'its card pays its saves' : 'fund with /topup'})`);
   if (c.storage) {
-    const watch = storageWatchWords({ id: c.agentId, state: c.storage.state, endsAt: c.storage.endsAt, now: c.now });
+    const watch = storageWatchWords({ id: c.agentId, state: c.storage.state, endsAt: c.storage.endsAt, needed: c.walletPaysSaves === false, now: c.now });
     if (watch) fields.push(`warning  ⚠ ${watch}`);
   }
   if (c.warning) {

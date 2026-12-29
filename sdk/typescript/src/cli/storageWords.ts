@@ -70,8 +70,10 @@ export function storageWarningWords(line: string, o: { id: string | null; resets
 
 /** One warning wherever an owner meets an agent: nobody pays for its
  *  storage, or it needs a card it has none of — null when nothing warns
- *  (a card that pays, a state this version does not know, no id to name). */
-export function storageWatchWords(o: { id: string; state: string; endsAt?: number | null; now?: number }): string | null {
+ *  (a card that pays, a state this version does not know, no id to name).
+ *  Without a card or with an offer nobody took, `needed` decides: until its
+ *  data is on the new storage the agent's own wallet pays, as ever. */
+export function storageWatchWords(o: { id: string; state: string; endsAt?: number | null; needed?: boolean | null; now?: number }): string | null {
   if (!o.id) return null;
   const help = ` — storage ${o.id} card`;
   const until = o.endsAt ? momentWords(o.endsAt, o.now ?? Date.now()) : null;
@@ -84,7 +86,7 @@ export function storageWatchWords(o: { id: string; state: string; endsAt?: numbe
   if (o.state === 'other') {
     return `a former owner's card pays for its storage: it needs one of your 0G account's cards to start${help}`;
   }
-  if (o.state === 'none' || o.state === 'waiting') {
+  if (o.needed === true && (o.state === 'none' || o.state === 'waiting')) {
     return `its data is on 0G Storage and no card pays for it: give it one from your 0G account${help}`;
   }
   return null;

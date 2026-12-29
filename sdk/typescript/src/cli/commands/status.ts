@@ -22,6 +22,7 @@ import { cleanCell } from './cells';
 import { emitOk, note, print } from '../envelope';
 import { parseAgentRef } from '../ref';
 import { accountPhasePrice } from '../payFrom';
+import { dataMovedOf, whereDecides } from '../storage';
 import { storageWatchWords } from '../storageWords';
 import type { CommandContext } from '../types';
 
@@ -168,6 +169,7 @@ export async function run(ctx: CommandContext): Promise<void> {
         id: String(data.agentId ?? `0x${(sealId ?? row.sealId).slice(2, 12)}`),
         state: row.storage.state,
         endsAt: row.storage.endsAt,
+        needed: whereDecides(row.storage.state) ? await dataMovedOf(ag, row.sealId) : undefined,
       })
     : null;
 

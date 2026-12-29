@@ -15,9 +15,9 @@ const END = Date.UTC(2026, 11, 29, 12, 1, 50) / 1000;
 const NOW = (END - 9 * 3600) * 1000;
 const HOUR_BEHIND_THE_CLOCK = 6 * 3600 * 1000;
 
-const wordsOf = async (state, endsAt = END, now = NOW, id = ID) => {
+const wordsOf = async (state, endsAt = END, now = NOW, id = ID, needed = undefined) => {
   const { storageWatchWords } = await import('../dist/cli/storageWords.js');
-  return storageWatchWords({ id, state, endsAt, now });
+  return storageWatchWords({ id, state, endsAt, now, needed });
 };
 
 test('storageWatchWords: nobody pays says it — the date, the time of day, how long that is, the card command', async () => {
@@ -54,10 +54,13 @@ test('storageWatchWords: a former owner pays, and no card at all, each said in i
   );
   for (const state of ['none', 'waiting']) {
     assert.equal(
-      await wordsOf(state),
+      await wordsOf(state, null, NOW, ID, true),
       'its data is on 0G Storage and no card pays for it: give it one from your 0G account — storage 893 card',
       state,
     );
+    assert.equal(await wordsOf(state, null, NOW, ID, false), null, `${state}: its data has not moved, its own wallet pays`);
+    assert.equal(await wordsOf(state, null, NOW, ID, null), null, `${state}: whether it has moved could not be read`);
+    assert.equal(await wordsOf(state), null, `${state}: nobody asked whether it has moved`);
   }
 });
 
@@ -75,10 +78,11 @@ test('storageWatchWords: no date, nobody pays without one; no warning where a ca
   assert.equal(await wordsOf('unpaid', END, NOW, ''), null, 'no id: no command to type');
 });
 
-const ioOf = (rows, said) => ({
+const ioOf = (rows, said, storage = { status: async () => ({ needed: true }) }) => ({
   ag: {
     attestorConfig: async () => ({ storage: { chain_id: 16602, card_micros: 1000000, confirm_url: null } }),
     agent: { listMyDeployments: async () => rows },
+    storage,
   },
   ask: async () => { throw new Error('asked'); },
   say: (t) => said.push(t),
@@ -116,6 +120,43 @@ test('the storage list: every state that wants a card carries its words, the mon
   }
 });
 
+test('the storage list: an agent without a card is warned about once its data has moved, and asked about only then', async () => {
+  const { storageOp } = await import('../dist/cli/storage.js');
+  const sealOf = (n) => `0x${n.toString(16).padStart(64, '0')}`;
+  const row = (n, state) => ({ agentId: BigInt(n), sealId: sealOf(n), name: `bot ${n}`, phase: 'running', storage: { state, capMicros: null, endsAt: null } });
+  const moved = new Map([[sealOf(1), true], [sealOf(2), false], [sealOf(3), null], [sealOf(4), new Error('away')], [sealOf(5), true]]);
+  const asked = [];
+  let open = 0, most = 0;
+  const storage = { status: async (sealId) => {
+    asked.push(sealId); open += 1; most = Math.max(most, open);
+    await new Promise((r) => setTimeout(r, 5)); open -= 1;
+    const needed = moved.has(sealId) ? moved.get(sealId) : true;
+    if (needed instanceof Error) throw needed;
+    return { needed };
+  } };
+  const said = [];
+  const many = Array.from({ length: 20 }, (_, i) => row(100 + i, 'none'));
+  await storageOp(ioOf([row(1, 'none'), row(2, 'none'), row(3, 'waiting'), row(4, 'waiting'), row(5, 'waiting'), row(6, 'active'), row(7, 'other'), ...many], said, storage), []);
+  const lines = said.join('').split('\n');
+  const warned = (n) => lines.find((l) => l.startsWith(`${n} `))?.includes('no card pays for it');
+  assert.deepEqual([1, 2, 3, 4, 5].map(warned), [true, false, false, false, true], 'moved; not moved; not known; not read; moved');
+  assert.ok(!asked.includes(sealOf(6)) && !asked.includes(sealOf(7)), 'the row says enough about every other state');
+  assert.equal(asked.length, 25, 'each is asked about once');
+  assert.ok(most <= 4, `at most four at a time, not ${most}`);
+});
+
+test('whether an agent\'s data has moved: an answer that does not come in time is none', async () => {
+  const { dataMovedOf } = await import('../dist/cli/storage.js');
+  const never = { storage: { status: () => new Promise(() => {}) } };
+  const alive = setTimeout(() => {}, 10_000);
+  const began = Date.now();
+  assert.equal(await dataMovedOf(never, `0x${'7d'.repeat(32)}`, 50), null);
+  assert.ok(Date.now() - began < 2000);
+  clearTimeout(alive);
+  assert.equal(await dataMovedOf({ storage: { status: async () => { throw new Error('away'); } } }, `0x${'7d'.repeat(32)}`), null);
+  assert.equal(await dataMovedOf({ storage: { status: async () => ({ needed: false }) } }, `0x${'7d'.repeat(32)}`), false);
+});
+
 test('the entry card: the warning of the storage is the first line that warns', async () => {
   const { sessionCardFields } = await import('../dist/cli/commands/interactive.js');
   const fields = sessionCardFields({
@@ -138,6 +179,10 @@ test('the entry card: every state that wants a card is said; a card that pays ke
   for (const state of ['unpaid', 'ending', 'other', 'none', 'waiting']) {
     const fields = sessionCardFields({ ...base, storage: { state, endsAt: state === 'unpaid' || state === 'ending' ? END : null } });
     assert.ok(fields.some((l, i) => l.startsWith('warning  ⚠') && i < fields.findIndex((f) => f.startsWith('type to chat'))), `the warning comes before the going-on line (${state})`);
+  }
+  for (const state of ['none', 'waiting']) {
+    const own = { ...base, walletPaysSaves: true };
+    assert.deepEqual(sessionCardFields({ ...own, storage: { state, endsAt: null } }), sessionCardFields(own), `${state}: its data has not moved, its own wallet pays`);
   }
   const active = sessionCardFields({ ...base, storage: { state: 'active', endsAt: END } });
   assert.deepEqual(active, today, 'a card that pays changes nothing on the card');
@@ -166,12 +211,14 @@ test('the home card: the alerts name the agents nobody pays for, the most urgent
   const five = view([
     agent(640, 'unpaid', END + 5 * 86400),
     agent(637, 'ending', END + 2 * 3600),
-    agent(641, 'none', null),
+    agent(641, 'other', null),
     agent(639, 'unpaid', END + 40 * 3600),
     agent(638, 'unpaid', END + 30 * 3600),
   ]);
   assert.deepEqual(five.slice(0, 3).map((l) => /^agent (\d+)/.exec(l)?.[1]), ['637', '638', '639']);
   assert.equal(five[3], 'and 2 more: storage');
+
+  assert.deepEqual(view([agent(642, 'none', null), agent(643, 'waiting', null)]), [], 'the listing does not say whether their data has moved: `storage` and the agent\'s own card do');
 
   const paid = view([agent(636, 'active', END), agent(637, null, null)]);
   assert.deepEqual(paid, [], 'a card that pays, and a row that could not be read, warn nobody');
@@ -234,6 +281,10 @@ const attestorAndChainOf = async (rows) => {
       if (req.method === 'GET' && url.pathname === '/config') return send(200, { chain_id: 16602 });
       if (req.method === 'GET' && url.pathname === '/deployments') return send(200, rows.raw);
       if (req.method === 'GET' && url.pathname === `/deployment/${SEAL}`) return send(200, { seal_id: SEAL, sandbox_id: null, sandbox_way: null });
+      if (req.method === 'GET' && url.pathname === '/storage/account' && rows.needed !== undefined) {
+        const [row] = rows.raw;
+        return send(200, { account: '01a2c05e-8b18-75db-84c9-b69962d577aa', state: row.storage.state, cap_micros: null, used_micros: 0, held_bytes: 0, max_bytes: null, paid_until: null, kept_until: null, offers: [], needed: rows.needed });
+      }
       if (url.pathname === '/rpc') {
         const call = (r) => {
           const data = r.params?.[0]?.data ?? '';
@@ -255,6 +306,7 @@ const attestorAndChainOf = async (rows) => {
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const port = server.address().port;
   return {
+    log,
     close: () => { server.closeAllConnections?.(); server.close(); },
     env: { attestorUrl: `http://127.0.0.1:${port}`, rpcUrl: `http://127.0.0.1:${port}/rpc` },
   };
@@ -267,11 +319,12 @@ const statusOf = async (rows) => {
   const got = [];
   setHumanSink((t) => got.push(t));
   try {
-    await status({ env: att.env, json: false, positionals: ['893'], flags: { mine: false } });
+    await status({ env: { ...att.env, privateKey: `0x${'11'.repeat(32)}` }, json: false, positionals: ['893'], flags: { mine: false } });
   } finally {
     setHumanSink(null);
     att.close();
   }
+  rows.asked = att.log.filter((p) => p === '/storage/account').length;
   return got.join('');
 };
 
@@ -295,9 +348,16 @@ test('status <id>: the warning of the storage is said, first of all warnings, an
 });
 
 test('status <id>: every state that wants a card is warned of; a card that pays warns of nothing, nor a row without storage', async () => {
-  for (const state of ['unpaid', 'ending', 'other', 'none', 'waiting']) {
-    const text = await statusOf({ raw: [rawRowOf({ state, cap_micros: null, ends_at: state === 'unpaid' || state === 'ending' ? Math.floor((Date.now() + 5 * 86400_000) / 1000) : null })] });
-    assert.ok(text.includes('storage 893 card'), `${state} says the card command`);
+  for (const state of ['unpaid', 'ending', 'other']) {
+    const rows = { raw: [rawRowOf({ state, cap_micros: null, ends_at: state === 'other' ? null : Math.floor((Date.now() + 5 * 86400_000) / 1000) })], needed: true };
+    assert.ok((await statusOf(rows)).includes('storage 893 card'), `${state} says the card command`);
+    assert.equal(rows.asked, 0, `${state}: the row says enough`);
+  }
+  for (const state of ['none', 'waiting']) {
+    const raw = [rawRowOf({ state, cap_micros: null, ends_at: null })];
+    assert.match(await statusOf({ raw, needed: true }), /no card pays for it: .* — storage 893 card/, `${state}: its data has moved`);
+    assert.ok(!(await statusOf({ raw, needed: false })).includes('storage 893 card'), `${state}: its data has not moved, its own wallet pays`);
+    assert.ok(!(await statusOf({ raw })).includes('storage 893 card'), `${state}: not read`);
   }
   const paid = await statusOf({ raw: [rawRowOf({ state: 'active', cap_micros: 1000000, ends_at: Math.floor(Date.now() / 1000) })] });
   assert.ok(!/nobody pays|storage 893 card/.test(paid), 'a card that pays says nothing of it');
