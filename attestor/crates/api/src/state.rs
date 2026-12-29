@@ -34,6 +34,7 @@ pub struct AppState {
     /// Agents whose storage a 0G account pays.
     pub storage: Arc<dyn attestor_shared::agent_storage::AgentStorage>,
     pub commits: Arc<dyn attestor_shared::commits::CommitStore>,
+    pub first_data: Arc<dyn attestor_shared::first_data::FirstData>,
 }
 
 #[cfg(test)]
@@ -121,5 +122,6 @@ pub(crate) fn state_for_tests() -> AppState {
         sandbox_grantee: None,
         storage: Arc::new(attestor_shared::agent_storage::NoStorage),
         commits: attestor_shared::commits::InMemoryCommitStore::new(),
+        first_data: attestor_shared::first_data::InMemoryFirstData::new(),
     }
 }

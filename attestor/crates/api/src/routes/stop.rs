@@ -300,6 +300,7 @@ mod tests {
             sandbox_grantee: None,
             storage: Arc::new(attestor_shared::agent_storage::NoStorage),
             commits: attestor_shared::commits::InMemoryCommitStore::new(),
+            first_data: attestor_shared::first_data::InMemoryFirstData::new(),
         };
         Setup {
             state,

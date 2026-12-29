@@ -149,9 +149,25 @@ async fn check_inner(
     serving: Option<Address>,
     provider: Option<Address>,
 ) -> Result<(), ApiError> {
+    let is_set = |a: &Address| *a != Address::ZERO;
+    let paid_at = serving.filter(is_set).zip(provider.filter(is_set));
+    let (acknowledged, balance) = tokio::join!(
+        async {
+            match ack {
+                Some((registry, app_id)) => chain.is_acknowledged(registry, owner, app_id).await,
+                None => Ok(true),
+            }
+        },
+        async {
+            match paid_at {
+                Some((serving, provider)) => Some(chain.sandbox_balance(serving, owner, provider).await),
+                None => None,
+            }
+        }
+    );
     // ── The deposit provider's app ──────────────────────────────────
-    if let Some((registry, app_id)) = ack {
-        match chain.is_acknowledged(registry, owner, app_id).await {
+    if let Some((_, app_id)) = ack {
+        match acknowledged {
             Ok(true) => {}
             Ok(false) => {
                 return Err(ApiError::precondition(
@@ -168,11 +184,8 @@ async fn check_inner(
     }
 
     // ── Prepaid sandbox balance ─────────────────────────────────────
-    if let (Some(serving), Some(provider)) = (
-        serving.filter(|a| *a != Address::ZERO),
-        provider.filter(|a| *a != Address::ZERO),
-    ) {
-        match chain.sandbox_balance(serving, owner, provider).await {
+    if let Some(balance) = balance {
+        match balance {
             Ok(bal) if bal < MIN_SANDBOX_BALANCE_WEI => {
                 return Err(ApiError::precondition(
                     "insufficient_sandbox_balance",

@@ -295,6 +295,7 @@ async fn a_panicking_job_frees_its_lane_and_its_agent() {
         "w".into(),
         Lane::Others,
         1,
+        tokio::sync::watch::channel(false).1,
         |payload: JobPayload| async move {
             assert!(
                 payload.seal_id() != AGENT,

@@ -286,6 +286,8 @@ pub struct MockChain {
     owner_of_failure: AtomicBool,
     owner_of_reverts: AtomicBool,
     owner_of_fails_first: AtomicUsize,
+    pub owner_of_reverts_first: AtomicUsize,
+    pub answers_after: Mutex<std::time::Duration>,
     owner_of_calls: AtomicUsize,
     block_timestamp_calls: AtomicUsize,
     /// On-chain iData + sealed keys returned by `intelligent_datas_of` /
@@ -349,6 +351,13 @@ pub enum UpdateFate {
 }
 
 impl MockChain {
+    async fn answers_late(&self) {
+        let after = *self.answers_after.lock().unwrap();
+        if !after.is_zero() {
+            tokio::time::sleep(after).await;
+        }
+    }
+
     pub fn mined_in(&self, tx_hash: TxHash, block_number: u64) {
         let receipt = ReceiptSummary { tx_hash, block_number, success: true, agent_id: None };
         self.tx_to_receipt.lock().unwrap().insert(tx_hash, receipt);
@@ -452,6 +461,8 @@ impl MockChain {
             owner: Mutex::new(Address::ZERO),
             owner_of_failure: AtomicBool::new(false),
             owner_of_reverts: AtomicBool::new(false),
+            owner_of_reverts_first: AtomicUsize::new(0),
+            answers_after: Mutex::default(),
             owner_of_fails_first: AtomicUsize::new(0),
             owner_of_calls: AtomicUsize::new(0),
             block_timestamp_calls: AtomicUsize::new(0),
@@ -627,7 +638,12 @@ impl ChainClient for MockChain {
 
     async fn owner_of(&self, _agent_id: AgentId) -> anyhow::Result<Address> {
         self.owner_of_calls.fetch_add(1, Ordering::SeqCst);
-        if self.owner_of_reverts.load(Ordering::SeqCst) {
+        self.answers_late().await;
+        let reverts = self
+            .owner_of_reverts_first
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1))
+            .is_ok();
+        if reverts || self.owner_of_reverts.load(Ordering::SeqCst) {
             return Err(alloy::contract::Error::TransportError(
                 alloy::transports::TransportError::ErrorResp(
                     alloy::rpc::json_rpc::ErrorPayload::<Box<serde_json::value::RawValue>> {
@@ -748,6 +764,7 @@ impl ChainClient for MockChain {
     }
 
     async fn is_valid_framework_hash(&self, _hash: ImageHash) -> anyhow::Result<bool> {
+        self.answers_late().await;
         Ok(self.valid_framework.load(Ordering::SeqCst))
     }
 
@@ -760,6 +777,7 @@ impl ChainClient for MockChain {
     }
 
     async fn is_listed(&self, registry: Address, kind: B256, hash: B256) -> anyhow::Result<bool> {
+        self.answers_late().await;
         anyhow::ensure!(
             registry == MOCK_TRUST_REGISTRY,
             "isListed on {registry:#x}, which is not the chain's trust registry"
@@ -941,6 +959,7 @@ impl ChainClient for MockChain {
     }
 
     async fn attestor_may_update(&self) -> anyhow::Result<bool> {
+        self.answers_late().await;
         anyhow::ensure!(
             !self.updates.unreadable.load(Ordering::SeqCst),
             "the chain does not answer"
@@ -1048,55 +1067,14 @@ impl ChainClient for MockChain {
 
 // ── StorageClient mock ───────────────────────────────────────────────────
 
-pub struct MockStorage {
-    tx_counter: AtomicU64,
-    indexer: String,
-}
-
-impl MockStorage {
-    pub fn new(indexer: impl Into<String>) -> Self {
-        Self {
-            tx_counter: AtomicU64::new(1),
-            indexer: indexer.into(),
-        }
-    }
-
-    fn next_tx_hash(&self) -> TxHash {
-        let n = self.tx_counter.fetch_add(1, Ordering::SeqCst);
-        let mut bytes = [0u8; 32];
-        bytes[0] = 0xaa; // mark as "storage" tx
-        bytes[24..].copy_from_slice(&n.to_be_bytes());
-        TxHash::from(bytes)
-    }
-}
+#[derive(Default)]
+pub struct MockStorage;
 
 #[async_trait]
 impl StorageClient for MockStorage {
     async fn compute_root(&self, data: &[u8]) -> anyhow::Result<B256> {
         // Stand-in for 0G merkle root: keccak256 for v0.
         Ok(B256::from(keccak256(data)))
-    }
-
-    async fn upload(&self, data: Vec<u8>) -> anyhow::Result<StorageUploadResult> {
-        let root_hash = self.compute_root(&data).await?;
-        let tx_hash = self.next_tx_hash();
-        tracing::info!(
-            size = data.len(),
-            ?root_hash,
-            ?tx_hash,
-            "mock storage: uploaded"
-        );
-        Ok(StorageUploadResult {
-            root_hash,
-            submit_tx_hash: tx_hash,
-            size: data.len() as u64,
-            indexer: self.indexer.clone(),
-        })
-    }
-
-    async fn wait_confirm(&self, tx_hash: TxHash) -> anyhow::Result<()> {
-        tracing::info!(?tx_hash, "mock storage: confirmed");
-        Ok(())
     }
 
     async fn holds(&self, _root: B256) -> anyhow::Result<bool> {
@@ -1753,6 +1731,29 @@ pub struct ConfigurableChain {
     /// CloneGate 1.2.0 knobs (clone upstream merge).
     pub clone_gate: MockCloneGate,
     pub dropped: Mutex<HashSet<TxHash>>,
+    pub uris: Mutex<HashMap<AgentId, String>>,
+    pub uris_unread: AtomicU64,
+    pub on_receipt: Mutex<Option<OnReceipt>>,
+    pub before_register: Mutex<Option<OnReceipt>>,
+    pub entries: Mutex<Vec<EntryCall>>,
+    pub entry_fate: Mutex<EntryFate>,
+    pub entries_known_by: Mutex<Option<std::sync::Arc<ConfigurableStorage>>>,
+}
+
+pub type OnReceipt = std::sync::Arc<
+    dyn Fn(TxHash) -> futures::future::BoxFuture<'static, Option<anyhow::Result<ReceiptSummary>>>
+        + Send
+        + Sync,
+>;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EntryFate {
+    #[default]
+    Mined,
+    Reverted,
+    Pending,
+    NoRoom,
+    Unclear,
 }
 
 impl ConfigurableChain {
@@ -1762,6 +1763,13 @@ impl ConfigurableChain {
             register_calls: AtomicU64::new(0),
             register_fails: AtomicBool::new(false),
             set_uri_calls: AtomicU64::new(0),
+            uris: Mutex::new(HashMap::new()),
+            uris_unread: AtomicU64::new(0),
+            on_receipt: Mutex::new(None),
+            before_register: Mutex::new(None),
+            entries: Mutex::new(Vec::new()),
+            entry_fate: Mutex::default(),
+            entries_known_by: Mutex::new(None),
             set_uri_fails: AtomicBool::new(false),
             last_set_uri: Mutex::new(None),
             last_register: Mutex::new(None),
@@ -1840,6 +1848,10 @@ impl Default for ConfigurableChain {
 impl ChainClient for ConfigurableChain {
     async fn register_with_seal(&self, params: MintParams) -> anyhow::Result<TxHash> {
         self.register_calls.fetch_add(1, Ordering::SeqCst);
+        let before = self.before_register.lock().unwrap().clone();
+        if let Some(before) = before {
+            before(TxHash::ZERO).await;
+        }
         *self.last_register.lock().unwrap() =
             Some((params.to, params.agent_seal, params.sealed_keys.clone()));
         if self.register_fails.load(Ordering::SeqCst) {
@@ -1867,6 +1879,7 @@ impl ChainClient for ConfigurableChain {
             .lock()
             .unwrap()
             .insert(params.seal_id, agent_id);
+        self.uris.lock().unwrap().insert(agent_id, params.agent_uri);
         let tx_hash = self.next_tx_hash();
         self.receipts.lock().unwrap().insert(
             tx_hash,
@@ -1880,7 +1893,43 @@ impl ChainClient for ConfigurableChain {
         Ok(tx_hash)
     }
 
+    async fn register_entry(&self, call: EntryCall) -> anyhow::Result<TxHash> {
+        let fate = *self.entry_fate.lock().unwrap();
+        if fate == EntryFate::NoRoom {
+            return Err(crate::wallet::NoRoom(16).into());
+        }
+        let root = ConfigurableStorage::root_in(&call);
+        self.entries.lock().unwrap().push(call);
+        let tx_hash = self.next_tx_hash();
+        let success = match fate {
+            EntryFate::Mined => true,
+            EntryFate::Reverted => false,
+            EntryFate::Pending => return Ok(tx_hash),
+            EntryFate::Unclear | EntryFate::NoRoom => anyhow::bail!("broadcast status is unknown"),
+        };
+        if let (true, Some(storage)) = (success, self.entries_known_by.lock().unwrap().as_ref()) {
+            storage.known.lock().unwrap().insert(root);
+        }
+        self.receipts.lock().unwrap().insert(
+            tx_hash,
+            ReceiptSummary {
+                tx_hash,
+                block_number: 0,
+                success,
+                agent_id: None,
+            },
+        );
+        Ok(tx_hash)
+    }
+
     async fn wait_receipt(&self, tx_hash: TxHash) -> anyhow::Result<ReceiptSummary> {
+        tokio::task::yield_now().await;
+        let hook = self.on_receipt.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            if let Some(answer) = hook(tx_hash).await {
+                return answer;
+            }
+        }
         anyhow::ensure!(
             !self.receipts_unread.load(Ordering::SeqCst),
             "timeout waiting for tx receipt"
@@ -1944,10 +1993,17 @@ impl ChainClient for ConfigurableChain {
     }
 
     async fn token_uri(&self, agent_id: AgentId) -> anyhow::Result<String> {
+        let left = self.uris_unread.load(Ordering::SeqCst);
+        if left > 0 {
+            self.uris_unread.store(left - 1, Ordering::SeqCst);
+            anyhow::bail!("execution reverted: ERC721NonexistentToken");
+        }
         let last = self.last_set_uri.lock().unwrap().clone();
+        let minted_with = self.uris.lock().unwrap().get(&agent_id).cloned();
         Ok(last
             .filter(|(agent, _)| *agent == agent_id)
             .map(|(_, uri)| uri)
+            .or(minted_with)
             .unwrap_or_default())
     }
 
@@ -2087,33 +2143,23 @@ impl ChainClient for ConfigurableChain {
 
 // ── ConfigurableStorage (storage mock with toggleable behaviour) ────────
 
+#[derive(Default)]
 pub struct ConfigurableStorage {
-    pub upload_calls: AtomicU64,
-    pub upload_fails: AtomicBool,
-    pub indexer: String,
     pub held: Mutex<HashSet<B256>>,
+    pub known: Mutex<HashSet<B256>>,
+    pub put_calls: AtomicU64,
     pub lookup_fails: AtomicBool,
-    tx_counter: AtomicU64,
+    pub put_fails: AtomicBool,
+    pub entry_fails: AtomicBool,
 }
 
 impl ConfigurableStorage {
-    pub fn new(indexer: impl Into<String>) -> Self {
-        Self {
-            upload_calls: AtomicU64::new(0),
-            upload_fails: AtomicBool::new(false),
-            indexer: indexer.into(),
-            held: Mutex::new(HashSet::new()),
-            lookup_fails: AtomicBool::new(false),
-            tx_counter: AtomicU64::new(1),
-        }
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    fn next_tx_hash(&self) -> TxHash {
-        let n = self.tx_counter.fetch_add(1, Ordering::SeqCst);
-        let mut bytes = [0u8; 32];
-        bytes[0] = 0xaa;
-        bytes[24..].copy_from_slice(&n.to_be_bytes());
-        TxHash::from(bytes)
+    pub fn root_in(call: &EntryCall) -> B256 {
+        B256::from_slice(&call.input)
     }
 }
 
@@ -2123,29 +2169,33 @@ impl StorageClient for ConfigurableStorage {
         Ok(B256::from(keccak256(data)))
     }
 
-    async fn upload(&self, data: Vec<u8>) -> anyhow::Result<StorageUploadResult> {
-        self.upload_calls.fetch_add(1, Ordering::SeqCst);
-        if self.upload_fails.load(Ordering::SeqCst) {
-            anyhow::bail!("configured to fail");
-        }
-        let root_hash = self.compute_root(&data).await?;
-        self.held.lock().unwrap().insert(root_hash);
-        let tx_hash = self.next_tx_hash();
-        Ok(StorageUploadResult {
-            root_hash,
-            submit_tx_hash: tx_hash,
-            size: data.len() as u64,
-            indexer: self.indexer.clone(),
-        })
-    }
-
-    async fn wait_confirm(&self, _tx_hash: TxHash) -> anyhow::Result<()> {
-        Ok(())
-    }
-
     async fn holds(&self, root: B256) -> anyhow::Result<bool> {
         anyhow::ensure!(!self.lookup_fails.load(Ordering::SeqCst), "the storage index is away");
         Ok(self.held.lock().unwrap().contains(&root))
+    }
+
+    async fn knows(&self, root: B256) -> anyhow::Result<bool> {
+        anyhow::ensure!(!self.lookup_fails.load(Ordering::SeqCst), "the storage nodes are away");
+        Ok(self.known.lock().unwrap().contains(&root))
+    }
+
+    async fn entry_for(&self, content: &[u8]) -> anyhow::Result<EntryCall> {
+        anyhow::ensure!(!self.entry_fails.load(Ordering::SeqCst), "the storage names no price");
+        let root = self.compute_root(content).await?;
+        Ok(EntryCall {
+            to: Address::repeat_byte(0xf1),
+            value: U256::from(content.len()),
+            input: Bytes::copy_from_slice(root.as_slice()),
+        })
+    }
+
+    async fn put(&self, content: Vec<u8>) -> anyhow::Result<()> {
+        self.put_calls.fetch_add(1, Ordering::SeqCst);
+        anyhow::ensure!(!self.put_fails.load(Ordering::SeqCst), "configured to fail");
+        let root = self.compute_root(&content).await?;
+        anyhow::ensure!(self.known.lock().unwrap().contains(&root), "nobody registered it");
+        self.held.lock().unwrap().insert(root);
+        Ok(())
     }
 }
 
@@ -2196,6 +2246,7 @@ pub struct InMemoryDeploymentRepo {
     pub flip_provision_timeouts_calls: AtomicU64,
     pub mark_heartbeat_calls: AtomicU64,
     pub flip_stale_heartbeats_calls: AtomicU64,
+    pub credentials_awaited: Mutex<HashMap<SealId, chrono::DateTime<chrono::Utc>>>,
 }
 
 impl InMemoryDeploymentRepo {
@@ -2507,6 +2558,7 @@ impl InMemoryDeploymentRepo {
             set_start_seen_at_calls: AtomicU64::new(0),
             mark_heartbeat_calls: AtomicU64::new(0),
             flip_stale_heartbeats_calls: AtomicU64::new(0),
+            credentials_awaited: Mutex::new(HashMap::new()),
         }
     }
 
@@ -2539,6 +2591,22 @@ impl Default for InMemoryDeploymentRepo {
 
 #[async_trait]
 impl DeploymentRepo for InMemoryDeploymentRepo {
+    async fn await_credentials(
+        &self,
+        seal_id: SealId,
+        until: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<()> {
+        self.credentials_awaited.lock().unwrap().insert(seal_id, until);
+        Ok(())
+    }
+
+    async fn credentials_awaited_until(
+        &self,
+        seal_id: SealId,
+    ) -> anyhow::Result<Option<chrono::DateTime<chrono::Utc>>> {
+        Ok(self.credentials_awaited.lock().unwrap().get(&seal_id).copied())
+    }
+
     async fn operator_grant(
         &self,
         seal: SealId,

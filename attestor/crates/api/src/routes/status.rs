@@ -448,6 +448,7 @@ mod tests {
             sandbox_grantee: None,
             storage: Arc::new(attestor_shared::agent_storage::NoStorage),
             commits: attestor_shared::commits::InMemoryCommitStore::new(),
+            first_data: attestor_shared::first_data::InMemoryFirstData::new(),
         };
         let token = new_status_token();
         repo.boot_authorizations.lock().unwrap().insert(
@@ -1370,7 +1371,8 @@ mod tests {
             cfg: s.state.cfg.clone(),
             crypto: s.state.crypto.clone(),
             chain: s.state.chain.clone(),
-            storage: Arc::new(ConfigurableStorage::new("indexer.example")),
+            storage: Arc::new(ConfigurableStorage::new()),
+            first_data: s.state.first_data.clone(),
             sandbox: sandbox.clone(),
             deployments: s.repo.clone(),
             events: s.state.events.clone(),

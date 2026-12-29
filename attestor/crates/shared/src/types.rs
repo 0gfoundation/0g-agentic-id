@@ -1562,6 +1562,10 @@ pub struct ProvisionResponse {
     pub lost: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_word: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<Address>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub first_data: Vec<B256>,
     /// ECIES-encrypted `{"token":"<64 lowercase hex>"}`: the opaque per-boot
     /// status token. The attestor stores only its SHA-256.
     pub encrypted_status_binding: Bytes,
@@ -1707,13 +1711,11 @@ pub struct AgentSealKeyPair {
     pub priv_key: [u8; 32],
 }
 
-// ── Storage upload result ───────────────────────────────────────────────
-#[derive(Debug, Clone)]
-pub struct StorageUploadResult {
-    pub root_hash: B256,
-    pub submit_tx_hash: TxHash,
-    pub size: u64,
-    pub indexer: String,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryCall {
+    pub to: Address,
+    pub value: U256,
+    pub input: Bytes,
 }
 
 // ── Chain: mint params + receipt ────────────────────────────────────────

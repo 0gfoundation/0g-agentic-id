@@ -2007,6 +2007,12 @@ async fn postgres_and_the_mock_answer_alike_whatever_happens() {
                     context()
                 );
                 assert_eq!(
+                    pg_store.own_last_save_expected(*seal, secs(20)).await.unwrap(),
+                    mock.own_last_save_expected(*seal, secs(20)).await.unwrap(),
+                    "{}",
+                    context()
+                );
+                assert_eq!(
                     pg_store.files_on_their_way(*seal).await.unwrap(),
                     mock.files_on_their_way(*seal).await.unwrap(),
                     "{}",

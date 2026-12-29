@@ -268,6 +268,7 @@ pub struct SandboxDiscovery {
     cfg: Config,
     // One refresh across callers; a failed refresh never serves an expired snapshot.
     cached: Mutex<Option<Arc<SandboxConnection>>>,
+    changes: std::sync::atomic::AtomicU64,
 }
 
 /// This attestor's own app instance, as AgenticID currently authorizes it.
@@ -504,9 +505,37 @@ impl crate::attestor_tls::StatementSource for DiscoveredTlsSource {
     }
 }
 
+const LOOK_AHEAD_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+const LOOK_AHEAD_SECS: i64 = 100;
+
+fn is_due(expires_at: Option<i64>, now: i64) -> bool {
+    expires_at.is_none_or(|at| at - now < LOOK_AHEAD_SECS)
+}
+
 impl SandboxDiscovery {
     pub async fn invalidate(&self) {
         *self.cached.lock().await = None;
+        self.changes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub async fn keep_ready(self: Arc<Self>) {
+        loop {
+            tokio::time::sleep(LOOK_AHEAD_EVERY).await;
+            let changes = self.changes.load(std::sync::atomic::Ordering::SeqCst);
+            let expires_at = self.cached.lock().await.as_ref().map(|s| s.expires_at);
+            if !is_due(expires_at, chrono::Utc::now().timestamp()) {
+                continue;
+            }
+            match snapshot_with_deadline(SNAPSHOT_TIMEOUT, self.look()).await {
+                Ok(snapshot) => {
+                    let mut cached = self.cached.lock().await;
+                    if self.changes.load(std::sync::atomic::Ordering::SeqCst) == changes {
+                        *cached = Some(snapshot);
+                    }
+                }
+                Err(error) => tracing::warn!(%error, "the sandbox provider could not be looked up ahead"),
+            }
+        }
     }
     pub fn new(cfg: &Config) -> anyhow::Result<Arc<Self>> {
         anyhow::ensure!(
@@ -527,6 +556,7 @@ impl SandboxDiscovery {
         Ok(Arc::new(Self {
             cfg: cfg.clone(),
             cached: Mutex::new(None),
+            changes: Default::default(),
         }))
     }
 
@@ -558,6 +588,12 @@ impl SandboxDiscovery {
                 return Ok(snapshot.clone());
             }
         }
+        let snapshot = self.look().await?;
+        *cache = Some(snapshot.clone());
+        Ok(snapshot)
+    }
+
+    async fn look(&self) -> anyhow::Result<Arc<SandboxConnection>> {
         let app_id = self.cfg.sandbox_app_id.as_deref().unwrap();
         let resolved = resolve(&self.cfg, app_id).await?;
         let (signer, pins, expires_at) = validate_resolved(
@@ -572,27 +608,33 @@ impl SandboxDiscovery {
             crate::nonce_submit::RPC_TIMEOUT,
         )?;
         let registry = IdentityRegistry::new(self.cfg.tapp_registry_addr, &provider);
-        let app = registry.getAppInfo(app_id.to_string()).call().await?.info;
+        let serving = ServingIdentity::new(self.cfg.sandbox_serving_addr.unwrap(), &provider);
+        let app = registry.getAppInfo(app_id.to_string());
+        let (its_registry, service) = (serving.tappRegistry(), serving.services(signer));
+        let binding = serving.kmsBindings(signer);
+        let (exists, is_active) = (serving.serviceExists(signer), serving.isActiveProvider(signer));
+        let (app, its_registry, service, binding, exists, is_active) = tokio::try_join!(
+            async { app.call().await },
+            async { its_registry.call().await },
+            async { service.call().await },
+            async { binding.call().await },
+            async { exists.call().await },
+            async { is_active.call().await },
+        )?;
+        let app = app.info;
         anyhow::ensure!(
             app.registeredAt == U256::from(resolved.registered_at) && app.owner != Address::ZERO,
             "sandbox registration changed during discovery"
         );
-        let serving = ServingIdentity::new(self.cfg.sandbox_serving_addr.unwrap(), &provider);
         anyhow::ensure!(
-            serving.tappRegistry().call().await?._0 == self.cfg.tapp_registry_addr,
+            its_registry._0 == self.cfg.tapp_registry_addr,
             "SandboxServing registry mismatch"
         );
-        let service = serving.services(signer).call().await?;
-        let binding = serving.kmsBindings(signer).call().await?;
         anyhow::ensure!(
             service.appId == app_id && !service.url.is_empty(),
             "sandbox provider service appId/URL mismatch"
         );
-        anyhow::ensure!(
-            serving.serviceExists(signer).call().await?._0
-                && serving.isActiveProvider(signer).call().await?._0,
-            "sandbox provider is inactive"
-        );
+        anyhow::ensure!(exists._0 && is_active._0, "sandbox provider is inactive");
         anyhow::ensure!(
             binding.epoch != U256::ZERO
                 && binding.epoch == app.registeredAt
@@ -634,15 +676,13 @@ impl SandboxDiscovery {
             expires_at > chrono::Utc::now().timestamp() + 5,
             "sandbox identity expired during discovery"
         );
-        let snapshot = Arc::new(SandboxConnection {
+        Ok(Arc::new(SandboxConnection {
             provider: signer,
             base_url: service.url,
             registered_at: resolved.registered_at,
             expires_at,
             http,
-        });
-        *cache = Some(snapshot.clone());
-        Ok(snapshot)
+        }))
     }
 }
 

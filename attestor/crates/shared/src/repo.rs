@@ -1214,6 +1214,24 @@ impl DeploymentRepo for PostgresDeploymentRepo {
         Ok(true)
     }
 
+    async fn await_credentials(&self, seal_id: SealId, until: DateTime<Utc>) -> anyhow::Result<()> {
+        sqlx::query("UPDATE deployments SET credentials_awaited_until = $2 WHERE seal_id = $1")
+            .bind(seal_id.as_slice())
+            .bind(until)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn credentials_awaited_until(&self, seal_id: SealId) -> anyhow::Result<Option<DateTime<Utc>>> {
+        let until: Option<Option<DateTime<Utc>>> =
+            sqlx::query_scalar("SELECT credentials_awaited_until FROM deployments WHERE seal_id = $1")
+                .bind(seal_id.as_slice())
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(until.flatten())
+    }
+
     async fn unpublished_cards(&self, before: DateTime<Utc>) -> anyhow::Result<Vec<SealId>> {
         let rows = sqlx::query(
             "SELECT seal_id,storage_stage,mint_stage FROM deployments

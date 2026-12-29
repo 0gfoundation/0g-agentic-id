@@ -37,6 +37,9 @@ async fn main() -> anyhow::Result<()> {
     let app_priv = identities.app_private_key;
     let attestor_identity = identities.attestor;
     let discovery = identities.sandbox;
+    if let Some(discovery) = &discovery {
+        tokio::spawn(discovery.clone().keep_ready());
+    }
 
     // KMS for per-seal agentSeal derivation. All three binaries must resolve
     // to the same KMS — MOCK_KMS=true requires MOCK_APP_SECRET (same value
@@ -194,6 +197,7 @@ async fn main() -> anyhow::Result<()> {
         sandbox_grantee,
         storage,
         commits,
+        first_data: attestor_shared::first_data::PostgresFirstData::new(pool.clone()),
         jobs,
         events,
     };

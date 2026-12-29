@@ -8,11 +8,19 @@
 //! to the *AgentCard schema* version, not the runtime framework.
 
 use crate::avatar;
-use crate::types::AgentId;
+use crate::types::{AgentId, SealId};
 use alloy::primitives::Address;
 use serde_json::{json, Value};
 
 pub const AGENT_CARD_SCHEMA_VERSION: &str = "1.0.0";
+
+pub fn card_key(prefix: &str, seal_id: SealId) -> String {
+    format!("{}/{}/card.json", prefix.trim_end_matches('/'), hex::encode(seal_id.as_slice()))
+}
+
+pub fn is_the_attestors_card(uri: &str, seal_id: SealId) -> bool {
+    uri.ends_with(&card_key("", seal_id))
+}
 
 /// All inputs `build_agent_card` needs. Grouped in a struct so callers
 /// (worker post-mint, potentially api dry-run) don't drift on argument

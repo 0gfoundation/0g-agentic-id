@@ -23,7 +23,7 @@ futures = "0.3"
 # http / ws
 axum = { version = "0.7", features = ["ws", "macros"] }
 tower = "0.5"
-tower-http = { version = "0.6", features = ["trace", "cors"] }
+tower-http = { version = "0.6", features = ["trace", "cors", "compression-gzip"] }
 
 # serde / encoding
 serde = { version = "1", features = ["derive"] }

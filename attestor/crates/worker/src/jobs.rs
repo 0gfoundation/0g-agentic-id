@@ -12,6 +12,7 @@ use attestor_shared::{
     auth::status::NOT_RESUMABLE,
     credentials_repo::CredentialRepo,
     data_key,
+    first_data::{FirstData, FirstFile},
     oss::OssClient,
     runtime_creates::{PendingRuntimeCreate, RuntimeCreateRepo},
     sandbox::{envelope_names_sandbox, SandboxError, NOT_CURRENT_SANDBOX},
@@ -33,17 +34,9 @@ use std::sync::Arc;
 /// regularly exceed it.
 pub(crate) const PROVISION_TIMEOUT: ChronoDuration = ChronoDuration::minutes(5);
 
-/// How long a deploy's container waits for the owner's credential set when
-/// the deploy says one follows (`await_credentials`), at the most: the SDK
-/// stores the model key there right after the deploy is accepted, which
-/// takes a few seconds, and a container created at once boots before it.
-pub(crate) const AWAIT_CREDENTIALS: std::time::Duration = std::time::Duration::from_secs(60);
+pub(crate) const AWAIT_CREDENTIALS: ChronoDuration = ChronoDuration::seconds(60);
 
-/// How long the container still waits once the mint is done. The worker
-/// runs one job at a time, so a set that never comes holds every other
-/// job for no longer than the mint plus this.
-pub(crate) const AFTER_MINT_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
-
+const CARD_MISSING_AFTER: ChronoDuration = ChronoDuration::minutes(2);
 const MINT_UNRESOLVED_AFTER: ChronoDuration = ChronoDuration::minutes(10);
 const RETRY_RECEIPT_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 const DROPPED_MINT: &str = "the chain dropped its mint transaction; retry the deploy";
@@ -65,6 +58,7 @@ pub struct Ctx {
     pub crypto: Arc<dyn CryptoModule>,
     pub chain: Arc<dyn ChainClient>,
     pub storage: Arc<dyn StorageClient>,
+    pub first_data: Arc<dyn FirstData>,
     pub sandbox: Arc<dyn SandboxClient>,
     pub deployments: Arc<dyn DeploymentRepo>,
     pub events: Arc<dyn EventBus>,
@@ -723,7 +717,7 @@ pub async fn reconcile_with_chain(ctx: &Ctx) {
         }
         Err(e) => tracing::warn!(error = %e, "reading unresolved mints failed"),
     }
-    match ctx.deployments.unpublished_cards(before).await {
+    match ctx.deployments.unpublished_cards(Utc::now() - CARD_MISSING_AFTER).await {
         Ok(unpublished) => {
             for seal_id in unpublished {
                 if let Err(e) = publish_card(ctx, seal_id).await {
@@ -1651,6 +1645,11 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
             sandbox_envelope,
             await_credentials,
         } => {
+            if await_credentials {
+                ctx.deployments
+                    .await_credentials(seal_id, Utc::now() + AWAIT_CREDENTIALS)
+                    .await?;
+            }
             handle_deploy(
                 ctx,
                 seal_id,
@@ -1660,7 +1659,6 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                 description,
                 image,
                 sandbox_envelope,
-                await_credentials,
             )
             .await
         }
@@ -2541,8 +2539,8 @@ async fn try_complete_identity(
         if artifacts.iter().all(|a| a.ciphertext.is_empty()) {
             find_in_storage(ctx, seal_id, d.agent_id).await?;
         } else {
-            tracing::info!(?seal_id, "resume: storing its data again");
-            run_storage_track(ctx, seal_id, &artifacts).await?;
+            tracing::info!(?seal_id, "resume: keeping its data for the storage");
+            keep_first_data(ctx, seal_id, &artifacts).await?;
         }
     }
     if !is_minted(&d) {
@@ -2553,7 +2551,7 @@ async fn try_complete_identity(
         tracing::info!(?seal_id, "resume: minting it again");
         let mint_params = MintParams {
             to: d.owner,
-            agent_uri: String::new(),
+            agent_uri: ctx.oss.public_url(&card_key(ctx, seal_id)),
             metadata: Vec::new(),
             intelligent_datas: artifacts
                 .iter()
@@ -2566,7 +2564,7 @@ async fn try_complete_identity(
             agent_seal: d.agent_seal_addr,
             seal_id,
         };
-        run_mint_track(ctx, seal_id, mint_params).await?;
+        run_mint_track(ctx, seal_id, mint_params, || ()).await?;
     }
     load(ctx, seal_id).await
 }
@@ -3125,11 +3123,7 @@ async fn refresh_agent_card_url(
         obj.insert("url".into(), serde_json::Value::String(new_url));
     }
 
-    let oss_key = format!(
-        "{}/{}/card.json",
-        ctx.cfg.oss_key_prefix.trim_end_matches('/'),
-        hex::encode(seal_id.as_slice())
-    );
+    let oss_key = card_key(ctx, seal_id);
     let card_bytes = serde_json::to_vec(&card)?;
     let uri = ctx.oss.put_json(&oss_key, card_bytes).await?;
     ctx.deployments
@@ -3166,91 +3160,13 @@ async fn preview_urls(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MintTrack {
     Running,
-    Done,
+    Sent,
     Failed,
 }
 
-/// Why a deploy's container stopped waiting for the owner's credential set.
-#[derive(Debug, PartialEq, Eq)]
-enum CredentialWait {
-    /// A set for the current ownership is stored.
-    Stored,
-    /// The mint failed: there is no agent to create a container for.
-    MintFailed,
-    /// `grace` passed after the mint without a set.
-    AfterMint,
-    /// `cap` passed without a set.
-    Cap,
-}
-
-/// Wait until the agent has a credential set for its current ownership, the
-/// mint fails, `grace` passes after the mint is done, or `cap` passes. A
-/// container created after a set gets it at its first boot. Without one it
-/// boots as before: the request half of the key (LEGACY(model-key)) still
-/// reaches it.
-async fn wait_for_credentials(
-    ctx: &Ctx,
-    seal_id: SealId,
-    mut mint: tokio::sync::watch::Receiver<MintTrack>,
-    grace: std::time::Duration,
-    cap: std::time::Duration,
-) -> CredentialWait {
-    let cap_at = tokio::time::Instant::now() + cap;
-    let mut grace_at: Option<tokio::time::Instant> = None;
-    tracing::info!(?seal_id, "container waits for the owner's credential set");
-    loop {
-        if credential_set_stored(ctx, seal_id).await {
-            tracing::info!(?seal_id, "credential set stored; creating the container");
-            return CredentialWait::Stored;
-        }
-        let track = *mint.borrow_and_update();
-        if track == MintTrack::Failed {
-            tracing::info!(?seal_id, "the mint failed; no container is created");
-            return CredentialWait::MintFailed;
-        }
-        let now = tokio::time::Instant::now();
-        if track == MintTrack::Done && grace_at.is_none() {
-            grace_at = Some(now + grace);
-        }
-        if grace_at.is_some_and(|at| now >= at && at <= cap_at) {
-            tracing::warn!(
-                ?seal_id,
-                "no credential set {grace:?} after the mint; creating the container without it"
-            );
-            return CredentialWait::AfterMint;
-        }
-        if now >= cap_at {
-            tracing::warn!(
-                ?seal_id,
-                "no credential set within {cap:?}; creating the container without it"
-            );
-            return CredentialWait::Cap;
-        }
-        let until = grace_at.map_or(cap_at, |at| at.min(cap_at));
-        let tick = (until - now).min(std::time::Duration::from_secs(1));
-        if grace_at.is_none() {
-            // The mint's end wakes the wait at once. A track gone without a
-            // result answers at once too, so it is slept on like the rest.
-            tokio::select! {
-                _ = tokio::time::sleep(tick) => {}
-                changed = mint.changed() => {
-                    if changed.is_err() {
-                        tokio::time::sleep(tick).await;
-                    }
-                }
-            }
-        } else {
-            tokio::time::sleep(tick).await;
-        }
-    }
-}
-
-/// A set the attestor would serve this agent's next boot (`credentials_for_boot`).
-async fn credential_set_stored(ctx: &Ctx, seal_id: SealId) -> bool {
-    let Ok(epoch) = ctx.credentials.epoch(seal_id).await else {
-        return false;
-    };
-    matches!(ctx.credentials.get(seal_id).await, Ok(Some(c)) if c.owner_epoch == epoch)
+async fn is_sent(mut mint: tokio::sync::watch::Receiver<MintTrack>) -> bool {
+    let seen = mint.wait_for(|track| *track != MintTrack::Running).await;
+    seen.is_ok_and(|track| *track == MintTrack::Sent)
 }
 
 async fn prepare_deploy(
@@ -3303,6 +3219,7 @@ async fn prepare_deploy(
     ctx.deployments
         .set_i_data_artifacts(seal_id, artifacts.clone(), String::new())
         .await?;
+    keep_first_data(ctx, seal_id, &artifacts).await?;
     let stub_card = serde_json::json!({
         "name":        name,
         "description": description,
@@ -3323,7 +3240,6 @@ async fn handle_deploy(
     description: String,
     image: Option<String>,
     sandbox_envelope: Option<SandboxEnvelope>,
-    await_credentials: bool,
 ) -> anyhow::Result<()> {
     let (agent_seal, artifacts) = {
         let mut pauses = [300u64, 2_000].into_iter();
@@ -3351,7 +3267,7 @@ async fn handle_deploy(
     // Build mint params up-front (dataHashes are from local compute).
     let mint_params = MintParams {
         to: owner,
-        agent_uri: String::new(),
+        agent_uri: ctx.oss.public_url(&card_key(ctx, seal_id)),
         metadata: Vec::new(), // v0: skip metadata
         intelligent_datas: artifacts
             .iter()
@@ -3365,64 +3281,29 @@ async fn handle_deploy(
         seal_id,
     };
 
-    // Fire storage + mint concurrently. The container track runs ONLY when a
-    // sandbox envelope was provided; mint-only (envelope=None) skips provision
-    // entirely — the agent lands Offline (container_stage stays NotStarted),
-    // brought online later via /start.
-    let storage_fut = run_storage_track(ctx, seal_id, &artifacts);
-    // The container's wait for the credential set ends with the mint.
-    let (mint_track, mint_seen) = tokio::sync::watch::channel(MintTrack::Running);
-    let mint_fut = async {
-        let res = run_mint_track(ctx, seal_id, mint_params).await;
-        mint_track.send_replace(if res.is_ok() {
-            MintTrack::Done
-        } else {
-            MintTrack::Failed
-        });
-        res
+    let (track, seen) = tokio::sync::watch::channel(MintTrack::Running);
+    let mint = async {
+        let minted = run_mint_track(ctx, seal_id, mint_params, || {
+            track.send_replace(MintTrack::Sent);
+        })
+        .await;
+        if minted.is_err() {
+            track.send_replace(MintTrack::Failed);
+        }
+        minted
     };
-
-    let (storage_res, mint_res, container_res) = if let Some(env) = &sandbox_envelope {
-        let container_fut = async {
-            if await_credentials {
-                let waited = wait_for_credentials(
-                    ctx,
-                    seal_id,
-                    mint_seen.clone(),
-                    AFTER_MINT_GRACE,
-                    AWAIT_CREDENTIALS,
-                )
-                .await;
-                if waited == CredentialWait::MintFailed {
-                    anyhow::bail!("no container: the mint failed");
-                }
+    let container = async {
+        if let Some(envelope) = &sandbox_envelope {
+            if is_sent(seen).await {
+                let _ = run_container_track(ctx, seal_id, envelope).await;
             }
-            run_container_track(ctx, seal_id, env).await
-        };
-        let (s, m, c) = tokio::join!(storage_fut, mint_fut, container_fut);
-        (s, m, Some(c))
-    } else {
-        let (s, m) = tokio::join!(storage_fut, mint_fut);
-        (s, m, None::<anyhow::Result<()>>)
+        }
     };
-
-    // Identity vs runtime: only storage/mint constitute the on-chain
-    // IDENTITY. A container-track failure must NOT fail the deploy — the
-    // agent is still minted, and `run_phase2` finalizes its card/URI with
-    // an empty `url` (the runtime fills it in later via Bring online). The
-    // agent lands Offline (minted, no running container), recoverable.
-    if storage_res.is_err() || mint_res.is_err() {
+    let (minted, ()) = tokio::join!(mint, container);
+    if let Err(e) = minted {
         reap_teardowns_of(ctx, seal_id).await;
-        storage_res?;
-        mint_res?;
+        return Err(e);
     }
-
-    // Identity succeeded. A container-only failure is intentionally NOT
-    // propagated — run_container_track already recorded its Failed stage
-    // (with reason), and the agent stays Offline. Finalize identity either
-    // way: with the sandbox_id when the container came up (real url), or
-    // with an empty url when it didn't (filled later by Bring online).
-    let _ = container_res;
 
     // Identity finalize: AgentCard → OSS → setAgentURI → ciphertext cleanup.
     run_phase2(ctx, seal_id, &name, &description, image.as_deref()).await?;
@@ -3488,7 +3369,7 @@ async fn handle_clone(
         .await?;
 
     // Storage reuses the source's on-chain roots — nothing to upload, so mark
-    // Confirmed directly (no run_storage_track).
+    // Confirmed directly.
     let now = Utc::now();
     ctx.deployments
         .set_storage_stage(new_seal_id, StageStatus::Confirmed { at: now })
@@ -3546,14 +3427,14 @@ async fn handle_clone(
                 None => {
                     let mint_params = MintParams {
                         to: target_owner,
-                        agent_uri: String::new(),
+                        agent_uri: ctx.oss.public_url(&card_key(ctx, new_seal_id)),
                         metadata: Vec::new(),
                         intelligent_datas: idatas,
                         sealed_keys,
                         agent_seal: new_kp.address,
                         seal_id: new_seal_id,
                     };
-                    run_mint_track(ctx, new_seal_id, mint_params).await?;
+                    run_mint_track(ctx, new_seal_id, mint_params, || ()).await?;
                 }
             }
         }
@@ -3892,12 +3773,32 @@ async fn minted_already(ctx: &Ctx, seal_id: SealId) -> Option<AgentId> {
         .flatten()
 }
 
+async fn names_its_card(ctx: &Ctx, agent_id: AgentId, uri: &str) -> bool {
+    for pause in [250, 500, 1_000, 2_000, 0] {
+        match ctx.chain.token_uri(agent_id).await {
+            Ok(named) => return named == uri,
+            Err(error) if pause > 0 => {
+                tracing::debug!(%agent_id, %error, "the address of the card is not readable yet");
+                tokio::time::sleep(std::time::Duration::from_millis(pause)).await;
+            }
+            Err(error) => {
+                tracing::warn!(%agent_id, %error, "the address of the card could not be read; it is written again");
+            }
+        }
+    }
+    false
+}
+
+fn card_key(ctx: &Ctx, seal_id: SealId) -> String {
+    attestor_shared::agent_card::card_key(&ctx.cfg.oss_key_prefix, seal_id)
+}
+
 /// Phase 2: build the canonical AgentCard, upload to OSS, write
-/// `setAgentURI` on chain, persist the URL + JSON locally, and finally
+/// `setAgentURI` on chain where the mint has not named the card, persist the URL + JSON locally, and finally
 /// clear the now-redundant ciphertext cached on each artifact.
 ///
 /// Used both at initial deploy time (called from `handle_deploy` after
-/// the three phase-1 tracks succeed) and during recovery
+/// the phase-1 tracks succeed) and during recovery
 /// (`handle_resume_deploy` / `handle_sandbox_recreate`).
 async fn run_phase2(
     ctx: &Ctx,
@@ -3941,11 +3842,7 @@ async fn run_phase2(
 
     // Key under `{oss_key_prefix}/<sealId-hex>/card.json` so a shared
     // bucket across deployments namespaces cleanly by contract.
-    let oss_key = format!(
-        "{}/{}/card.json",
-        ctx.cfg.oss_key_prefix.trim_end_matches('/'),
-        hex::encode(seal_id.as_slice())
-    );
+    let oss_key = card_key(ctx, seal_id);
     let card_bytes = serde_json::to_vec(&agent_card)?;
     let uri = ctx.oss.put_json(&oss_key, card_bytes).await?;
     tracing::info!(?seal_id, %agent_id, %uri, "AgentCard uploaded to OSS");
@@ -3953,7 +3850,7 @@ async fn run_phase2(
     // setAgentURI on chain — indexer's URIUpdated handler will observe
     // this and broadcast to subscribers, but we also emit immediately
     // so frontends don't wait for the indexer lag.
-    if ctx.chain.token_uri(agent_id).await.ok().as_deref() != Some(uri.as_str()) {
+    if !names_its_card(ctx, agent_id, &uri).await {
         let tx_hash = ctx.chain.set_agent_uri(agent_id, uri.clone()).await?;
         tracing::info!(?tx_hash, %agent_id, "setAgentURI tx submitted");
     }
@@ -3991,67 +3888,26 @@ async fn run_phase2(
     Ok(())
 }
 
-async fn run_storage_track(
+async fn keep_first_data(
     ctx: &Ctx,
     seal_id: SealId,
     artifacts: &[IDataArtifact],
 ) -> anyhow::Result<()> {
-    let now = Utc::now();
+    let files: Vec<FirstFile> = artifacts
+        .iter()
+        .filter(|a| !a.ciphertext.is_empty())
+        .map(|a| FirstFile {
+            root: a.data_hash,
+            content: a.ciphertext.clone(),
+        })
+        .collect();
+    ctx.first_data.keep(seal_id, &files).await?;
     ctx.deployments
-        .set_storage_stage(
-            seal_id,
-            StageStatus::Submitted {
-                tx_hash: None,
-                at: now,
-            },
-        )
-        .await?;
-
-    let mut last_tx = None;
-    for (idx, art) in artifacts.iter().enumerate() {
-        // Skip already-uploaded entries (resume case): empty ciphertext
-        // means storage Confirmed cleared it. Re-running for a partially-
-        // succeeded deploy lands here for the entries already on 0g
-        // storage. (For the first deploy, all entries have ciphertext.)
-        if art.ciphertext.is_empty() {
-            continue;
-        }
-        let result = match ctx.storage.upload(art.ciphertext.to_vec()).await {
-            Ok(r) => r,
-            Err(e) => return fail_storage(ctx, seal_id, format!("upload[{idx}]: {e}")).await,
-        };
-        ctx.events
-            .publish(WsEvent::StorageSubmitted {
-                seal_id,
-                tx_hash: result.submit_tx_hash,
-            })
-            .await?;
-        last_tx = Some(result.submit_tx_hash);
-    }
-
-    // wait all uploads confirm (mock: instant; serial wait is fine for v0)
-    if let Some(tx) = last_tx {
-        if let Err(e) = ctx.storage.wait_confirm(tx).await {
-            return fail_storage(ctx, seal_id, format!("upload confirmation: {e}")).await;
-        }
-    }
-
-    let now = Utc::now();
-    ctx.deployments
-        .set_storage_stage(seal_id, StageStatus::Confirmed { at: now })
+        .set_storage_stage(seal_id, StageStatus::Confirmed { at: Utc::now() })
         .await?;
     ctx.events
         .publish(WsEvent::StorageConfirmed { seal_id })
-        .await?;
-    // NB: ciphertext is intentionally NOT cleared here. A storage retry
-    // (e.g. via /retry after mint failure → re-run of run_storage_track)
-    // needs the original bytes for any entry whose individual upload had
-    // failed — re-encrypting from scratch would change the dataHash and
-    // diverge from what mint already wrote on chain. The cleanup happens
-    // at the tail of `run_phase2`, once the agent is fully ready.
-
-    let _ = artifacts; // for future per-entry stage tracking
-    Ok(())
+        .await
 }
 
 async fn fail_storage(ctx: &Ctx, seal_id: SealId, reason: String) -> anyhow::Result<()> {
@@ -4077,7 +3933,12 @@ async fn fail_storage(ctx: &Ctx, seal_id: SealId, reason: String) -> anyhow::Res
     anyhow::bail!(reason)
 }
 
-async fn run_mint_track(ctx: &Ctx, seal_id: SealId, params: MintParams) -> anyhow::Result<()> {
+async fn run_mint_track(
+    ctx: &Ctx,
+    seal_id: SealId,
+    params: MintParams,
+    sent: impl FnOnce(),
+) -> anyhow::Result<()> {
     let submit = match ctx.chain.register_with_seal(params).await {
         Ok(tx) => tx,
         Err(e) => {
@@ -4112,6 +3973,7 @@ async fn run_mint_track(ctx: &Ctx, seal_id: SealId, params: MintParams) -> anyho
             },
         )
         .await?;
+    sent();
     ctx.events
         .publish(WsEvent::MintSubmitted {
             seal_id,
@@ -4670,10 +4532,14 @@ pub(crate) mod tests {
         events: Arc<InMemoryEventBus>,
     }
 
+    pub(crate) fn ctx_for_tests() -> Ctx {
+        make_test_ctx().ctx
+    }
+
     fn make_test_ctx() -> TestCtx {
         let crypto = Arc::new(RealCrypto::new_for_test([0u8; 32]));
         let chain = Arc::new(ConfigurableChain::new());
-        let storage = Arc::new(ConfigurableStorage::new("indexer.example"));
+        let storage = Arc::new(ConfigurableStorage::new());
         let sandbox = Arc::new(ConfigurableSandbox::new());
         let deployments = Arc::new(InMemoryDeploymentRepo::new());
         let events = Arc::new(InMemoryEventBus::new());
@@ -4685,6 +4551,7 @@ pub(crate) mod tests {
             crypto,
             chain: chain.clone(),
             storage: storage.clone(),
+            first_data: attestor_shared::first_data::InMemoryFirstData::new(),
             sandbox: sandbox.clone(),
             deployments: deployments.clone(),
             events: events.clone(),
@@ -5721,18 +5588,18 @@ pub(crate) mod tests {
             None,
             None,
         );
+        t.deployments.by_seal.lock().unwrap().get_mut(&seal).unwrap().owner = Address::ZERO;
         t.sandbox.create_fails.store(true, Ordering::SeqCst);
 
         handle_deploy(
             &t.ctx,
             seal,
-            Address::from([0x66; 20]),
+            Address::ZERO,
             default_test_i_data(),
             "Sage".to_string(),
             "DeFi helper".to_string(),
             None,
             Some(dummy_envelope("create")),
-            false,
         )
         .await
         .expect("deploy must succeed despite a container failure");
@@ -5746,8 +5613,8 @@ pub(crate) mod tests {
         );
         assert_eq!(
             t.chain.set_uri_calls.load(Ordering::SeqCst),
-            1,
-            "setAgentURI must run exactly once"
+            0,
+            "the mint names the card"
         );
         // Runtime failed → Offline, card url empty.
         assert!(
@@ -5790,7 +5657,6 @@ pub(crate) mod tests {
             "DeFi helper".to_string(),
             None,
             Some(dummy_envelope("create")),
-            false,
         )
         .await;
 
@@ -5831,287 +5697,8 @@ pub(crate) mod tests {
         assert_eq!(t.sandbox.admin_delete_calls.load(Ordering::SeqCst), 0);
     }
 
-    /// Store a credential set for `seal` at its current epoch, as
-    /// `POST /credentials` does.
-    async fn store_set(ctx: &Ctx, seal: SealId) {
-        let epoch = ctx.credentials.epoch(seal).await.unwrap();
-        ctx.credentials
-            .put(
-                seal,
-                Address::from([0x66; 20]),
-                epoch,
-                0,
-                serde_json::json!({"set": {}}),
-                serde_json::json!({}),
-            )
-            .await
-            .unwrap();
-    }
-
-    const SECOND: std::time::Duration = std::time::Duration::from_secs(1);
-    const GRACE: std::time::Duration = std::time::Duration::from_secs(10);
-    const CAP: std::time::Duration = std::time::Duration::from_secs(60);
-
-    /// A mint track that ends as `end` after `after`, as handle_deploy's.
-    fn mint_ending(
-        after: Option<(std::time::Duration, MintTrack)>,
-    ) -> tokio::sync::watch::Receiver<MintTrack> {
-        let (track, seen) = tokio::sync::watch::channel(MintTrack::Running);
-        tokio::spawn(async move {
-            match after {
-                Some((after, end)) => {
-                    tokio::time::sleep(after).await;
-                    track.send_replace(end);
-                    // Kept until the wait is over, as the deploy's track is.
-                    tokio::time::sleep(CAP * 2).await;
-                }
-                None => tokio::time::sleep(CAP * 2).await,
-            }
-        });
-        seen
-    }
-
-    /// A deploy's container waits for the owner's credential set: at once
-    /// when it is stored, until it is stored, and never past the cap; a set
-    /// from an earlier ownership does not count.
-    #[tokio::test(start_paused = true)]
-    async fn the_container_waits_for_the_credential_set() {
-        let t = make_test_ctx();
-
-        let none = dummy_seal();
-        let at = tokio::time::Instant::now();
-        assert_eq!(
-            wait_for_credentials(&t.ctx, none, mint_ending(None), GRACE, CAP).await,
-            CredentialWait::Cap,
-            "no set and a mint still running: gives up"
-        );
-        assert!(at.elapsed() >= CAP, "and only at the cap");
-
-        let stored = B256::repeat_byte(0x21);
-        seed_deployment(
-            &t.deployments,
-            stored,
-            Vec::new(),
-            StageStatus::NotStarted,
-            StageStatus::NotStarted,
-            None,
-            None,
-        );
-        store_set(&t.ctx, stored).await;
-        let at = tokio::time::Instant::now();
-        assert_eq!(
-            wait_for_credentials(&t.ctx, stored, mint_ending(None), GRACE, CAP).await,
-            CredentialWait::Stored,
-            "a set stored before the mint ends"
-        );
-        assert!(at.elapsed() < SECOND, "is taken at once");
-
-        let earlier = B256::repeat_byte(0x22);
-        seed_deployment(
-            &t.deployments,
-            earlier,
-            Vec::new(),
-            StageStatus::NotStarted,
-            StageStatus::NotStarted,
-            None,
-            None,
-        );
-        store_set(&t.ctx, earlier).await;
-        t.ctx.credentials.set_epoch(earlier, 7).await.unwrap();
-        assert_eq!(
-            wait_for_credentials(&t.ctx, earlier, mint_ending(None), GRACE, CAP).await,
-            CredentialWait::Cap,
-            "an earlier ownership's set is not"
-        );
-
-        let later = B256::repeat_byte(0x23);
-        seed_deployment(
-            &t.deployments,
-            later,
-            Vec::new(),
-            StageStatus::NotStarted,
-            StageStatus::NotStarted,
-            None,
-            None,
-        );
-        let ctx = t.ctx.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(3 * SECOND).await;
-            store_set(&ctx, later).await;
-        });
-        let at = tokio::time::Instant::now();
-        assert_eq!(
-            wait_for_credentials(&t.ctx, later, mint_ending(None), GRACE, CAP).await,
-            CredentialWait::Stored,
-            "a set stored while waiting"
-        );
-        assert!(at.elapsed() < 5 * SECOND, "is taken when it is stored");
-    }
-
-    /// The wait ends with the mint: `grace` after a mint that is done, at
-    /// once after one that failed; a set stored in the grace still counts.
-    #[tokio::test(start_paused = true)]
-    async fn the_wait_for_the_credential_set_ends_with_the_mint() {
-        let t = make_test_ctx();
-
-        let done = B256::repeat_byte(0x31);
-        let at = tokio::time::Instant::now();
-        assert_eq!(
-            wait_for_credentials(
-                &t.ctx,
-                done,
-                mint_ending(Some((3 * SECOND, MintTrack::Done))),
-                GRACE,
-                CAP
-            )
-            .await,
-            CredentialWait::AfterMint,
-            "no set after a mint that is done"
-        );
-        let waited = at.elapsed();
-        assert!(
-            waited >= 3 * SECOND + GRACE && waited < 5 * SECOND + GRACE,
-            "ends the grace after the mint, not at the cap ({waited:?})"
-        );
-
-        let failed = B256::repeat_byte(0x32);
-        let at = tokio::time::Instant::now();
-        assert_eq!(
-            wait_for_credentials(
-                &t.ctx,
-                failed,
-                mint_ending(Some((2 * SECOND, MintTrack::Failed))),
-                GRACE,
-                CAP
-            )
-            .await,
-            CredentialWait::MintFailed,
-            "a failed mint"
-        );
-        assert!(at.elapsed() < 3 * SECOND, "ends the wait at once");
-
-        let in_grace = B256::repeat_byte(0x33);
-        seed_deployment(
-            &t.deployments,
-            in_grace,
-            Vec::new(),
-            StageStatus::NotStarted,
-            StageStatus::NotStarted,
-            None,
-            None,
-        );
-        let ctx = t.ctx.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(6 * SECOND).await;
-            store_set(&ctx, in_grace).await;
-        });
-        assert_eq!(
-            wait_for_credentials(
-                &t.ctx,
-                in_grace,
-                mint_ending(Some((2 * SECOND, MintTrack::Done))),
-                GRACE,
-                CAP
-            )
-            .await,
-            CredentialWait::Stored,
-            "a set stored in the grace"
-        );
-
-        let late_mint = B256::repeat_byte(0x34);
-        let at = tokio::time::Instant::now();
-        assert_eq!(
-            wait_for_credentials(
-                &t.ctx,
-                late_mint,
-                mint_ending(Some((55 * SECOND, MintTrack::Done))),
-                GRACE,
-                CAP
-            )
-            .await,
-            CredentialWait::Cap,
-            "a mint done late"
-        );
-        assert!(at.elapsed() < CAP + SECOND, "still ends at the cap");
-    }
-
-    /// With `await_credentials`, a deploy whose mint fails creates no
-    /// container at all.
-    #[tokio::test]
-    async fn deploy_waiting_for_credentials_skips_the_container_when_the_mint_fails() {
-        let t = make_test_ctx();
-        let seal = dummy_seal();
-        seed_deployment(
-            &t.deployments,
-            seal,
-            Vec::new(),
-            StageStatus::NotStarted,
-            StageStatus::NotStarted,
-            None,
-            None,
-        );
-        t.chain.register_fails.store(true, Ordering::SeqCst);
-        let res = handle_deploy(
-            &t.ctx,
-            seal,
-            Address::from([0x66; 20]),
-            default_test_i_data(),
-            "Sage".to_string(),
-            "DeFi helper".to_string(),
-            None,
-            Some(dummy_envelope("create")),
-            true,
-        )
-        .await;
-        assert!(res.is_err(), "the deploy fails with its mint");
-        assert_eq!(
-            t.sandbox.create_calls.load(Ordering::SeqCst),
-            0,
-            "no container is created"
-        );
-        let d = t.deployments.get(seal).await.unwrap().unwrap();
-        assert!(
-            matches!(d.container_stage, StageStatus::NotStarted),
-            "{:?}",
-            d.container_stage
-        );
-        assert_eq!(d.phase, DeploymentPhase::Failed);
-    }
-
-    /// With `await_credentials` and the set stored, the deploy creates its
-    /// container as before.
-    #[tokio::test]
-    async fn deploy_waiting_for_credentials_creates_the_container() {
-        let t = make_test_ctx();
-        let seal = dummy_seal();
-        seed_deployment(
-            &t.deployments,
-            seal,
-            Vec::new(),
-            StageStatus::NotStarted,
-            StageStatus::NotStarted,
-            None,
-            None,
-        );
-        store_set(&t.ctx, seal).await;
-        handle_deploy(
-            &t.ctx,
-            seal,
-            Address::from([0x66; 20]),
-            default_test_i_data(),
-            "Sage".to_string(),
-            "DeFi helper".to_string(),
-            None,
-            Some(dummy_envelope("create")),
-            true,
-        )
-        .await
-        .expect("deploy");
-        assert_eq!(
-            t.sandbox.create_calls.load(Ordering::SeqCst),
-            1,
-            "the container is created"
-        );
+    async fn kept(t: &TestCtx, seal: SealId) -> usize {
+        t.ctx.first_data.kept_for(&[seal]).await.unwrap().len()
     }
 
     /// ATTESTOR_PQ_DATA_KEYS_ENABLED: a mint seals its data keys hybrid, and the
@@ -6140,7 +5727,6 @@ pub(crate) mod tests {
                 "DeFi helper".to_string(),
                 None,
                 None,
-                false,
             )
             .await
             .expect("deploy");
@@ -6282,16 +5868,12 @@ pub(crate) mod tests {
             "re-sealed key must yield the source dataKey under the clone agentSeal"
         );
         // Storage reuse: NO upload happened (source roots reused via chain iData).
-        assert_eq!(
-            t.storage.upload_calls.load(Ordering::SeqCst),
-            0,
-            "clone must reuse source storage, not re-upload"
-        );
-        // Identity finalized → Offline; setAgentURI ran once.
+        assert_eq!(kept(&t, new_seal).await, 0, "clone must reuse source storage");
         let clone = t.deployments.get(new_seal).await.unwrap().unwrap();
         assert_eq!(clone.phase, DeploymentPhase::Offline, "clone lands Offline");
         assert!(clone.agent_id.is_some(), "clone must be minted");
-        assert_eq!(t.chain.set_uri_calls.load(Ordering::SeqCst), 1);
+        assert!(!clone.agent_uri.is_empty());
+        assert_eq!(t.chain.set_uri_calls.load(Ordering::SeqCst), 0);
         assert_eq!(uses_of_its_source(&t, new_seal), [one_entry(0x33)]);
     }
 
@@ -6892,6 +6474,7 @@ pub(crate) mod tests {
                 agent_seal: Address::from([0x55; 20]),
                 seal_id: seal,
             },
+            || (),
         )
         .await
         .expect_err("first receipt read must fail after broadcast");
@@ -7383,11 +6966,7 @@ pub(crate) mod tests {
             .await
             .expect("resume must succeed");
 
-        assert_eq!(
-            t.storage.upload_calls.load(Ordering::SeqCst),
-            1,
-            "expected exactly one storage upload"
-        );
+        assert_eq!(kept(&t, seal).await, 1, "its data is kept for the storage");
         assert_eq!(
             t.chain.register_calls.load(Ordering::SeqCst),
             0,
@@ -7403,7 +6982,7 @@ pub(crate) mod tests {
         // row's i_data is empty (it's only a transient pre-mint holder, blanked
         // after phase 2), yet resume must still re-run the storage track from
         // the artifacts carried by the job payload. If the handler regressed to
-        // reading d.i_data, upload_calls would be 0.
+        // reading d.i_data, nothing would be kept.
         let t = make_test_ctx();
         let seal = dummy_seal();
         seed_deployment(
@@ -7426,9 +7005,9 @@ pub(crate) mod tests {
             .expect("resume must succeed");
 
         assert_eq!(
-            t.storage.upload_calls.load(Ordering::SeqCst),
+            kept(&t, seal).await,
             1,
-            "storage must run from the payload artifacts even with d.i_data empty"
+            "the payload's artifacts are kept even with d.i_data empty"
         );
     }
 
@@ -7532,7 +7111,7 @@ pub(crate) mod tests {
             .expect("noop resume");
 
         assert_eq!(t.chain.register_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(t.storage.upload_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(kept(&t, seal).await, 0);
         assert_eq!(t.chain.set_uri_calls.load(Ordering::SeqCst), 0);
     }
 
@@ -10480,155 +10059,28 @@ pub(crate) mod tests {
         assert!(matches!(d.container_stage, StageStatus::Stopped { .. }));
     }
 
-    // ── run_storage_track ─────────────────────────────────────────────
-
     #[tokio::test]
-    async fn storage_track_does_not_clear_ciphertext_after_confirm() {
-        // Earlier design cleared ciphertext at end of run_storage_track
-        // for "DB space". That breaks the per-entry storage retry path
-        // (a partial upload failure can't be replayed without the
-        // original bytes — re-encrypting changes the dataHash and
-        // diverges from what mint already wrote on chain). Clearing was
-        // moved to end of run_phase2; storage track must leave
-        // ciphertext intact on the persisted artifacts.
+    async fn first_data_is_kept_once_and_counts_as_stored() {
         let t = make_test_ctx();
         let seal = dummy_seal();
         let arts = vec![
-            artifact_with_ciphertext(0x10),
-            artifact_with_ciphertext(0x20),
+            cleared_artifact(0x30),
+            artifact_with_ciphertext(0x40),
+            artifact_with_ciphertext(0x50),
         ];
-        seed_deployment(
-            &t.deployments,
-            seal,
-            arts.clone(),
-            StageStatus::NotStarted,
-            StageStatus::NotStarted,
-            None,
-            None,
-        );
-
-        run_storage_track(&t.ctx, seal, &arts).await.expect("ok");
-
-        // Both upload calls should have fired.
-        assert_eq!(t.storage.upload_calls.load(Ordering::SeqCst), 2);
-        assert_eq!(
-            t.deployments
-                .update_i_data_artifacts_calls
-                .load(Ordering::SeqCst),
-            0,
-            "storage track must NOT clear ciphertext anymore"
-        );
-        // Storage stage is Confirmed but the seeded i_data is unchanged
-        // (run_storage_track doesn't write new i_data — that was the
-        // job of the now-removed clearing call).
-        let d = t.deployments.get(seal).await.unwrap().unwrap();
-        assert!(matches!(d.storage_stage, StageStatus::Confirmed { .. }));
-        for a in &d.i_data {
-            assert!(
-                !a.ciphertext.is_empty(),
-                "ciphertext must remain after storage Confirmed (needed for phase 2)"
-            );
+        let failed = StageStatus::Failed {
+            at: Utc::now(),
+            reason: "prev".into(),
+        };
+        seed_deployment(&t.deployments, seal, arts.clone(), failed, StageStatus::NotStarted, None, None);
+        for _ in 0..2 {
+            keep_first_data(&t.ctx, seal, &arts).await.expect("ok");
+            assert_eq!(kept(&t, seal).await, 2, "the storage has the first one already");
         }
-    }
-
-    #[tokio::test]
-    async fn storage_track_skips_artifacts_with_empty_ciphertext() {
-        // Resume case: some entries already uploaded (ciphertext cleared
-        // last time). Must NOT re-upload them — wastes 0g storage gas
-        // and bumps the user's bill. Skip them silently.
-        let t = make_test_ctx();
-        let seal = dummy_seal();
-        let arts = vec![
-            cleared_artifact(0x30),         // already on storage
-            artifact_with_ciphertext(0x40), // still pending
-        ];
-        seed_deployment(
-            &t.deployments,
-            seal,
-            arts.clone(),
-            StageStatus::Failed {
-                at: Utc::now(),
-                reason: "prev".into(),
-            },
-            StageStatus::NotStarted,
-            None,
-            None,
-        );
-
-        run_storage_track(&t.ctx, seal, &arts).await.expect("ok");
-
-        assert_eq!(
-            t.storage.upload_calls.load(Ordering::SeqCst),
-            1,
-            "must skip the already-uploaded entry"
-        );
-    }
-
-    #[tokio::test]
-    async fn storage_track_upload_failure_marks_failed_and_bails() {
-        let t = make_test_ctx();
-        let seal = dummy_seal();
-        let arts = vec![artifact_with_ciphertext(0x50)];
-        seed_deployment(
-            &t.deployments,
-            seal,
-            arts.clone(),
-            StageStatus::NotStarted,
-            StageStatus::NotStarted,
-            None,
-            None,
-        );
-        t.storage.upload_fails.store(true, Ordering::SeqCst);
-
-        let err = run_storage_track(&t.ctx, seal, &arts)
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("upload"), "got: {err}");
-
-        let d = t.deployments.get(seal).await.unwrap().unwrap();
-        assert!(matches!(d.storage_stage, StageStatus::Failed { .. }));
-        assert_eq!(
-            t.deployments
-                .update_i_data_artifacts_calls
-                .load(Ordering::SeqCst),
-            0,
-            "ciphertext must NOT be cleared on upload failure — needed for retry"
-        );
-        let events = t.events.events.lock().unwrap();
-        let failed = events
-            .iter()
-            .any(|e| matches!(e, WsEvent::StorageFailed { .. }));
-        assert!(failed, "StorageFailed must be emitted");
-    }
-
-    #[tokio::test]
-    async fn storage_track_all_already_uploaded_still_marks_confirmed() {
-        // Edge case: every artifact has empty ciphertext (resume of a
-        // deployment where every entry was already uploaded). The track
-        // should immediately mark Confirmed without calling upload —
-        // and still publish StorageConfirmed.
-        let t = make_test_ctx();
-        let seal = dummy_seal();
-        let arts = vec![cleared_artifact(0x60), cleared_artifact(0x61)];
-        seed_deployment(
-            &t.deployments,
-            seal,
-            arts.clone(),
-            StageStatus::Failed {
-                at: Utc::now(),
-                reason: "prev".into(),
-            },
-            StageStatus::NotStarted,
-            None,
-            None,
-        );
-
-        run_storage_track(&t.ctx, seal, &arts).await.expect("ok");
-
-        assert_eq!(t.storage.upload_calls.load(Ordering::SeqCst), 0);
         let d = t.deployments.get(seal).await.unwrap().unwrap();
         assert!(matches!(d.storage_stage, StageStatus::Confirmed { .. }));
+        assert!(d.i_data[1..].iter().all(|a| !a.ciphertext.is_empty()), "a retry of the mint needs it");
+        assert!(t.events.events.lock().unwrap().iter().any(|e| matches!(e, WsEvent::StorageConfirmed { .. })));
     }
 
     // ── public_url (the deposit way) ───────────────────────────────────────────────
@@ -13005,7 +12457,7 @@ mod sandbox_grant_tests {
         .await
         .expect_err("only the owner's wallet finishes a deploy");
         assert!(refused.to_string().contains("only its owner's wallet"));
-        assert_eq!(t.storage.upload_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(kept(&t, seal).await, 0);
         assert_eq!(t.chain.register_calls.load(Ordering::SeqCst), 0);
         assert_eq!(t.sandbox.app_start_calls.load(Ordering::SeqCst), 0);
         let said = t.events.events.lock().unwrap().iter().any(|e| {

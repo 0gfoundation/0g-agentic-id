@@ -280,13 +280,13 @@ async fn a_stopped_agent_that_ran_before_keeps_its_disk() {
     assert!(matches!(d.storage_stage, StageStatus::Confirmed { .. }));
     assert_eq!(d.sandbox_id.as_deref(), Some(LIVE));
     assert_eq!(w.sandbox.start_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(w.storage.upload_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(w.first_data.kept_for(&[seal()]).await.unwrap(), Vec::<B256>::new());
     days_pass(&w).await;
     assert_eq!(calls_on(&w, LIVE, "admin_delete"), 0);
 }
 
 #[tokio::test]
-async fn a_plain_start_finishes_an_upload_and_keeps_the_disk() {
+async fn a_plain_start_keeps_the_data_for_the_storage_and_the_disk() {
     let w = left_by_an_earlier_release(Earlier {
         container: stopped(),
         has_ciphertext: true,
@@ -300,7 +300,7 @@ async fn a_plain_start_finishes_an_upload_and_keeps_the_disk() {
     assert!(matches!(d.storage_stage, StageStatus::Confirmed { .. }));
     assert!(matches!(d.container_stage, StageStatus::Submitted { .. }));
     assert_eq!(d.sandbox_id.as_deref(), Some(LIVE));
-    assert_eq!(w.storage.upload_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(w.first_data.kept_for(&[seal()]).await.unwrap().len(), 1);
     assert_eq!(w.sandbox.start_calls.load(Ordering::SeqCst), 1);
     assert_eq!(calls_on(&w, LIVE, "admin_delete"), 0);
 }
@@ -687,11 +687,10 @@ async fn a_failed_deploy_whose_container_never_reported_loses_its_sandbox() {
 
 #[tokio::test]
 async fn a_retry_never_costs_a_running_agent_its_sandbox() {
-    let mut w = left_by_an_earlier_release(Earlier {
+    let w = left_by_an_earlier_release(Earlier {
         has_ciphertext: true,
         ..Default::default()
     });
-    w.ctx.storage = Arc::new(NeverConfirms(ConfigurableStorage::new("indexer.example")));
     let _ = retry(&w).await;
     days_pass(&w).await;
     assert_eq!(row(&w).await.sandbox_id.as_deref(), Some(LIVE));
@@ -830,6 +829,7 @@ impl ChainClient for Dropping {
         Ok(tx)
     }
     async fn wait_receipt(&self, tx: B256) -> anyhow::Result<ReceiptSummary> {
+        tokio::task::yield_now().await;
         let outcome = self.transaction_outcome(tx).await?;
         anyhow::ensure!(
             !matches!(outcome, TransactionOutcome::Unknown),
@@ -940,12 +940,11 @@ async fn a_dropped_mint_is_called_failed_after_ten_minutes_and_not_before() {
 
 #[tokio::test]
 async fn a_mint_that_is_still_pending_is_waited_for() {
-    let mut w = world();
-    w.ctx.chain = Arc::new(ReceiptFlakes {
-        inner: w.chain.clone(),
-    });
+    let w = world();
+    w.chain.receipts_unread.store(true, Ordering::SeqCst);
     jobs::run(&w.ctx, deploy()).await.expect_err("no receipt");
     w.chain.seal_to_agent.lock().unwrap().clear();
+    w.chain.receipts.lock().unwrap().clear();
     is_older(&w, 60);
     minute(&w).await;
     retry(&w).await.expect_err("still no receipt");
@@ -957,10 +956,8 @@ async fn a_mint_that_is_still_pending_is_waited_for() {
 
 #[tokio::test]
 async fn a_mint_whose_receipt_nobody_read_is_found_on_chain() {
-    let mut w = world();
-    w.ctx.chain = Arc::new(ReceiptFlakes {
-        inner: w.chain.clone(),
-    });
+    let w = world();
+    w.chain.receipts_unread.store(true, Ordering::SeqCst);
     jobs::run(&w.ctx, deploy()).await.expect_err("no receipt");
     let token = container_provisions(&w.repo, seal()).await.unwrap();
     container_reports_running(&w.repo, seal(), token).await;
@@ -1024,17 +1021,17 @@ async fn an_agent_whose_deploy_ended_before_its_card_gets_it_once() {
     is_older(&w, 11);
     minute(&w).await;
     assert!(row(&w).await.agent_uri.is_empty());
-    is_older(&w, 9);
+    is_older(&w, 1);
     minute(&w).await;
     assert!(row(&w).await.agent_uri.is_empty());
-    is_older(&w, 11);
+    is_older(&w, 3);
     minute(&w).await;
     minute(&w).await;
     let d = row(&w).await;
     assert_eq!(d.phase, DeploymentPhase::Running);
     assert!(!d.agent_uri.is_empty());
     assert!(d.agent_card.get("url").is_some());
-    assert_eq!(w.chain.set_uri_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(w.chain.set_uri_calls.load(Ordering::SeqCst), 0, "the mint has named it");
 }
 
 #[tokio::test]
@@ -1114,7 +1111,7 @@ async fn a_strangers_reset_completes_nothing() {
     };
     jobs::run(&w.ctx, payload).await.expect_err("not theirs");
     assert!(row(&w).await.storage_stage.is_failed());
-    assert_eq!(w.storage.upload_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(w.first_data.kept_for(&[seal()]).await.unwrap(), Vec::<B256>::new());
     assert_eq!(w.sandbox.create_calls.load(Ordering::SeqCst), 0);
 }
 
@@ -1155,19 +1152,13 @@ impl StorageClient for RootFails {
         }
         self.inner.compute_root(data).await
     }
-    async fn upload(&self, data: Vec<u8>) -> anyhow::Result<StorageUploadResult> {
-        self.inner.upload(data).await
-    }
-    async fn wait_confirm(&self, tx: B256) -> anyhow::Result<()> {
-        self.inner.wait_confirm(tx).await
-    }
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_deploy_survives_a_short_outage_before_it_begins() {
     let mut w = world();
     w.ctx.storage = Arc::new(RootFails {
-        inner: ConfigurableStorage::new("indexer.example"),
+        inner: ConfigurableStorage::new(),
         times: 2.into(),
     });
     jobs::run(&w.ctx, deploy()).await.unwrap();
@@ -1178,7 +1169,7 @@ async fn a_deploy_survives_a_short_outage_before_it_begins() {
 async fn a_deploy_that_never_began_says_so_and_a_retry_buys_nothing() {
     let mut w = world();
     w.ctx.storage = Arc::new(RootFails {
-        inner: ConfigurableStorage::new("indexer.example"),
+        inner: ConfigurableStorage::new(),
         times: 3.into(),
     });
     jobs::run(&w.ctx, deploy()).await.expect_err("it never began");
@@ -1279,10 +1270,10 @@ async fn a_sellers_sandbox_is_deleted_although_the_teardown_job_was_lost() {
 
 #[tokio::test]
 async fn a_sandbox_whose_delete_is_refused_is_stopped_meanwhile() {
-    let mut w = world();
-    w.ctx.storage = after_boot(&w, Boot::Provisioned, false);
+    let w = world();
+    after_boot(&w, Boot::Provisioned, Mint::Reverts);
     w.sandbox.admin_delete_fails.store(true, Ordering::SeqCst);
-    jobs::run(&w.ctx, deploy()).await.expect_err("the upload fails");
+    jobs::run(&w.ctx, deploy()).await.expect_err("the mint is reverted");
     assert!(calls_on(&w, "mock-id", "stop_as_app") > 0);
     assert_eq!(queued(&w).await, vec!["mock-id"]);
 }
@@ -1357,66 +1348,61 @@ async fn a_recorded_create_is_bound_after_the_deadline_and_gets_one_of_its_own()
 }
 
 #[tokio::test]
-async fn a_reset_during_an_interrupted_upload_finishes_it_and_keeps_the_data_until_then() {
-    let mut w = world();
-    let storage = after_boot(&w, Boot::Provisioned, true);
-    w.ctx.storage = storage.clone();
+async fn a_reset_during_an_interrupted_deploy_finishes_it_and_keeps_the_data_until_then() {
+    let w = world();
+    after_boot(&w, Boot::Provisioned, Mint::IsStillAwaited);
     let job = tokio::time::timeout(
         std::time::Duration::from_millis(700),
         jobs::run(&w.ctx, deploy()),
     )
     .await;
     assert!(job.is_err());
-    assert!(matches!(
-        row(&w).await.storage_stage,
-        StageStatus::Submitted { .. }
-    ));
-    storage.fail.store(false, Ordering::SeqCst);
+    let d = row(&w).await;
+    assert!(matches!(d.mint_stage, StageStatus::Submitted { .. }));
+    assert!(d.i_data.iter().all(|a| !a.ciphertext.is_empty()) && !d.i_data.is_empty());
+    *w.chain.on_receipt.lock().unwrap() = None;
     *w.sandbox.create_id.lock().unwrap() = "sb-reset".into();
     jobs::run(&w.ctx, reset()).await.unwrap();
     jobs::settle_reaped_job(w.repo.as_ref(), w.events.as_ref(), abandoned("deploy")).await;
     jobs::reap_operator_teardowns(&w.ctx).await.unwrap();
     let d = row(&w).await;
     assert!(matches!(d.storage_stage, StageStatus::Confirmed { .. }));
+    assert!(matches!(d.mint_stage, StageStatus::Confirmed { .. }));
     assert_eq!(d.sandbox_id.as_deref(), Some("sb-reset"));
     assert!(!d.agent_uri.is_empty());
     assert_eq!(calls_on(&w, "mock-id", "admin_delete"), 1);
 }
 
 #[tokio::test]
-async fn a_reset_whose_upload_fails_too_keeps_the_data_for_the_next_try() {
-    let mut w = world();
-    w.ctx.storage = Arc::new(NeverConfirms(ConfigurableStorage::new("indexer.example")));
-    jobs::run(&w.ctx, deploy()).await.expect_err("not stored");
-    jobs::run(&w.ctx, reset()).await.expect_err("not stored");
-    let d = row(&w).await;
-    assert!(d.storage_stage.is_failed());
-    assert!(d.i_data.iter().all(|a| !a.ciphertext.is_empty()) && !d.i_data.is_empty());
-    holds_nothing(&w).await;
-    w.ctx.storage = Arc::new(ConfigurableStorage::new("indexer.example"));
+async fn a_reset_does_not_wait_for_the_storage_either() {
+    let w = world();
+    w.storage.lookup_fails.store(true, Ordering::SeqCst);
+    jobs::run(&w.ctx, deploy()).await.unwrap();
+    let kept = w.first_data.kept_for(&[seal()]).await.unwrap();
+    *w.sandbox.create_id.lock().unwrap() = "sb-reset".into();
     jobs::run(&w.ctx, reset()).await.unwrap();
-    assert!(row(&w).await.sandbox_id.is_some());
+    assert_eq!(row(&w).await.sandbox_id.as_deref(), Some("sb-reset"));
+    assert_eq!(w.first_data.kept_for(&[seal()]).await.unwrap(), kept, "the new container finds it there");
 }
 
-struct SlowStorage {
-    inner: ConfigurableStorage,
-    after_ms: u64,
-    fails: bool,
-}
-
-#[async_trait::async_trait]
-impl StorageClient for SlowStorage {
-    async fn compute_root(&self, data: &[u8]) -> anyhow::Result<B256> {
-        self.inner.compute_root(data).await
-    }
-    async fn upload(&self, data: Vec<u8>) -> anyhow::Result<StorageUploadResult> {
-        tokio::time::sleep(std::time::Duration::from_millis(self.after_ms)).await;
-        anyhow::ensure!(!self.fails, "upload timed out");
-        self.inner.upload(data).await
-    }
-    async fn wait_confirm(&self, tx: B256) -> anyhow::Result<()> {
-        self.inner.wait_confirm(tx).await
-    }
+fn mint_ends_after(w: &World, ms: u64, reverts: bool) {
+    let chain = w.chain.clone();
+    *w.chain.on_receipt.lock().unwrap() = Some(Arc::new(move |tx_hash| {
+        let chain = chain.clone();
+        Box::pin(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            if !reverts {
+                return None;
+            }
+            chain.seal_to_agent.lock().unwrap().remove(&seal());
+            Some(Ok(ReceiptSummary {
+                tx_hash,
+                block_number: 0,
+                success: false,
+                agent_id: None,
+            }))
+        })
+    }));
 }
 
 async fn one_order(
@@ -1425,13 +1411,9 @@ async fn one_order(
     end_ms: u64,
     kill_ms: Option<u64>,
 ) -> Vec<&'static str> {
-    let mut w = world();
+    let w = world();
     w.sandbox.create_delay_ms.store(create_ms, Ordering::SeqCst);
-    w.ctx.storage = Arc::new(SlowStorage {
-        inner: ConfigurableStorage::new("indexer.example"),
-        after_ms: end_ms,
-        fails: fails.0,
-    });
+    mint_ends_after(&w, end_ms, fails.0);
     w.chain.register_fails.store(fails.1, Ordering::SeqCst);
     let limit = std::time::Duration::from_millis(kill_ms.unwrap_or(5_000));
     let job = tokio::time::timeout(limit, jobs::run(&w.ctx, deploy())).await;
@@ -1468,14 +1450,14 @@ async fn one_order(
 }
 
 #[tokio::test(start_paused = true)]
-async fn every_order_of_the_upload_the_mint_and_the_create_keeps_the_rule() {
+async fn every_order_of_the_mint_its_receipt_and_the_create_keeps_the_rule() {
     let mut bad = Vec::new();
-    for storage_fails in [false, true] {
+    for mint_reverts in [false, true] {
         for mint_fails in [false, true] {
             for create_ms in [0u64, 60] {
                 for end_ms in [0u64, 20, 120] {
                     for kill_ms in [None, Some(40u64), Some(90), Some(200)] {
-                        let fails = (storage_fails, mint_fails);
+                        let fails = (mint_reverts, mint_fails);
                         for what in one_order(fails, create_ms, end_ms, kill_ms).await {
                             bad.push(format!(
                                 "fails={fails:?} create={create_ms} end={end_ms} kill={kill_ms:?}: {what}"

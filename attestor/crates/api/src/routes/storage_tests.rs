@@ -192,6 +192,7 @@ fn make_setup(storage: Arc<dyn AgentStorage>) -> Setup {
         sandbox_grantee: None,
         storage: storage.clone(),
         commits: attestor_shared::commits::InMemoryCommitStore::new(),
+        first_data: attestor_shared::first_data::InMemoryFirstData::new(),
     };
     Setup {
         state,

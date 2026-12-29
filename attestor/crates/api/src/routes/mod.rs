@@ -5,6 +5,7 @@ use axum::http::header;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::Router;
+use tower_http::compression::CompressionLayer;
 use tower_http::trace::TraceLayer;
 
 mod agent_seal_pubkey;
@@ -20,6 +21,7 @@ mod delegations_wire;
 mod deploy;
 mod deployment;
 mod deployments;
+mod first_data;
 mod lifecycle_auth;
 mod merge;
 mod offers;
@@ -196,7 +198,11 @@ pub fn router(state: AppState) -> Router {
         .route("/retry", post(retry::handle))
         .route("/reset", post(reset::handle))
         .route("/deployment/:seal_id", get(deployment::handle))
-        .route("/deployments", get(deployments::handle))
+        .route(
+            "/deployments",
+            get(deployments::handle).layer(CompressionLayer::new()),
+        )
+        .route("/first-data/:root", get(first_data::handle))
         .route("/agent-seal-pubkey", get(agent_seal_pubkey::handle))
         .route("/ws/subscribe", get(ws::handle))
         .layer(cors_layer(&state))

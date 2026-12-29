@@ -55,7 +55,8 @@ The start states are `starting`, `restoring`, `creating`, `pulling_snapshot`, `p
 - StartPending has no limit: the provider is working on the start, and the owner can stop it.
 
 ## The queue
-- **Stops have a lane of their own.** The worker takes up to eight stops at once beside the one job it runs of every other kind, so a provider slow at someone's create holds up nobody's stop. Eight stops that hang hold up neither a create nor the ninth stop for longer than one of them takes to its limit.
+- **Stops have a lane of their own.** The worker takes up to eight stops at once beside the up to sixteen jobs it runs of every other kind, so a provider slow at someone's create holds up nobody's stop. Eight stops that hang hold up neither a create nor the ninth stop for longer than one of them takes to its limit.
+- **A worker that is told to stop finishes what it has.** After SIGTERM it takes no new job and ends once those that run are done; `docker-compose.yml` gives it a minute. A job that takes longer is cut off and left to the reaper.
 - **One agent's requests keep their order.** A job is taken only when no older job of the same agent is waiting and still able to run, or running with a sign of life in the last 60 seconds; a running job without one counts as dead and is left to the reaper. A stop that is taken on voids the waiting starts, resets and retries of the same agent (error `superseded by a later stop`): the stop was the last word of the ones before it.
 - **A request that ran out is not taken on.** A start or stop whose signature has ended when it arrives is answered 400 `the signed request has expired; sign again`, on the deposit way as on the account way. It voids nothing.
 - **One signed stop is one stop.** A second copy that arrives while the first one still waits gets the first one's job and voids nothing that was signed in between. A copy of a stop that was used already is refused.
@@ -122,7 +123,7 @@ The start states are `starting`, `restoring`, `creating`, `pulling_snapshot`, `p
 - **The reaper** deletes every sandbox on the teardown list, each minute until the provider confirms it. While the provider refuses the delete, it stops the sandbox. It never deletes a sandbox that a row still holds. The list is filled by a failed deploy, a reset or retry that replaced a sandbox, a transfer, and an operator change, each in the transaction that takes the sandbox off its row (a replaced sandbox: right after its successor is recorded).
 
 ## The identity
-An agent's identity is complete when its data is stored and its mint is confirmed.
+An agent's identity is complete when its data is stored and its mint is confirmed. Its first data counts as stored once the attestor keeps it ("First data", below).
 - **What the row itself proves counts more than what a step reported.**
   - An agent id is read only from chain, so a row that has one is minted.
   - A container reports that it runs only after it has read the mint and every data entry. So the data of a running agent is stored, whatever its upload reported, and it is minted; while its id is not recorded, the mint is open and is looked up on chain.
@@ -139,8 +140,16 @@ An agent's identity is complete when its data is stored and its mint is confirme
   - the chain no longer knows the transaction: Failed, and a retry sends it again.
 
   An owner's try within those 10 minutes waits up to a minute for the receipt and does not send a second mint. A verdict is written only while the row still holds the transaction it is about. A mint that reverts because an earlier one landed after all counts as minted.
-- **An agent that runs without a published card** (its deploy ended between the mint and the card) gets its card 10 minutes after its identity was confirmed.
+- **An agent that runs without a published card** (its deploy ended between the mint and the card) gets its card 2 minutes after its identity was confirmed.
 - **Each minute** the attestor applies these rules to every row, so rows of earlier releases are corrected too. The lookups on chain run apart from the passes over sandboxes, so a chain that does not answer holds up neither a stop nor a delete.
+
+## First data
+What an owner gives an agent at the deploy (persona, skills) is encrypted and written into the table `first_data`. The deploy goes on at once: the mint is sent, and as soon as it is sent the sandbox is created. The storage gets the data afterwards.
+- **`crates/worker/src/uploads.rs` brings it there**, apart from the jobs, four files at a time and only once the agent is minted. For each file it asks the storage index and the storage nodes first. If neither has the file, it registers it with one transaction of the attestor's wallet, waits until the nodes know of it, uploads the content, and waits until the index serves it.
+- **A file is paid for once.** The transaction is noted in the row before it is sent. One that waits for its block is waited for; one whose fate nobody knows is looked for during two minutes before another is sent.
+- **It is tried until it works:** after 5 seconds, then 15, 45, up to every 10 minutes. The row has the last reason (`last_error`). After an hour the worker logs an error at every try: until the file is in the storage, only the attestor's database has it.
+- **Meanwhile the attestor serves it.** `/provision` names the files (`first_data`) and `GET /first-data/<root>` hands them out, to the agent and to its clones. So a start, a reset and a clone do not wait for the storage. sealed checks what it gets against the hash on chain.
+- **A row goes** a day after the storage has the file, and after 30 days when no agent came of the deploy.
 
 ## Known limits
 - A create that the provider accepted, but whose answer never reached the attestor, leaves a sandbox nobody knows. The window is the time between the provider's answer and the record of it. Its container never gets the agent's key. Ending it needs a list of sandboxes by agent from the provider.
@@ -226,10 +235,13 @@ agent 算作睡着，所有者看到的是启动。只有 provider 以 400 拒�
 
 ## 队列
 
-- **停止有自己的一条车道。** worker 在其余每类作业一次一条之外，
-  同时最多取走八个停止，因此 provider 在别人的创建上慢，挡不住任何人
-  的停止。挂起的八个停止既挡不住创建，也挡不住第九个停止超过其中一个
-  到达自身上限所用的时间。
+- **停止有自己的一条车道。** worker 在同时执行的其他作业（最多十六个）
+  之外，同时最多取走八个停止，因此 provider 在别人的创建上慢，挡不住
+  任何人的停止。挂起的八个停止既挡不住创建，也挡不住第九个停止超过其中
+  一个到达自身上限所用的时间。
+- **收到停机信号的 worker 把手里的做完。** SIGTERM 之后它不再领新作业，
+  正在执行的都结束后退出；`docker-compose.yml` 给它一分钟。更久的作业被
+  中断，交给回收器。
 - **同一 agent 的请求保持先后。** 一个作业只有在同一 agent 没有更早
   的作业仍在等待且尚可运行、或正带着最近 60 秒内的存活信号运行时才会
   被取走；运行中却没有存活信号的作业视为已死，交给回收器。被取走的
@@ -376,7 +388,8 @@ agent 算作睡着，所有者看到的是启动。只有 provider 以 400 拒�
 
 ## 身份
 
-数据已存好、铸造已确认，agent 的身份才算完整。
+数据已存好、铸造已确认，agent 的身份才算完整。它的第一份数据，认证器保管起来就算存好（见下面的
+"第一份数据"）。
 
 - **行本身能证明的，优先于某一步的报告。**
   - agent id 只从链上读取，所以有 id 的行就是已铸造。
@@ -409,10 +422,25 @@ agent 算作睡着，所有者看到的是启动。只有 provider 以 400 拒�
 
   在这 10 分钟之内，所有者的重试最多等一分钟回执，不发第二笔铸造。只有当该行仍记着那笔
   交易时，才写入对它的结论。因为前一笔其实已经上链而被回滚的铸造，算作已铸造。
-- **正在运行、却没有发布名片的 agent**（部署在铸造与名片之间结束），在身份确认 10 分钟
+- **正在运行、却没有发布名片的 agent**（部署在铸造与名片之间结束），在身份确认 2 分钟
   之后补发名片。
 - **每分钟**都对所有行应用这些规则，因此早先版本留下的行也会被纠正。链上查询与沙箱的各
   次经过分开运行，链没有回答时，既不耽误停止，也不耽误删除。
+
+## 第一份数据
+
+所有者在部署时交给 agent 的内容（人设、技能）加密后写进表 `first_data`，部署随即继续：发出铸造，
+铸造一发出就创建沙箱。数据之后再送进存储。
+- **由 `crates/worker/src/uploads.rs` 送去**，与作业分开，同时四个文件，而且只在 agent 铸造之后。
+  每个文件先问存储索引和存储节点；都没有时，用认证器钱包的一笔交易登记它，等节点知道它，上传内容，
+  再等到索引能提供它。
+- **一个文件只付一次钱。** 交易发出之前先记在行里。还没进区块的就等着；不知道结果的，先找两分钟，
+  然后才发另一笔。
+- **一直试到成功：** 隔 5 秒，再隔 15、45 秒，最长每 10 分钟一次。行里有最近一次的原因
+  （`last_error`）。一小时后 worker 每试一次记一条错误：文件进入存储之前，只有认证器的数据库里有它。
+- **这期间由认证器提供。** `/provision` 列出这些文件（`first_data`），`GET /first-data/<root>` 把它们
+  交给这个 agent 和它的克隆。所以启动、重置和克隆都不等存储。sealed 按链上的哈希核对拿到的内容。
+- **行的去留：** 存储能提供这个文件一天后删除；部署最终没有产生 agent 的，30 天后删除。
 
 ## 已知局限
 

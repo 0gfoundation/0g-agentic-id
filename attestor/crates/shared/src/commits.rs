@@ -35,6 +35,7 @@ pub const CLAIM_LOST_AFTER_SECS: i64 = 60;
 pub const KEEP_UNDONE_DAYS: i64 = 7;
 pub const CLOSED_BOOT_SAVES_SECS: i64 = 60;
 pub const LAST_SAVE_WITHIN_SECS: i64 = 20;
+pub const OWN_LAST_SAVE_WITHIN_SECS: i64 = 15;
 pub const LONGEST_WORDS: usize = 300;
 pub const STORAGE_V2: &str = "0g-storage-v2";
 const CLONES_OF_CLONES: usize = 16;
@@ -469,6 +470,11 @@ pub trait CommitStore: Send + Sync {
         disk: [u8; 32],
     ) -> anyhow::Result<Option<Loss>>;
     async fn last_save_expected(
+        &self,
+        seal_id: SealId,
+        within: Duration,
+    ) -> anyhow::Result<bool>;
+    async fn own_last_save_expected(
         &self,
         seal_id: SealId,
         within: Duration,
@@ -1534,6 +1540,24 @@ impl CommitStore for PostgresCommitStore {
                   AND b.closed_at > now() - make_interval(secs => $2)
                   AND NOT EXISTS (SELECT 1 FROM agent_commits c
                                   WHERE c.seal_id = $1 AND c.boot = b.closed_hash AND c.last AND c.state = 'done'))"#,
+        )
+        .bind(seal_id.as_slice())
+        .bind(within.num_milliseconds() as f64 / 1000.0)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    async fn own_last_save_expected(
+        &self,
+        seal_id: SealId,
+        within: Duration,
+    ) -> anyhow::Result<bool> {
+        Ok(sqlx::query_scalar(
+            r#"SELECT EXISTS (SELECT 1 FROM container_status_bindings b
+                WHERE b.seal_id = $1 AND b.closed_hash IS NOT NULL
+                  AND b.saving_hash IS DISTINCT FROM b.closed_hash
+                  AND b.closed_ticket IS DISTINCT FROM b.ticket_hash
+                  AND b.closed_at > now() - make_interval(secs => $2))"#,
         )
         .bind(seal_id.as_slice())
         .bind(within.num_milliseconds() as f64 / 1000.0)
@@ -2619,6 +2643,21 @@ impl CommitStore for InMemoryCommitStore {
                     .any(|r| r.boot == boot && r.last && r.state == "done")
             })
         }))
+    }
+
+    async fn own_last_save_expected(
+        &self,
+        seal_id: SealId,
+        within: Duration,
+    ) -> anyhow::Result<bool> {
+        Ok(self
+            .boots
+            .lock()
+            .unwrap()
+            .get(&seal_id)
+            .filter(|b| b.closed_ticket != b.ticket)
+            .and_then(|b| b.closed.filter(|(boot, _)| b.saving != Some(*boot)))
+            .is_some_and(|(_, at)| at > clock::now() - within))
     }
 
     async fn last_block(&self, seal_id: SealId) -> anyhow::Result<u64> {

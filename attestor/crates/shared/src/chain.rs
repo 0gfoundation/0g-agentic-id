@@ -17,7 +17,7 @@ use crate::traits::{
     Update, MAX_OPERATOR_CHECKPOINT_SPAN, OPERATOR_TRANSFER_LOG_CHUNK,
 };
 use crate::types::*;
-use crate::wallet::{PostgresBook, Wallet, WalletBook};
+use crate::wallet::{PostgresBook, Wallet, WalletBook, MOST_OPEN_ENTRIES};
 use alloy::eips::{BlockId, BlockNumberOrTag, RpcBlockHash};
 use alloy::network::{Ethereum, EthereumWallet, TransactionBuilder};
 use alloy::primitives::B256;
@@ -32,6 +32,9 @@ use async_trait::async_trait;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+const SOON: std::time::Duration = std::time::Duration::from_secs(10);
+const SOON_POLL: std::time::Duration = std::time::Duration::from_millis(300);
+const LATER_POLL: std::time::Duration = std::time::Duration::from_secs(1);
 const RECEIPT_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
 const RECEIPT_POLL: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -556,7 +559,8 @@ where
 
     async fn wait_receipt(&self, tx_hash: TxHash) -> anyhow::Result<ReceiptSummary> {
         let mut last_error = None;
-        let until = tokio::time::Instant::now() + RECEIPT_WAIT;
+        let began = tokio::time::Instant::now();
+        let until = began + RECEIPT_WAIT;
         while tokio::time::Instant::now() < until {
             match tokio::time::timeout(RECEIPT_POLL, self.transaction_outcome(tx_hash)).await {
                 Ok(Ok(TransactionOutcome::Mined(receipt))) => return Ok(receipt),
@@ -570,7 +574,8 @@ where
                     last_error = Some("no answer from the chain".to_string());
                 }
             }
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            let pause = if began.elapsed() < SOON { SOON_POLL } else { LATER_POLL };
+            tokio::time::sleep(pause).await;
         }
         match last_error {
             Some(e) => anyhow::bail!("timeout waiting for tx receipt: {tx_hash:?} (last poll error: {e})"),
@@ -1082,6 +1087,19 @@ where
 
         let tx_hash = self.wallet.send("setAgentURI", tx).await?;
         tracing::info!(?tx_hash, %agent_id, "alloy: setAgentURI submitted");
+        Ok(tx_hash)
+    }
+
+    async fn register_entry(&self, call: EntryCall) -> anyhow::Result<TxHash> {
+        let mut tx = TransactionRequest::default()
+            .with_from(self.wallet.address())
+            .with_to(call.to)
+            .with_value(call.value)
+            .with_input(call.input);
+        let gas = self.provider.estimate_gas(&tx).await.map_err(decode_err)? as u128;
+        tx.set_gas_limit((gas * GAS_LIMIT_BUFFER_NUMERATOR) / GAS_LIMIT_BUFFER_DENOMINATOR);
+        let tx_hash = self.wallet.send_beside("storage entry", tx, MOST_OPEN_ENTRIES).await?;
+        tracing::info!(?tx_hash, value = %call.value, "alloy: storage entry submitted");
         Ok(tx_hash)
     }
 

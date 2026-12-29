@@ -80,9 +80,8 @@ pub async fn handle(
     // The MINT track can rebuild from chain once minted (dataHash + sealed_key
     // are on chain), but the STORAGE track cannot: the AES-GCM ciphertext is
     // NOT on chain. So a post-mint retry whose storage never confirmed still
-    // needs the ciphertext — otherwise run_storage_track uploads nothing yet
-    // confirms, leaving the agent's iData permanently absent (bootstrap then
-    // fails to decrypt). Carry the snapshot whenever storage hasn't confirmed;
+    // needs the ciphertext — otherwise nothing is kept for the storage, and the
+    // agent's iData is permanently absent (bootstrap then fails to decrypt). Carry the snapshot whenever storage hasn't confirmed;
     // it is only blanked after phase 2, so an unfinished deploy still holds it.
     let storage_done = matches!(d.storage_stage, StageStatus::Confirmed { .. });
     let artifacts = if d.agent_id.is_none() || !storage_done {
@@ -287,6 +286,7 @@ mod tests {
             sandbox_grantee: None,
             storage: Arc::new(attestor_shared::agent_storage::NoStorage),
             commits: attestor_shared::commits::InMemoryCommitStore::new(),
+            first_data: attestor_shared::first_data::InMemoryFirstData::new(),
         };
         Setup {
             state,

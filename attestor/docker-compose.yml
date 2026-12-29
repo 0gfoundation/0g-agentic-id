@@ -63,6 +63,7 @@ services:
     <<: *attestor
     container_name: attestor-worker
     command: ["attestor-worker"]
+    stop_grace_period: 1m
     extra_hosts:
       - "host.docker.internal:host-gateway"
 

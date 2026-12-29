@@ -319,9 +319,13 @@ pub trait ChainClient: Send + Sync {
     /// ERC-8004 `setAgentURI(agentId, uri)`. AgenticID has authorized
     /// trusted attestors to call this, so the attestor EOA can write the
     /// AgentCard URL after OSS upload without going through the owner.
-    /// Two-phase deploy: mint with empty URI first, fill via this call
-    /// once the canonical AgentCard JSON is uploaded.
+    /// A deploy mints with the URL of its card; a clone, whose mint takes
+    /// none, gets it through this call.
     async fn set_agent_uri(&self, agent_id: AgentId, uri: String) -> anyhow::Result<TxHash>;
+
+    async fn register_entry(&self, _call: EntryCall) -> anyhow::Result<TxHash> {
+        anyhow::bail!("storage registrations are not implemented")
+    }
 
     async fn attestor_may_update(&self) -> anyhow::Result<bool> {
         Ok(false)
@@ -383,15 +387,20 @@ pub trait StorageClient: Send + Sync {
     /// the actual upload.
     async fn compute_root(&self, data: &[u8]) -> anyhow::Result<B256>;
 
-    /// Upload ciphertext to 0G Storage. Returns when the storage tx has
-    /// been submitted (fast). Data availability confirmation happens
-    /// separately via `wait_confirm`.
-    async fn upload(&self, data: Vec<u8>) -> anyhow::Result<StorageUploadResult>;
-
-    async fn wait_confirm(&self, tx_hash: TxHash) -> anyhow::Result<()>;
-
     async fn holds(&self, _root: B256) -> anyhow::Result<bool> {
         anyhow::bail!("storage lookups are not implemented")
+    }
+
+    async fn knows(&self, _root: B256) -> anyhow::Result<bool> {
+        anyhow::bail!("storage lookups are not implemented")
+    }
+
+    async fn entry_for(&self, _content: &[u8]) -> anyhow::Result<EntryCall> {
+        anyhow::bail!("storage registrations are not implemented")
+    }
+
+    async fn put(&self, _content: Vec<u8>) -> anyhow::Result<()> {
+        anyhow::bail!("storage uploads are not implemented")
     }
 }
 
@@ -578,6 +587,21 @@ pub trait DeploymentRepo: Send + Sync {
         _before: chrono::DateTime<chrono::Utc>,
     ) -> anyhow::Result<Vec<(SealId, Option<TxHash>)>> {
         Ok(Vec::new())
+    }
+
+    async fn await_credentials(
+        &self,
+        _seal_id: SealId,
+        _until: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("waiting for a credential set is not implemented")
+    }
+
+    async fn credentials_awaited_until(
+        &self,
+        _seal_id: SealId,
+    ) -> anyhow::Result<Option<chrono::DateTime<chrono::Utc>>> {
+        Ok(None)
     }
 
     async fn unpublished_cards(

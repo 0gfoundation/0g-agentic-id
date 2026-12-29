@@ -20,6 +20,7 @@ pub mod data_key;
 pub mod error;
 pub mod events;
 pub mod events_bus;
+pub mod first_data;
 pub mod hybrid_kem;
 pub mod i_data_validate;
 pub mod identity;
