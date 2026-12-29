@@ -88,7 +88,7 @@ function attestor({ rows, grant, offer } = {}) {
   return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({
     url: `http://127.0.0.1:${server.address().port}`,
     log,
-    posts: () => log.filter((l) => l.method === 'POST' && l.path !== '/rpc'),
+    posts: () => log.filter((l) => l.method === 'POST' && l.path !== '/rpc' && l.path !== '/sandbox-account'),
     close: () => { server.closeAllConnections?.(); server.close(); },
   })));
 }
@@ -135,7 +135,7 @@ test('start: an agent without a sandbox starts as reset does — the way is aske
   const att = await attestor({ rows: [offlineRow()] });
   try {
     const r = await run(att, 'start 42\n1\n30\nquit\n');
-    assert.match(r.stdout, /pay for the sandbox from: 1\) 0G account {2}2\) sandbox deposit \[Enter cancels\]: /, r.stdout);
+    assert.match(r.stdout, /who pays for its sandbox\?/, r.stdout);
     assert.match(r.stdout, /starting agent 42…/);
     const startReq = att.posts().filter((l) => l.path === '/start');
     assert.ok(startReq.length, 'the start request was sent');
@@ -154,10 +154,10 @@ test('the usage text names pay= for reset and retry only', async () => {
   } finally { att.close(); }
 });
 
-test('five questions: Enter at the pay question of a sandbox-less start cancels, nothing signed or sent', async () => {
+test('five questions: a way named, then Enter at the days of a sandbox-less start cancels, nothing signed or sent', async () => {
   const att = await attestor({ rows: [offlineRow()] });
   try {
-    const r = await run(att, 'start 42\n\nquit\n');
+    const r = await run(att, 'start 42\n1\n\nquit\n');
     assert.match(r.stdout, /start cancelled/, r.stdout);
     assert.equal(att.posts().length, 0, `nothing was sent: ${JSON.stringify(att.posts())}`);
   } finally { att.close(); }

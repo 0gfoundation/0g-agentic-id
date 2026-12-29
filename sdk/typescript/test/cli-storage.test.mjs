@@ -220,13 +220,13 @@ test('the deploy wizard: the question after pay-from, Enter for no, and the one-
   const io = (replies, hasStorage = true) => {
     const { ask, asked } = askOf(replies);
     const said = [];
-    return { io: { ask, say: (t) => said.push(t), attestorConfig: async () => cfgOf(hasStorage) }, asked, said };
+    return { io: { ask, say: (t) => said.push(t), attestorConfig: async () => cfgOf(hasStorage), hasAccount: true }, asked, said };
   };
   const no = io(['']);
   const cap = await askStorageCardAtDeploy(no.io);
   assert.equal(cap, null, 'Enter for no');
   assert.equal(no.asked.length, 1, 'asked once');
-  assert.equal(no.asked[0], 'keep its data on 0G Storage, paid by a card from your 0G account? It then needs no OG of its own to save. A monthly limit in dollars, or Enter for no: ');
+  assert.equal(no.asked[0], 'keep its data on 0G Storage, paid by a card from your 0G account? It then needs no OG of its own to save. A monthly limit in dollars, or Enter for no (its own wallet then pays each upload in OG): ');
 
   const one = io(['1.00']);
   assert.equal(await askStorageCardAtDeploy(one.io), 1_000_000);
@@ -236,6 +236,11 @@ test('the deploy wizard: the question after pay-from, Enter for no, and the one-
   const none = io([], false);
   assert.equal(await askStorageCardAtDeploy(none.io), null, 'no question when /config has no storage');
   assert.equal(none.asked.length, 0);
+
+  const no0G = io([], true);
+  no0G.io.hasAccount = false;
+  assert.equal(await askStorageCardAtDeploy(no0G.io), null, 'no question when no 0G account stands behind the wallet');
+  assert.equal(no0G.asked.length, 0);
 });
 
 test('the deploy end line: given (and the data moves at the next start), or why not and the command', async () => {

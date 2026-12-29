@@ -108,7 +108,7 @@ function attestor({ configOk = () => true, configDelayMs = 0, rowOk = () => true
   })));
 }
 
-const posts = (log) => log.filter((r) => r.method === 'POST' && r.path !== '/rpc').map((r) => r.path);
+const posts = (log) => log.filter((r) => r.method === 'POST' && r.path !== '/rpc' && r.path !== '/sandbox-account').map((r) => r.path);
 const signedTx = (log) => log.filter((r) => r.path === '/rpc' && Array.isArray(r.body) && r.body.some((c) => c.method === 'eth_sendRawTransaction')).length;
 
 test('account: an attestor whose /config cannot be read is an error, never "takes no 0G account"; nothing signed, nothing POSTed', async () => {
@@ -127,7 +127,7 @@ test('deploy: a broker that cannot be read is never silently "the deposit" — t
   const att = await attestor({ configOk: (n) => n <= 11 });
   try {
     const r = await run(att, 'deploy\n\n\n\n\n\nquit\n');
-    assert.match(r.stdout, /pay for the sandbox from: 1\) 0G account {2}2\) sandbox deposit/, 'the way is asked, never assumed');
+    assert.match(r.stdout, /who pays for its sandbox\?/, 'the way is asked, never assumed');
     assert.doesNotMatch(r.stdout, /paid from the sandbox deposit|prepaid sandbox balance|deposit how much/, r.stdout);
     assert.equal(posts(att.log).length, 0, `no lifecycle POST was sent: ${JSON.stringify(posts(att.log))}`);
     assert.equal(signedTx(att.log), 0, 'no transaction was signed');
