@@ -571,7 +571,7 @@ impl Default for MockChain {
     }
 }
 
-fn reverted() -> anyhow::Error {
+pub fn reverted() -> anyhow::Error {
     alloy::contract::Error::TransportError(alloy::transports::TransportError::ErrorResp(
         alloy::rpc::json_rpc::ErrorPayload::<Box<serde_json::value::RawValue>> {
             code: 3,
@@ -980,6 +980,7 @@ impl ChainClient for MockChain {
         agent_id: AgentId,
         not_before: u64,
     ) -> anyhow::Result<(Vec<IntelligentData>, u64)> {
+        self.answers_late().await;
         let head = self.updates.head.load(Ordering::SeqCst);
         anyhow::ensure!(head >= not_before, "the chain node is behind");
         Ok((self.intelligent_datas_of(agent_id).await?, head))
@@ -2234,6 +2235,7 @@ pub struct InMemoryDeploymentRepo {
     /// from this map directly.
     pub heartbeats: Mutex<HashMap<SealId, chrono::DateTime<chrono::Utc>>>,
     pub set_storage_stage_calls: AtomicU64,
+    pub set_storage_stage_fails_first: AtomicU64,
     pub set_mint_stage_calls: AtomicU64,
     pub set_container_stage_calls: AtomicU64,
     pub set_agent_id_calls: AtomicU64,
@@ -2254,6 +2256,7 @@ pub struct InMemoryDeploymentRepo {
     pub mark_heartbeat_calls: AtomicU64,
     pub flip_stale_heartbeats_calls: AtomicU64,
     pub awaited_from_owner: Mutex<HashMap<SealId, crate::AwaitedFromOwner>>,
+    pub on_bind: Mutex<Option<Box<dyn Fn(SealId) + Send + Sync>>>,
 }
 
 impl InMemoryDeploymentRepo {
@@ -2548,6 +2551,7 @@ impl InMemoryDeploymentRepo {
             source_versions: Mutex::default(),
             heartbeats: Mutex::new(HashMap::new()),
             set_storage_stage_calls: AtomicU64::new(0),
+            set_storage_stage_fails_first: AtomicU64::new(0),
             set_mint_stage_calls: AtomicU64::new(0),
             set_container_stage_calls: AtomicU64::new(0),
             set_agent_id_calls: AtomicU64::new(0),
@@ -2566,6 +2570,7 @@ impl InMemoryDeploymentRepo {
             mark_heartbeat_calls: AtomicU64::new(0),
             flip_stale_heartbeats_calls: AtomicU64::new(0),
             awaited_from_owner: Mutex::new(HashMap::new()),
+            on_bind: Mutex::new(None),
         }
     }
 
@@ -3169,6 +3174,10 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
 
     async fn set_storage_stage(&self, seal_id: SealId, stage: StageStatus) -> anyhow::Result<()> {
         self.set_storage_stage_calls.fetch_add(1, Ordering::SeqCst);
+        let fails = self
+            .set_storage_stage_fails_first
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1));
+        anyhow::ensure!(fails.is_err(), "the database is away for a moment");
         self.mut_with(seal_id, |d| {
             d.storage_stage = stage;
             let _ = self.settle_identity(d);
@@ -3901,6 +3910,9 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
             return Ok(false);
         }
         a.started_at = claim.started_at;
+        if let Some(hears) = &*self.on_bind.lock().unwrap() {
+            hears(seal);
+        }
         d.container_record = Some(record.clone());
         d.provisioned_at.get_or_insert(chrono::Utc::now());
         let is_first = !self.status_bindings.lock().unwrap().contains_key(&seal);

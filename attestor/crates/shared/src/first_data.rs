@@ -36,6 +36,7 @@ pub struct DueFile {
 #[async_trait]
 pub trait FirstData: Send + Sync {
     async fn keep(&self, seal_id: SealId, files: &[FirstFile]) -> anyhow::Result<()>;
+    async fn drop_unsent(&self, seal_id: SealId) -> anyhow::Result<()>;
     async fn content(&self, root: B256) -> anyhow::Result<Option<Bytes>>;
     async fn kept_for(&self, agents: &[SealId]) -> anyhow::Result<Vec<B256>>;
     async fn claim(&self, for_secs: i64, at_most: usize) -> anyhow::Result<Vec<DueFile>>;
@@ -90,6 +91,14 @@ impl FirstData for PostgresFirstData {
             .await?;
         }
         tx.commit().await?;
+        Ok(())
+    }
+
+    async fn drop_unsent(&self, seal_id: SealId) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM first_data WHERE seal_id = $1 AND sent_at IS NULL AND stored_at IS NULL")
+            .bind(seal_id.as_slice())
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
@@ -251,6 +260,14 @@ impl FirstData for InMemoryFirstData {
                 last_error: None,
             });
         }
+        Ok(())
+    }
+
+    async fn drop_unsent(&self, seal_id: SealId) -> anyhow::Result<()> {
+        self.kept
+            .lock()
+            .unwrap()
+            .retain(|_, k| k.due.seal_id != seal_id || k.due.sent.is_some() || k.stored_at.is_some());
         Ok(())
     }
 

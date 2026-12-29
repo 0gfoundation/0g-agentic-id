@@ -108,7 +108,7 @@ async fn main() -> anyhow::Result<()> {
                 cfg.chain_id,
                 alloy::signers::local::PrivateKeySigner::from_slice(&app_priv)?.address(),
                 cfg.storage_indexer.clone(),
-                attestor_shared::config::storage_flow_addr()?,
+                attestor_shared::config::storage_flow_addr(cfg.chain_id)?,
             )
             .await?,
         )

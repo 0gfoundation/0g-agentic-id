@@ -101,6 +101,37 @@ pub struct StorageAccess {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub write: Option<OwnStorage>,
     pub read: Vec<ReadKey>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<FileToRead>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct FileToRead {
+    pub hash: B256,
+    pub size: u64,
+}
+
+const MOST_FILES_NAMED: usize = 512;
+const MOST_BYTES_NAMED: u64 = 16 << 20;
+
+pub fn files_to_read(files: &[AgentFile]) -> Vec<FileToRead> {
+    let mut named: Vec<_> = files
+        .iter()
+        .map(|f| FileToRead {
+            hash: f.hash,
+            size: f.size,
+        })
+        .collect();
+    named.sort_by_key(|f| (f.size, f.hash));
+    named.dedup_by_key(|f| f.hash);
+    named.truncate(MOST_FILES_NAMED);
+    let mut room = MOST_BYTES_NAMED;
+    named.retain(|f| {
+        let fits = f.size <= room;
+        room -= if fits { f.size } else { 0 };
+        fits
+    });
+    named
 }
 
 impl std::fmt::Debug for OwnStorage {
@@ -341,12 +372,11 @@ pub struct OwnersOnChain {
 #[async_trait]
 impl AgentOwners for OwnersOnChain {
     async fn owner_now(&self, agent: SealId) -> anyhow::Result<Option<Address>> {
-        let Some(known) = self.deployments.get(agent).await? else {
-            return Ok(None);
-        };
-        match known.agent_id {
-            None => Ok(Some(known.owner)),
-            Some(id) => Ok(Some(self.chain.owner_of(id).await?)),
+        match self.deployments.get(agent).await? {
+            None => Ok(None),
+            Some(known) => crate::auth::operator::live_owner(self.chain.as_ref(), &known)
+                .await
+                .map(Some),
         }
     }
 }
@@ -461,6 +491,10 @@ mod tests {
                 account: "01a2aca3-507e-7766-93af-0bffe322d385".into(),
                 key: B256::repeat_byte(2),
             }],
+            files: vec![FileToRead {
+                hash: B256::repeat_byte(3),
+                size: 700,
+            }],
         };
         assert!(!format!("{access:?}").contains("0101"));
         assert!(!format!("{access:?}").contains("0202"));
@@ -479,11 +513,38 @@ mod tests {
                 "account": "01a2aca3-507e-7766-93af-0bffe322d385",
                 "key": format!("0x{}", "02".repeat(32)),
             }],
+            "files": [{ "hash": format!("0x{}", "03".repeat(32)), "size": 700 }],
         });
         assert_eq!(serde_json::to_value(&access).unwrap(), told);
         access.write = None;
         told.as_object_mut().unwrap().remove("write");
         assert_eq!(serde_json::to_value(&access).unwrap(), told);
+    }
+
+    #[test]
+    fn a_boot_is_told_of_its_small_files_first_and_of_each_once() {
+        let file = |n: u8, size: u64| AgentFile {
+            account: "a".into(),
+            hash: B256::repeat_byte(n),
+            size,
+        };
+        let told = |files: &[AgentFile]| -> Vec<u8> {
+            files_to_read(files).iter().map(|f| f.hash[0]).collect()
+        };
+        let files = [file(3, 20 << 20), file(2, 900), file(1, 900), file(2, 900), file(4, 7)];
+        assert_eq!(told(&files), [4, 1, 2], "what is too large is read in its turn");
+        assert_eq!(told(&[]), Vec::<u8>::new());
+        let many: Vec<_> = (0..3u8)
+            .flat_map(|high| (0..=255u8).map(move |low| (high, low)))
+            .map(|(high, low)| {
+                let mut hash = [0u8; 32];
+                (hash[0], hash[1]) = (high, low);
+                AgentFile { account: "a".into(), hash: hash.into(), size: 100 }
+            })
+            .collect();
+        assert_eq!(files_to_read(&many).len(), 512);
+        let large: Vec<_> = (0..40u8).map(|n| file(n, 1 << 20)).collect();
+        assert_eq!(files_to_read(&large).len(), 16);
     }
 
     #[test]

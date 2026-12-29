@@ -71,6 +71,7 @@ pub async fn handle(
 
     // Replacing compute is a separate capability from resuming it or
     // provisioning the first sandbox under an operator's grant.
+    let laps = attestor_shared::laps::Laps::begin();
     let principal = authorize_runtime_lifecycle(
         &state,
         &d,
@@ -79,6 +80,7 @@ pub async fn handle(
         &headers,
     )
     .await?;
+    laps.lap("authority");
     validate_operator_create(
         &state,
         &d,
@@ -97,9 +99,10 @@ pub async fn handle(
         .check_create(&req.sandbox_envelope, &canonical)
         .await
         .map_err(super::ways::refused)?;
+    laps.lap("way");
     let (payer, storage) = tokio::join!(
-        super::preflight::check_payer_ready(&state, principal.actor, way),
-        state.storage.ready(req.seal_id, principal.owner)
+        laps.beside("payer", super::preflight::check_payer_ready(&state, principal.actor, way)),
+        laps.beside("storage", state.storage.ready(req.seal_id, principal.owner))
     );
     payer?;
     storage.map_err(super::storage::refused)?;
@@ -129,6 +132,8 @@ pub async fn handle(
             sandbox_envelope: req.sandbox_envelope,
         })
         .await?;
+    laps.lap("checks");
+    tracing::info!(seal_id = ?req.seal_id, ms = %laps, "reset accepted");
     Ok((StatusCode::ACCEPTED, Json(json!({"accepted": true}))))
 }
 

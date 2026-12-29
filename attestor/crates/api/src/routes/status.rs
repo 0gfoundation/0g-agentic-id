@@ -43,8 +43,10 @@ pub(crate) async fn current_runtime(
         return Ok(RuntimeCheck::NoSandbox);
     }
     if let Some(auth) = state.deployments.boot_authorization(d.seal_id).await? {
-        if let Some(agent) = d.agent_id {
-            if auth.owner != Some(state.chain.owner_of(agent).await?) {
+        if d.agent_id.is_some() {
+            let owner =
+                attestor_shared::auth::operator::live_owner(state.chain.as_ref(), d).await?;
+            if auth.owner != Some(owner) {
                 return Err(ApiError::forbidden(
                     "boot authorization belongs to a previous owner",
                 ));
@@ -510,6 +512,22 @@ mod tests {
             .into();
         report.agent_seal_signature = Bytes::from(sig);
         report
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_node_that_has_not_heard_of_the_new_agent_refuses_no_report() {
+        let s = make_setup(None, None, 0, 0, StageStatus::Confirmed { at: Utc::now() });
+        {
+            let mut rows = s.repo.by_seal.lock().unwrap();
+            let row = rows.get_mut(&s.seal_id).unwrap();
+            row.agent_id = Some(alloy::primitives::U256::from(7u64));
+            row.mint_stage = StageStatus::Confirmed { at: attestor_shared::clock::now() };
+        }
+        let chain = Arc::new(MockChain::new());
+        chain.owner_of_reverts_first.store(2, std::sync::atomic::Ordering::SeqCst);
+        let state = AppState { chain, ..s.state.clone() };
+        let report = signed_report(&s, ContainerReportStatus::Running, None);
+        assert_eq!(handle(State(state), Json(report)).await.unwrap().0, StatusCode::OK);
     }
 
     #[tokio::test]

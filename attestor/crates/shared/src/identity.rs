@@ -514,8 +514,8 @@ fn is_due(expires_at: Option<i64>, now: i64) -> bool {
 
 impl SandboxDiscovery {
     pub async fn invalidate(&self) {
-        *self.cached.lock().await = None;
         self.changes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *self.cached.lock().await = None;
     }
 
     pub async fn keep_ready(self: Arc<Self>) {

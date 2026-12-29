@@ -85,9 +85,11 @@ pub async fn handle(
     } else {
         attestor_shared::auth::operator::create_permission(&d)
     };
+    let laps = attestor_shared::laps::Laps::begin();
     let principal =
         authorize_runtime_lifecycle(&state, &d, &req.sandbox_envelope, permission, &headers)
             .await?;
+    laps.lap("authority");
     let delegated = principal.actor != principal.owner
         && super::lifecycle_auth::presented_delegation(&headers)?.is_some();
     let mut placement = None;
@@ -189,6 +191,7 @@ pub async fn handle(
         payer?;
         storage.map_err(super::storage::refused)?;
     }
+    laps.lap("checks");
     let delegation = if delegated {
         super::lifecycle_auth::presented_delegation(&headers)?
             .map(|p| (p.record.owner, p.record.id))
@@ -208,6 +211,8 @@ pub async fn handle(
         }
     };
     state.jobs.submit(payload).await?;
+    laps.lap("job");
+    tracing::info!(seal_id = ?req.seal_id, ms = %laps, "start accepted");
 
     Ok((StatusCode::ACCEPTED, Json(json!({"accepted": true}))))
 }

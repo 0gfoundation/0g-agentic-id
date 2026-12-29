@@ -522,6 +522,7 @@ mod tests {
                 account: "01a2aca3-50b1-7315-952e-6da267aba852".into(),
                 key: alloy::primitives::B256::with_last_byte(2),
             }],
+            files: vec![],
         }
     }
 

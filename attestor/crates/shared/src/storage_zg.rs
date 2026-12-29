@@ -13,6 +13,7 @@ use ethers::types::H256;
 use zg_storage_client::cmd::upload::{FinalityRequirement, UploadOption};
 use zg_storage_client::contracts::flow::ZgsFlow;
 use zg_storage_client::contracts::market::Market;
+use zg_storage_client::common::shard::check_replica;
 use zg_storage_client::core::flow::Flow;
 use zg_storage_client::core::in_mem::DataInMemory;
 use zg_storage_client::indexer::client::IndexerClient;
@@ -214,7 +215,10 @@ async fn is_held(indexer: &IndexerClient, root: B256) -> Result<bool> {
         .await
         .context("the storage index did not answer")?
     {
-        Ok(nodes) => Ok(nodes.is_some_and(|n| !n.is_empty())),
+        Ok(nodes) => {
+            let shards: Vec<_> = nodes.into_iter().flatten().map(|n| n.config).collect();
+            Ok(!shards.is_empty() && check_replica(&shards, 1))
+        }
         Err(e) if e.message.to_lowercase().contains("file not found") => Ok(false),
         Err(e) => Err(anyhow::anyhow!("the storage index could not be read: {e}")),
     }
@@ -251,8 +255,24 @@ mod tests {
     #[tokio::test]
     async fn only_the_index_itself_can_say_that_a_file_is_missing() {
         let root = B256::repeat_byte(0x5e);
-        let stored = r#"{"jsonrpc":"2.0","id":0,"result":[{"url":"http://n:5678","config":{"shardId":0,"numShard":1},"latency":1,"since":0}]}"#;
-        assert!(is_held(&index_answering("200 OK", stored).await, root).await.unwrap());
+        let nodes = |shards: &[(u64, u64)]| {
+            let each: Vec<_> = shards
+                .iter()
+                .map(|(id, of)| serde_json::json!({"url": "http://n:5678", "config": {"shardId": id, "numShard": of}, "latency": 1, "since": 0}))
+                .collect();
+            let answer = serde_json::json!({"jsonrpc": "2.0", "id": 0, "result": each}).to_string();
+            &*Box::leak(answer.into_boxed_str())
+        };
+        for (shards, whole) in [
+            (&[(0, 1)][..], true),
+            (&[(1, 2), (0, 2)], true),
+            (&[(1, 2), (1, 2)], false),
+            (&[(0, 2), (1, 4)], false),
+            (&[(0, 2), (1, 4), (3, 4)], true),
+        ] {
+            let index = index_answering("200 OK", nodes(shards)).await;
+            assert_eq!(is_held(&index, root).await.unwrap(), whole, "{shards:?}");
+        }
         for missing in [
             r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32000,"message":"file not found"}}"#,
             r#"{"jsonrpc":"2.0","id":0,"result":[]}"#,

@@ -64,12 +64,7 @@ async fn load(state: &AppState, seal_id: SealId) -> ApiResult<Deployment> {
 /// (the mint starts no new credential epoch, indexer `watcher.rs`), and sealed
 /// checks its signer against the chain again before it loads it.
 pub(crate) async fn live_owner(state: &AppState, d: &Deployment) -> ApiResult<Address> {
-    let Some(agent_id) = d.agent_id else {
-        return Ok(d.owner);
-    };
-    state
-        .chain
-        .owner_of(agent_id)
+    attestor_shared::auth::operator::live_owner(state.chain.as_ref(), d)
         .await
         .map_err(|e| ApiError::internal(format!("owner_of: {e}")))
 }
@@ -743,6 +738,15 @@ pub(crate) mod tests {
             creds,
             sent,
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_owner_of_an_agent_minted_a_moment_ago_is_known() {
+        let s = setup();
+        let mut d = s.state.deployments.get(s.seal_id).await.unwrap().unwrap();
+        d.mint_stage = StageStatus::Confirmed { at: attestor_shared::clock::now() };
+        s.chain.owner_of_reverts_first.store(2, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(live_owner(&s.state, &d).await.unwrap(), s.owner.address());
     }
 
     pub(crate) fn headers(signer: &PrivateKeySigner, msg: &str) -> HeaderMap {

@@ -202,16 +202,20 @@ async fn provision(
 
     // Owner-authorized boot: generation, ticket, a strictly newer attempt,
     // the persisted sandbox and the live on-chain owner.
+    let laps = attestor_shared::laps::Laps::begin();
     let (d, auth) = authorized_boot(state, req.seal_id, &claim).await?;
+    laps.lap("boot");
     let image_hash = match (&certificate, &d.container_record) {
         (_, Some(record)) => Some(record.image_hash),
         (Some(certificate), None) => Some(certificate.image_hash),
         (None, None) => None,
     };
     let sandbox_id = d.sandbox_id.as_deref().unwrap_or_default();
-    let (live_owner, operator, identity, image, listed, commits) = tokio::join!(
-        attestor_shared::auth::operator::live_owner(state.chain.as_ref(), &d),
-        async {
+    let wants_pq_root = state.cfg.pq_keys_enabled && req.kem_key().is_some();
+    let checked_at = tokio::time::Instant::now();
+    let (live_owner, operator, identity, image, listed, commits, seal_kp, pq_root) = tokio::join!(
+        laps.beside("owner", attestor_shared::auth::operator::live_owner(state.chain.as_ref(), &d)),
+        laps.beside("operator", async {
             match auth.operator {
                 Some(_) => attestor_shared::auth::operator::validate_boot_operator(
                     state.chain.as_ref(),
@@ -227,22 +231,30 @@ async fn provision(
                 .map_err(super::lifecycle_auth::boot_authorization_error),
                 None => Ok(()),
             }
-        },
-        state.sandbox.authenticated_service_identity(sandbox_id),
-        async {
+        }),
+        laps.beside("provider", state.sandbox.authenticated_service_identity(sandbox_id)),
+        laps.beside("image", async {
             match image_hash {
                 Some(hash) => allowed_image(state, hash).await,
                 None => Ok(false),
             }
-        },
-        async {
+        }),
+        laps.beside("sealed", async {
             match req.sealed_hash {
                 Some(sealed) => is_listed_sealed(state, sealed).await,
                 None => Ok(false),
             }
-        },
-        state.chain.attestor_may_update(),
+        }),
+        laps.beside("may-save", state.chain.attestor_may_update()),
+        laps.beside("seal-key", state.crypto.derive_agent_seal(req.seal_id)),
+        laps.beside("pq-root", async {
+            match wants_pq_root {
+                true => state.crypto.derive_pq_root(req.seal_id).await.map(Some),
+                false => Ok(None),
+            }
+        }),
     );
+    laps.lap("checks");
     let owner = live_owner?;
     if d.agent_id.is_some() && auth.owner != Some(owner) {
         return Err(ApiError::forbidden(
@@ -393,7 +405,13 @@ async fn provision(
         refuse_an_agent_on_v2(state, &d).await?;
     }
     wait_for_saves(state, req.seal_id, claim.ticket_hash, Some(commits)).await?;
+    laps.lap("last-save");
     let d = wait_for_the_owner(state, d, commits.then_some(owner)).await?;
+    laps.lap("owner-sends");
+    if checked_at.elapsed() > CHECKS_STAND {
+        still_allowed(state, &d, owner, record.image_hash, req.sealed_hash).await?;
+        laps.lap("checks-again");
+    }
 
     let sealer = Sealer {
         crypto: state.crypto.as_ref(),
@@ -401,32 +419,22 @@ async fn provision(
         kem: req.kem_key(),
     };
 
-    // Derive agentSeal_priv and encrypt it to the container.
-    let seal_kp = state
-        .crypto
-        .derive_agent_seal(req.seal_id)
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
+    // Encrypt agentSeal_priv to the container.
+    let seal_kp = seal_kp.map_err(|e| ApiError::internal(e.to_string()))?;
     let encrypted = sealer
         .seal(hybrid_kem::CONTEXT_PROVISION_AGENT_SEAL, &seal_kp.priv_key)
         .map_err(|e| ApiError::internal(e.to_string()))?;
     // The post-quantum root, never under ECIES alone. A KMS failure fails the
     // provision (sealed retries a 5xx) rather than booting an agent that
     // cannot open the data keys sealed to it.
-    let encrypted_pq_root = if state.cfg.pq_keys_enabled && sealer.kem.is_some() {
-        let root = state
-            .crypto
-            .derive_pq_root(req.seal_id)
-            .await
-            .map_err(|e| ApiError::internal(e.to_string()))?;
-        Some(
+    let encrypted_pq_root = pq_root
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        .map(|root| {
             sealer
                 .seal(hybrid_kem::CONTEXT_PROVISION_PQ_ROOT, &root)
-                .map_err(|e| ApiError::internal(e.to_string()))?,
-        )
-    } else {
-        None
-    };
+                .map_err(|e| ApiError::internal(e.to_string()))
+        })
+        .transpose()?;
 
     // Attach the owner's settings document, sealed to the same key. Opaque
     // bytes in, opaque bytes out; no failure here may take down the boot — a
@@ -481,6 +489,13 @@ async fn provision(
     let encrypted_status_binding = sealer
         .seal(hybrid_kem::CONTEXT_PROVISION_STATUS, &token_packet)
         .map_err(|e| ApiError::internal(e.to_string()))?;
+    let own_save_may_land = state
+        .commits
+        .own_last_save_expected(
+            req.seal_id,
+            chrono::Duration::seconds(OWN_SAVES_LAND_WITHIN_SECS),
+        )
+        .await?;
     // Last check before the commit: a rejected request writes nothing, so
     // the previous token and record stay as they were.
     if identity.expires_at <= Utc::now().timestamp() {
@@ -506,15 +521,16 @@ async fn provision(
             "boot authorization changed during provisioning",
         ));
     }
+    laps.lap("answer");
     // The former container's last save may have come in up to this binding;
     // from here on no other boot can save. What it holds counts from now on.
     wait_for_saves(state, req.seal_id, claim.ticket_hash, None).await?;
     let encrypted_storage = if commits {
-        storage_for_boot(state, req.seal_id, owner, &sealer).await?
+        storage_for_boot(state, req.seal_id, owner, later, &sealer).await?
     } else {
         None
     };
-    let commit_block = last_save_is_in(state, req.seal_id).await?;
+    let commit_block = last_save_is_in(state, req.seal_id, own_save_may_land).await?;
     let first_data = first_data_kept_for(state, &d).await;
     let loss = state.commits.lost_before(req.seal_id, claim.ticket_hash).await?;
     if commits && req.kem_key().is_some() {
@@ -524,6 +540,8 @@ async fn provision(
         tracing::warn!(seal_id = ?req.seal_id, %words, "provision: the container before did not get everything saved");
     }
     let (lost, last_word) = loss.map_or((None, None), |loss| (Some(loss.words), loss.last_word));
+    laps.lap("storage");
+    tracing::info!(seal_id = ?req.seal_id, generation = claim.generation, ms = %laps, "provisioned");
     if !state
         .deployments
         .status_token_is_current(req.seal_id, bound)
@@ -571,6 +589,7 @@ const SAVES_LOOK: std::time::Duration = std::time::Duration::from_millis(250);
 const BINDING_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 const BINDING_LOOK: std::time::Duration = std::time::Duration::from_millis(100);
 const OWNER_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+const CHECKS_STAND: std::time::Duration = std::time::Duration::from_secs(5);
 const OWN_SAVES_LAND_WITHIN_SECS: i64 = 5 * 60;
 const CLONES_OF_CLONES: usize = 16;
 
@@ -612,10 +631,46 @@ async fn wait_for_saves(
     }
 }
 
-async fn last_save_is_in(state: &AppState, seal_id: SealId) -> ApiResult<u64> {
+async fn still_allowed(
+    state: &AppState,
+    d: &attestor_shared::Deployment,
+    owner: alloy::primitives::Address,
+    image_hash: alloy::primitives::B256,
+    sealed: Option<alloy::primitives::B256>,
+) -> ApiResult<()> {
+    let (owner_now, image, listed) = tokio::join!(
+        attestor_shared::auth::operator::live_owner(state.chain.as_ref(), d),
+        allowed_image(state, image_hash),
+        async {
+            match sealed {
+                Some(sealed) => is_listed_sealed(state, sealed).await,
+                None => Ok(true),
+            }
+        },
+    );
+    if owner_now? != owner {
+        return Err(ApiError::forbidden(
+            "boot authorization belongs to a previous owner",
+        ));
+    }
+    if !image? {
+        return Err(ApiError::unauthorized("image_hash not in validFrameworkHashes"));
+    }
+    if !listed? {
+        return Err(ApiError::unavailable(
+            "the sealed program was taken off the trust registry's sealed list meanwhile; retry",
+        ));
+    }
+    Ok(())
+}
+
+async fn last_save_is_in(
+    state: &AppState,
+    seal_id: SealId,
+    own_save_may_land: bool,
+) -> ApiResult<u64> {
     let known = state.commits.last_block(seal_id).await?;
-    let within = chrono::Duration::seconds(OWN_SAVES_LAND_WITHIN_SECS);
-    if !state.commits.own_last_save_expected(seal_id, within).await? {
+    if !own_save_may_land {
         return Ok(known);
     }
     let head = state
@@ -776,11 +831,11 @@ async fn refuse_an_agent_on_v2(
     let Some(agent) = d.agent_id else {
         return Ok(());
     };
-    let entries = state
-        .chain
-        .intelligent_datas_of(agent)
-        .await
-        .map_err(|e| ApiError::unavailable(format!("AgenticID could not be asked: {e}")))?;
+    let entries = attestor_shared::auth::operator::once_known(d, || {
+        state.chain.intelligent_datas_of(agent)
+    })
+    .await
+    .map_err(|e| ApiError::unavailable(format!("AgenticID could not be asked: {e}")))?;
     if entries
         .iter()
         .any(|e| attestor_shared::commits::is_on_v2(&e.description))
@@ -798,6 +853,7 @@ async fn storage_for_boot(
     state: &AppState,
     seal_id: SealId,
     owner: alloy::primitives::Address,
+    has_a_disk: bool,
     sealer: &Sealer<'_>,
 ) -> ApiResult<Option<alloy::primitives::Bytes>> {
     let access = state
@@ -811,9 +867,12 @@ async fn storage_for_boot(
                 e.to_string(),
             )
         })?;
-    let Some(access) = access else {
+    let Some(mut access) = access else {
         return Ok(None);
     };
+    if has_a_disk {
+        access.files.clear();
+    }
     let document = serde_json::to_vec(&access).map_err(|e| ApiError::internal(e.to_string()))?;
     sealer
         .seal(hybrid_kem::CONTEXT_PROVISION_STORAGE, &document)
@@ -1288,6 +1347,24 @@ pub(crate) mod tests {
             payouts: "0x".into(),
             write: None,
             read: vec![],
+            files: vec![],
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_new_disk_is_told_which_files_to_read() {
+        use attestor_shared::agent_storage::FileToRead;
+        let (mut state, repo, seal) = setup(None).await;
+        let (chain, storage) = (Arc::new(MockChain::new()), MockAgentStorage::new());
+        chain.updates.allowed.store(true, std::sync::atomic::Ordering::SeqCst);
+        (state.chain, state.storage) = (chain, storage.clone());
+        let files = vec![FileToRead { hash: B256::repeat_byte(3), size: 700 }];
+        *storage.boot.lock().unwrap() = Some(StorageAccess { files: files.clone(), ..some_storage() });
+        for (req, told) in [(first(&repo, seal).await, Some(files)), (later(&repo, seal).await, None)] {
+            let resp = call(&state, req).await.unwrap();
+            let sealed = decrypt(&state, &resp.encrypted_storage.unwrap(), CONTAINER_PRIV);
+            let access: serde_json::Value = serde_json::from_slice(&sealed).unwrap();
+            assert_eq!(access.get("files"), told.map(|files| serde_json::json!(files)).as_ref());
         }
     }
 
@@ -1545,6 +1622,11 @@ pub(crate) mod tests {
             let before = s.commits.known(seal).unwrap();
             s.commits.know(seal, KnownBoot { saving: None, ..before });
             s.chain.updates.head.store(71, std::sync::atomic::Ordering::SeqCst);
+            let store = s.commits.clone();
+            *repo.on_bind.lock().unwrap() = Some(Box::new(move |seal| {
+                let bound = KnownBoot { closed: None, ..store.known(seal).unwrap() };
+                store.know(seal, bound);
+            }));
             let resp = call(&state, first(&repo, seal).await).await.unwrap();
             assert_eq!(resp.commit_block, block, "its own save may be in any block up to now, {boots_ago} s after its end");
         }
@@ -2798,6 +2880,40 @@ pub(crate) mod tests {
         let started = tokio::time::Instant::now();
         call(&state, first(&repo, seal).await).await.unwrap();
         assert_eq!(started.elapsed(), Duration::ZERO, "nothing is stored there by an attestor that may not save");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_was_checked_before_a_long_wait_is_checked_again() {
+        use std::time::Duration;
+        type Change = fn(&MockChain);
+        let changes: [(u64, Change, StatusCode); 6] = [
+            (8, |_| (), StatusCode::OK),
+            (8, |chain| chain.set_owner_of(Address::repeat_byte(0x99)), StatusCode::FORBIDDEN),
+            (8, |chain| chain.set_valid_framework(false), StatusCode::UNAUTHORIZED),
+            (8, |chain| chain.set_listed("sealed", SEALED, false), StatusCode::SERVICE_UNAVAILABLE),
+            (1, |_| (), StatusCode::OK),
+            (0, |_| (), StatusCode::OK),
+        ];
+        for (after, change, answer) in changes {
+            let (mut state, repo, seal) = setup(None).await;
+            repo.set_agent_id(seal, alloy::primitives::U256::from(7u64)).await.unwrap();
+            let chain = layered_chain(&mut state, &[SEALED]);
+            let until = attestor_shared::clock::now() + chrono::Duration::seconds(60);
+            let awaited = attestor_shared::AwaitedFromOwner { credentials_until: Some(until), ..Default::default() };
+            repo.await_from_owner(seal, awaited).await.unwrap();
+            let req = first_layered(&repo, seal, SEALED).await;
+            let ((), said) = tokio::join!(
+                async {
+                    tokio::time::sleep(Duration::from_secs(after)).await;
+                    change(&chain);
+                    let (set, none) = (serde_json::json!({"set": {}}), serde_json::json!({}));
+                    state.credentials.put(seal, Address::from([0x44; 20]), 0, 0, set, none).await.unwrap();
+                },
+                async { call(&state, req).await }
+            );
+            assert_eq!(said.map_or_else(|e| e.status, |_| StatusCode::OK), answer);
+            assert_eq!(repo.status_bindings.lock().unwrap().contains_key(&seal), answer == StatusCode::OK);
+        }
     }
 
     #[tokio::test(start_paused = true)]

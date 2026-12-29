@@ -522,7 +522,10 @@ impl AgentFiles for FilesOnChain {
         };
         let on_their_way = self.commits.files_on_their_way(holder.seal_id).await?;
         let seen = self.commits.last_block(holder.seal_id).await?;
-        let (entries, _) = self.chain.entries_since(agent_id, seen).await?;
+        let (entries, _) = crate::auth::operator::once_known(&holder, || {
+            self.chain.entries_since(agent_id, seen)
+        })
+        .await?;
         if !entries.iter().any(|e| is_on_v2(&e.description)) {
             return Ok(on_their_way);
         }

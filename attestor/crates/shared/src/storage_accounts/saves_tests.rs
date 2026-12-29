@@ -11,8 +11,9 @@ use crate::commits::{
     AgentCommit, CommitStore as _, FilesOnChain, InMemoryCommitStore, Outcome, Submitted,
 };
 use crate::kms::MockKmsClient;
-use crate::mocks::{deployment_fixture, InMemoryDeploymentRepo, MockChain};
-use crate::types::{CloneRetryParams, SealId};
+use crate::agent_storage::{AgentFiles as _, AgentOwners as _};
+use crate::mocks::{deployment_fixture, reverted, InMemoryDeploymentRepo, MockChain};
+use crate::types::{CloneRetryParams, SealId, StageStatus};
 use alloy::primitives::{keccak256, Address, B256, U256};
 use serde_json::json;
 use std::sync::atomic::Ordering::SeqCst;
@@ -169,6 +170,9 @@ async fn an_agent_moves_with_its_first_save_and_needs_its_card_from_then_on() {
     attestor.saves(AGENT, &["persona"], &files, 7).await;
     attestor.storage.ready(AGENT, WANG).await.unwrap();
     assert_eq!(attestor.reads(AGENT, WANG).await, (6 * MB, vec![]));
+    let told = attestor.storage.for_boot(AGENT, WANG).await.unwrap().unwrap().files;
+    let named: Vec<_> = told.iter().map(|f| (f.hash, f.size)).collect();
+    assert_eq!(named, [(hash("notes"), MB), (hash("persona"), 5 * MB)]);
     let seen = attestor.storage.look(AGENT, WANG).await.unwrap();
     assert_eq!((seen.needed, seen.held_bytes), (Some(true), Some(6 * MB)));
 
@@ -178,6 +182,53 @@ async fn an_agent_moves_with_its_first_save_and_needs_its_card_from_then_on() {
         Err(StorageError::CardMissing(CardStanding::Ending)),
         "its data is there, and nobody pays for reading it"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_agent_in_order_is_asked_about_everything_at_once() {
+    let attestor = attestor();
+    attestor.knows(AGENT, Some(5), WANG, None);
+    let (account, card) = attestor.has_a_card_of(AGENT, WANG).await;
+    attestor.saves(AGENT, &["persona"], &[("persona", &account, MB)], 7).await;
+    let takes = std::time::Duration::from_millis(400);
+    *attestor.chain.answers_after.lock().unwrap() = takes;
+    attestor.service.slow_down("cards", takes);
+    attestor.service.slow_down("standing", takes);
+    let before = attestor.service.calls().len();
+    for resumes in [false, true] {
+        let began = tokio::time::Instant::now();
+        match resumes {
+            true => attestor.storage.ready_to_resume(AGENT, WANG).await.unwrap(),
+            false => attestor.storage.ready(AGENT, WANG).await.unwrap(),
+        }
+        assert!(began.elapsed() < takes * 3 / 2, "{:?}", began.elapsed());
+    }
+    let asked = attestor.service.calls()[before..].to_vec();
+    assert_eq!(asked.len(), 4, "the cards and the key, once for each: {asked:?}");
+
+    attestor.service.hand_back(&card);
+    assert!(attestor.storage.ready(AGENT, WANG).await.is_err(), "the card is what counts");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_that_has_not_heard_of_a_new_agent_is_asked_again() {
+    for (minted_ago, is_known) in [(5, true), (90, false)] {
+        let attestor = attestor();
+        let mut agent = deployment_fixture(AGENT);
+        agent.agent_id = Some(U256::from(5));
+        agent.mint_stage = StageStatus::Confirmed {
+            at: crate::clock::now() - chrono::Duration::seconds(minted_ago),
+        };
+        attestor.deployments.seed(agent);
+        attestor.chain.set_owner_of(WANG);
+        let (chain, deployments) = (attestor.chain.clone(), attestor.deployments.clone());
+        let owners = OwnersOnChain { chain: chain.clone(), deployments: deployments.clone() };
+        let files = FilesOnChain { commits: attestor.commits.clone(), chain, deployments };
+        attestor.chain.owner_of_reverts_first.store(2, SeqCst);
+        assert_eq!(owners.owner_now(AGENT).await.ok(), is_known.then_some(Some(WANG)));
+        attestor.chain.updates.reads.lock().unwrap().push(Err(reverted()));
+        assert_eq!(files.current_files(AGENT).await.ok(), is_known.then(Vec::new));
+    }
 }
 
 #[tokio::test]

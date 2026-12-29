@@ -1066,6 +1066,25 @@ async fn a_node_that_has_not_heard_of_the_new_agent_costs_no_minute() {
     assert_eq!(row(&w).await.sandbox_id.as_deref(), Some("sb-reset"));
 }
 
+#[tokio::test]
+async fn a_reset_names_the_new_sandbox_while_the_old_one_is_still_going() {
+    let w = world();
+    jobs::run(&w.ctx, deploy()).await.unwrap();
+    let token = container_provisions(&w.repo, seal()).await.unwrap();
+    container_reports_running(&w.repo, seal(), token).await;
+    let url = |d: &attestor_shared::Deployment| d.agent_card["url"].as_str().unwrap().to_string();
+    let before = row(&w).await;
+    assert!(url(&before).contains(before.sandbox_id.as_deref().unwrap()));
+    *w.sandbox.create_id.lock().unwrap() = "sb-reset".into();
+    *w.hooked.on_delete.lock().unwrap() = Some(hook(|_| std::future::pending::<()>()));
+    let within = std::time::Duration::from_millis(700);
+    assert!(tokio::time::timeout(within, jobs::run(&w.ctx, reset())).await.is_err());
+    let after = row(&w).await;
+    assert_eq!(after.sandbox_id.as_deref(), Some("sb-reset"));
+    assert!(url(&after).contains("sb-reset"), "{}", url(&after));
+    assert_eq!(cards(&w).last().unwrap()["url"], after.agent_card["url"]);
+}
+
 fn cards(w: &World) -> Vec<serde_json::Value> {
     let written = w.ctx.oss.written_in_test();
     written.iter().map(|(_, body)| serde_json::from_slice(body).unwrap()).collect()
@@ -1252,6 +1271,14 @@ async fn a_deploy_survives_a_short_outage_before_it_begins() {
     });
     jobs::run(&w.ctx, deploy()).await.unwrap();
     assert!(row(&w).await.sandbox_id.is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_a_deploy_kept_before_it_began_again_is_not_stored_twice() {
+    let w = world();
+    w.repo.set_storage_stage_fails_first.store(1, Ordering::SeqCst);
+    jobs::run(&w.ctx, deploy()).await.unwrap();
+    assert_eq!(w.first_data.kept_for(&[seal()]).await.unwrap().len(), 1);
 }
 
 #[tokio::test(start_paused = true)]

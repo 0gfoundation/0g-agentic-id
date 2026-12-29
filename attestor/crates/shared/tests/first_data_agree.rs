@@ -63,7 +63,7 @@ async fn postgres_keeps_first_data_like_the_mock() {
             let seal = agents[rng.gen_range(0..3)];
             let root = roots[rng.gen_range(0..roots.len())];
             let far = [-1i64, 1][rng.gen_range(0..2)] * rng.gen_range(100..1_000_000);
-            match rng.gen_range(0..10) {
+            match rng.gen_range(0..11) {
                 0 | 1 => {
                     let files: Vec<FirstFile> = (0..rng.gen_range(0..3))
                         .map(|_| FirstFile {
@@ -87,6 +87,10 @@ async fn postgres_keeps_first_data_like_the_mock() {
                     });
                     mock.sending(root, sent.clone()).await.unwrap();
                     pg.sending(root, sent).await.unwrap();
+                }
+                10 => {
+                    mock.drop_unsent(seal).await.unwrap();
+                    pg.drop_unsent(seal).await.unwrap();
                 }
                 6 => {
                     mock.stored(root).await.unwrap();

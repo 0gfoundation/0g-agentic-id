@@ -677,7 +677,7 @@ pub async fn reap_operator_teardowns(ctx: &Ctx) -> anyhow::Result<usize> {
         Err(e) => tracing::warn!(error = %e, "arming missing deadlines failed"),
     }
     let pending = ctx.deployments.pending_operator_teardowns().await?;
-    reap(ctx, pending).await
+    reap(ctx, pending, None).await
 }
 
 async fn settle_identities(ctx: &Ctx) {
@@ -926,9 +926,12 @@ async fn fail_mint(ctx: &Ctx, seal_id: SealId, reason: String) -> anyhow::Result
         .await
 }
 
-async fn reap_teardowns_of(ctx: &Ctx, seal_id: SealId) {
+async fn reap_teardowns_of(ctx: &Ctx, seal_id: SealId, at_rest: Option<&str>) {
     let reaped = match ctx.deployments.pending_operator_teardowns().await {
-        Ok(pending) => reap(ctx, pending.into_iter().filter(|(seal, _)| *seal == seal_id).collect()).await,
+        Ok(pending) => {
+            let of_the_agent = pending.into_iter().filter(|(seal, _)| *seal == seal_id);
+            reap(ctx, of_the_agent.collect(), at_rest).await
+        }
         Err(e) => Err(e),
     };
     if let Err(e) = reaped {
@@ -958,10 +961,14 @@ async fn delete_once_stopped(ctx: Ctx, seal: SealId, sandbox: String) {
     while is_still_stopping(&ctx, seal, &sandbox).await.unwrap_or(false) {
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
-    reap_teardowns_of(&ctx, seal).await;
+    reap_teardowns_of(&ctx, seal, Some(&sandbox)).await;
 }
 
-async fn reap(ctx: &Ctx, pending: Vec<(SealId, String)>) -> anyhow::Result<usize> {
+async fn reap(
+    ctx: &Ctx,
+    pending: Vec<(SealId, String)>,
+    at_rest: Option<&str>,
+) -> anyhow::Result<usize> {
     let mut removed = 0;
     for (seal, sandbox) in pending {
         let bound = ctx
@@ -989,7 +996,7 @@ async fn reap(ctx: &Ctx, pending: Vec<(SealId, String)>) -> anyhow::Result<usize
                 }
             }
         }
-        if is_still_stopping(ctx, seal, &sandbox).await? {
+        if at_rest != Some(sandbox.as_str()) && is_still_stopping(ctx, seal, &sandbox).await? {
             continue;
         }
         match ctx.sandbox.admin_delete(&sandbox).await {
@@ -2551,7 +2558,7 @@ async fn try_complete_identity(
         tracing::info!(?seal_id, "resume: keeping its data for the storage");
         keep_first_data(ctx, seal_id, &artifacts).await?;
     } else if !matches!(d.storage_stage, StageStatus::Confirmed { .. }) {
-        find_in_storage(ctx, seal_id, d.agent_id).await?;
+        find_in_storage(ctx, &d).await?;
     }
     if !is_minted(&d) {
         if artifacts.is_empty() {
@@ -2579,15 +2586,15 @@ async fn try_complete_identity(
     load(ctx, seal_id).await
 }
 
-async fn find_in_storage(
-    ctx: &Ctx,
-    seal_id: SealId,
-    agent_id: Option<AgentId>,
-) -> anyhow::Result<()> {
-    let Some(agent_id) = agent_id else {
+async fn find_in_storage(ctx: &Ctx, d: &Deployment) -> anyhow::Result<()> {
+    let seal_id = d.seal_id;
+    let Some(agent_id) = d.agent_id else {
         return fail_storage(ctx, seal_id, NEVER_STORED.to_string()).await;
     };
-    let entries = ctx.chain.intelligent_datas_of(agent_id).await?;
+    let entries = attestor_shared::auth::operator::once_known(d, || {
+        ctx.chain.intelligent_datas_of(agent_id)
+    })
+    .await?;
     if entries.is_empty() {
         return fail_storage(ctx, seal_id, NEVER_STORED.to_string()).await;
     }
@@ -3032,24 +3039,40 @@ async fn handle_sandbox_recreate(
         }
         return Err(e.context("persist new sandbox ID"));
     }
-    if let Some(old) = old_sandbox_id.filter(|o| !o.is_empty() && *o != resp.id) {
-        if let Err(e) = ctx
-            .deployments
-            .enqueue_operator_teardown(seal_id, &old)
-            .await
-        {
-            tracing::error!(?seal_id, old_sandbox_id = %old, error = %e, "the replaced sandbox could not be queued for deletion");
-        }
-        if let Err(e) = ctx.deployments.teardown_was_told_to_stop(seal_id, &old).await {
-            tracing::error!(?seal_id, old_sandbox_id = %old, error = %e, "the replaced sandbox is deleted without waiting for its last save");
-        }
-        if is_still_stopping(ctx, seal_id, &old).await.unwrap_or(false) {
-            tokio::spawn(delete_once_stopped(ctx.clone(), seal_id, old));
-        } else {
-            reap_teardowns_of(ctx, seal_id).await;
-        }
-    }
+    let replaced = old_sandbox_id.filter(|o| !o.is_empty() && *o != resp.id);
+    let (card, ()) = tokio::join!(
+        point_the_card_at(ctx, seal_id, &resp.id),
+        async {
+            if let Some(old) = replaced {
+                let_the_replaced_go(ctx, seal_id, old).await;
+            }
+        },
+    );
+    card?;
 
+    acknowledge_created_runtime(ctx, seal_id, generation, &resp.id).await;
+    Ok(())
+}
+
+async fn let_the_replaced_go(ctx: &Ctx, seal_id: SealId, old: String) {
+    if let Err(e) = ctx
+        .deployments
+        .enqueue_operator_teardown(seal_id, &old)
+        .await
+    {
+        tracing::error!(?seal_id, old_sandbox_id = %old, error = %e, "the replaced sandbox could not be queued for deletion");
+    }
+    if let Err(e) = ctx.deployments.teardown_was_told_to_stop(seal_id, &old).await {
+        tracing::error!(?seal_id, old_sandbox_id = %old, error = %e, "the replaced sandbox is deleted without waiting for its last save");
+    }
+    if is_still_stopping(ctx, seal_id, &old).await.unwrap_or(false) {
+        tokio::spawn(delete_once_stopped(ctx.clone(), seal_id, old));
+    } else {
+        reap_teardowns_of(ctx, seal_id, Some(&old)).await;
+    }
+}
+
+async fn point_the_card_at(ctx: &Ctx, seal_id: SealId, sandbox_id: &str) -> anyhow::Result<()> {
     // Two paths depending on whether phase 2 already ran for this
     // deployment:
     //   - agent_uri set → phase 2 ran with the OLD sandbox_id; we just
@@ -3090,14 +3113,12 @@ async fn handle_sandbox_recreate(
         // Agent already on chain — only the AgentCard's `url` needs to
         // point at the new sandbox_id. Same OSS key overwrite, no
         // setAgentURI tx.
-        if let Err(e) = refresh_agent_card_url(ctx, seal_id, &resp.id).await {
+        if let Err(e) = refresh_agent_card_url(ctx, seal_id, sandbox_id).await {
             // Non-fatal: the agent itself is alive once /provision
             // completes; a stale URL only hurts external readers.
             tracing::warn!(?seal_id, error = %e, "agent_card url refresh skipped");
         }
     }
-
-    acknowledge_created_runtime(ctx, seal_id, generation, &resp.id).await;
     Ok(())
 }
 
@@ -3133,12 +3154,17 @@ async fn refresh_agent_card_url(
         obj.insert("url".into(), serde_json::Value::String(new_url));
     }
 
+    ctx.deployments
+        .set_agent_uri_and_card(seal_id, d.agent_uri.clone(), card.clone())
+        .await?;
     let oss_key = card_key(ctx, seal_id);
     let card_bytes = serde_json::to_vec(&card)?;
     let uri = ctx.oss.put_json(&oss_key, card_bytes).await?;
-    ctx.deployments
-        .set_agent_uri_and_card(seal_id, uri.clone(), card)
-        .await?;
+    if uri != d.agent_uri {
+        ctx.deployments
+            .set_agent_uri_and_card(seal_id, uri.clone(), card)
+            .await?;
+    }
     if let Some(agent_id) = d.agent_id {
         ctx.events
             .publish(WsEvent::AgentURIUpdated {
@@ -3268,6 +3294,9 @@ async fn handle_deploy(
                 (Err(e), Some(ms)) => {
                     tracing::warn!(?seal_id, error = %e, "deploy: preparing its data failed; trying again");
                     tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                    if let Err(e) = ctx.first_data.drop_unsent(seal_id).await {
+                        tracing::warn!(?seal_id, error = %e, "deploy: what it kept the first time stays until it is stored");
+                    }
                 }
                 (Err(e), None) => return Err(e.context("preparing its data")),
             }
@@ -3311,7 +3340,7 @@ async fn handle_deploy(
     };
     let (minted, ()) = tokio::join!(mint, container);
     if let Err(e) = minted {
-        reap_teardowns_of(ctx, seal_id).await;
+        reap_teardowns_of(ctx, seal_id, None).await;
         return Err(e);
     }
 
