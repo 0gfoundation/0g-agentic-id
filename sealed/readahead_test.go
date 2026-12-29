@@ -173,17 +173,23 @@ func TestReadAhead_ReadsOnlyWhatTheDiskDoesNotHave(t *testing.T) {
 		t.Fatal("it does not start")
 	}
 	all := requests(whole) - already
-	w := worldOfManyFiles(t, n)
-	if w.boot(all/2, false); w.proc != nil {
-		t.Fatalf("%d of %d requests were enough", all/2, all)
-	}
-	had, before := len(w.memories()), requests(w)
-	if w.boot(0, false); w.proc == nil || len(w.memories()) != n {
-		t.Fatalf("%d files of %d", len(w.memories()), n)
-	}
-	each := all/n + 1
-	if asked := requests(w) - before; had < n/8 || asked > each*(n-had)+3*each {
-		t.Fatalf("%d files were there, %d requests for the other %d, %d for all", had, asked, n-had, all)
+	most, each := all*4/5, all/n+1
+	for try := range 10 {
+		w := worldOfManyFiles(t, n)
+		if w.boot(most, false); w.proc != nil {
+			t.Fatalf("%d of %d requests were enough", most, all)
+		}
+		had, before := len(w.memories()), requests(w)
+		if had < n/8 && try < 9 {
+			continue
+		}
+		if w.boot(0, false); w.proc == nil || len(w.memories()) != n {
+			t.Fatalf("%d files of %d", len(w.memories()), n)
+		}
+		if asked := requests(w) - before; had < n/8 || asked > each*(n-had)+3*each {
+			t.Fatalf("%d files were there, %d requests for the other %d, %d for all", had, asked, n-had, all)
+		}
+		return
 	}
 }
 

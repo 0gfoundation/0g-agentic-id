@@ -1238,6 +1238,9 @@ type modelWorld struct {
 	erased  bool
 	early   bool
 
+	readsMu sync.Mutex
+	reads   []*readAhead
+
 	changed bool
 }
 
@@ -1264,6 +1267,7 @@ func inAHurry(t *testing.T) {
 	oldDir, oldAgain, oldPause, oldBackoff, oldNoNode, oldWrite := framework.StateDir, lastAgain, chain.ReadPause, dataplane.ReadBackoff, dataplane.NoNodeWait, writeState
 	lastAgain, chain.ReadPause, dataplane.ReadBackoff, dataplane.NoNodeWait = 2*time.Millisecond, time.Millisecond, time.Millisecond, time.Millisecond
 	t.Cleanup(func() {
+		dataplane.DropEarly()
 		framework.StateDir, lastAgain, chain.ReadPause, dataplane.ReadBackoff, dataplane.NoNodeWait, writeState = oldDir, oldAgain, oldPause, oldBackoff, oldNoNode, oldWrite
 		dataplane.UseV2(nil)
 	})
@@ -1502,6 +1506,22 @@ func (w *modelWorld) newBox() {
 	_ = os.MkdirAll(w.stateDir, 0o700)
 }
 
+func (w *modelWorld) noReadGoesOn() {
+	w.readsMu.Lock()
+	defer w.readsMu.Unlock()
+	for _, a := range w.reads {
+		a.close()
+		for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(time.Millisecond) {
+			a.mu.Lock()
+			busy := a.busy
+			a.mu.Unlock()
+			if busy == 0 {
+				break
+			}
+		}
+	}
+}
+
 func (w *modelWorld) run(gate *modelGate, f func()) bool {
 	done := make(chan struct{})
 	go func() {
@@ -1630,6 +1650,9 @@ func (w *modelWorld) boot(crash int, after bool) {
 		res.hybridDataKeys = w.kem != nil
 		reads := readsFor(disk, res, w.sealID)
 		defer reads.close()
+		w.readsMu.Lock()
+		w.reads = append(w.reads, reads)
+		w.readsMu.Unlock()
 		known, own, rerr := restoreRoles(w.ctx, disk, disk, p.agent, res, w.sealID)
 		if err = rerr; err != nil {
 			return
@@ -2525,6 +2548,7 @@ func (w *modelWorld) close() {
 		s.CloseClientConnections()
 		s.Close()
 	}
+	w.noReadGoesOn()
 }
 
 func TestSaveModel(t *testing.T) { runModelWorlds(t, *modelWorlds, false) }
