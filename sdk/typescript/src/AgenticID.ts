@@ -399,9 +399,12 @@ export class AgentApi {
     if (!who) return; // browser-wallet flows preflight in their own UI
     const cfg = (await this.ctx.attestorConfig()) ?? {};
     const withBroker = !!cfg.sandbox_broker;
+    const acked = this.trustRootsAreAcked(who, withBroker, opts);
+    const suffices = () => this.depositSuffices(who, withBroker, opts);
+    const signsUnseen = this.ctx.account?.type === 'local';
     const said = await Promise.allSettled([
-      this.trustRootsAreAcked(who, withBroker, opts),
-      this.depositSuffices(who, withBroker, opts),
+      acked,
+      signsUnseen ? suffices() : acked.then(suffices),
       opts.createsSandbox && opts.payFrom === '0g-account' ? this.requireAccountCreateGrant(who) : undefined,
       this.preflightCanReceiveNfts(who),
     ]);

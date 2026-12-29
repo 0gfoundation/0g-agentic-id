@@ -233,6 +233,19 @@ test('providers accepted a moment ago do for a list; what is asked anew is read 
   } finally {s.close();}
 });
 
+test('a provider that is missing in a list from a moment ago is looked for in a new one',async()=>{
+  const s=await server();try {
+    const ag=await AgentDNA.fromAttestor(s.base);
+    const client=ag.agent['attestor'];
+    s.set(fixture.snapshot);
+    assert.equal((await client.providerDefinition('0g-compute',{maxAgeMs:60_000})).id,'0g-compute');
+    assert.equal(s.configReads(),1);
+    assert.equal((await client.providerDefinition('partner',{maxAgeMs:60_000})).id,'partner');
+    assert.equal(s.configReads(),2);
+    await assert.rejects(client.providerDefinition('nobody',{maxAgeMs:60_000}),/UNSUPPORTED_INFERENCE_PROVIDER: nobody/);
+  } finally {s.close();}
+});
+
 test('a transient config failure refuses sealing even when the next read would recover',async()=>{
   const s=await server();try {
     await AgentDNA.fromAttestor(s.base);

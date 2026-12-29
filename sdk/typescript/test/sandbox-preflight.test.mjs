@@ -248,7 +248,14 @@ test('a deploy asks its questions at the same time, and names the first one that
     assert.equal(registry(), before, 'what was read a moment ago stands');
     [unacked, left] = [true, 0n];
     await assert.rejects(deploy(), /not acknowledged/);
+    let balances = 0;
+    const read = ag.agent['attestor'].getEffectiveBalance;
+    ag.agent['attestor'].getEffectiveBalance = () => { balances += 1; return read(); };
+    ag['ctx'].account = { ...ag['ctx'].account, type: 'json-rpc' };
+    await assert.rejects(deploy(), /not acknowledged/);
+    assert.equal(balances, 0, 'a person is not asked to sign for a deploy that is refused anyway');
     unacked = false;
     await assert.rejects(deploy(), /sandbox balance/);
+    assert.equal(balances, 1);
   });
 });

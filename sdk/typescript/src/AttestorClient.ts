@@ -1007,7 +1007,9 @@ export class AttestorClient {
   }
 
   async providerDefinition(id: string, opts: ProviderRead = {}): Promise<InferenceProvider> {
-    const provider = (await this.getProviderRegistry(opts)).providers.find((entry) => entry.id === id);
+    const among = (known: ProviderRegistrySnapshot) => known.providers.find((entry) => entry.id === id);
+    const provider = among(await this.getProviderRegistry(opts))
+      ?? (opts.maxAgeMs ? among(await this.getProviderRegistry({ ...opts, maxAgeMs: undefined })) : undefined);
     if (!provider) throw new Error(`UNSUPPORTED_INFERENCE_PROVIDER: ${id}`);
     return provider;
   }
