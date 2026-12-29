@@ -32,7 +32,7 @@ import { AgenticIDClient, type IntelligentDataResult } from './AgenticIDClient';
 import { ReputationClient } from './ReputationClient';
 import { SandboxClient } from './SandboxClient';
 import { SandboxGrantMissingError, grantCoversAction } from './SandboxGrant';
-import { AttestorClient, deployProvider, type CloneParams, type DeployParams, type DeployCloneResponse, type ProviderRead } from './AttestorClient';
+import { AttestorClient, deployProvider, PROVIDERS_STAND_MS, type CloneParams, type DeployParams, type DeployCloneResponse, type ProviderRead } from './AttestorClient';
 import { CredentialsApi, CREDENTIAL_SETS_WALLET_MESSAGE, checkModelKeyInput, type SealedModelKey } from './Credentials';
 import { requestKey, requestOnly, storeAfterMint } from './legacy/modelKey';
 import { sha256Hex, type SettingsDoc } from './Settings';
@@ -399,6 +399,24 @@ export class AgentApi {
     if (!who) return; // browser-wallet flows preflight in their own UI
     const cfg = (await this.ctx.attestorConfig()) ?? {};
     const withBroker = !!cfg.sandbox_broker;
+    const said = await Promise.allSettled([
+      this.trustRootsAreAcked(who, withBroker, opts),
+      this.depositSuffices(who, withBroker, opts),
+      opts.createsSandbox && opts.payFrom === '0g-account' ? this.requireAccountCreateGrant(who) : undefined,
+      this.preflightCanReceiveNfts(who),
+    ]);
+    for (const one of said) if (one.status === 'rejected') throw one.reason;
+  }
+
+  private async readProvidersAhead(params: DeployParams): Promise<void> {
+    try {
+      await this.attestor.providerDefinition(deployProvider(params), { maxAgeMs: PROVIDERS_STAND_MS });
+    } catch {
+      return;
+    }
+  }
+
+  private async trustRootsAreAcked(who: Address, withBroker: boolean, opts: { createsSandbox: boolean; payFrom?: import('./context').SandboxPayFrom; isClone?: boolean }): Promise<void> {
     if (this.ctx.addresses.tappRegistry !== ZERO) {
       try {
         const required = await this.infra.requiredApps({ payFrom: opts.payFrom, createsSandbox: opts.createsSandbox, isClone: opts.isClone, withBroker });
@@ -416,6 +434,9 @@ export class AgentApi {
         // chain read failed — fail open, attestor re-checks at accept
       }
     }
+  }
+
+  private async depositSuffices(who: Address, withBroker: boolean, opts: { createsSandbox: boolean; checksBalance: boolean; payFrom?: import('./context').SandboxPayFrom }): Promise<void> {
     const skipBalance = opts.payFrom === '0g-account' || (withBroker && !opts.createsSandbox);
     if (opts.checksBalance && !skipBalance && this.ctx.addresses.sandboxServing !== ZERO) {
       try {
@@ -443,10 +464,6 @@ export class AgentApi {
         // provider unknown or read failed — fail open (same backstop)
       }
     }
-    if (opts.createsSandbox && opts.payFrom === '0g-account') {
-      await this.requireAccountCreateGrant(who);
-    }
-    await this.preflightCanReceiveNfts(who);
   }
 
   /** The payer's grant at the broker must name `create` and live, or the
@@ -543,7 +560,12 @@ export class AgentApi {
         "deploy: wait:'running' needs a sandbox to provision — a mint-only deploy (no sandbox) has no container to wait on; use wait:'minted'",
       );
     }
-    if (opts?.preflight !== false) await this.preflightOwnerReady({ createsSandbox: !!params.sandbox, checksBalance: !!params.sandbox, payFrom: params.sandbox?.payFrom ?? this.ctx.payFrom });
+    if (opts?.preflight !== false) {
+      await Promise.all([
+        this.preflightOwnerReady({ createsSandbox: !!params.sandbox, checksBalance: !!params.sandbox, payFrom: params.sandbox?.payFrom ?? this.ctx.payFrom }),
+        this.readProvidersAhead(params),
+      ]);
+    }
     // The key goes into the credential set as the agent is created: the
     // attestor takes the deploying owner's set before the mint, and holds
     // the container until it is stored (`awaitCredentials`), so the first

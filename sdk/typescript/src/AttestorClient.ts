@@ -399,6 +399,7 @@ function schemeUnsupported(what: string): SecretEnvRefusedError {
 
 /** How old an inference provider registry may be that was accepted before; without it, it is read anew. */
 export interface ProviderRead { maxAgeMs?: number }
+export const PROVIDERS_STAND_MS = 60_000;
 
 export class AttestorClient {
   /** LEGACY(model-key): in-memory half of the secret-env sticky pin (see secretEnvScheme). */
@@ -1864,7 +1865,7 @@ export class AttestorClient {
     // envelope before the agent exists, so it can never seal the key.
     assertSecretEnvMode(params.sandbox?.secretEnv);
     const provider = deployProvider(params);
-    await this.providerDefinition(provider);
+    await this.providerDefinition(provider, { maxAgeMs: PROVIDERS_STAND_MS });
     if (params.sandbox && provider !== '0g-compute') throw new SecretEnvRefusedError('sealed_needs_agent', SEALED_NEEDS_AGENT);
     if (params.sandbox?.apiKey && params.sandbox.secretEnv === 'sealed') {
       throw new SecretEnvRefusedError('sealed_needs_agent', SEALED_NEEDS_AGENT);
