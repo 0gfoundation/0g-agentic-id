@@ -23,6 +23,7 @@ pub const MOST_BYTES: usize = 8 << 20;
 const WAIT: Duration = Duration::from_secs(20);
 const LOOK_EVERY: Duration = Duration::from_millis(500);
 const RUNNING_RETRY_SECS: i64 = 10;
+const FULL: &str = "storage refused: full";
 
 #[derive(Deserialize)]
 pub struct CommitRequest {
@@ -84,8 +85,8 @@ pub async fn handle(
         ));
     }
     match handed {
-        Handed::Question(question) => ask(&state, &question, boot).await,
-        Handed::Commit(commit) => take(&state, &commit, boot, owner).await,
+        Handed::Question(question) => ask(&state, &agent, &question, boot).await,
+        Handed::Commit(commit) => take(&state, &agent, &commit, boot, owner).await,
     }
 }
 
@@ -128,7 +129,12 @@ async fn owner_of_the_boot(
     Err(another_boot())
 }
 
-async fn ask(state: &AppState, question: &Question, boot: [u8; 32]) -> ApiResult<Response> {
+async fn ask(
+    state: &AppState,
+    agent: &Deployment,
+    question: &Question,
+    boot: [u8; 32],
+) -> ApiResult<Response> {
     if question.last && (question.over.is_some() || question.left.is_some()) {
         state
             .commits
@@ -153,7 +159,7 @@ async fn ask(state: &AppState, question: &Question, boot: [u8; 32]) -> ApiResult
     if standing.under_way {
         body["open"] = json!(true);
     }
-    if let Some(room) = room_of(state, question.seal_id).await? {
+    if let Some(room) = room_of(state, agent).await? {
         body["held_bytes"] = json!(room.held);
         body["max_bytes"] = json!(room.max);
     }
@@ -162,6 +168,7 @@ async fn ask(state: &AppState, question: &Question, boot: [u8; 32]) -> ApiResult
 
 async fn take(
     state: &AppState,
+    agent: &Deployment,
     commit: &AgentCommit,
     boot: [u8; 32],
     owner: Address,
@@ -171,7 +178,7 @@ async fn take(
         None
     } else {
         there_is_such_a_block(state, commit.block).await?;
-        match room_for(state, commit).await? {
+        match room_for(state, agent, commit).await? {
             Ok(room) => room,
             Err(refusal) => {
                 let standing = state
@@ -256,13 +263,14 @@ async fn there_is_such_a_block(state: &AppState, block: u64) -> ApiResult<()> {
     ))
 }
 
-async fn room_of(
-    state: &AppState,
-    seal_id: attestor_shared::SealId,
-) -> ApiResult<Option<Room>> {
+async fn room_of(state: &AppState, agent: &Deployment) -> ApiResult<Option<Room>> {
+    let last_word = agent.container_status.as_ref().and_then(|s| s.reason.as_deref());
+    if last_word.is_some_and(|reason| reason.contains(FULL)) {
+        state.storage.read_the_card_again(agent.seal_id).await;
+    }
     let own = state
         .storage
-        .own_account(seal_id)
+        .own_account(agent.seal_id)
         .await
         .map_err(|e| ApiError::unavailable(e.to_string()))?;
     let Some(own) = own else { return Ok(None) };
@@ -275,13 +283,14 @@ async fn room_of(
 
 async fn room_for(
     state: &AppState,
+    agent: &Deployment,
     commit: &AgentCommit,
 ) -> ApiResult<Result<Option<Room>, Response>> {
     let named: Vec<AgentFile> = commit.files.iter().chain(&commit.loose).cloned().collect();
     if named.is_empty() {
         return Ok(Ok(None));
     }
-    let Some(own) = room_of(state, commit.seal_id).await? else {
+    let Some(own) = room_of(state, agent).await? else {
         return Err(refused(BadCommit::Malformed(
             "the commit names files, but the agent has no storage account".into(),
         )));
@@ -366,7 +375,7 @@ mod tests {
     use alloy::primitives::{keccak256, B256, U256};
     use alloy::signers::local::PrivateKeySigner;
     use alloy::signers::SignerSync;
-    use attestor_shared::agent_storage::mocks::MockAgentStorage;
+    use attestor_shared::agent_storage::mocks::{MockAgentStorage, StorageCall};
     use attestor_shared::agent_storage::{AgentFile, OwnAccount, StorageError};
     use attestor_shared::auth::commit::canonical_message;
     use attestor_shared::auth::status::{new_status_token, BootAuthorization};
@@ -375,6 +384,7 @@ mod tests {
         ENDED_WITHOUT_A_WORD, LONGEST_LAST_WORD, NOT_SAVED_YET,
     };
     use attestor_shared::mocks::{deployment_fixture, InMemoryDeploymentRepo, MockChain};
+    use attestor_shared::types::{ContainerReportStatus, ContainerStatus};
     use attestor_shared::{SealId, SentUpdate, StageStatus};
     use axum::body::Body;
     use axum::http::Request;
@@ -901,6 +911,44 @@ mod tests {
             w.commits.held_with("own", &[AgentFile { account: "own".into(), hash: B256::ZERO, size: 1 }]).await.unwrap(),
             101
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_agent_that_was_full_hears_of_a_raised_amount_with_its_next_save() {
+        use ContainerReportStatus::{Running, Warning};
+        for (said, again) in [
+            (None, false),
+            (Some((Running, None)), false),
+            (Some((Warning, Some("storage refused: sponsor_cap"))), false),
+            (Some((Warning, Some("storage refused: full"))), true),
+        ] {
+            let world_that_said = || async {
+                let w = world();
+                let mut d = w.state.deployments.get(SEAL).await.unwrap().unwrap();
+                d.container_status = said.clone().map(|(level, reason)| ContainerStatus {
+                    level,
+                    reason: reason.map(Into::into),
+                    at: Utc::now(),
+                });
+                w.repo.seed(d);
+                *w.storage.raised_to.lock().unwrap() = Some(1000);
+                w
+            };
+            let asked = |w: &World| {
+                let call = StorageCall::ReadTheCardAgain(SEAL);
+                w.storage.calls().iter().filter(|c| **c == call).count()
+            };
+            let w = world_that_said().await;
+            let most = if again { 1000 } else { 100 };
+            assert_eq!(w.ask(false).await.body["max_bytes"], most, "{said:?}: the question");
+            assert_eq!(asked(&w), usize::from(again));
+
+            let w = world_that_said().await;
+            let save = w.hand_in(payload("a", &[("own", "f", 101)])).await;
+            let status = if again { StatusCode::ACCEPTED } else { StatusCode::PAYLOAD_TOO_LARGE };
+            assert_eq!(save.status, status, "{said:?}: the save");
+            assert_eq!(asked(&w), usize::from(again));
+        }
     }
 
     #[tokio::test(start_paused = true)]

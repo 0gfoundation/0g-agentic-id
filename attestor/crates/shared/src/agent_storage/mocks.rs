@@ -9,6 +9,7 @@ use std::time::Duration;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StorageCall {
     OwnAccount(SealId),
+    ReadTheCardAgain(SealId),
     Look(SealId, Address),
     Open(SealId, Address),
     Accept {
@@ -34,6 +35,7 @@ pub enum StorageCall {
 
 pub struct MockAgentStorage {
     pub own: Mutex<Option<OwnAccount>>,
+    pub raised_to: Mutex<Option<u64>>,
     pub view: Mutex<StorageView>,
     pub boot: Mutex<Option<StorageAccess>>,
     pub merge: Mutex<Option<StorageAccess>>,
@@ -54,6 +56,7 @@ impl MockAgentStorage {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             own: Default::default(),
+            raised_to: Default::default(),
             view: Mutex::new(StorageView {
                 account: None,
                 state: CardStanding::None,
@@ -114,6 +117,16 @@ impl AgentStorage for MockAgentStorage {
         self.take("own_account", StorageCall::OwnAccount(agent))
             .await?;
         Ok(self.own.lock().unwrap().clone())
+    }
+
+    async fn read_the_card_again(&self, agent: SealId) {
+        let _ = self
+            .take("read_the_card_again", StorageCall::ReadTheCardAgain(agent))
+            .await;
+        let most = *self.raised_to.lock().unwrap();
+        if let (Some(own), Some(most)) = (self.own.lock().unwrap().as_mut(), most) {
+            own.max_bytes = most;
+        }
     }
 
     async fn look(&self, agent: SealId, owner: Address) -> Result<StorageView, StorageError> {

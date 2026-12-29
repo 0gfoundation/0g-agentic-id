@@ -2,7 +2,7 @@ use super::rows::{MemoryStorageStore, Seen, SeenState, StorageStore};
 use super::settle::{max_bytes, standing_for};
 use super::tests::{an_agent_in_order, put_row, settings, KEYS, LI, WANG};
 use super::AccountStorage;
-use crate::account_service::mocks::{MockAccountService, GRACE_SECS};
+use crate::account_service::mocks::{AccountCall, MockAccountService, GRACE_SECS};
 use crate::account_service::{
     AccountError, AccountService, AddedKey, Card, CardState, KeyRole, NewKey, Standing,
     StorageMoney,
@@ -213,6 +213,71 @@ async fn what_the_card_pays_for(storage: &AccountStorage) -> u64 {
         "the list and the commit route say the same"
     );
     own.max_bytes
+}
+
+async fn a_card_that_was_read_a_minute_ago() -> (Arc<GiverChanged>, Arc<AccountStorage>) {
+    let (over, storage) = at_the_pace_of_a_network(300).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    storage.look(AGENT, WANG).await.unwrap();
+    assert_eq!(what_the_card_pays_for(&storage).await, max_bytes(300));
+    over.inner.forget_calls();
+    over.cap.store(1_000_000, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    (over, storage)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_card_is_read_again_for_a_save_once_a_minute() {
+    let (over, storage) = at_the_pace_of_a_network(300).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    storage.look(AGENT, WANG).await.unwrap();
+    over.inner.forget_calls();
+    over.cap.store(1_000_000, Ordering::SeqCst);
+    let account = over.inner.account_of(AGENT).unwrap();
+
+    tokio::time::sleep(Duration::from_millis(59_999)).await;
+    storage.read_the_card_again(AGENT).await;
+    assert_eq!(over.inner.calls(), [], "read less than a minute ago");
+    assert_eq!(what_the_card_pays_for(&storage).await, max_bytes(300));
+
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    for _ in 0..2 {
+        storage.read_the_card_again(AGENT).await;
+        assert_eq!(over.inner.calls(), [AccountCall::Cards(account.clone())], "once, and the cards only");
+        assert_eq!(what_the_card_pays_for(&storage).await, max_bytes(1_000_000));
+    }
+    let another = SealId::repeat_byte(0x12);
+    storage.read_the_card_again(another).await;
+    assert_eq!(over.inner.calls().len(), 1, "an agent without an account");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_save_waits_three_seconds_for_its_card_and_no_longer() {
+    let (over, storage) = a_card_that_was_read_a_minute_ago().await;
+    over.late.store(3_001, Ordering::SeqCst);
+    let began = tokio::time::Instant::now();
+    storage.read_the_card_again(AGENT).await;
+    assert_eq!(began.elapsed(), Duration::from_secs(3));
+    assert_eq!(what_the_card_pays_for(&storage).await, max_bytes(300), "the row as it was");
+
+    over.late.store(2_999, Ordering::SeqCst);
+    storage.read_the_card_again(AGENT).await;
+    assert_eq!(what_the_card_pays_for(&storage).await, max_bytes(1_000_000));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_card_that_is_gone_is_left_to_the_pass() {
+    let (over, storage) = a_card_that_was_read_a_minute_ago().await;
+    let account = over.inner.account_of(AGENT).unwrap();
+    let card = over.inner.cards(&account).await.unwrap().remove(0).id;
+    over.inner.leave_card(&account, &card).await.unwrap();
+    let before = storage.listed(&[(AGENT, WANG)]).await.unwrap()[&AGENT].clone();
+    over.inner.forget_calls();
+    for reading in 1..=2 {
+        storage.read_the_card_again(AGENT).await;
+        assert_eq!(over.inner.calls().len(), reading);
+        assert_eq!(storage.listed(&[(AGENT, WANG)]).await.unwrap()[&AGENT], before);
+    }
 }
 
 #[tokio::test(start_paused = true)]

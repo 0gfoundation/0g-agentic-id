@@ -228,6 +228,8 @@ pub trait AgentStorage: Send + Sync {
     /// From the table alone. None: it has none.
     async fn own_account(&self, agent: SealId) -> Result<Option<OwnAccount>, StorageError>;
 
+    async fn read_the_card_again(&self, agent: SealId);
+
     async fn look(&self, agent: SealId, owner: Address) -> Result<StorageView, StorageError>;
 
     /// Makes the agent's storage account when there is none.
@@ -371,6 +373,8 @@ impl AgentStorage for NoStorage {
     async fn own_account(&self, _: SealId) -> Result<Option<OwnAccount>, StorageError> {
         Ok(None)
     }
+
+    async fn read_the_card_again(&self, _: SealId) {}
 
     async fn look(&self, _: SealId, _: Address) -> Result<StorageView, StorageError> {
         Err(StorageError::Off)

@@ -226,6 +226,24 @@ impl AgentStorage for AccountStorage {
         }))
     }
 
+    async fn read_the_card_again(&self, agent: SealId) {
+        let Ok(Some(row)) = self.store.get(agent).await else {
+            return;
+        };
+        let Some(account) = row.account_id.clone() else {
+            return;
+        };
+        if (self.moment)() < row.read_ms + self.limits.card_again_after_ms {
+            return;
+        }
+        let until = tokio::time::Instant::now() + self.limits.card_again;
+        if let (row, Heard::Yes((cards, read_ms))) = self.read_cards(&row, &account, until).await {
+            if sight(&cards, None).live.is_some() {
+                self.note_once(&row, &cards, read_ms, None).await;
+            }
+        }
+    }
+
     async fn look(&self, agent: SealId, owner: Address) -> Result<StorageView, StorageError> {
         let Some(service) = self.service.as_deref() else {
             return Err(StorageError::Off);
