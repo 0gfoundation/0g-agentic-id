@@ -68,6 +68,7 @@ import type { AccountServiceWallet } from '../account/service';
 import { storageOp, askStorageCardAtDeploy, cardBeforeStart, walletPaysSaves } from '../storage';
 import { accountServiceFromEnv } from '../storage';
 import { storageWarningWords } from '../storageWords';
+import { momentWords } from '../moment';
 import type { AgentStorageStatus } from '../../AgentStorage';
 import { grantCoversAction } from '../../SandboxGrant';
 
@@ -4613,7 +4614,7 @@ export function homeRows(rows: readonly HomeAgent[] | null, o: { width: number; 
   return out;
 }
 
-export interface WalletCardData { nativeWei?: bigint; prepaidWei?: bigint; availableWei?: bigint; burnPerMinWei?: bigint; runwayMin?: number | null; depositRunning?: number; accountRunning?: number; total?: number }
+export interface WalletCardData { nativeWei?: bigint; prepaidWei?: bigint; availableWei?: bigint; burnPerMinWei?: bigint; runwayMin?: number | null; depositRunning?: number; accountRunning?: number; total?: number; accountMicros?: number | null }
 
 export function walletCardView(o: { host: string; wallet: string | null; ack: string; modelKey: boolean; notices: readonly string[]; data: WalletCardData; stale?: boolean; broker?: boolean }): InkCard {
   const d = o.data;
@@ -4634,6 +4635,7 @@ export function walletCardView(o: { host: string; wallet: string | null; ack: st
   if (d.prepaidWei !== undefined) {
     money.push(`prepaid ${cardOg(d.prepaidWei)}${d.availableWei !== undefined && d.availableWei < d.prepaidWei ? ` (available ${cardOg(d.availableWei)})` : ''}${runwayMin !== null ? ` ≈ ${runwayText(runwayMin)}` : ''}`);
   }
+  if (d.accountMicros != null) money.push(`0G account $${(d.accountMicros / 1_000_000).toFixed(2)}`);
   const alerts: string[] = [];
   if (o.stale) alerts.push('the attestor did not answer — balances as last read');
   if (d.availableWei !== undefined && d.availableWei < SPENDABLE_MIN_WEI
@@ -4682,19 +4684,20 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
       if (!(ctx.env.privateKey ?? loadKey()) || !ctx.env.attestorUrl) return;
       try {
         const ag = await withWallet(ctx);
-        const [rows, est, native, avail, brokered] = await Promise.all([
+        const [rows, est, native, avail, brokered, mine0G] = await Promise.all([
           ag.agent.listMyDeployments(),
           ag.agent.estimateCosts().catch(() => null),
           ag.nativeBalance().catch(() => null),
           availableBalance(ag),
           ag.attestorConfig().then((c) => !!c.sandbox_broker).catch(() => false),
+          ag.sandboxAccount().then((a) => (a === null ? null : a.balanceMicros ?? a.leftMicros), () => undefined),
         ]);
         rememberAgentIds(rows);
         noteRunning(rows);
         mine.rows = rows.map(homeAgentOf);
         const burn = burnAndRunway(rows, est?.costPerMinWei ?? 0n, avail ?? null);
         mine.broker = brokered;
-        mine.data = { nativeWei: native ?? undefined, prepaidWei: est?.prepaidBalanceWei ?? undefined, availableWei: avail ?? undefined, burnPerMinWei: burn.burnPerMin, runwayMin: burn.runway, depositRunning: burn.depositRunning, accountRunning: burn.accountRunning, total: rows.length };
+        mine.data = { nativeWei: native ?? undefined, prepaidWei: est?.prepaidBalanceWei ?? undefined, availableWei: avail ?? undefined, burnPerMinWei: burn.burnPerMin, runwayMin: burn.runway, depositRunning: burn.depositRunning, accountRunning: burn.accountRunning, total: rows.length, ...(mine0G !== undefined ? { accountMicros: mine0G } : {}) };
         mine.stale = false;
       } catch {
         mine.stale = true;
@@ -4912,20 +4915,18 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         let preferred = loadConfig().inferenceProvider ?? '0g-compute';
         try {
           if (!only) {
+            const knownUrl = 'https://agentdna.0g.ai';
             for (;;) {
-              const url = (await ask(`attestor URL (required) [${ctx.env.attestorUrl ?? 'unset'}]: `)).trim().replace(/\/+$/, '');
-              if (!url) {
-                if (ctx.env.attestorUrl) break;
-                say('  every command needs the attestor URL — type it, e.g. https://agentdna.0g.ai\n');
-                continue;
-              }
-              const problem = await probeAttestor(url);
+              const url = (await ask(`attestor URL (required) [${ctx.env.attestorUrl ?? `unset — Enter takes ${knownUrl}`}]: `)).trim().replace(/\/+$/, '');
+              const typed = url || (ctx.env.attestorUrl ? '' : knownUrl);
+              if (!typed) break;
+              const problem = await probeAttestor(typed);
               if (problem) {
-                say(`  ${cleanCell(url)}: ${problem} — try again${ctx.env.attestorUrl ? ' (Enter keeps the current one)' : ''}\n`);
+                say(`  ${cleanCell(typed)}: ${problem} — try again${ctx.env.attestorUrl ? ' (Enter keeps the current one)' : ''}\n`);
                 continue;
               }
-              saveConfig({ attestorUrl: url });
-              ctx.env.attestorUrl = url;
+              saveConfig({ attestorUrl: typed });
+              ctx.env.attestorUrl = typed;
               ctx.env.attestorUrlSource = 'file';
               saved.push('the attestor URL');
               break;
@@ -4990,6 +4991,25 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         say(`saved to ${configPaths().dir} (credentials chmod 600)\n`);
         say(`  attestor    ${ctx.env.attestorUrl ?? '(unset)'}\n`);
         say(`  owner key   ${ctx.env.privateKey ?? loadKey() ? 'set' : '(none — needed to manage your agents)'}\n`);
+        if (ctx.env.privateKey ?? loadKey()) {
+          try {
+            const ag = await buildClient(ctx.env, { withWallet: true });
+            const key = ctx.env.privateKey ?? loadKey();
+            const walletAddr = await addressOf(key!).catch(() => null);
+            const [native, mine0G, avail, agents] = await Promise.all([
+              ag.nativeBalance().catch(() => null),
+              ag.sandboxAccount().then((a) => (a === null ? null : a.balanceMicros ?? a.leftMicros), () => undefined),
+              availableBalance(ag).catch(() => null),
+              ag.agent.listMyDeployments().then((r) => r.length, () => null),
+            ]);
+            if (walletAddr && native !== null) say(`  wallet      ${walletAddr} holds ${og(native)}\n`);
+            if (mine0G === undefined) { /* the read failed: its line is left out */ }
+            else if (mine0G === null) say('  0G account  none yet\n');
+            else say(`  0G account  $${(mine0G / 1_000_000).toFixed(2)}\n`);
+            if (avail !== null) say(`  deposit     ${og(avail)} prepaid\n`);
+            if (agents !== null) say(`  next        ${agents === 0 ? 'deploy starts your first agent' : 'list shows your agents'}\n`);
+          } catch { /* reads that fail leave their line out */ }
+        }
         for (const row of labelled('providers', 12, providerKeyRows(preferred, knownProviders.map((p) => p.id), (id) => !!configuredInferenceKey(id)))) say(`  ${row}\n`);
         // Re-seed the startup-time caches that were filled from the OLD
         // attestor or wallet: without this, Tab completion keeps offering the
@@ -5019,21 +5039,53 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
       }
 
       if (cmd === 'account') {
-        if (args.length > 2) { say('usage: account [allow <days> | revoke]\n'); continue; }
+        if (args.length > 2) { say('usage: account [topup [dollars] | allow <days> | revoke]\n'); continue; }
         const ag = await withWallet(ctx);
         const attestorUrl = requireAttestorUrl(ctx.env);
         if (!(await brokerOf(ag))) { say('this attestor takes no 0G account\n'); continue; }
         const sub = args[0] ?? '';
         if (sub === '') {
-          const st = await ag.sandboxGrant.status(undefined, { payFrom: '0g-account' });
-          const g = st.grant;
-          if (!g) { say('this wallet has allowed nothing on its 0G account\n'); }
-          else {
-            const until = new Date(g.valid_until * 1000).toLocaleString();
-            say(`allowed      ${g.actions.join(', ')}\n`);
-            say(`until        ${until}\n`);
-            say(`paying for   this attestor (${st.grantee})\n`);
+          const io = await accountWayIoOf(ag, ctx, ask);
+          const behind = io ? await accountBehind({
+            ag, ask, say: (t: string) => say(t), wallet: io.wallet, service: io.service, chainId: io.chainId,
+          }, { ask: true }) : { kind: 'none' } as const;
+          const st = await ag.sandboxGrant.status(undefined, { payFrom: '0g-account' }).catch(() => null);
+          const g = st?.grant ?? null;
+          if (behind.kind === 'unreadable') { say('the 0G account behind this wallet could not be read — try again in a minute\n'); if (!g) continue; }
+          if (behind.kind === 'account') {
+            const a = behind.account;
+            say(`0G account   ${a.accountId}\n`);
+            const money = a.balanceMicros !== null
+              ? `$${(a.balanceMicros / 1_000_000).toFixed(2)}${a.leftMicros !== null ? ` (sandboxes may use $${(a.leftMicros / 1_000_000).toFixed(2)} of it now)` : ''}`
+              : a.leftMicros !== null ? `$${(a.leftMicros / 1_000_000).toFixed(2)}` : null;
+            if (money !== null) say(`money        ${money}\n`);
+            if (a.spentTodayMicros > 0 || a.spentMonthMicros > 0) {
+              say(`spent        $${(a.spentTodayMicros / 1_000_000).toFixed(2)} today, $${(a.spentMonthMicros / 1_000_000).toFixed(2)} this month${a.runningHourlyMicros > 0 ? `; now ${priceMicros(a.runningHourlyMicros)} an hour` : ''}\n`);
+            }
           }
+          if (behind.kind === 'none') { say('permission   this wallet has no 0G account behind it\n'); continue; }
+          if (!g) { say('permission   nothing — `account allow <days>` grants it\n'); continue; }
+          say(`permission   ${g.actions.join(', ')} — until ${momentWords(g.valid_until)}\n`);
+          continue;
+        }
+        if (sub === 'topup') {
+          const io = await accountWayIoOf(ag, ctx, ask);
+          if (!io) { say('an owner key is needed — run `login`\n'); continue; }
+          let amountMicros: number | undefined;
+          if (args[1] !== undefined) {
+            if (!/^\d{1,7}(?:\.\d{1,2})?$/.test(args[1])) { say(`"${args[1]}" is not dollars — type e.g. 20 or 20.50\n`); continue; }
+            amountMicros = Math.round(parseFloat(args[1]) * 1_000_000);
+          }
+          const behind = await accountBehind({
+            ag, ask, say: (t: string) => say(t), wallet: io.wallet, service: io.service, chainId: io.chainId,
+          }, { ask: true });
+          if (behind.kind !== 'account') { say('this wallet has no 0G account behind it — the questions above open one\n'); continue; }
+          const outcome = await topUp(io, {
+            accountId: behind.account.accountId,
+            ...(behind.session !== undefined ? { session: behind.session } : {}),
+            ...(amountMicros !== undefined ? { suggestMicros: amountMicros } : {}),
+          });
+          if (outcome === 'cancelled') say('top-up cancelled\n');
           continue;
         }
         if (sub === 'allow') {
@@ -5054,7 +5106,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
           say('revoked — what runs now goes on until it is stopped; nothing new is created\n');
           continue;
         }
-        say('usage: account [allow <days> | revoke]\n');
+        say('usage: account [topup [dollars] | allow <days> | revoke]\n');
         continue;
       }
 
@@ -5381,7 +5433,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
             if (r) out(`running — enter with: use ${row.agentId}\n`);
             continue;
           }
-          const way = await resetPayFrom({ ag, ask, given: pay, row: { sandboxId: undefined, payFrom: row.payFrom ?? null } });
+          const way = await resetPayFrom({ ag, ask, ctx, given: pay, row: { sandboxId: undefined, payFrom: row.payFrom ?? null } });
           if (!way) { say('start cancelled — nothing was signed\n'); continue; }
           if (way === '0g-account' && !(await accountStepsForStart(ag, ask, ctx))) { say('start cancelled — nothing was signed\n'); continue; }
           if (!(await ensureOwnerReady(ag, ask, way, undefined, 'start', ctx))) { if (way !== '0g-account') say('start cancelled\n'); continue; }
@@ -5401,7 +5453,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         // is converted at the boot this reset starts.
         // LEGACY(framework-migration): the retired-framework note.
         say(retiredFrameworkNote(row.framework, await offeredFrameworks(attestorUrl)));
-        const way = await resetPayFrom({ ag, ask, given: parsePayArg(args[1]), row });
+        const way = await resetPayFrom({ ag, ask, ctx, given: parsePayArg(args[1]), row });
         if (!way) { say('reset cancelled — nothing was signed\n'); continue; }
         const plan = await resetInferencePlan(ag, row.sealId, await readDeploymentFacts(attestorUrl, row.sealId));
         const provider = plan.provider;
@@ -5446,7 +5498,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         if (!row) throw agentNotFound(args[0]);
         const label = row.agentId != null ? String(row.agentId) : sealPrefixOf(row.sealId);
         if (row.phase !== 'failed') { say(`agent ${label} is ${row.phase} — retry only applies to a deploy that failed\n`); continue; }
-        const way = await resetPayFrom({ ag, ask, given: parsePayArg(args[1]), row: { sandboxId: row.sandboxId ?? undefined, payFrom: row.payFrom } });
+        const way = await resetPayFrom({ ag, ask, ctx, given: parsePayArg(args[1]), row: { sandboxId: row.sandboxId ?? undefined, payFrom: row.payFrom } });
         if (!way) { say('retry cancelled — nothing was signed\n'); continue; }
         if (way === '0g-account' && !(await ensureAccountPermission({ ag, ask, say }))) { say('retry cancelled — nothing was signed\n'); continue; }
         let retryMax: { limit: number; image: string } | 'none' | undefined;
@@ -6653,7 +6705,7 @@ async function accountWayIoOf(ag: AgenticID, ctx: CommandContext, ask: (q: strin
   };
 }
 
-async function accountSteps(ag: AgenticID, ask: (q: string) => Promise<string>, ctx: CommandContext, hourlyMicros: number | null): Promise<boolean> {
+async function accountSteps(ag: AgenticID, ask: (q: string) => Promise<string>, ctx: CommandContext, hourlyMicros?: number | null, readHourly?: () => Promise<number | null>): Promise<boolean> {
   const io = await accountWayIoOf(ag, ctx, ask);
   if (!io) return true;
   const behind = await accountBehind({
@@ -6664,15 +6716,13 @@ async function accountSteps(ag: AgenticID, ask: (q: string) => Promise<string>, 
     if (behind.kind === 'none') say('this wallet has no 0G account behind it — `account` opens one or adds this wallet to yours\n');
     return true;
   }
-  const account = await accountWaySteps(io, { begin: behind, hourlyMicros });
+  const account = await accountWaySteps(io, { begin: behind, ...(hourlyMicros !== undefined ? { hourlyMicros } : {}), ...(readHourly ? { readHourly } : {}) });
   if (account === null) return false;
   return true;
 }
 
-async function accountStepsForStart(ag: AgenticID, ask: (q: string) => Promise<string>, ctx: CommandContext): Promise<boolean> {
-  let hourly: number | null = null;
-  try { hourly = (await ag.sandboxOffer()).hourlyMicros; } catch { hourly = null; }
-  return accountSteps(ag, ask, ctx, hourly);
+export async function accountStepsForStart(ag: AgenticID, ask: (q: string) => Promise<string>, ctx: CommandContext): Promise<boolean> {
+  return accountSteps(ag, ask, ctx, undefined, () => ag.sandboxOffer().then((o) => o.hourlyMicros).catch(() => null));
 }
 
 interface PayWay {
@@ -6735,14 +6785,29 @@ async function deployPayFrom(ag: AgenticID, ask: (q: string) => Promise<string>,
 async function resetPayFrom(o: {
   ag: AgenticID;
   ask: (q: string) => Promise<string>;
+  ctx: CommandContext;
   given: '0g-account' | 'deposit' | null;
   row: { sandboxId?: string; payFrom?: '0g-account' | 'deposit' | null };
 }): Promise<'0g-account' | 'deposit' | null> {
   if (o.given) { saveConfig({ payFrom: o.given }); return o.given; }
   if (o.row.sandboxId) return o.row.payFrom ?? 'deposit';
   if (!(await brokerOf(o.ag))) return 'deposit';
-  const picked = await pickPayFrom({ ask: o.ask, say }, loadConfig().payFrom ?? null);
+  const reads = await readWhoPays({
+    sandboxOffer: () => o.ag.sandboxOffer(),
+    sandboxAccount: () => o.ag.sandboxAccount(),
+    nativeBalance: () => o.ag.nativeBalance(),
+    agent: { estimateCosts: () => o.ag.agent.estimateCosts() },
+    depositBalance: (): Promise<bigint | null> => availableBalance(o.ag),
+  }, loadConfig().payFrom ?? null);
+  const enter = enterPayFrom(reads);
+  const answer = (await o.ask(whoPaysQuestion(reads, enter))).trim();
+  let picked: '0g-account' | 'deposit' | null = null;
+  if (/^1$/.test(answer) || /account/i.test(answer)) picked = '0g-account';
+  else if (/^2$/.test(answer) || /deposit/i.test(answer)) picked = 'deposit';
+  else if (!answer) picked = enter;
+  else throw new Error(`answer 1 (0G account) or 2 (sandbox deposit), not '${answer}'`);
   if (picked) saveConfig({ payFrom: picked });
+  void o.ctx;
   return picked;
 }
 
@@ -8057,7 +8122,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         const provider = plan.provider;
         await s.ag.agent.assertProviderSupported(provider, { sealId: s.sealId });
         const key = await resetModelKey(s.ag.credentials, s.sealId, provider, keyPrompt(ask));
-        const way = await resetPayFrom({ ag: s.ag, ask, given: null, row: { sandboxId: s.sandboxId ?? undefined, payFrom: (await payWayRowOf(s.ag, s.sealId)).payFrom } });
+        const way = await resetPayFrom({ ag: s.ag, ask, ctx, given: null, row: { sandboxId: s.sandboxId ?? undefined, payFrom: (await payWayRowOf(s.ag, s.sealId)).payFrom } });
         if (!way) { out('reset cancelled — nothing was signed\n'); continue; }
         if (way === '0g-account' && !(await accountStepsForStart(s.ag, ask, ctx))) { out('reset cancelled — nothing was signed\n'); continue; }
         if (!(await ensureOwnerReady(s.ag, ask, way, undefined, 'reset', ctx))) { if (way !== '0g-account') out('reset cancelled\n'); continue; }

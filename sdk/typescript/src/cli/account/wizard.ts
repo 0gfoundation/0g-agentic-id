@@ -48,7 +48,7 @@ function littleWords(leftMicros: number, hourlyMicros: number): string {
   return `${priceMicros(leftMicros)} is little: ${forThis}`;
 }
 
-export async function accountWaySteps(io: AccountWayIo, p: { begin: Behind; hourlyMicros: number | null }): Promise<SandboxAccount | null> {
+export async function accountWaySteps(io: AccountWayIo, p: { begin: Behind; hourlyMicros?: number | null; readHourly?: () => Promise<number | null> }): Promise<SandboxAccount | null> {
   if (p.begin.kind !== 'account') return null;
   const begin = p.begin.account;
   if (!begin.serve) {
@@ -64,11 +64,16 @@ export async function accountWaySteps(io: AccountWayIo, p: { begin: Behind; hour
     }
     return again;
   }
-  if (begin.leftMicros !== null && p.hourlyMicros !== null && p.hourlyMicros > 0 && begin.leftMicros < p.hourlyMicros) {
-    io.say(`${littleWords(begin.leftMicros, p.hourlyMicros)}\n`);
+  const hourly = await (async () => {
+    if (p.hourlyMicros != null) return p.hourlyMicros;
+    if (!begin.serve) return null;
+    return p.readHourly ? await p.readHourly() : null;
+  })();
+  if (begin.leftMicros !== null && hourly !== null && hourly > 0 && begin.leftMicros < hourly) {
+    io.say(`${littleWords(begin.leftMicros, hourly)}\n`);
     const wants = (await io.ask('add money by card now, or Enter goes on with what is there? [Enter goes on]: ')).trim().toLowerCase();
     if (wants === 'y' || wants === 'yes') {
-      await topUp(topUpIoOf(io, p.hourlyMicros), { accountId: begin.accountId });
+      await topUp(topUpIoOf(io, hourly), { accountId: begin.accountId });
     }
   }
   return begin;
