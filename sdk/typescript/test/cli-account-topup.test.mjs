@@ -1,10 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { privateKeyToAccount } from 'viem/accounts';
 import { accountStandIn } from './standins/account.mjs';
 
 const { addedMicros, topUp } = await import('../dist/cli/account/topup.js');
 const { accountWaySteps } = await import('../dist/cli/account/wizard.js');
+const { accountIoOf } = await import('../dist/cli/commands/interactive.js');
 
 const OWNER = privateKeyToAccount(`0x${'42'.repeat(32)}`);
 const ID = '01a2ad12-bb94-7d0f-ada6-ff350a67d8e4';
@@ -54,6 +58,23 @@ test('money by card: the amount, Stripe\'s page, and what the account has then',
   assert.deepEqual([t.asked, t.opened], [[HOW_MUCH], [STRIPE]]);
   assert.equal(t.said(), `pay on Stripe's page: ${STRIPE}\nwaiting for the payment… Esc stops waiting\n$20.00 added; the account has $20.00, about 10 days for this agent\n`);
   assert.deepEqual(t.acc.seen().filter((r) => r.path.endsWith('/topups')).map((r) => JSON.parse(r.raw)), [{ amount_micros: 20_000_000 }]);
+});
+
+test('Stripe\'s page opens in the browser the person always uses, not in one with an empty profile', async (t) => {
+  const bin = mkdtempSync(join(tmpdir(), 'opens-'));
+  const list = join(bin, 'opened');
+  for (const name of ['open', 'xdg-open', 'empty-profile']) writeFileSync(join(bin, name), `#!/bin/sh\nprintf '%s\\n' "$*" >> '${list}'\n`, { mode: 0o755 });
+  const env = { ...process.env };
+  const tty = process.stdout.isTTY;
+  t.after(() => { process.env = env; process.stdout.isTTY = tty; });
+  process.env = { ...env, PATH: bin, DISPLAY: ':0', AGENTIC_BROWSER: join(bin, 'empty-profile') };
+  for (const name of ['CI', 'SSH_CONNECTION', 'SSH_TTY']) delete process.env[name];
+  process.stdout.isTTY = true;
+  const io = await accountIoOf({}, { env: { privateKey: `0x${'42'.repeat(32)}` } }, async () => '');
+  io.openUrl(STRIPE);
+  const opened = () => (existsSync(list) ? readFileSync(list, 'utf8') : '');
+  for (const end = Date.now() + 5_000; !opened().endsWith('\n') && Date.now() < end;) await new Promise((r) => setTimeout(r, 20));
+  assert.equal(opened(), `${STRIPE}\n`);
 });
 
 test('money for no agent in particular: the sentence ends after the balance', async () => {

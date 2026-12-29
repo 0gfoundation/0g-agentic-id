@@ -64,7 +64,6 @@ import type { AccountIo } from '../account/io';
 import { accountBehind } from '../account/setup';
 import { addedMicros, topUp } from '../account/topup';
 import { accountWaySteps } from '../account/wizard';
-import { findBrowser, openBrowser } from '../localBrowser';
 import type { AccountServiceWallet } from '../account/service';
 import { storageOp, askStorageCardAtDeploy, cardBeforeStart, dataMovedOf, walletPaysSaves, whereDecides } from '../storage';
 import { accountServiceFromEnv } from '../storage';
@@ -1425,7 +1424,7 @@ import { cellText, cleanCell, cleanStream, listCells, listHeader, listLayout, ow
 import { CONT_PROMPT, LiveTurn, PlainTurn, fitRow, liveKeys, textCols, wrapProse, wrapText, wrapWords, type LiveInput, type LiveState, type TurnView } from '../livePrompt';
 import { INK_PROMPT, pushScreen, MIN_COLS, MIN_ROWS, inkLoadError, loadInk, openInkScreen, type InkCard, type InkScreen, type Key as InkKey } from '../inkView';
 import { ownerRows, replyRows, toolName, toolRows, type ToolCallView } from '../transcript';
-import { fullResults, onBrowserHandoff } from '../handoff';
+import { fullResults, onBrowserHandoff, openPage } from '../handoff';
 import { makeWorkWatch, waitsOnOwner, type WaitingRecord } from '../taskNotices';
 import { OUTBOX_POLL_MS, makeOutboxSync, renderOutboxEvent, supportsHyperlinks, tildePath, type OutboxSync } from '../outboxSync';
 
@@ -6684,7 +6683,8 @@ async function accountMoney(ag: AgenticID): Promise<number | null | undefined> {
   return account && (account.balanceMicros ?? account.leftMicros ?? undefined);
 }
 
-async function accountIoOf(ag: AgenticID, ctx: CommandContext, ask: (q: string) => Promise<string>, irq?: Interrupt): Promise<AccountIo> {
+/** What the questions about a 0G account need of this command line. Exported for the tests. */
+export async function accountIoOf(ag: AgenticID, ctx: CommandContext, ask: (q: string) => Promise<string>, irq?: Interrupt): Promise<AccountIo> {
   const wallet = await payingWallet(ctx.env.privateKey);
   if (!wallet) throw new CliError('WALLET_REQUIRED', 'this needs your owner key, and none is set', { remedy: '`login` sets it' });
   return {
@@ -6694,7 +6694,7 @@ async function accountIoOf(ag: AgenticID, ctx: CommandContext, ask: (q: string) 
     wallet,
     accountService: async () => accountServiceOf(ag, accountServiceFromEnv()),
     // The address is printed too: no browser is no error.
-    openUrl: (url) => { const b = findBrowser(); if (b) void openBrowser(b, url).catch(() => undefined); },
+    openUrl: (url) => { openPage(url); },
     ...(irq ? { interruptible: <T>(wait: (signal: AbortSignal) => Promise<T>) => untilEsc(irq, wait) } : {}),
   };
 }
