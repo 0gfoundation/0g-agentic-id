@@ -143,6 +143,8 @@ type Result struct {
 	CommitBlock     uint64
 	Lost            string
 	LastWord        json.RawMessage
+	Owner           string
+	FirstData       []string
 }
 
 // authorization is the GET /provision answer.
@@ -177,6 +179,8 @@ type provisionResponse struct {
 	CommitBlock            uint64          `json:"commit_block,omitempty"`
 	Lost                   string          `json:"lost,omitempty"`
 	LastWord               json.RawMessage `json:"last_word,omitempty"`
+	Owner                  string          `json:"owner,omitempty"`
+	FirstData              []string        `json:"first_data,omitempty"`
 	EncryptedPQRoot        string          `json:"encrypted_pq_root,omitempty"`
 	HybridDataKeys         bool            `json:"hybrid_data_keys,omitempty"`
 }
@@ -573,7 +577,7 @@ func (c *claim) open(body []byte, hybrid bool) (Result, action) {
 	}
 	return Result{AgentSealPriv: agentKey, Settings: settingsBlob, StatusToken: binding.Token,
 		BootID: "0x" + hex.EncodeToString(c.bootID[:]), Credentials: credentialsBlob,
-		OwnerSince: ownerSince, OwnerSinceKnown: ownerSinceKnown, Storage: storageBlob, Commits: out.Commits, CommitBlock: out.CommitBlock, Lost: out.Lost, LastWord: out.LastWord,
+		OwnerSince: ownerSince, OwnerSinceKnown: ownerSinceKnown, Storage: storageBlob, Commits: out.Commits, CommitBlock: out.CommitBlock, Lost: out.Lost, LastWord: out.LastWord, Owner: out.Owner, FirstData: out.FirstData,
 		AgentKEM: agentKEM, HybridDataKeys: agentKEM != nil && out.HybridDataKeys}, proceed
 }
 

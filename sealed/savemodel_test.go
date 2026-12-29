@@ -39,6 +39,7 @@ import (
 
 	"seal-verify/internal/attestorhttp"
 	"seal-verify/internal/chain"
+	"seal-verify/internal/chain/chaintest"
 	"seal-verify/internal/commit"
 	"seal-verify/internal/config"
 	"seal-verify/internal/dataplane"
@@ -122,12 +123,27 @@ func (c *modelChain) mine() {
 }
 
 func (c *modelChain) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
+	w.Header().Set("Content-Type", "application/json")
+	var many []json.RawMessage
+	if json.Unmarshal(body, &many) != nil {
+		_ = json.NewEncoder(w).Encode(c.reply(body))
+		return
+	}
+	said := make([]any, len(many))
+	for i, one := range many {
+		said[i] = c.reply(one)
+	}
+	_ = json.NewEncoder(w).Encode(said)
+}
+
+func (c *modelChain) reply(body []byte) any {
 	var req struct {
 		ID     json.RawMessage   `json:"id"`
 		Method string            `json:"method"`
 		Params []json.RawMessage `json:"params"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&req)
+	_ = json.Unmarshal(body, &req)
 	c.mu.Lock()
 	if hangs := c.hangs; hangs != nil && req.Method == "eth_call" {
 		c.hangs = nil
@@ -141,8 +157,7 @@ func (c *modelChain) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if fail != "" {
 		out = map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32000, "message": fail}}
 	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(out)
+	return out
 }
 
 func quantity(n uint64) string { return "0x" + strconv.FormatUint(n, 16) }
@@ -217,7 +232,10 @@ func (c *modelChain) send(params []json.RawMessage) (any, string) {
 }
 
 func (c *modelChain) call(params []json.RawMessage, head uint64) (any, string) {
-	var call struct{ Input, Data string }
+	var call struct {
+		To          common.Address
+		Input, Data string
+	}
 	_ = json.Unmarshal(params[0], &call)
 	var tag string
 	_ = json.Unmarshal(params[1], &tag)
@@ -233,12 +251,33 @@ func (c *modelChain) call(params []json.RawMessage, head uint64) (any, string) {
 		in = call.Data
 	}
 	raw, _ := hex.DecodeString(strings.TrimPrefix(in, "0x"))
+	if call.To != chaintest.Multicall {
+		out, fail := c.one(raw, block)
+		return "0x" + hex.EncodeToString(out), fail
+	}
+	fails := ""
+	out, ok := chaintest.Answer(raw, block, func(_ common.Address, data []byte) ([]byte, bool) {
+		out, fail := c.one(data, block)
+		if fail == nodeFails {
+			fails = fail
+		}
+		return out, fail == ""
+	})
+	if !ok && fails == "" {
+		fails = "execution reverted"
+	}
+	return "0x" + hex.EncodeToString(out), fails
+}
+
+const nodeFails = "upstream request timeout"
+
+func (c *modelChain) one(raw []byte, block uint64) ([]byte, string) {
 	m, err := c.abi.MethodById(raw[:4])
 	if err != nil {
-		return nil, err.Error()
+		return nil, "execution reverted"
 	}
 	if c.failsNow(m.Name) {
-		return nil, "upstream request timeout"
+		return nil, nodeFails
 	}
 	v := c.at(block)
 	var out []byte
@@ -255,7 +294,7 @@ func (c *modelChain) call(params []json.RawMessage, head uint64) (any, string) {
 	if err != nil {
 		return nil, err.Error()
 	}
-	return "0x" + hex.EncodeToString(out), ""
+	return out, ""
 }
 
 type modelRow struct {
@@ -1569,6 +1608,8 @@ func (w *modelWorld) boot(crash int, after bool) {
 			return
 		}
 		res.hybridDataKeys = w.kem != nil
+		reads := readsFor(disk, res, w.sealID)
+		defer reads.close()
 		known, own, rerr := restoreRoles(w.ctx, disk, disk, p.agent, res, w.sealID)
 		if err = rerr; err != nil {
 			return

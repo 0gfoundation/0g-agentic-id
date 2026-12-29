@@ -55,6 +55,7 @@ type decryptedEntry struct {
 	DataKey   []byte
 	At        dataplane.Location
 	unread    bool
+	ahead     *readAhead
 }
 
 // storageDescription is the JSON wrapper inside dataDescription that points
@@ -93,13 +94,20 @@ func (e *decryptedEntry) read(ctx context.Context) error {
 	if !e.unread {
 		return nil
 	}
-	plaintext, err := fetch(ctx, e.Role, e.root(), e.DataKey, e.At)
+	plaintext, err := e.fetch(ctx, e.Role, e.root())
 	if err != nil {
 		return err
 	}
 	logger.Logf("OK   role %q read (%d bytes)", e.Role, len(plaintext))
 	e.Plaintext, e.unread = plaintext, false
 	return nil
+}
+
+func (e *decryptedEntry) fetch(ctx context.Context, what, root string) ([]byte, error) {
+	if content, ok := e.ahead.take(ctx, root); ok {
+		return content, nil
+	}
+	return fetch(ctx, what, root, e.DataKey, e.At)
 }
 
 func fetch(ctx context.Context, what, root string, dataKey []byte, at dataplane.Location) ([]byte, error) {
@@ -164,6 +172,11 @@ func untilIdle(parent context.Context, limit time.Duration) (ctx context.Context
 func restoreRoles(ctx context.Context, adapter framework.Framework, idata framework.Framework, agent *state.Agent, res *chainBootstrapResult, sealID string) (rec syncedRecord, own bool, err error) {
 	ctx, goesOn, rests, stop := untilIdle(ctx, restoreIdle)
 	defer stop()
+	for i := range res.entries {
+		reads := res.entries[i].ahead
+		reads.tells(goesOn)
+		defer reads.tells(nil)
+	}
 	defer func() {
 		if err != nil && ctx.Err() != nil {
 			err = transient(fmt.Errorf("%w (%w)", context.Cause(ctx), err))
@@ -296,15 +309,10 @@ func restoreManifestEntries(ctx context.Context, adapter framework.Framework, ro
 	if err != nil {
 		return fmt.Errorf("parse manifest: %w", err)
 	}
-	have := map[string]string{}
-	if had, err := manifest.Unmarshal(disk); err == nil {
-		for _, e := range had.Entries {
-			have[e.Path] = e.ContentHash
-		}
-	}
+	have := hashesIn(disk)
 	room := semaphore.NewWeighted(bytesAtOnce)
 	files, reading := errgroup.WithContext(ctx)
-	files.SetLimit(filesAtOnce)
+	files.SetLimit(atOnce(role.At))
 	var writing sync.Mutex
 	for _, entry := range m.Entries {
 		if hash, ok := have[entry.Path]; ok && hash == entry.ContentHash {
@@ -316,7 +324,7 @@ func restoreManifestEntries(ctx context.Context, adapter framework.Framework, ro
 		}
 		files.Go(func() error {
 			defer room.Release(size)
-			pt, err := loadManifestEntry(reading, entry, role.DataKey, role.At)
+			pt, err := loadManifestEntry(reading, entry, role)
 			if err != nil {
 				return err
 			}
@@ -335,11 +343,19 @@ func restoreManifestEntries(ctx context.Context, adapter framework.Framework, ro
 	return ctx.Err()
 }
 
-// loadManifestEntry downloads one manifest entry's blob and decrypts it with
-// its role's data_key.
-func loadManifestEntry(ctx context.Context, entry manifest.Entry, dataKey []byte, at dataplane.Location) ([]byte, error) {
+func hashesIn(disk []byte) map[string]string {
+	hashes := map[string]string{}
+	if m, err := manifest.Unmarshal(disk); err == nil {
+		for _, e := range m.Entries {
+			hashes[e.Path] = e.ContentHash
+		}
+	}
+	return hashes
+}
+
+func loadManifestEntry(ctx context.Context, entry manifest.Entry, role *decryptedEntry) ([]byte, error) {
 	if entry.StoragePtr.RootHash == "" {
 		return nil, fmt.Errorf("entry %q has empty storage_ptr.root_hash", entry.Path)
 	}
-	return fetch(ctx, fmt.Sprintf("entry %q", entry.Path), entry.StoragePtr.RootHash, dataKey, at)
+	return role.fetch(ctx, fmt.Sprintf("entry %q", entry.Path), entry.StoragePtr.RootHash)
 }

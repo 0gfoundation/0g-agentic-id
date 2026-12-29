@@ -18,6 +18,7 @@ import (
 	"seal-verify/internal/framework"
 	"seal-verify/internal/inference"
 	"seal-verify/internal/inferproxy"
+	"seal-verify/internal/layers"
 	"seal-verify/internal/logger"
 	"seal-verify/internal/platform"
 	"seal-verify/internal/privsep"
@@ -142,6 +143,7 @@ func (a *Adapter) Start(ctx context.Context, rt framework.RuntimeContext) (frame
 	})
 	doc := platform.AssembleAgentDoc(pc, a.FrameworkFacts())
 	be := bridgeEnv{
+		compiled:     layers.CompiledFor(pkgHash),
 		token:        token,
 		apiKey:       apiKey,
 		modelBaseURL: modelBaseURL,
@@ -298,6 +300,7 @@ type bridgeEnv struct {
 	webSearchOff string
 	// routesEnv carries the further subagent models (modelroutes.go routePlan.env).
 	routesEnv []string
+	compiled  string
 }
 
 // modelEndpoint is the endpoint sealed's inference route forwards the
@@ -426,6 +429,9 @@ func (be bridgeEnv) environ() []string {
 	if be.rt.Owner != "" {
 		env = append(env, "SEAL_OWNER="+strings.ToLower(be.rt.Owner))
 	}
+	if be.compiled != "" {
+		env = append(env, "NODE_COMPILE_CACHE="+be.compiled)
+	}
 	return append(env, be.rt.CredentialEnv()...)
 }
 
@@ -519,7 +525,7 @@ func waitForListen(ctx context.Context, addr string, timeout time.Duration, exit
 			return ctx.Err()
 		case <-exited:
 			return fmt.Errorf("the process exited before %s accepted connections", addr)
-		case <-time.After(500 * time.Millisecond):
+		case <-time.After(listenLook):
 		}
 	}
 }
@@ -580,6 +586,49 @@ func (a *Adapter) Readiness(ctx context.Context) error {
 		return fmt.Errorf("harness.Readiness: /healthz returned %d", resp.StatusCode)
 	}
 	return nil
+}
+
+const (
+	listenLook = 25 * time.Millisecond
+	readyLook  = 50 * time.Millisecond
+)
+
+var readyURL = fmt.Sprintf("http://127.0.0.1:%d/readyz", bridgePort)
+
+func (a *Adapter) Prepared(ctx context.Context) error {
+	client := &http.Client{Timeout: 3 * time.Second}
+	said := errors.New("no answer yet")
+	for {
+		status, err := readyStatus(ctx, client)
+		switch {
+		case err != nil:
+			said = err
+		case status == http.StatusOK:
+			return nil
+		case status == http.StatusServiceUnavailable:
+			said = errors.New("still starting")
+		default:
+			return framework.ErrNoReadySignal
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("harness.Prepared: %w: %w", ctx.Err(), said)
+		case <-time.After(readyLook):
+		}
+	}
+}
+
+func readyStatus(ctx context.Context, client *http.Client) (int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, readyURL, nil)
+	if err != nil {
+		return 0, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode, nil
 }
 
 // AuthResponse hands the verified owner its bearer token for /v1/*. The proxy

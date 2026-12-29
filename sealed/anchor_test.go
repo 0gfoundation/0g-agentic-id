@@ -2,16 +2,11 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"net/http"
-	"net/http/httptest"
 	"testing"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
-
-	"seal-verify/internal/chain"
 )
 
 func TestAnchorValidator(t *testing.T) {
@@ -73,36 +68,5 @@ func TestAnchorValidator_ContextCancelled(t *testing.T) {
 	}
 	if calls != 1 {
 		t.Fatalf("read called %d times, want 1", calls)
-	}
-}
-
-// chainBootstrap hands the dialled client to onDial before any later step can
-// fail, so /log.html still learns the chain id (explorer links) when the
-// bootstrap itself fails — here at the seal-id parse right after the dial.
-func TestChainBootstrap_OnDialRunsBeforeLaterFailure(t *testing.T) {
-	rpc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			ID     json.RawMessage `json:"id"`
-			Method string          `json:"method"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&req)
-		resp := map[string]any{"jsonrpc": "2.0", "id": req.ID}
-		if req.Method == "eth_chainId" {
-			resp["result"] = "0x40da" // 16602
-		} else {
-			resp["error"] = map[string]any{"code": -32601, "message": "method not found"}
-		}
-		_ = json.NewEncoder(w).Encode(resp)
-	}))
-	defer rpc.Close()
-
-	var dialled string
-	onDial := func(_ context.Context, c *chain.Client) { dialled = c.ChainID().String() }
-	res, err := chainBootstrap(rpc.URL, "0x00000000000000000000000000000000000000A9", "not-a-seal-id", nil, nil, "", 0, onDial)
-	if err == nil || res != nil {
-		t.Fatalf("chainBootstrap = %v, %v; want a seal-id error", res, err)
-	}
-	if dialled != "16602" {
-		t.Fatalf("onDial saw chain id %q, want 16602", dialled)
 	}
 }

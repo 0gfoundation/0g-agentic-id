@@ -39,12 +39,13 @@ import { keepLoadingIdentity } from './identity.mjs'
 import { unregisterServices } from './services.mjs'
 import { checkOwner, loadWebLogins, renewWebLogins, setToolCaller, startRenewing, startWebLogins } from './weblogin.mjs'
 
-const vnc = await startDisplay()
-setVnc(vnc)
+const display = startDisplay()
 // Nothing of a previous owner's stays (their standby link, sandbox-only logins), and the web
 // logins sealed keeps go into the storage-state file, before Playwright makes a context.
 const owner = await withTimeout(checkOwner(), 5000).catch(() => 'unreadable')
 await withTimeout(loadWebLogins(), 5000).catch((err) => log(`web logins: ${err.message}`))
+const vnc = await display
+setVnc(vnc)
 const child = startPlaywright({ vnc, extraArgs: process.argv.slice(2) })
 const shutdown = (code) => { child.cleanup(); stopDisplay(); unregisterServices().finally(() => process.exit(code)) }
 child.on('error', (err) => { log(`cannot start playwright-mcp: ${err.message}`); shutdown(1) })

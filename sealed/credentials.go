@@ -75,6 +75,9 @@ func startCredentials(cfg *config.Bootstrap, res *chainBootstrapResult, agentSea
 	}
 	client, agentID := res.client, res.agentID
 	liveOwner := func(ctx context.Context) (common.Address, error) {
+		if owner, isFresh := res.view.FreshOwner(viewStaysFresh); isFresh {
+			return owner, nil
+		}
 		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 		return client.OwnerOf(ctx, agentID)

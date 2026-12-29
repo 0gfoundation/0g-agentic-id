@@ -370,7 +370,7 @@ func TestStart_ReadsSeveralFilesAtOnce(t *testing.T) {
 	if w.boot(0, false); w.proc == nil {
 		t.Fatal("no start")
 	}
-	if len(w.memories()) != n || w.rel.most < 2 || w.rel.most > filesAtOnce {
+	if len(w.memories()) != n || w.rel.most < 2 || w.rel.most > filesAtOnceV2 {
 		t.Fatalf("%d files, %d requests at once at most", len(w.memories()), w.rel.most)
 	}
 	if took, oneByOne := time.Since(began), time.Duration(w.rel.requests)*w.rel.delay; took > oneByOne/2 {

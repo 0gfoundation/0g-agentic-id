@@ -7,7 +7,9 @@ import { abiString, agentIdFromProofHeader, identityRetryDelay, keepLoadingIdent
 import { SAVED_MAX, covers, coversCookie, filterState, renewedState } from '../src/sessions.mjs'
 import { clipAt, deadline, goneOutcome, readLink, writeLink } from '../src/owner.mjs'
 import { currentTabUrl, pickAgentPage } from '../src/cdp.mjs'
-import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { clearDisplay } from '../src/display.mjs'
+import { spawn } from 'node:child_process'
+import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -363,4 +365,26 @@ test('a box the owner answered and that then left the page counts as answered, a
   assert.equal(goneOutcome({ touched: true }), 'answered')
   assert.equal(goneOutcome({ touched: false }), 'cleared')
   assert.equal(goneOutcome({}), 'cleared')
+})
+
+test('the lock of a former screen: only a screen that still runs is stopped, whoever has its number now', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'display-'))
+  const other = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' })
+  const ended = new Promise((r) => other.once('exit', (_, signal) => r(signal)))
+  try {
+    const lock = join(tmp, '.X99-lock')
+    writeFileSync(lock, `${String(other.pid).padStart(10)}\n`)
+    const from = Date.now()
+    await clearDisplay(99, { tmp })
+    assert.ok(Date.now() - from < 200, 'nothing to wait for')
+    assert.equal(other.exitCode ?? other.signalCode, null, 'a process that is no screen was stopped')
+    assert.equal(existsSync(lock), false)
+    writeFileSync(lock, `${other.pid}\n`)
+    let gone = false
+    ended.then(() => { gone = true })
+    await clearDisplay(99, { tmp, isServer: (pid) => pid === other.pid && !gone })
+    assert.equal(await ended, 'SIGTERM')
+    assert.equal(existsSync(lock), false)
+    await clearDisplay(98, { tmp })
+  } finally { other.kill('SIGKILL'); rmSync(tmp, { recursive: true, force: true }) }
 })

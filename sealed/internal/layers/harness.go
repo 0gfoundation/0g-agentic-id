@@ -82,6 +82,19 @@ func HarnessInstalled(hash string) bool {
 	return err == nil && fi.IsDir()
 }
 
+var CompiledDir = "/opt/0g-harness-cache"
+
+func CompiledFor(hash string) string {
+	if h, ok := ParseHash(hash); !ok || h != hash {
+		return ""
+	}
+	dir := filepath.Join(CompiledDir, hash)
+	if fi, err := privsep.Lstat(dir); err != nil || !fi.IsDir() {
+		return ""
+	}
+	return dir
+}
+
 // HarnessSelection is the record of which package runs: Current, and the
 // one it replaced, which a failed switch goes back to.
 type HarnessSelection struct {
@@ -163,6 +176,9 @@ func PrunePackages(keep ...string) {
 	for _, e := range entries {
 		name := e.Name()
 		if _, isPackage := ParseHash(name); !isPackage || name != strings.ToLower(name) || kept[name] {
+			continue
+		}
+		if CompiledFor(name) != "" {
 			continue
 		}
 		if err := privsep.RemoveAll(filepath.Join(PackagesDir, name)); err != nil {

@@ -27,6 +27,19 @@ function locate() {
 let xvnc = null
 export const stopDisplay = () => { try { xvnc?.kill() } catch {} }
 
+const isXvnc = (pid) => { try { return /Xtigervnc|Xvnc/.test(readFileSync(`/proc/${pid}/cmdline`, 'latin1').split('\0')[0]) } catch { return false } }
+
+export async function clearDisplay(display, { isServer = isXvnc, tmp = '/tmp' } = {}) {
+  const lock = join(tmp, `.X${display}-lock`)
+  let pid = 0
+  try { pid = Number(readFileSync(lock, 'utf8').trim()) || 0 } catch {}
+  if (pid && isServer(pid)) {
+    try { process.kill(pid) } catch {}
+    for (let i = 0; i < 40 && isServer(pid); i++) await sleep(25)
+  }
+  try { rmSync(lock, { force: true }) } catch {}
+}
+
 // -> true when the display is up (DISPLAY=:N for the browser), false for screenshots.
 export async function startDisplay() {
   if (NO_VNC) return false
@@ -34,15 +47,14 @@ export async function startDisplay() {
     const x = locate()
     if (!x) { log('no Xtigervnc: screenshot live view'); return false }
     try { mkdirSync('/tmp/.X11-unix', { mode: 0o1777 }) } catch {}
-    // A server left by an earlier run (same user) holds the display: stop it.
-    try { const pid = Number(readFileSync(`/tmp/.X${DISPLAY_NUM}-lock`, 'utf8').trim()); if (pid) { try { process.kill(pid) } catch {} ; await sleep(500) } ; rmSync(`/tmp/.X${DISPLAY_NUM}-lock`, { force: true }) } catch {}
+    await clearDisplay(DISPLAY_NUM)
     // No clipboard either way and no resizing from a viewer: the owner gets pixels and input only.
     xvnc = spawn(x.bin, [`:${DISPLAY_NUM}`, '-rfbport', String(VNC_PORT), '-localhost', '-SecurityTypes', 'None', '-geometry', `${SCREEN.w}x${SCREEN.h}`, '-depth', '24', '-AlwaysShared',
       '-AcceptCutText=0', '-SendCutText=0', '-SendPrimary=0', '-AcceptSetDesktopSize=0'], { env: x.env, stdio: ['ignore', 'ignore', 'pipe'] })
     let errText = ''; xvnc.stderr.on('data', (d) => { errText = (errText + d).slice(-2000) })
     xvnc.on('error', (err) => { log(`Xvnc cannot start: ${err.message}`); xvnc = null })
     xvnc.on('exit', (code) => { log(`Xvnc exited (${code}): ${errText.split('\n').filter((l) => /error|fatal|fail/i.test(l)).slice(-3).join(' | ')}`); xvnc = null })
-    for (let i = 0; i < 50; i++) { if (await portOpen(VNC_PORT)) return true; if (!xvnc) return false; await sleep(100) }
+    for (let i = 0; i < 200; i++) { if (await portOpen(VNC_PORT)) return true; if (!xvnc) return false; await sleep(25) }
     log('Xvnc did not open its port: screenshot live view'); return false
   } catch (err) { log(`VNC unavailable (${err.message}): screenshot live view`); return false }
 }

@@ -183,78 +183,24 @@ func TestReads_NeverGoBack(t *testing.T) {
 	}
 }
 
-func TestReads_ABootIsPatient(t *testing.T) {
-	n := atNode(t)
-	n.client.NotBefore(100)
-	n.head, n.ahead = 80, 1
-	if _, err := n.client.IntelligentDatasOf(context.Background(), agent); !errors.Is(err, ErrBehind) {
-		t.Fatalf("err = %v", err)
-	}
-	n.head = 80
-	n.client.BePatient(true)
-	if _, err := n.client.IntelligentDatasOf(context.Background(), agent); err != nil {
-		t.Fatal(err)
-	}
-	n.client.BePatient(false)
-	n.head = 80
-	if _, err := n.client.IntelligentDatasOf(context.Background(), agent); !errors.Is(err, ErrBehind) {
-		t.Fatalf("still patient: %v", err)
-	}
-}
-
 func TestReads_ABlockNumberThatFailsIsAskedForAgain(t *testing.T) {
 	n := atNode(t)
 	for _, c := range []struct {
-		fails   int
-		patient bool
-		ok      bool
-	}{{1, false, true}, {readTries - 1, false, true}, {readTries, false, false}, {patientFor - 1, true, true}, {patientFor, true, false}} {
+		fails int
+		ok    bool
+	}{{1, true}, {readTries - 1, true}, {readTries, false}} {
 		n.fails = map[string]int{"eth_blockNumber": c.fails}
-		n.client.BePatient(c.patient)
 		_, err := n.client.IntelligentDatasOf(context.Background(), agent)
 		if c.ok != (err == nil) || err != nil && !strings.Contains(err.Error(), "block number: upstream request timeout") {
 			t.Fatalf("%+v: %v", c, err)
 		}
 	}
 	n.fails = map[string]int{"eth_blockNumber": 1000}
+	ReadPause = time.Second
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
 	if _, err := n.client.IntelligentDatasOf(ctx, agent); !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "block number") {
 		t.Fatalf("err = %v", err)
-	}
-}
-
-func TestOwnerAtHead_IsReadAsPatientlyAsTheEntries(t *testing.T) {
-	n := atNode(t)
-	n.client.NotBefore(100)
-	n.head, n.ahead = 97, 1
-	n.fails = map[string]int{"eth_call": 1}
-	owner, err := n.client.OwnerAtHead(context.Background(), agent)
-	if err != nil || owner.Big().Uint64() < 100 {
-		t.Fatalf("owner as of block %d, %v", owner.Big(), err)
-	}
-	n.head, n.ahead = 90, 0
-	if _, err := n.client.OwnerAtHead(context.Background(), agent); !errors.Is(err, ErrBehind) {
-		t.Fatalf("err = %v", err)
-	}
-}
-
-func TestDialPatiently(t *testing.T) {
-	n := atNode(t)
-	srv := httptest.NewServer(n)
-	defer srv.Close()
-	for fails, ok := range map[int]bool{patientFor - 1: true, patientFor: false} {
-		n.fails = map[string]int{"eth_chainId": fails}
-		c, err := DialPatiently(context.Background(), srv.URL, "0x00000000000000000000000000000000000000A9")
-		if ok != (err == nil) || ok && c.ChainID().Uint64() != 0x40da {
-			t.Fatalf("%d failures: %v", fails, err)
-		}
-	}
-	n.fails = map[string]int{"eth_chainId": 1000}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer cancel()
-	if _, err := DialPatiently(ctx, srv.URL, "0x00000000000000000000000000000000000000A9"); err == nil {
-		t.Fatal("no error")
 	}
 }
 
@@ -295,20 +241,6 @@ func TestReads_EntriesAndKeysAreOfOneBlock(t *testing.T) {
 	n.ahead, n.head = 0, 100
 	if _, _, err = n.client.StateOf(context.Background(), agent); err == nil {
 		t.Fatal("an entry without a key")
-	}
-}
-
-func TestWaitForFloor(t *testing.T) {
-	n := atNode(t)
-	n.client.NotBefore(110)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
-	defer cancel()
-	if err := n.client.WaitForFloor(ctx); !errors.Is(err, ErrBehind) {
-		t.Fatalf("err = %v", err)
-	}
-	n.ahead = 2
-	if err := n.client.WaitForFloor(context.Background()); err != nil || n.head < 110 {
-		t.Fatalf("at %d: %v", n.head, err)
 	}
 }
 

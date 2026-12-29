@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"seal-verify/internal/logger"
@@ -287,30 +288,73 @@ func (f ModelFacts) TakesImages() (takes, known bool) {
 }
 
 func fetchZGCatalogEntry(ctx context.Context, model string) (zgCatalogEntry, bool) {
-	reqCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, zgModelsURL, nil)
-	if err != nil {
+	entries, ok := catalogNow(ctx)
+	if !ok {
 		return zgCatalogEntry{}, false
 	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return zgCatalogEntry{}, false
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return zgCatalogEntry{}, false
-	}
-	var payload struct {
-		Data []zgCatalogEntry `json:"data"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-		return zgCatalogEntry{}, false
-	}
-	for _, e := range payload.Data {
+	for _, e := range entries {
 		if e.ID == model {
 			return e, true
 		}
 	}
 	return zgCatalogEntry{}, false
+}
+
+type catalogRun struct {
+	url     string
+	started time.Time
+	done    chan struct{}
+	entries []zgCatalogEntry
+	ok      bool
+}
+
+const catalogStaysFresh = time.Minute
+
+var catalogAhead atomic.Pointer[catalogRun]
+
+func FetchCatalogAhead(ctx context.Context) {
+	run := &catalogRun{url: zgModelsURL, started: time.Now(), done: make(chan struct{})}
+	catalogAhead.Store(run)
+	go func() {
+		defer close(run.done)
+		run.entries, run.ok = readCatalog(ctx, run.url)
+	}()
+}
+
+func catalogNow(ctx context.Context) ([]zgCatalogEntry, bool) {
+	if run := catalogAhead.Load(); run != nil && run.url == zgModelsURL && time.Since(run.started) < catalogStaysFresh {
+		select {
+		case <-run.done:
+			if run.ok {
+				return run.entries, true
+			}
+		case <-ctx.Done():
+			return nil, false
+		}
+	}
+	return readCatalog(ctx, zgModelsURL)
+}
+
+func readCatalog(ctx context.Context, url string) ([]zgCatalogEntry, bool) {
+	reqCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, false
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, false
+	}
+	var payload struct {
+		Data []zgCatalogEntry `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return nil, false
+	}
+	return payload.Data, true
 }

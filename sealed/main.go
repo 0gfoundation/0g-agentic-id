@@ -44,6 +44,7 @@ import (
 	"seal-verify/internal/config"
 	"seal-verify/internal/credentials"
 	"seal-verify/internal/credproxy"
+	"seal-verify/internal/dataplane"
 	"seal-verify/internal/framework"
 	"seal-verify/internal/framework/harness"
 	"seal-verify/internal/hybridkem"
@@ -212,6 +213,8 @@ func provisionGate(cfg *config.Bootstrap, privsepRequired func() error) string {
 // but never crash the process (main keeps the HTTP server up so /log is
 // reachable even when bootstrap can't complete).
 func runMainPipeline(cfg *config.Bootstrap, adapter manager.Adapter, agent *state.Agent, sealedProxy *proxy.Server, started time.Time) {
+	boot := beginBoot(cfg)
+	defer boot.end()
 	logger.Logf("--- Provisioning from attestor: %s ---", cfg.AttestorURL)
 	prov := provision.FromAttestor(provision.Boot{
 		AttestorURL:     cfg.AttestorURL,
@@ -252,24 +255,22 @@ func runMainPipeline(cfg *config.Bootstrap, adapter manager.Adapter, agent *stat
 		return
 	}
 
+	if len(prov.FirstData) > 0 {
+		dataplane.Kept(prov.FirstData, firstDataFrom(cfg.AttestorURL))
+	}
+
 	logger.Logf("")
 	logger.Logf("--- Bootstrap from AgenticID %s (rpc %s, fallback indexer %s) ---",
 		cfg.ContractAddr, cfg.ChainRPC, cfg.FallbackIndexer)
 
-	onDial := func(ctx context.Context, c *chain.Client) {
-		// The HTML log pages link hex tokens to this chain's explorer (none
-		// for a chain they don't know). Recorded as soon as the client has
-		// dialled, so a later bootstrap failure still renders linked.
+	onOpen := func(ctx context.Context, c *chain.Client, view chain.View) {
 		if c.ChainID() != nil {
 			sealedProxy.SetChainID(c.ChainID().String())
 		}
-		// Never sign for a validator that does not verify against this
-		// container's AgenticID: unanchored ⇒ "" ⇒ the no-proof path.
-		cfg.VerifiedFeedbackAddr = anchorValidator(ctx, c.IdentityRegistryOf, c.ContractAddr(),
-			cfg.VerifiedFeedbackAddr, validatorAnchorAttempts, validatorAnchorBackoff)
+		cfg.VerifiedFeedbackAddr = provenValidator(ctx, c, view, cfg.VerifiedFeedbackAddr)
 	}
 	notBefore := max(prov.CommitBlock, lastSeenBlock(cfg.Attestation.SealID))
-	res, err := chainBootstrap(cfg.ChainRPC, cfg.ContractAddr, cfg.Attestation.SealID, agentSealPriv, prov.AgentKEM, cfg.FallbackIndexer, notBefore, onDial)
+	res, err := bootstrapFrom(boot.chain, agentSealPriv, prov.AgentKEM, cfg.FallbackIndexer, notBefore, prov.Owner, onOpen)
 	if err != nil {
 		logger.Logf("FAIL bootstrap: %v", err)
 		report.Status(cfg.AttestorURL, agentSealPriv, cfg.Attestation.SealID, startFailureLevel(cfg, err), "bootstrap: "+err.Error(), cfg.StatusBinding)
@@ -281,6 +282,8 @@ func runMainPipeline(cfg *config.Bootstrap, adapter manager.Adapter, agent *stat
 		return
 	}
 	res.hybridDataKeys = prov.HybridDataKeys
+	reads := readsFor(adapter, res, cfg.Attestation.SealID)
+	defer reads.close()
 	noteWhatIsLost(prov.Lost, prov.LastWord, res.entries)
 
 	// The owner's sealed secret env needs both agentSeal_priv (Phase 1) and
@@ -301,7 +304,7 @@ func runMainPipeline(cfg *config.Bootstrap, adapter manager.Adapter, agent *stat
 		if doc, err := settings.Parse(prov.Settings); err == nil && doc.Versions != nil {
 			picks = *doc.Versions
 		}
-		lr = newLayeredRuntime(cfg, res.client)
+		lr = newLayeredRuntime(cfg, bootLists{view: res.view, live: res.client})
 		ctx, cancel := context.WithTimeout(context.Background(), applyTimeout)
 		if target, ok := lr.sealedTarget(ctx, picks.Sealed); ok && lr.switchSealed(ctx, target) {
 			lr.awaitHandOver()
@@ -407,6 +410,9 @@ func runMainPipeline(cfg *config.Bootstrap, adapter manager.Adapter, agent *stat
 	untilHeard(func() bool {
 		return tellStatus(cfg.AttestorURL, agentSealPriv, cfg.Attestation.SealID, cfg.StatusBinding)
 	})
+	if cfg.Trial {
+		time.Sleep(settleDelay)
+	}
 	confirmTrial(cfg)
 	sealedSettled.Store(true)
 	if lr != nil {
@@ -432,6 +438,9 @@ func applySecretEnv(cfg *config.Bootstrap, agentSealPriv []byte, res *chainBoots
 	var readOwner func() (string, error)
 	if res.client != nil && res.agentID != nil {
 		readOwner = func() (string, error) {
+			if owner, isFresh := res.view.FreshOwner(viewStaysFresh); isFresh {
+				return owner.Hex(), nil
+			}
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			owner, err := res.client.OwnerOf(ctx, res.agentID)
@@ -501,6 +510,14 @@ attempt:
 	return ""
 }
 
+func provenValidator(ctx context.Context, c *chain.Client, view chain.View, validator string) string {
+	read := c.IdentityRegistryOf
+	if view.Unproven == nil {
+		read = func(context.Context, common.Address) (common.Address, error) { return view.Identity, nil }
+	}
+	return anchorValidator(ctx, read, c.ContractAddr(), validator, validatorAnchorAttempts, validatorAnchorBackoff)
+}
+
 // chainBootstrapResult bundles the outputs of Phase 2.
 //
 // client is intentionally NOT closed by chainBootstrap — the uploader
@@ -511,105 +528,12 @@ type chainBootstrapResult struct {
 	owner   string
 	agentID *big.Int
 	client  *chain.Client
+	view    chain.View
 	// agentKEM is the agent's ML-KEM key, which opens hybrid data keys; nil
 	// without a post-quantum root (provision.Result.AgentKEM).
 	agentKEM *hybridkem.Key
 	// hybridDataKeys: provision.Result.HybridDataKeys.
 	hybridDataKeys bool
-}
-
-// chainBootstrap executes Phase 2 (mint observation, intelligentDatasOf,
-// sealedKeysOf, ownerOf). Returns nil + error on any unrecoverable failure;
-// one of the chain's node is transient. onDial (may be nil) runs once the
-// chain client has dialled, before any later step can fail. The chain is read
-// at notBefore or later: the block of the agent's last save, as far as the
-// attestor or this container's record knows it.
-func chainBootstrap(rpcURL, contractHex, sealIDHex string, agentSealPriv []byte, agentKEM *hybridkem.Key, fallbackIndexer string, notBefore uint64, onDial func(context.Context, *chain.Client)) (*chainBootstrapResult, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), bootstrapTimeout)
-	defer cancel()
-
-	c, err := chain.DialPatiently(ctx, rpcURL, contractHex)
-	if err != nil {
-		return nil, transient(err)
-	}
-	if onDial != nil {
-		onDial(ctx, c)
-	}
-	// NOTE: client lifetime intentionally extends past this function so
-	// the uploader can reuse it. The bootstrap process never exits cleanly,
-	// so there's no leak to worry about.
-
-	sealID32, err := chain.HexSealID(sealIDHex)
-	if err != nil {
-		c.Close()
-		return nil, err
-	}
-
-	agentID, err := c.WaitForMint(ctx, sealID32)
-	if err != nil {
-		c.Close()
-		return nil, transient(fmt.Errorf("wait for mint: %w", err))
-	}
-	logger.Logf("OK   minted agent_id: %s", agentID.String())
-
-	c.BePatient(true)
-	defer c.BePatient(false)
-	if notBefore > 0 {
-		c.NotBefore(notBefore)
-		wctx, cancel := context.WithTimeout(ctx, floorTimeout)
-		err := c.WaitForFloor(wctx)
-		cancel()
-		if err != nil {
-			c.Close()
-			return nil, transient(err)
-		}
-	}
-
-	iDatas, sealedKeys, err := c.StateOf(ctx, agentID)
-	if err != nil {
-		c.Close()
-		return nil, transient(fmt.Errorf("intelligentDatasOf and sealedKeysOf: %w", err))
-	}
-	logger.Logf("OK   intelligent_datas: %d entries with their sealedKeys", len(iDatas))
-
-	entries := make([]decryptedEntry, 0, len(iDatas))
-	allOK := true
-	for i, d := range iDatas {
-		// A clone's upstream record is sealed's own (uploader.UpstreamRole):
-		// no adapter restores it, and an upstream merge reads it from chain
-		// when it runs (internal/merge). The uploader carries it as it is.
-		if isUpstreamRecord(d.DataDescription) {
-			logger.Logf("bootstrap[%d] role=%q: the clone's upstream record; read when merging, not restored", i, uploader.UpstreamRole)
-			continue
-		}
-		entry, err := openEntry(i, d, sealedKeys[i], agentSealPriv, agentKEM, fallbackIndexer)
-		if err != nil {
-			logger.Logf("FAIL bootstrap[%d] %v", i, err)
-			allOK = false
-			continue
-		}
-		entries = append(entries, entry)
-	}
-	if !allOK {
-		c.Close()
-		return nil, fmt.Errorf("one or more iData entries cannot be opened")
-	}
-
-	owner, err := c.OwnerAtHead(ctx, agentID)
-	if err != nil {
-		c.Close()
-		return nil, transient(fmt.Errorf("ownerOf(%s): %w", agentID.String(), err))
-	}
-	logger.Logf("OK   agent owner: %s", owner.Hex())
-
-	logger.Logf("OK   bootstrap complete")
-	return &chainBootstrapResult{
-		entries:  entries,
-		owner:    owner.Hex(),
-		agentID:  agentID,
-		client:   c,
-		agentKEM: agentKEM,
-	}, nil
 }
 
 // startAgent dispatches each decrypted entry to the framework adapter, seeds
@@ -1260,21 +1184,14 @@ func startAgent(
 		sealedProxy.SetCompact(compactor.CompactSession)
 	}
 
-	// Once the agent has spawned, give the framework a moment to apply its
-	// own defaults to whatever sections we didn't pre-populate (e.g. memory
-	// engine, session config, plugins on a fresh install). Then re-seed:
-	// the post-settle disk state is the baseline the watcher compares
-	// against so the framework's natural defaults aren't reported as drift.
-	//
-	// During the gap between mgr.Start returning and re-seeding, /hello
-	// continues to serve the pre-seed values. Slightly stale but valid.
-	logger.Logf("--- iData seed phase 2: waiting %s for %s to settle ---", settleDelay, adapter.Name())
-	time.Sleep(settleDelay)
-	logger.Logf("--- iData seed phase 2: post-settle baseline capture ---")
-	if err := seedCurrentSnapshots(ctx, idata, agent); err != nil {
-		return fmt.Errorf("re-seed after settle: %w", err)
+	if !prepared(adapter, reportStatus) {
+		logger.Logf("--- iData seed phase 2: waiting %s for %s to settle ---", settleDelay, adapter.Name())
+		time.Sleep(settleDelay)
+		if err := seedCurrentSnapshots(ctx, idata, agent); err != nil {
+			return fmt.Errorf("re-seed after settle: %w", err)
+		}
+		logger.Logf("OK   baseline captured: %d roles total", len(roles))
 	}
-	logger.Logf("OK   baseline captured: %d roles total", len(roles))
 
 	// Start the iData watcher. OnDrift fires whenever a tick discovers any
 	// role whose disk hash diverges from chainSnapshot (current != chain).
@@ -1475,12 +1392,46 @@ func commitSucceeded(attestorURL string, agentSealPriv []byte, sealID string, bi
 	}
 }
 
-// settleDelay is how long bootstrap waits after mgr.Start succeeds
-// before snapshotting the disk state as the watcher's drift baseline.
-// Frameworks may rewrite their config once on first boot to apply defaults
-// to sections we didn't populate; capturing too early treats those
-// auto-applied defaults as false drift on the first watcher tick.
 const settleDelay = 5 * time.Second
+
+var preparedWithin = time.Minute
+
+const takesNoMessages = "the agent's program runs, but it does not take messages yet; its log says why"
+
+func prepared(adapter framework.Framework, changed func()) bool {
+	p, ok := adapter.(framework.Preparer)
+	if !ok {
+		return false
+	}
+	asked := time.Now()
+	ask := func(within time.Duration) error {
+		ctx, cancel := context.WithTimeout(context.Background(), within)
+		defer cancel()
+		err := p.Prepared(ctx)
+		if err == nil {
+			logger.Logf("OK   %s takes messages (%s after it opened)", adapter.Name(), time.Since(asked).Round(time.Millisecond))
+		}
+		return err
+	}
+	err := ask(preparedWithin)
+	if errors.Is(err, framework.ErrNoReadySignal) {
+		return false
+	}
+	if err == nil {
+		return true
+	}
+	logger.Logf("WARN %s has not said within %s that it takes messages (%v)", adapter.Name(), preparedWithin, err)
+	currentStatus.NotReady(takesNoMessages)
+	go func() {
+		for err != nil && !errors.Is(err, framework.ErrNoReadySignal) {
+			err = ask(preparedWithin)
+		}
+		if currentStatus.NotReady("") {
+			changed()
+		}
+	}()
+	return true
+}
 
 // seedCurrentSnapshots reads disk via adapter.EvolutionFor for each
 // declared role, hashes the output, and pushes it into currentSnapshot.

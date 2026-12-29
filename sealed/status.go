@@ -63,6 +63,7 @@ type runtimeStatus struct {
 	// settings choose cannot be used (modelkey.go). Cleared once a key
 	// renders, whichever start path rendered it.
 	modelKeyIssue string
+	notReady      string
 	saveIssue     string
 	startsAgain   string
 	lost          string
@@ -115,6 +116,9 @@ func (s *runtimeStatus) withoutTheLoss() (string, string) {
 	if s.level == "running" && s.settingsIssue != "" {
 		return "warning", s.settingsIssue
 	}
+	if s.level == "running" && s.notReady != "" {
+		return "warning", s.notReady
+	}
 	if s.level == "running" && s.saveIssue != "" {
 		return "warning", s.saveIssue
 	}
@@ -166,6 +170,14 @@ func (s *runtimeStatus) Pin(message string) bool {
 	defer s.mu.Unlock()
 	changed := s.pinned != message
 	s.pinned = message
+	return changed
+}
+
+func (s *runtimeStatus) NotReady(message string) (changed bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	changed = s.notReady != message
+	s.notReady = message
 	return changed
 }
 

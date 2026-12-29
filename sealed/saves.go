@@ -28,7 +28,6 @@ const (
 	upstreamCopyFile  = "upstream.json"
 	upstreamNextFile  = "upstream-next.json"
 	storedListsFile   = "stored-lists.json"
-	floorTimeout      = 2 * time.Minute
 	stopBeforeSave    = 4 * time.Second
 	restartWait       = time.Second
 	waitsLong         = 30 * time.Minute
@@ -38,6 +37,8 @@ const (
 	storedListsLimit  = 32 << 20
 	untoldLossFile    = "untold-loss"
 )
+
+var floorTimeout = 2 * time.Minute
 
 type saves struct {
 	upload  *uploader.Uploader
