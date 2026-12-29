@@ -479,6 +479,8 @@ NFT owner 可以给已铸造的 agent 指定一名运行时 operator（一份签
 | `ATTESTOR_SANDBOX_PROVIDER_ADDR` | 仅开发覆盖（`MOCK_TEE=true`）；生产按 sandbox appId 发现 app_signer |
 | `ATTESTOR_SANDBOX_BROKER_APP_ID` / `ATTESTOR_SANDBOX_BROKER_URL` | 沙箱 broker 的 TappRegistry app id 和 URL，两值同设同空。设置后，owner 也可以从 0G 账户付费买沙箱：attestor 认证 broker 的 app signer 后替 owner 下单，并按它公开的 provider 清单决定哪些 provider 能承载 agent。非 `MOCK_TEE` 时 URL 必须是 `https`，且不能带账号、查询串或 fragment。broker 不可用不影响 api 或 worker 启动 |
 | `ATTESTOR_SANDBOX_IMAGE_HASHES` | JSON 对象，快照名 → `sha256:<64 位十六进制>`。创建时若命名了这里的快照，订单改为向 broker 指定该镜像而不是名字，这样所有提供此镜像的 provider 都能承载。运维说明见 [docs/sandbox-broker.md](docs/sandbox-broker.md) |
+| `ATTESTOR_ACCOUNT_URL` / `ATTESTOR_ACCOUNT_SIGNIN_DOMAIN` / `ATTESTOR_STORAGE_V2_RELAYER` / `ATTESTOR_STORAGE_V2_PAYOUTS` | 用 0G 账户付 agent 的存储费时要连的地方，四个一起设或都不设：账户服务的 URL；登录文本里写的域名；存储服务的 URL，每把 key 都给发往它的请求签名；标明是哪一套部署的合约地址（它在被签名的内容里，从不以 relayer 说的为准）。两个 URL 必须是 `https`，只有回环地址可以用 `http`。设置后，owner 可以用 0G 账户给 agent 开亲情卡（[docs/storage-accounts.md](docs/storage-accounts.md)）；不设时，所有 agent 照旧存储 |
+| `ATTESTOR_STORAGE_CARD_MICROS` | 开卡的人没写金额时，一张卡每月的额度（默认 1,000,000 micro-USD）。这个额度也限制 agent 能存多少：每 GiB 每月 50,000 micro-USD 时是 20 GiB |
 | `ATTESTOR_SANDBOX_SERVING_ADDR` | SandboxServing 合约地址（前端 deploy gate 查 owner 余额 ≥ 0.1 OG 用）|
 | `ATTESTOR_SANDBOX_ENDPOINT` | Dev-only locator; production uses the authorized on-chain HTTPS URL |
 | `ATTESTOR_SANDBOX_SNAPSHOT` | 新 agent 容器创建时用的 sealed runtime snapshot，命名为 `agentdna-base-<镜像 digest 的前 8 位十六进制>`。版本换了镜像时指向新快照（[`RELEASING.zh.md`](../RELEASING.zh.md) §4）|

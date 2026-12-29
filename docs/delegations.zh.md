@@ -233,6 +233,7 @@ envelope，从不查询这项授权。attestor 以自身 app 身份签名的每�
 | attestor 路由 | 权限 | owner | `session` 记录 | `operator` 记录 | v1 操作者 |
 |---|---|---|---|---|---|
 | `GET` / `POST /settings` | `settings` | 可 | 可 | 可 | 不可 |
+| `GET` / `POST /storage/account`、`POST /storage/account/accept` | `settings` | 可 | 可 | 可 | 不可 |
 | `GET` / `POST /credentials`、`GET /credentials/pending` | `credentials` | 可 | 可 | 不可 | 不可 |
 | `GET /credentials/notify` | `status` | 可 | 可 | 不可 | 不可 |
 | `POST /credentials/notify` | —（属主亲签） | 可 | 不可 | 不可 | 不可 |
@@ -244,6 +245,10 @@ envelope，从不查询这项授权。attestor 以自身 app 身份签名的每�
 | `POST /delegations`（注册） | 记录自身的签名 | | | | |
 | `POST /delegations/revoke` | — | 可 | 自己的记录 | 自己的记录 | 不可 |
 | `GET /delegations/revoked` | 无（公开的 id 与截断点） | 可 | 可 | 可 | — |
+
+凭记录调用 `POST /storage/account/accept` 时，只有在属主的存储卡没有一张
+生效时才能接受新卡；要换掉一张仍在生效的卡，须由属主亲自签名
+（403 `wallet_signature_needed`）。
 
 资金与所有权从不接受记录：`POST /deploy`、`POST /clone`、`PUT /operator`、
 `POST /credentials/notify`、`POST /retry` 以及所有 AgenticID 合约调用都忽略

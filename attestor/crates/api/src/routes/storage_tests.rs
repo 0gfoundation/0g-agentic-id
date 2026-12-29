@@ -232,12 +232,22 @@ fn storage_headers_at(
 /// A session record of `owner` for `holder`, with these permissions, both
 /// presented with the storage headers.
 fn login_headers(setup: &Setup, permissions: &[&str], act: &StorageAct) -> HeaderMap {
+    record_headers(setup, "session", &[], permissions, act)
+}
+
+fn record_headers(
+    setup: &Setup,
+    kind: &str,
+    agents: &[SealId],
+    permissions: &[&str],
+    act: &StorageAct,
+) -> HeaderMap {
     let now = Utc::now().timestamp();
     let record = DelegationWire {
         owner: setup.owner.address(),
         holder: setup.holder.address(),
-        kind: "session".into(),
-        agents: vec![],
+        kind: kind.into(),
+        agents: agents.iter().map(|seal| format!("{seal:#x}")).collect(),
         permissions: permissions.iter().map(|p| p.to_string()).collect(),
         expires_at: now + 86_400,
         issued_at: now,
@@ -399,6 +409,74 @@ async fn a_settings_login_is_taken_and_the_wallet_did_not_sign() {
         )),
         "{calls:?}"
     );
+}
+
+async fn ask(state: &AppState, act: &StorageAct, headers: HeaderMap) -> (StatusCode, Value) {
+    match act {
+        StorageAct::Read => get_account(state, headers).await,
+        StorageAct::Open => open_account(state, headers).await,
+        StorageAct::Accept(offer) => accept_offer(state, offer, headers).await,
+    }
+}
+
+fn every_act() -> [StorageAct; 3] {
+    [
+        StorageAct::Read,
+        StorageAct::Open,
+        StorageAct::Accept(OFFER.into()),
+    ]
+}
+
+/// An application that the owner lets change this agent's settings acts for
+/// them here too, and is told apart from their wallet.
+#[tokio::test]
+async fn an_application_with_settings_reads_opens_and_takes_for_the_owner() {
+    let storage = MockAgentStorage::new();
+    *storage.view.lock().unwrap() = seeded_view();
+    let s = make_setup(storage.clone());
+    let other = B256::repeat_byte(0xbb);
+    for act in every_act() {
+        let agents = [other, s.seal_id];
+        let headers = record_headers(&s, "operator", &agents, &["settings"], &act);
+        let (status, body) = ask(&s.state, &act, headers).await;
+        assert_eq!(status, StatusCode::OK, "{act:?}: {body}");
+        assert_eq!(body["state"], "active", "{act:?}");
+    }
+    let (seal, owner) = (s.seal_id, s.owner.address());
+    assert_eq!(
+        storage.calls(),
+        vec![
+            StorageCall::Look(seal, owner),
+            StorageCall::Open(seal, owner),
+            StorageCall::Accept {
+                agent: seal,
+                owner,
+                offer: OFFER.into(),
+                wallet_signed: false,
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn an_application_without_settings_or_for_other_agents_is_refused() {
+    let storage = MockAgentStorage::new();
+    let s = make_setup(storage.clone());
+    let every_other = ["start", "stop", "status", "session", "logs", "merge"];
+    let another = [B256::repeat_byte(0xbb)];
+    for act in every_act() {
+        for (agents, permissions, why) in [
+            (&[s.seal_id][..], &every_other[..], "missing_permission"),
+            (&another[..], &["settings"][..], "agent_out_of_scope"),
+            (&[][..], &["settings"][..], "empty_agents_operator"),
+        ] {
+            let headers = record_headers(&s, "operator", agents, permissions, &act);
+            let (status, body) = ask(&s.state, &act, headers).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{act:?} {why}: {body}");
+            assert_eq!(body["error"]["code"], why, "{act:?}: {body}");
+        }
+    }
+    assert!(storage.calls().is_empty(), "{:?}", storage.calls());
 }
 
 #[tokio::test]

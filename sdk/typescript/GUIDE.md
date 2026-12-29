@@ -728,6 +728,34 @@ const { offerId } = await offerStorageCard({ account, capMicros: 1_000_000, give
 await ag.storage.accept('0x<seal id>', offerId);
 ```
 
+AgentDNA pays for nobody itself. An **application** that wants its users' data
+to outlive their cards pays with a card of its own: the owner signs it an
+authorization of kind `operator` that names the agent and holds `settings`
+([docs/delegations.md](../../docs/delegations.md)), and with it the
+application's key reads, offers and accepts without the owner being there:
+
+```ts
+const s = await app.storage.status('0x<seal id>');          // `app` signs with the authorized key
+if (s.state !== 'active') {
+  await app.storage.giveCard('0x<seal id>', { giver: applicationWallet, capMicros: 1_000_000 });
+}
+```
+
+Look at least once a day: `keptUntil` says how long data that nobody pays for
+is kept. A card that the owner brought and that is still in force is theirs to
+replace, also when its amount for the month is used up: the application gets
+`AgentStorageError` with the code `wallet_signature_needed`, and what is stored
+is still paid for then. The other way round a card of the owner's takes the
+application's place as soon as their wallet signs for it. The application
+raises, lowers or ends its card at its own 0G account; a second one does not
+replace the first.
+
+A clone reads its source's data at its first start and once more soon after
+it, when it copies the data to its own account. Until then somebody has to pay
+for the source as well: a refusal says so (`StorageRefusedError` with `whose`
+other than `own`; `no_funds` and `sponsor_ending` until a new card, `sponsor_cap`
+until `resetsAt`).
+
 A sign-in at the account service opens the whole 0G account of the wallet
 that signs it, so the SDK signs one only for a service it knows (chain
 16602's) or one you set in the config (`accountService: { url, signinDomain }`);

@@ -398,6 +398,9 @@ func runMainPipeline(cfg *config.Bootstrap, adapter manager.Adapter, agent *stat
 		return
 	}
 	logger.Logf("OK   agent ready (upstream listening, agentState armed, supervisor active)")
+	if credStore != nil {
+		go reportPendingChanges(cfg, agentSealPriv, credStore)
+	}
 
 	// "running" unless something is already wrong, e.g. a pinned
 	// secret_env_not_applied warning (applySecretEnv).

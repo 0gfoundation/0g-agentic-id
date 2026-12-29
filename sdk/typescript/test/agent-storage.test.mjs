@@ -267,6 +267,33 @@ test('a login without the settings permission refuses before anything is sent', 
   a.server.close();
 });
 
+test('an application whose record names the agent and settings reads, opens and takes; for another agent nothing is sent', async () => {
+  const holder = privateKeyToAccount(`0x${'43'.repeat(32)}`);
+  const a = await mockAttestor({ 'GET /storage/account': okAnswer, 'POST /storage/account': okAnswer, 'POST /storage/account/accept': okAnswer });
+  const { AgentStorage } = await loadOnce();
+  const { AgentOutOfScopeError } = await import('../dist/index.js');
+  const record = {
+    owner: ACCOUNT.address, holder: holder.address, id: `0x${'01'.repeat(32)}`, kind: 'operator',
+    permissions: ['status', 'settings'], agents: [SEAL], issued_at: 1, expires_at: 0,
+  };
+  const ag = new AgentStorage({ attestorUrl: `http://127.0.0.1:${a.port}`, delegation: { record, signature: `0x${'02'.repeat(65)}`, account: holder } });
+  for (const call of [() => ag.status(SEAL), () => ag.open(SEAL), () => ag.accept(SEAL, 'off-1')]) {
+    assert.equal((await call()).state, 'active');
+  }
+  const sent = a.seen().filter((r) => r.path.startsWith('/storage/account'));
+  assert.deepEqual(sent.map((r) => `${r.method} ${r.path}`), ['GET /storage/account', 'POST /storage/account', 'POST /storage/account/accept']);
+  for (const r of sent) {
+    assert.deepEqual(JSON.parse(Buffer.from(r.headers['x-delegation-record'], 'base64').toString('utf8')).agents, [SEAL]);
+    assert.equal(await recoverMessageAddress({ message: r.headers['x-auth-message'], signature: r.headers['x-auth-signature'] }), holder.address);
+  }
+  const OTHER = `0x${'7e'.repeat(32)}`;
+  for (const call of [() => ag.status(OTHER), () => ag.open(OTHER), () => ag.accept(OTHER, 'off-1')]) {
+    assert.ok((await call().then(() => null, (e) => e)) instanceof AgentOutOfScopeError);
+  }
+  assert.equal(a.seen().filter((r) => r.path.startsWith('/storage/account')).length, 3, 'nothing more was sent');
+  a.server.close();
+});
+
 test('accountAnswerOf turns a storage answer of /start, /reset and /retry into the storage errors', async () => {
   const { StorageCardMissingError, StorageRefusedError } = await loadOnce();
   const { accountAnswerOf } = await import('../dist/SandboxSeller.js');

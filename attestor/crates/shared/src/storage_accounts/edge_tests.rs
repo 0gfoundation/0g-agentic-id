@@ -4,10 +4,12 @@ use super::rows::{
 use super::settle;
 use super::tests::{an_agent_in_order, put_row, settings, test_database_url, KEYS};
 use super::{build, AccountStorage};
-use crate::account_service::mocks::MockAccountService;
-use crate::account_service::{storage_key_material, AccountError, AccountService, KeyRole, NewKey};
+use crate::account_service::mocks::{MockAccountService, GRACE_SECS};
+use crate::account_service::{
+    address_of, storage_key_material, AccountError, AccountService, KeyRole, NewKey,
+};
 use crate::agent_storage::mocks::{MockAgentFiles, MockAgentOwners};
-use crate::agent_storage::{AgentStorage as _, StorageError};
+use crate::agent_storage::{AgentStorage as _, CardStanding, StorageError};
 use crate::kms::{KmsClient as _, MockKmsClient};
 use crate::types::SealId;
 use alloy::primitives::Address;
@@ -176,6 +178,99 @@ async fn without_settings_a_row_with_an_account_and_nothing_on_v2_boots_as_on_v1
         Ok(None),
         "the list is empty, so nothing is on the new storage"
     );
+}
+
+/// What an application's key can do for an owner whose card pays no more, and
+/// what stays with the owner's wallet.
+#[tokio::test]
+async fn whoever_acts_for_the_owner_brings_a_card_once_theirs_has_ended() {
+    let (store, service, files, storage) = a_small_world();
+    let ending = SealId::repeat_byte(0x41);
+    let over = SealId::repeat_byte(0x42);
+    let never = SealId::repeat_byte(0x43);
+    let row = |agent| {
+        let store = store.clone();
+        async move { store.get(agent).await.unwrap().unwrap() }
+    };
+    for agent in [over, ending] {
+        let account =
+            an_agent_in_order(store.clone(), service.clone(), files.clone(), agent, S).await;
+        service.has_used(&account, 120_000);
+        service.hand_back(&row(agent).await.card_id.unwrap());
+        if agent == over {
+            service.pass_time(GRACE_SECS);
+        }
+    }
+    let account = service.open(never).await.unwrap();
+    put_row(store.as_ref(), never, Some(&account), None, None, None).await;
+
+    for (agent, stood) in [
+        (ending, CardStanding::Ending),
+        (over, CardStanding::Unpaid),
+        (never, CardStanding::Waiting),
+    ] {
+        let before = row(agent).await;
+        let account = before.account_id.clone().unwrap();
+        let theirs = service.offer(&account, "an application", 3_000_000);
+        let view = storage.look(agent, S).await.unwrap();
+        assert_eq!(view.state, stood);
+        assert_eq!(view.paid_until.is_some(), agent == ending);
+        assert_eq!(view.kept_until.is_some(), agent == over, "the offer hides it not");
+        let on_its_old_storage = agent == never;
+        let start = match on_its_old_storage {
+            true => Ok(()),
+            false => Err(StorageError::CardMissing(stood)),
+        };
+        assert_eq!(storage.ready(agent, S).await, start, "{stood:?}");
+
+        let view = storage.accept(agent, S, &theirs, false).await.unwrap();
+        assert_eq!(view.state, CardStanding::Active, "{stood:?}");
+        assert_eq!(view.cap_micros, Some(3_000_000));
+        assert_eq!(storage.ready(agent, S).await, Ok(()), "{stood:?}");
+        let taken = row(agent).await;
+        assert_eq!(taken.card_id, Some(theirs.clone()));
+        assert_eq!(taken.card_owner, Some(S), "brought for the owner");
+        if before.key_address.is_some() {
+            assert_eq!(taken.key_address, before.key_address, "the agent's own key");
+        }
+        let boot = storage.for_boot(agent, S).await.unwrap().unwrap();
+        let key = boot.write.expect("it stores").key;
+        assert_eq!(Some(address_of(&key.0)), taken.key_address);
+
+        let own = service.offer(&account, "wang", 2_000_000);
+        assert_eq!(
+            storage.accept(agent, S, &own, false).await,
+            Err(StorageError::WalletNeeded),
+            "a card in force yields to the owner's wallet only"
+        );
+        let view = storage.accept(agent, S, &own, true).await.unwrap();
+        assert_eq!(view.cap_micros, Some(2_000_000), "{stood:?}");
+        assert_eq!(storage.ready(agent, S).await, Ok(()), "{stood:?}");
+    }
+}
+
+/// The month's amount is used up: the card still pays for what is stored, and
+/// it is the owner's to raise or to replace.
+#[tokio::test]
+async fn a_card_whose_month_is_used_up_is_still_the_owner_s() {
+    let (store, service, files, storage) = a_small_world();
+    let account = an_agent_in_order(store.clone(), service.clone(), files, AGENT, S).await;
+    let theirs = service.offer(&account, "an application", 3_000_000);
+    service.has_used(&account, 1_000_000);
+    let refused = storage.ready(AGENT, S).await;
+    assert!(
+        matches!(&refused, Err(StorageError::Refused { reason, .. }) if reason == "sponsor_cap"),
+        "{refused:?}"
+    );
+    assert_eq!(
+        storage.accept(AGENT, S, &theirs, false).await,
+        Err(StorageError::WalletNeeded)
+    );
+    let row = store.get(AGENT).await.unwrap().unwrap();
+    assert_eq!(row.wanted_card, None, "nothing was asked for");
+    let view = storage.accept(AGENT, S, &theirs, true).await.unwrap();
+    assert_eq!(view.cap_micros, Some(3_000_000));
+    assert_eq!(storage.ready(AGENT, S).await, Ok(()));
 }
 
 #[tokio::test]

@@ -314,7 +314,9 @@ impl Inner {
             .get("date")
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
-        let limit = if path == "/v1/accounts" {
+        let is_a_list = path == "/v1/accounts"
+            || (path.starts_with("/v1/accounts/") && path.ends_with("/sponsorships"));
+        let limit = if is_a_list {
             self.limits.list
         } else {
             self.limits.body

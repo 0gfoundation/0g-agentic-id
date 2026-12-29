@@ -14,6 +14,11 @@ const STORAGE_AWAY: &str = "the storage service cannot be reached at the moment;
 /// taken already.
 const KEY_TRIES: u32 = 20;
 
+/// The storage service's words for a key that never works again.
+fn is_dead(word: &str) -> bool {
+    matches!(word, "key_revoked" | "key_not_storage")
+}
+
 impl AccountStorage {
     pub(super) async fn cleaner_of(
         &self,
@@ -26,7 +31,7 @@ impl AccountStorage {
         let Some(row) = row.filter(|row| row.account_id.is_some()) else {
             return Ok(None);
         };
-        if row.cleaner_number > 0 {
+        if self.has_a_cleaner(&row) {
             return self.known_cleaner(&row).await.map(Some);
         }
         let secs = self.limits.turn.as_secs() as i64;
@@ -41,6 +46,13 @@ impl AccountStorage {
             tracing::warn!(error = %error, "storage: the turn stays until it runs out");
         }
         made.map(Some)
+    }
+
+    /// Whether there is a key that the storage service has not turned down for
+    /// good since this process runs.
+    fn has_a_cleaner(&self, row: &StorageRow) -> bool {
+        let dead = self.dead_cleaners.lock().unwrap();
+        row.cleaner_number > 0 && !row.cleaner_address.is_some_and(|key| dead.contains(&key))
     }
 
     async fn known_cleaner(&self, row: &StorageRow) -> Result<CleanUpKey, StorageError> {
@@ -61,11 +73,11 @@ impl AccountStorage {
         let row = self.store.get(agent).await.map_err(records)?;
         let row = row.filter(|row| row.account_id.is_some());
         let row = row.ok_or(StorageError::Busy)?;
-        if row.cleaner_number > 0 {
+        if self.has_a_cleaner(&row) {
             return self.known_cleaner(&row).await;
         }
         let account = row.account_id.expect("a row with an account");
-        for number in 1..=KEY_TRIES {
+        for number in row.cleaner_number + 1..=row.cleaner_number + KEY_TRIES {
             let private_key = self.cleaner_secret(&account, number).await?;
             let asked = NewKey {
                 account_id: account.clone(),
@@ -92,6 +104,12 @@ impl AccountStorage {
         Err(StorageError::Unavailable(BROKEN_KEY.into()))
     }
 
+    fn forget_cleaner(&self, key: &CleanUpKey, word: &str) {
+        tracing::error!(word = %word, "storage: the clean-up's key works no more; the next pass makes another");
+        let dead = address_of(&key.private_key);
+        self.dead_cleaners.lock().unwrap().insert(dead);
+    }
+
     async fn cleaner_secret(&self, account: &str, number: u32) -> Result<[u8; 32], StorageError> {
         let material = cleaner_key_material(self.chain_id, self.contract, account, number);
         let secret = self.kms.derive(&material).await;
@@ -109,13 +127,12 @@ impl AccountStorage {
                 tracing::warn!("storage: the clean-up's key is not known there yet");
                 Ok(Deletion::NotServed(word))
             }
-            Ok(Deletion::NotServed(word))
-                if matches!(
-                    word.as_str(),
-                    "key_revoked" | "key_not_storage" | "limit_delete"
-                ) =>
-            {
-                tracing::error!(word = %word, "storage: the clean-up's key does not work");
+            Ok(Deletion::NotServed(word)) if word == "limit_delete" => {
+                tracing::error!(word = %word, "storage: the clean-up's key may not delete");
+                Ok(Deletion::NotServed(word))
+            }
+            Ok(Deletion::NotServed(word)) if is_dead(&word) => {
+                self.forget_cleaner(key, &word);
                 Ok(Deletion::NotServed(word))
             }
             Ok(said) => Ok(said),

@@ -314,6 +314,30 @@ test('a login has to name a giver; a browser signs nothing; a bad amount signs n
   base.att.server.close(); base.acc.server.close();
 });
 
+test('an application gives its own card under the owner\'s record: nothing there, the old card ending, nobody paying', async () => {
+  const { AgentStorage } = await loadOnce();
+  const holder = privateKeyToAccount(`0x${'43'.repeat(32)}`);
+  const record = { owner: OWNER.address, holder: holder.address, id: `0x${'01'.repeat(32)}`, kind: 'operator', permissions: ['settings'], agents: [SEAL], issued_at: 1, expires_at: 0 };
+  for (const stood of [{ account: null, state: 'none' }, { state: 'ending' }, { state: 'unpaid' }]) {
+    const { att, acc, accountService } = await pair(stood);
+    const app = new AgentStorage({
+      attestorUrl: `http://127.0.0.1:${att.port}`,
+      chain: { id: 16602 },
+      attestorConfig: async () => ({ storage: { chain_id: 16602, card_micros: 1000000, confirm_url: null, account_url: accountService.url } }),
+      delegation: { record, signature: `0x${'02'.repeat(65)}`, account: holder },
+    });
+    const signed = [];
+    const after = await app.giveCard(SEAL, { giver: walletStub(signed), capMicros: 2000000, accountService });
+    assert.equal(after.state, 'active', stood.state);
+    assert.deepEqual(acc.cards().map((c) => [c.sponsorId, c.beneficiaryId, c.capMicros]), [[GIVER_ID, STORAGE_ACCOUNT, 2000000]]);
+    assert.equal(signed.length, 1, 'the paying wallet signs in, and nothing else');
+    const asked = att.seen().filter((r) => r.path.startsWith('/storage'));
+    assert.ok(asked.length >= 2 && asked.every((r) => r.headers['x-delegation-record']), 'every request rides on the record');
+    assert.equal(JSON.parse(asked.at(-1).raw).sponsorship, acc.cards()[0].id);
+    att.server.close(); acc.server.close();
+  }
+});
+
 test('an account service that /config names differently: nothing is signed, both names in the error', async () => {
   const p = await pair({}, {}, { configUrl: 'https://other-account.example' });
   const err = await p.ag.giveCard(SEAL, { accountService: p.accountService }).then(() => null, (e) => e);

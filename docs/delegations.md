@@ -272,6 +272,7 @@ lifecycle routes, as in v0.6.2).
 | Attestor route | Permission | owner | `session` record | `operator` record | v1 operator |
 |---|---|---|---|---|---|
 | `GET` / `POST /settings` | `settings` | yes | yes | yes | no |
+| `GET` / `POST /storage/account`, `POST /storage/account/accept` | `settings` | yes | yes | yes | no |
 | `GET` / `POST /credentials`, `GET /credentials/pending` | `credentials` | yes | yes | no | no |
 | `GET /credentials/notify` | `status` | yes | yes | no | no |
 | `POST /credentials/notify` | — (owner's own signature) | yes | no | no | no |
@@ -283,6 +284,10 @@ lifecycle routes, as in v0.6.2).
 | `POST /delegations` (registration) | the record's own signature | | | | |
 | `POST /delegations/revoke` | — | yes | its own record | its own record | no |
 | `GET /delegations/revoked` | none (public ids and cutoff) | yes | yes | yes | — |
+
+Under a record `POST /storage/account/accept` takes a card for the agent's
+storage while none of the owner's is in force. To replace one that is, the
+owner's own signature is needed (403 `wallet_signature_needed`).
 
 Money and ownership never accept a record: `POST /deploy`, `POST /clone`,
 `PUT /operator`, `POST /credentials/notify`, `POST /retry` and every

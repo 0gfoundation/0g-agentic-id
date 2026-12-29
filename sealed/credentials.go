@@ -157,7 +157,6 @@ func startCredentials(cfg *config.Bootstrap, res *chainBootstrapResult, agentSea
 	}
 	go watchOwner(store)
 	report.SetCredentialsPending(store.PendingCount)
-	go reportPendingChanges(cfg, agentSealPriv, store)
 	logger.Logf("OK   credential proxy listening on 127.0.0.1:%d", port)
 	explicit := fmt.Sprintf("http://127.0.0.1:%d/%s", port, token)
 	return framework.RuntimeContext{
@@ -253,7 +252,9 @@ func watchOwner(store *credentials.Store) {
 
 // reportPendingChanges sends a status report as soon as a request starts
 // waiting for the owner (or is decided), instead of at the next heartbeat,
-// so the owner's cross-agent view is current within seconds.
+// so the owner's cross-agent view is current within seconds. The status is
+// "running" while nothing is wrong, and the attestor takes that for the word
+// that the agent runs: this starts only once it is up.
 func reportPendingChanges(cfg *config.Bootstrap, agentSealPriv []byte, store *credentials.Store) {
 	var after uint64
 	for {

@@ -3,6 +3,11 @@ package main
 import (
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"go/types"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -488,5 +493,39 @@ func TestStatusReporterFlushTimesOut(t *testing.T) {
 	r.Flush(100 * time.Millisecond)
 	if d := time.Since(start); d > 2*time.Second {
 		t.Fatalf("Flush took %v with a 100ms timeout", d)
+	}
+}
+
+// The attestor takes "running" for the word that the agent runs. So what
+// reports the status on its own starts after the agent did, and only there.
+func TestPendingChangesAreReportedOnlyOnceTheAgentIsUp(t *testing.T) {
+	sources, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fset := token.NewFileSet()
+	calls := map[string][]token.Position{}
+	for _, source := range sources {
+		if strings.HasSuffix(source, "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(fset, source, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			if call, ok := n.(*ast.CallExpr); ok {
+				name := types.ExprString(call.Fun)
+				calls[name] = append(calls[name], fset.Position(call.Pos()))
+			}
+			return true
+		})
+	}
+	started, reported := calls["startAgent"], calls["reportPendingChanges"]
+	if len(started) != 1 || len(reported) != 1 {
+		t.Fatalf("startAgent is called at %v, reportPendingChanges at %v", started, reported)
+	}
+	if started[0].Filename != reported[0].Filename || reported[0].Line <= started[0].Line {
+		t.Fatalf("changes are reported from %v on, before the agent starts at %v", reported[0], started[0])
 	}
 }

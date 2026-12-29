@@ -15,8 +15,8 @@ use crate::config::StorageAccounts;
 use crate::kms::KmsClient;
 use crate::types::SealId;
 use alloy::primitives::{Address, B256};
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 
 pub(super) const AWAY: &str = "the 0G account service cannot be reached at the moment; try again";
 const NOT_READ: &str = "the attestor cannot read its records at the moment; try again";
@@ -144,6 +144,8 @@ pub struct AccountStorage {
     pub(crate) now: Box<dyn Fn() -> i64 + Send + Sync>,
     /// Unix milliseconds: which of two readings of the cards began later.
     pub(crate) moment: Box<dyn Fn() -> i64 + Send + Sync>,
+    /// The clean-up's keys that the storage service turned down for good.
+    pub(super) dead_cleaners: Mutex<HashSet<Address>>,
 }
 
 impl AccountStorage {
@@ -169,6 +171,7 @@ impl AccountStorage {
             contract,
             now: Box::new(|| chrono::Utc::now().timestamp()),
             moment: Box::new(|| chrono::Utc::now().timestamp_millis()),
+            dead_cleaners: Default::default(),
         })
     }
 

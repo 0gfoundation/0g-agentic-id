@@ -150,6 +150,56 @@ async fn a_key_that_works_no_more_is_followed_by_the_next() {
     );
 }
 
+/// The storage service turns a key down for good: the next pass has another
+/// one. What another key would not change leaves it as it is.
+#[tokio::test]
+async fn a_key_that_was_taken_back_is_followed_by_the_next() {
+    let store = MemoryStorageStore::new();
+    let service = MockAccountService::new();
+    let files = MockAgentFiles::new();
+    let account = an_agent_in_order(store.clone(), service.clone(), files.clone(), AGENT, LI).await;
+    let storage = world(store.clone(), service.clone(), files.clone());
+    let hash = B256::repeat_byte(0xa1);
+    let not = |word: &str| Ok(Deletion::NotServed(word.into()));
+
+    let first = cleaner(&account, 1).await;
+    assert_eq!(storage.clean_up_key(AGENT).await, Ok(Some(first.clone())));
+    service.has_money("wang", false);
+    assert_eq!(storage.delete_file(&first, hash).await, not("no_funds"));
+    service.has_money("wang", true);
+    let boot = storage.for_boot(AGENT, LI).await.unwrap().unwrap();
+    let own = CleanUpKey {
+        account: account.clone(),
+        private_key: boot.write.unwrap().key.0,
+    };
+    assert_eq!(storage.delete_file(&own, hash).await, not("limit_delete"));
+    assert!(storage.dead_cleaners.lock().unwrap().is_empty());
+
+    for number in 1..=2 {
+        let key = cleaner(&account, number).await;
+        for _ in 0..2 {
+            assert_eq!(storage.clean_up_key(AGENT).await, Ok(Some(key.clone())));
+        }
+        assert_eq!(row(&store, AGENT).await.cleaner_number, number);
+        let again = NewKey {
+            account_id: account.clone(),
+            holder: AGENT,
+            role: KeyRole::Cleaner,
+            private_key: key.private_key,
+        };
+        service.revoke(&service.add_key(&again).await.unwrap().key_id);
+        for _ in 0..2 {
+            assert_eq!(storage.delete_file(&key, hash).await, not("key_revoked"));
+        }
+    }
+
+    let third = cleaner(&account, 3).await;
+    assert_eq!(storage.clean_up_key(AGENT).await, Ok(Some(third.clone())));
+    assert_eq!(storage.delete_file(&third, hash).await, Ok(Deletion::Gone));
+    let started_again = world(store.clone(), service.clone(), files);
+    assert_eq!(started_again.clean_up_key(AGENT).await, Ok(Some(third)));
+}
+
 #[tokio::test]
 async fn a_key_is_made_by_one_at_a_time_and_noted_only_when_it_is_there() {
     let store = MemoryStorageStore::new();

@@ -10,7 +10,7 @@ Storage from 0G accounts is on only when the attestor has the settings `ATTESTOR
 
 All three are headers like `/settings`: `X-Auth-Message` and `X-Auth-Signature`, EIP-191, within 300 seconds of the attestor clock. The message is
 `AgenticID.Storage.v1:0x<sealId>:<unix seconds>:<what>`
-where `<what>` is `read`, `open` or `accept-<id of the offer>`. A captured request does what it did and nothing else: a message for another seal id, another route or another offer is `400` before anybody is asked. The signer must be the agent's owner on chain (before the mint, the owner the deployment row records), or a login whose record lists `settings`. Each answer is the **StorageView** as JSON:
+where `<what>` is `read`, `open` or `accept-<id of the offer>`. A captured request does what it did and nothing else: a message for another seal id, another route or another offer is `400` before anybody is asked. The signer must be the agent's owner on chain (before the mint, the owner the deployment row records), or the key of a record of theirs that lists `settings` for this agent: a login, or an application's (kind `operator`, [docs/delegations.md](../../docs/delegations.md)). Each answer is the **StorageView** as JSON:
 
 ```
 {"account": "<id>|null", "state", "cap_micros", "used_micros", "held_bytes", "max_bytes",
@@ -21,7 +21,7 @@ where `<what>` is `read`, `open` or `accept-<id of the offer>`. A captured reque
 |---|---|
 | `GET /storage/account?seal_id=0x…` | How the agent's storage stands. |
 | `POST /storage/account` `{"seal_id"}` | Makes the storage account when there is none, and answers as the read. |
-| `POST /storage/account/accept` `{"seal_id","sponsorship":"<id of the offer>"}` | Takes that offer. A live card of the owner's may be replaced with their wallet's own signature only; a login gets `403 wallet_signature_needed`. |
+| `POST /storage/account/accept` `{"seal_id","sponsorship":"<id of the offer>"}` | Takes that offer. A live card of the owner's may be replaced with their wallet's own signature only; under a record the answer is `403 wallet_signature_needed`. |
 
 `used_micros` (this UTC month, whoever paid) can be `null` when it could not be read in time; the answer still comes. `needed` says the agent's data is on this storage already: without a card of its present owner it cannot start.
 
@@ -39,6 +39,8 @@ where `<what>` is `read`, `open` or `accept-<id of the offer>`. A captured reque
 | `unpaid` | Nobody pays (`kept_until`): from then on the storage service may erase. |
 
 An owner confirms a card at the 0G account service itself (`account_url`, signing in at `signin_domain`), or a client signs in and offers with the wallet. There is no page yet on which a giver confirms a card, so `confirm_url` in `/config` is null; until there is one, only a Node client does it without a question in between: sign in, offer, `accept` here, forget the session. The giver ends or changes a card at their own account; there is no route for it here.
+
+The operator's 0G account pays for nobody's storage, also when a card is over. An application that covers for its users does it with a card of its own, which it offers and takes for the owner under such a record: in every state but `active`. That card counts as one the owner brought, and the owner may replace it. The dates to go by are `paid_until` and `kept_until`.
 
 ## What changes for a start
 
@@ -58,7 +60,7 @@ Beside `error` the body carries what a client can act on. The message is a sente
 | `402 storage_card_missing` (`state`) | The present owner has brought no card the account service knows of, or it is not live | the owner opens or takes a card; `state` says how things stand |
 | `402 storage_refused` (`reason`, `resets_at`, `whose`) | The storage service does not serve a key this agent needs: the month's amount is spent (`sponsor_cap`), the giver's account is empty or closed (`no_funds`, `account_budget`, `closed`), or nobody pays any more (`sponsor_ending`) | whoever gave the card pays at their 0G account (`whose`: `own`, or the seal id of the agent it was cloned from) |
 | the same with `reason` `principal_budget` | This agent has read as much this month as it may from the agent it was cloned from | nothing but wait: it begins anew on the 1st (`resets_at`) |
-| `403 wallet_signature_needed` | A live card of the owner's pays for this agent already | replacing it takes the owner's wallet signature, not a login |
+| `403 wallet_signature_needed` | A live card of the owner's pays for this agent already | replacing it takes the owner's wallet signature, not a record |
 | `404 no_such_offer` | Nobody offers this agent such a card | ask the giver to offer again |
 | `409 card_refused` (`reason`, `storage`) | The account service would not take the offer | see `reason`; `storage` is the view as things stand now |
 | `409 notices_refused` (`reason`) | The account service did not take the address or the code | the code is 4 to 12 digits from the mail it just sent |

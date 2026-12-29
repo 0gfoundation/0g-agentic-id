@@ -1616,6 +1616,26 @@ fn cards_routes(list: String) -> Vec<((&'static str, &'static str), Vec<(u16, St
 use crate::account_service::CardState;
 
 #[tokio::test]
+async fn an_account_may_have_had_very_many_cards() {
+    let card = sponsorship(CARD_ID, ORG_ID, r#"["storage"]"#, "active", 0, 0);
+    let list = format!(r#"{{"sponsorships":[{}]}}"#, vec![card; 60].join(","));
+    let rig = rig(&cards_routes(list.clone()));
+    let set = settings(&rig.server.url);
+    let service = HttpAccountService::new(&set, 16602, OWNER_KEY, NOTICES_KEY).unwrap();
+    let limits = |list: usize| Limits {
+        body: 4_096,
+        list,
+        ..quick_limits()
+    };
+    assert!(list.len() > 4_096);
+    let service = service.with_limits(limits(list.len())).unwrap();
+    assert_eq!(service.inner.cards(ORG_ID).await.unwrap().len(), 60);
+    let service = service.with_limits(limits(list.len() - 1)).unwrap();
+    let said = service.inner.cards(ORG_ID).await;
+    assert!(matches!(said, Err(AccountError::Unavailable { .. })), "{said:?}");
+}
+
+#[tokio::test]
 async fn the_recorded_list_of_cards_is_mapped() {
     let list = format!(
         r#"{{"sponsorships":[{},{},{},{},{},{}]}}"#,
