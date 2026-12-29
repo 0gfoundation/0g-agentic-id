@@ -140,7 +140,7 @@ An agent's identity is complete when its data is stored and its mint is confirme
   - the chain no longer knows the transaction: Failed, and a retry sends it again.
 
   An owner's try within those 10 minutes waits up to a minute for the receipt and does not send a second mint. A verdict is written only while the row still holds the transaction it is about. A mint that reverts because an earlier one landed after all counts as minted.
-- **An agent that runs without a published card** (its deploy ended between the mint and the card) gets its card 2 minutes after its identity was confirmed.
+- **An agent that runs without a published card** (its deploy ended between the mint and the card) gets its card 2 minutes after its identity was confirmed; one that does not run gets it too, within a day of its mint. The mint names the card, so a first one (name, description and picture, no agent number yet) is written beside it: whoever reads the address when the mint appears finds a card.
 - **Each minute** the attestor applies these rules to every row, so rows of earlier releases are corrected too. The lookups on chain run apart from the passes over sandboxes, so a chain that does not answer holds up neither a stop nor a delete.
 
 ## First data
@@ -149,7 +149,7 @@ What an owner gives an agent at the deploy (persona, skills) is encrypted and wr
 - **A file is paid for once.** The transaction is noted in the row before it is sent. One that waits for its block is waited for; one whose fate nobody knows is looked for during two minutes before another is sent.
 - **It is tried until it works:** after 5 seconds, then 15, 45, up to every 10 minutes. The row has the last reason (`last_error`). After an hour the worker logs an error at every try: until the file is in the storage, only the attestor's database has it.
 - **Meanwhile the attestor serves it.** `/provision` names the files (`first_data`) and `GET /first-data/<root>` hands them out, to the agent and to its clones. So a start, a reset and a clone do not wait for the storage. sealed checks what it gets against the hash on chain.
-- **A row goes** a day after the storage has the file, and after 30 days when no agent came of the deploy.
+- **A row goes** a day after the storage has the file, and after 30 days when no agent came of the deploy. A later try of that deploy keeps the data again.
 
 ## Known limits
 - A create that the provider accepted, but whose answer never reached the attestor, leaves a sandbox nobody knows. The window is the time between the provider's answer and the record of it. Its container never gets the agent's key. Ending it needs a list of sandboxes by agent from the provider.
@@ -423,7 +423,8 @@ agent 算作睡着，所有者看到的是启动。只有 provider 以 400 拒�
   在这 10 分钟之内，所有者的重试最多等一分钟回执，不发第二笔铸造。只有当该行仍记着那笔
   交易时，才写入对它的结论。因为前一笔其实已经上链而被回滚的铸造，算作已铸造。
 - **正在运行、却没有发布名片的 agent**（部署在铸造与名片之间结束），在身份确认 2 分钟
-  之后补发名片。
+  之后补发名片；没在运行的，铸造后一天之内也补发。铸造时就写明了名片的地址，所以同时先写一张（名字、
+  描述和头像，还没有 agent 编号）：看到铸造就去读地址的人，读得到名片。
 - **每分钟**都对所有行应用这些规则，因此早先版本留下的行也会被纠正。链上查询与沙箱的各
   次经过分开运行，链没有回答时，既不耽误停止，也不耽误删除。
 
@@ -440,7 +441,7 @@ agent 算作睡着，所有者看到的是启动。只有 provider 以 400 拒�
   （`last_error`）。一小时后 worker 每试一次记一条错误：文件进入存储之前，只有认证器的数据库里有它。
 - **这期间由认证器提供。** `/provision` 列出这些文件（`first_data`），`GET /first-data/<root>` 把它们
   交给这个 agent 和它的克隆。所以启动、重置和克隆都不等存储。sealed 按链上的哈希核对拿到的内容。
-- **行的去留：** 存储能提供这个文件一天后删除；部署最终没有产生 agent 的，30 天后删除。
+- **行的去留：** 存储能提供这个文件一天后删除；部署最终没有产生 agent 的，30 天后删除，之后再重试那次部署会重新保管。
 
 ## 已知局限
 

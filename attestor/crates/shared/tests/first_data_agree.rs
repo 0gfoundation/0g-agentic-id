@@ -192,13 +192,24 @@ async fn postgres_gives_a_file_to_one_of_many() {
 
 #[tokio::test]
 #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
-async fn postgres_remembers_until_when_a_model_key_is_awaited() {
+async fn postgres_remembers_until_when_the_owner_is_awaited() {
     let (_, repo) = empty_db().await;
     let (one, other) = (agent(&repo).await, agent(&repo).await);
-    assert_eq!(repo.credentials_awaited_until(one).await.unwrap(), None);
-    let until = just_now() + Duration::seconds(60);
-    repo.await_credentials(one, until).await.unwrap();
-    assert_eq!(repo.credentials_awaited_until(one).await.unwrap(), Some(until));
-    assert_eq!(repo.credentials_awaited_until(other).await.unwrap(), None);
-    assert_eq!(repo.credentials_awaited_until(B256::ZERO).await.unwrap(), None);
+    let nothing = attestor_shared::AwaitedFromOwner::default();
+    assert_eq!(repo.awaited_from_owner(one).await.unwrap(), nothing);
+    for awaited in [
+        attestor_shared::AwaitedFromOwner {
+            credentials_until: Some(just_now() + Duration::seconds(60)),
+            storage_card_until: Some(just_now() + Duration::seconds(20)),
+        },
+        attestor_shared::AwaitedFromOwner {
+            storage_card_until: Some(just_now() + Duration::seconds(20)),
+            ..nothing
+        },
+    ] {
+        repo.await_from_owner(one, awaited).await.unwrap();
+        assert_eq!(repo.awaited_from_owner(one).await.unwrap(), awaited);
+        assert_eq!(repo.awaited_from_owner(other).await.unwrap(), nothing);
+        assert_eq!(repo.awaited_from_owner(B256::ZERO).await.unwrap(), nothing);
+    }
 }

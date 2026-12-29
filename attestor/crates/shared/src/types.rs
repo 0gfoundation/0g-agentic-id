@@ -234,6 +234,14 @@ pub struct DeployRequest {
     /// boot. Signed with the rest (`CanonicalDeploy`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub await_credentials: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub await_storage_card: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AwaitedFromOwner {
+    pub credentials_until: Option<DateTime<Utc>>,
+    pub storage_card_until: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -830,6 +838,7 @@ mod tests {
             image: None,
             sandbox_envelope: Some(env),
             await_credentials: false,
+            await_storage_card: false,
         };
         let out = format!("{job:?}");
         assert!(
@@ -851,6 +860,7 @@ mod tests {
                 image: None,
                 sandbox_envelope: None,
                 await_credentials: false,
+                await_storage_card: false,
             },
             JobPayload::SandboxStart {
                 seal_id: seal,
@@ -1043,6 +1053,7 @@ mod tests {
                     image: None,
                     sandbox_envelope: Some(env.clone()),
                     await_credentials: false,
+                    await_storage_card: false,
                 },
                 None,
             ),
@@ -1865,6 +1876,8 @@ pub enum JobPayload {
         /// created (`DeployRequest::await_credentials`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         await_credentials: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        await_storage_card: bool,
     },
     /// Resume a previously stopped sandbox. Worker calls
     /// `SandboxClient::start(seal_id, envelope)` which relays to

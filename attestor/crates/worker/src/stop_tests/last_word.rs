@@ -642,6 +642,11 @@ async fn a_reverted_owner_read_is_an_answer_not_repeated() {
     let mut w = stop_world();
     w.agent_runs_on("sb-old").await;
     w.boot_holds("sb-old").await;
+    let mut agent = w.deployments.get(AGENT).await.unwrap().unwrap();
+    agent.mint_stage = StageStatus::Confirmed {
+        at: chrono::Utc::now() - chrono::Duration::hours(1),
+    };
+    w.deployments.seed(agent);
     let chain = Arc::new(attestor_shared::mocks::MockChain::new());
     chain.set_owner_of(StopWorld::agent_owner());
     chain.set_owner_of_reverts(true);

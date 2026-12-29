@@ -2,7 +2,8 @@
 
 use alloy::primitives::{Address, Bytes, B256};
 use attestor_shared::auth::operator::{
-    authorize_runtime, create_permission, revalidate_runtime_principal, validate_operator_snapshot,
+    authorize_runtime, create_permission, live_owner, revalidate_runtime_principal,
+    validate_operator_snapshot,
     LifecyclePermission, OperatorVersionMismatch, RuntimeAuthorizationError, RuntimePrincipal,
 };
 use attestor_shared::commits::{version_of, LAST_SAVE_WITHIN_SECS};
@@ -17,7 +18,7 @@ use attestor_shared::{
     runtime_creates::{PendingRuntimeCreate, RuntimeCreateRepo},
     sandbox::{envelope_names_sandbox, SandboxError, NOT_CURRENT_SANDBOX},
     traits::{IdentitySettled, SandboxAtRest, FIRST_REPORT_SECS, RESUME_NOT_STARTED},
-    AbandonedStages, AgentId, AgentSealKeyPair, ChainClient, CloneFromParams, CloneRetryParams, Config,
+    AbandonedStages, AgentId, AgentSealKeyPair, AwaitedFromOwner, ChainClient, CloneFromParams, CloneRetryParams, Config,
     CryptoModule, Deployment, DeploymentRepo, EventBus, IDataArtifact, IDataInput, IntelligentData,
     JobCloneAuth, JobId, JobPayload, JobQueue, MintParams, ReapCause, ReapedJob, ReceiptSummary,
     SandboxClient, SandboxEnvelope, SealId, StageStatus, StorageClient, StorageRoot,
@@ -35,8 +36,10 @@ use std::sync::Arc;
 pub(crate) const PROVISION_TIMEOUT: ChronoDuration = ChronoDuration::minutes(5);
 
 pub(crate) const AWAIT_CREDENTIALS: ChronoDuration = ChronoDuration::seconds(60);
+pub(crate) const AWAIT_STORAGE_CARD: ChronoDuration = ChronoDuration::seconds(20);
 
 const CARD_MISSING_AFTER: ChronoDuration = ChronoDuration::minutes(2);
+const FIRST_CARD_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
 const MINT_UNRESOLVED_AFTER: ChronoDuration = ChronoDuration::minutes(10);
 const RETRY_RECEIPT_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 const DROPPED_MINT: &str = "the chain dropped its mint transaction; retry the deploy";
@@ -128,11 +131,8 @@ where
     Err(anyhow::Error::new(ChainSilent))
 }
 
-async fn owner_of_kept_trying(
-    ctx: &Ctx,
-    agent: AgentId,
-) -> anyhow::Result<alloy::primitives::Address> {
-    chain_kept_trying(|| ctx.chain.owner_of(agent)).await
+async fn owner_kept_trying(ctx: &Ctx, d: &Deployment) -> anyhow::Result<alloy::primitives::Address> {
+    chain_kept_trying(|| live_owner(ctx.chain.as_ref(), d)).await
 }
 
 /// Owner jobs arrive through the authenticated, encrypted queue. Delegated
@@ -154,10 +154,7 @@ async fn authorize_lifecycle_job(
         .get(seal)
         .await?
         .ok_or_else(|| anyhow::anyhow!("unknown runtime deployment"))?;
-    let owner = match d.agent_id {
-        Some(agent) => owner_of_kept_trying(ctx, agent).await?,
-        None => d.owner,
-    };
+    let owner = owner_kept_trying(ctx, &d).await?;
     if owner == envelope.wallet_address {
         return Ok((
             RuntimePrincipal {
@@ -1633,6 +1630,18 @@ async fn settled_failure(ctx: &Ctx, seal_id: SealId, e: anyhow::Error) -> anyhow
     }
 }
 
+async fn announce(ctx: &Ctx, seal_id: SealId, awaited: AwaitedFromOwner) {
+    for pause in [300, 2_000, 0] {
+        match ctx.deployments.await_from_owner(seal_id, awaited).await {
+            Ok(()) => return,
+            Err(error) => {
+                tracing::warn!(?seal_id, %error, "deploy: its first start will not wait for its owner");
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(pause)).await;
+    }
+}
+
 async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
     match payload {
         JobPayload::Deploy {
@@ -1644,11 +1653,14 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
             image,
             sandbox_envelope,
             await_credentials,
+            await_storage_card,
         } => {
-            if await_credentials {
-                ctx.deployments
-                    .await_credentials(seal_id, Utc::now() + AWAIT_CREDENTIALS)
-                    .await?;
+            let awaited = AwaitedFromOwner {
+                credentials_until: await_credentials.then(|| Utc::now() + AWAIT_CREDENTIALS),
+                storage_card_until: await_storage_card.then(|| Utc::now() + AWAIT_STORAGE_CARD),
+            };
+            if awaited != AwaitedFromOwner::default() {
+                announce(ctx, seal_id, awaited).await;
             }
             handle_deploy(
                 ctx,
@@ -2535,13 +2547,11 @@ async fn try_complete_identity(
     } else {
         d.i_data.clone()
     };
-    if !matches!(d.storage_stage, StageStatus::Confirmed { .. }) {
-        if artifacts.iter().all(|a| a.ciphertext.is_empty()) {
-            find_in_storage(ctx, seal_id, d.agent_id).await?;
-        } else {
-            tracing::info!(?seal_id, "resume: keeping its data for the storage");
-            keep_first_data(ctx, seal_id, &artifacts).await?;
-        }
+    if artifacts.iter().any(|a| !a.ciphertext.is_empty()) {
+        tracing::info!(?seal_id, "resume: keeping its data for the storage");
+        keep_first_data(ctx, seal_id, &artifacts).await?;
+    } else if !matches!(d.storage_stage, StageStatus::Confirmed { .. }) {
+        find_in_storage(ctx, seal_id, d.agent_id).await?;
     }
     if !is_minted(&d) {
         if artifacts.is_empty() {
@@ -3219,7 +3229,6 @@ async fn prepare_deploy(
     ctx.deployments
         .set_i_data_artifacts(seal_id, artifacts.clone(), String::new())
         .await?;
-    keep_first_data(ctx, seal_id, &artifacts).await?;
     let stub_card = serde_json::json!({
         "name":        name,
         "description": description,
@@ -3228,6 +3237,7 @@ async fn prepare_deploy(
     ctx.deployments
         .set_agent_uri_and_card(seal_id, String::new(), stub_card)
         .await?;
+    keep_first_data(ctx, seal_id, &artifacts).await?;
     Ok((seal.address, artifacts))
 }
 
@@ -3829,7 +3839,7 @@ async fn run_phase2(
         name,
         description,
         image,
-        agent_id,
+        agent_id: Some(agent_id),
         agent_seal_addr,
         chain_id: ctx.cfg.chain_id,
         seal_id: &seal_id.0,
@@ -3933,7 +3943,50 @@ async fn fail_storage(ctx: &Ctx, seal_id: SealId, reason: String) -> anyhow::Res
     anyhow::bail!(reason)
 }
 
+async fn write_first_card(ctx: &Ctx, seal_id: SealId) {
+    let written = async {
+        let d = load(ctx, seal_id).await?;
+        let (name, description, image) = read_stub_card(&d.agent_card)?;
+        let card = build_agent_card(AgentCardInputs {
+            name: &name,
+            description: &description,
+            image: image.as_deref(),
+            agent_id: None,
+            agent_seal_addr: d.agent_seal_addr,
+            chain_id: ctx.cfg.chain_id,
+            seal_id: &seal_id.0,
+            sandbox_id: "",
+            sandbox_proxy_addr: &ctx.cfg.sandbox_proxy_addr,
+            agent_serve_port: ctx.cfg.agent_serve_port,
+            agent_serve_path: &ctx.cfg.agent_serve_path,
+            preview_urls: None,
+        });
+        let key = card_key(ctx, seal_id);
+        ctx.oss.put_json(&key, serde_json::to_vec(&card)?).await
+    };
+    let written = tokio::time::timeout(FIRST_CARD_WITHIN, written).await;
+    if let Err(error) = written.map_err(anyhow::Error::from).and_then(|w| w) {
+        tracing::warn!(?seal_id, %error, "the card could not be written ahead of the mint; it comes after it");
+    }
+}
+
 async fn run_mint_track(
+    ctx: &Ctx,
+    seal_id: SealId,
+    params: MintParams,
+    sent: impl FnOnce(),
+) -> anyhow::Result<()> {
+    let names_a_card = !params.agent_uri.is_empty();
+    let first_card = async {
+        if names_a_card {
+            write_first_card(ctx, seal_id).await;
+        }
+    };
+    let (minted, ()) = tokio::join!(mint(ctx, seal_id, params, sent), first_card);
+    minted
+}
+
+async fn mint(
     ctx: &Ctx,
     seal_id: SealId,
     params: MintParams,

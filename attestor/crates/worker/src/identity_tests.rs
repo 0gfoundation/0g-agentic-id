@@ -1034,6 +1034,95 @@ async fn an_agent_whose_deploy_ended_before_its_card_gets_it_once() {
     assert_eq!(w.chain.set_uri_calls.load(Ordering::SeqCst), 0, "the mint has named it");
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_deploy_that_is_tried_again_after_a_month_still_has_its_data() {
+    let w = world();
+    w.chain.register_fails.store(true, Ordering::SeqCst);
+    jobs::run(&w.ctx, deploy()).await.expect_err("no mint");
+    assert_eq!(w.first_data.kept_for(&[seal()]).await.unwrap().len(), 1);
+    tokio::time::advance(std::time::Duration::from_secs(31 * 24 * 3600)).await;
+    assert_eq!(w.first_data.forget().await.unwrap(), 1);
+    w.chain.register_fails.store(false, Ordering::SeqCst);
+    retry(&w).await.unwrap();
+    assert!(row(&w).await.agent_id.is_some());
+    let kept = w.first_data.kept_for(&[seal()]).await.unwrap();
+    assert_eq!(kept.len(), 1, "the row's copy is gone with the last step of the deploy");
+    assert_eq!(w.first_data.forget().await.unwrap(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_that_has_not_heard_of_the_new_agent_costs_no_minute() {
+    let w = world();
+    w.sandbox.create_delay_ms.store(300, Ordering::SeqCst);
+    w.chain.owner_of_reverts_first.store(8, Ordering::SeqCst);
+    let started = tokio::time::Instant::now();
+    jobs::run(&w.ctx, deploy()).await.unwrap();
+    assert!(row(&w).await.sandbox_id.is_some());
+    assert!(started.elapsed() < std::time::Duration::from_secs(4), "{:?}", started.elapsed());
+
+    w.chain.owner_of_reverts_first.store(5, Ordering::SeqCst);
+    *w.sandbox.create_id.lock().unwrap() = "sb-reset".into();
+    jobs::run(&w.ctx, reset()).await.unwrap();
+    assert_eq!(row(&w).await.sandbox_id.as_deref(), Some("sb-reset"));
+}
+
+fn cards(w: &World) -> Vec<serde_json::Value> {
+    let written = w.ctx.oss.written_in_test();
+    written.iter().map(|(_, body)| serde_json::from_slice(body).unwrap()).collect()
+}
+
+#[tokio::test]
+async fn whoever_reads_the_card_when_the_mint_names_it_finds_one() {
+    let w = world();
+    let when_mined: Arc<Mutex<Vec<serde_json::Value>>> = Default::default();
+    *w.chain.on_receipt.lock().unwrap() = Some(Arc::new({
+        let (oss, seen) = (w.ctx.oss.clone(), when_mined.clone());
+        move |_| {
+            let written = oss.written_in_test();
+            *seen.lock().unwrap() = written.iter().map(|(_, body)| serde_json::from_slice(body).unwrap()).collect();
+            Box::pin(async { None })
+        }
+    }));
+    jobs::run(&w.ctx, deploy()).await.unwrap();
+    let first = when_mined.lock().unwrap().clone();
+    assert_eq!((first.len(), &first[0]["name"]), (1, &serde_json::json!("Sage")));
+    assert_eq!(first[0]["registrations"], serde_json::json!([]), "it has no number yet");
+    let last = cards(&w).pop().unwrap();
+    assert_eq!(last["registrations"][0]["agentId"], row(&w).await.agent_id.unwrap().to_string());
+    assert_eq!(w.chain.set_uri_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn an_agent_that_does_not_run_gets_the_card_its_mint_names_too() {
+    let w = world();
+    w.chain.receipts_unread.store(true, Ordering::SeqCst);
+    let without_a_sandbox = match deploy() {
+        JobPayload::Deploy { seal_id, owner, i_data, name, description, image, await_credentials, await_storage_card, .. } => {
+            JobPayload::Deploy { seal_id, owner, i_data, name, description, image, sandbox_envelope: None, await_credentials, await_storage_card }
+        }
+        _ => unreachable!(),
+    };
+    jobs::run(&w.ctx, without_a_sandbox).await.expect_err("no receipt");
+    is_older(&w, 11);
+    minute(&w).await;
+    assert!(row(&w).await.agent_id.is_some() && row(&w).await.agent_uri.is_empty());
+    is_older(&w, 3);
+    minute(&w).await;
+    minute(&w).await;
+    assert!(!row(&w).await.agent_uri.is_empty());
+    assert_eq!(cards(&w).last().unwrap()["registrations"].as_array().unwrap().len(), 1);
+
+    let old = left_by_an_earlier_release(Earlier {
+        storage: confirmed(),
+        container: stopped(),
+        ..Default::default()
+    });
+    old.repo.by_seal.lock().unwrap().get_mut(&seal()).unwrap().agent_uri = String::new();
+    is_older(&old, 3 * 24 * 60);
+    minute(&old).await;
+    assert!(row(&old).await.agent_uri.is_empty(), "nobody pays for the cards of long ago");
+}
+
 #[tokio::test]
 async fn a_card_whose_transaction_went_out_unseen_is_not_sent_again() {
     let w = left_by_an_earlier_release(Earlier {

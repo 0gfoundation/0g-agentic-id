@@ -240,10 +240,28 @@ pub fn verify_operator_directive(
     Ok(d)
 }
 
+const NODES_LEARN_WITHIN_SECS: i64 = 60;
+const NEW_AGENT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+const NEW_AGENT_LOOK: std::time::Duration = std::time::Duration::from_millis(250);
+
 pub async fn live_owner(chain: &dyn ChainClient, d: &Deployment) -> anyhow::Result<Address> {
-    match d.agent_id {
-        Some(agent) => chain.owner_of(agent).await,
-        None => Ok(d.owner),
+    let Some(agent) = d.agent_id else {
+        return Ok(d.owner);
+    };
+    let is_new = matches!(&d.mint_stage, crate::types::StageStatus::Confirmed { at }
+        if crate::clock::now() - *at < chrono::Duration::seconds(NODES_LEARN_WITHIN_SECS));
+    let until = tokio::time::Instant::now() + NEW_AGENT_WAIT;
+    loop {
+        match chain.owner_of(agent).await {
+            Err(error)
+                if is_new
+                    && crate::chain::is_execution_revert_answer(&error)
+                    && tokio::time::Instant::now() < until =>
+            {
+                tokio::time::sleep(NEW_AGENT_LOOK).await;
+            }
+            answer => return answer,
+        }
     }
 }
 

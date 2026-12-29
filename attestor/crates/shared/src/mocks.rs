@@ -571,6 +571,17 @@ impl Default for MockChain {
     }
 }
 
+fn reverted() -> anyhow::Error {
+    alloy::contract::Error::TransportError(alloy::transports::TransportError::ErrorResp(
+        alloy::rpc::json_rpc::ErrorPayload::<Box<serde_json::value::RawValue>> {
+            code: 3,
+            message: "execution reverted".into(),
+            data: None,
+        },
+    ))
+    .into()
+}
+
 #[async_trait]
 impl ChainClient for MockChain {
     async fn block_timestamp(&self, block: u64) -> anyhow::Result<i64> {
@@ -639,21 +650,10 @@ impl ChainClient for MockChain {
     async fn owner_of(&self, _agent_id: AgentId) -> anyhow::Result<Address> {
         self.owner_of_calls.fetch_add(1, Ordering::SeqCst);
         self.answers_late().await;
-        let reverts = self
-            .owner_of_reverts_first
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1))
-            .is_ok();
-        if reverts || self.owner_of_reverts.load(Ordering::SeqCst) {
-            return Err(alloy::contract::Error::TransportError(
-                alloy::transports::TransportError::ErrorResp(
-                    alloy::rpc::json_rpc::ErrorPayload::<Box<serde_json::value::RawValue>> {
-                        code: 3,
-                        message: "execution reverted".into(),
-                        data: None,
-                    },
-                ),
-            )
-            .into());
+        let left = self.owner_of_reverts_first.load(Ordering::SeqCst);
+        self.owner_of_reverts_first.store(left.saturating_sub(1), Ordering::SeqCst);
+        if left > 0 || self.owner_of_reverts.load(Ordering::SeqCst) {
+            return Err(reverted());
         }
         anyhow::ensure!(
             !self.owner_of_failure.load(Ordering::SeqCst),
@@ -1733,6 +1733,7 @@ pub struct ConfigurableChain {
     pub dropped: Mutex<HashSet<TxHash>>,
     pub uris: Mutex<HashMap<AgentId, String>>,
     pub uris_unread: AtomicU64,
+    pub owner_of_reverts_first: AtomicUsize,
     pub on_receipt: Mutex<Option<OnReceipt>>,
     pub before_register: Mutex<Option<OnReceipt>>,
     pub entries: Mutex<Vec<EntryCall>>,
@@ -1765,6 +1766,7 @@ impl ConfigurableChain {
             set_uri_calls: AtomicU64::new(0),
             uris: Mutex::new(HashMap::new()),
             uris_unread: AtomicU64::new(0),
+            owner_of_reverts_first: AtomicUsize::new(0),
             on_receipt: Mutex::new(None),
             before_register: Mutex::new(None),
             entries: Mutex::new(Vec::new()),
@@ -1961,6 +1963,11 @@ impl ChainClient for ConfigurableChain {
     }
 
     async fn owner_of(&self, _agent_id: AgentId) -> anyhow::Result<Address> {
+        let left = self.owner_of_reverts_first.load(Ordering::SeqCst);
+        if left > 0 {
+            self.owner_of_reverts_first.store(left - 1, Ordering::SeqCst);
+            return Err(reverted());
+        }
         Ok(Address::ZERO)
     }
 
@@ -2246,7 +2253,7 @@ pub struct InMemoryDeploymentRepo {
     pub flip_provision_timeouts_calls: AtomicU64,
     pub mark_heartbeat_calls: AtomicU64,
     pub flip_stale_heartbeats_calls: AtomicU64,
-    pub credentials_awaited: Mutex<HashMap<SealId, chrono::DateTime<chrono::Utc>>>,
+    pub awaited_from_owner: Mutex<HashMap<SealId, crate::AwaitedFromOwner>>,
 }
 
 impl InMemoryDeploymentRepo {
@@ -2558,7 +2565,7 @@ impl InMemoryDeploymentRepo {
             set_start_seen_at_calls: AtomicU64::new(0),
             mark_heartbeat_calls: AtomicU64::new(0),
             flip_stale_heartbeats_calls: AtomicU64::new(0),
-            credentials_awaited: Mutex::new(HashMap::new()),
+            awaited_from_owner: Mutex::new(HashMap::new()),
         }
     }
 
@@ -2591,20 +2598,20 @@ impl Default for InMemoryDeploymentRepo {
 
 #[async_trait]
 impl DeploymentRepo for InMemoryDeploymentRepo {
-    async fn await_credentials(
+    async fn await_from_owner(
         &self,
         seal_id: SealId,
-        until: chrono::DateTime<chrono::Utc>,
+        awaited: crate::AwaitedFromOwner,
     ) -> anyhow::Result<()> {
-        self.credentials_awaited.lock().unwrap().insert(seal_id, until);
+        self.awaited_from_owner.lock().unwrap().insert(seal_id, awaited);
         Ok(())
     }
 
-    async fn credentials_awaited_until(
+    async fn awaited_from_owner(
         &self,
         seal_id: SealId,
-    ) -> anyhow::Result<Option<chrono::DateTime<chrono::Utc>>> {
-        Ok(self.credentials_awaited.lock().unwrap().get(&seal_id).copied())
+    ) -> anyhow::Result<crate::AwaitedFromOwner> {
+        Ok(self.awaited_from_owner.lock().unwrap().get(&seal_id).copied().unwrap_or_default())
     }
 
     async fn operator_grant(
@@ -2821,13 +2828,15 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
     ) -> anyhow::Result<Vec<SealId>> {
         let long_confirmed =
             |stage: &StageStatus| matches!(stage, StageStatus::Confirmed { at } if *at < before);
+        let minted_lately =
+            |stage: &StageStatus| matches!(stage, StageStatus::Confirmed { at } if *at > before - chrono::Duration::days(1));
         let rows = self.by_seal.lock().unwrap();
         let mut due: Vec<_> = rows
             .values()
             .filter(|d| {
                 d.agent_uri.is_empty()
                     && d.agent_id.is_some()
-                    && matches!(d.container_stage, StageStatus::Confirmed { .. })
+                    && (matches!(d.container_stage, StageStatus::Confirmed { .. }) || minted_lately(&d.mint_stage))
                     && long_confirmed(&d.storage_stage)
                     && long_confirmed(&d.mint_stage)
             })

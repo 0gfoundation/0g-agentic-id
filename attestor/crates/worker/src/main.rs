@@ -108,6 +108,7 @@ async fn main() -> anyhow::Result<()> {
                 cfg.chain_id,
                 alloy::signers::local::PrivateKeySigner::from_slice(&app_priv)?.address(),
                 cfg.storage_indexer.clone(),
+                attestor_shared::config::storage_flow_addr()?,
             )
             .await?,
         )
@@ -488,12 +489,10 @@ async fn main() -> anyhow::Result<()> {
             },
         ))
     };
-    let (stops, others) = tokio::join!(
+    tokio::try_join!(
         lane(attestor_shared::Lane::Stops, MAX_STOPS_AT_ONCE),
         lane(attestor_shared::Lane::Others, MAX_OTHERS_AT_ONCE),
-    );
-    stops?;
-    others?;
+    )?;
     tracing::info!("every job is done; the worker ends");
     Ok(())
 }

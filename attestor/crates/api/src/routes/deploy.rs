@@ -148,6 +148,9 @@ pub async fn handle(
             sandbox_envelope: req.sandbox_envelope.clone(),
             // Waiting for a set only matters to a container about to boot.
             await_credentials: req.await_credentials && req.sandbox_envelope.is_some(),
+            await_storage_card: req.await_storage_card
+                && req.sandbox_envelope.is_some()
+                && state.cfg.storage_accounts.is_some(),
         })
         .await?;
     tracing::info!(?seal_id, "DeployJob enqueued");
@@ -305,6 +308,7 @@ mod tests {
             i_data: vec![],
             sandbox_envelope: None,
             await_credentials: false,
+            await_storage_card: false,
         };
         let err = handle(
             axum::extract::State(state),

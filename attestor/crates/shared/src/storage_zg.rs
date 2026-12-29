@@ -22,6 +22,7 @@ type Web3Client = Arc<SignerMiddleware<Provider<Http>, LocalWallet>>;
 const PUT_TIMEOUT: Duration = Duration::from_secs(600);
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(30);
 const CONTRACTS_STAY: Duration = Duration::from_secs(10 * 60);
+const MOST_FOR_A_FILE: U256 = U256::from_limbs([100_000_000_000_000_000, 0, 0, 0]);
 
 fn chain_provider(chain_rpc: &str, rpc_timeout: Duration) -> Result<Provider<Http>> {
     let url = reqwest_legacy::Url::parse(chain_rpc)
@@ -44,6 +45,7 @@ pub struct ZgStorage {
     submitter: Address,
     chain_id: u64,
     indexer: IndexerClient,
+    flow: Option<Address>,
     contracts: tokio::sync::Mutex<Option<(Instant, Contracts)>>,
 }
 
@@ -53,6 +55,7 @@ impl ZgStorage {
         chain_id: u64,
         submitter: Address,
         indexer_url: String,
+        flow: Option<Address>,
     ) -> Result<Self> {
         let provider = chain_provider(chain_rpc, crate::nonce_submit::RPC_TIMEOUT)?;
         let wallet = LocalWallet::new(&mut ethers::core::rand::thread_rng()).with_chain_id(chain_id);
@@ -64,6 +67,7 @@ impl ZgStorage {
             submitter,
             chain_id,
             indexer,
+            flow,
             contracts: tokio::sync::Mutex::new(None),
         })
     }
@@ -75,22 +79,42 @@ impl ZgStorage {
                 return Ok(contracts);
             }
         }
-        let nodes = self.indexer.select_nodes(1, &[]).await?;
-        let node = nodes.first().context("the storage index names no node")?;
-        let status = node.get_status().await?;
-        anyhow::ensure!(
-            status.network_identity.chain_id == self.chain_id,
-            "the storage node {} is on chain {}, the attestor on {}",
-            node.url,
-            status.network_identity.chain_id,
-            self.chain_id
-        );
-        let flow = status.network_identity.flow_address;
-        let market = ZgsFlow::new(flow, self.owns_nothing.clone()).market().call().await?;
-        let contracts = Contracts { flow, market };
+        let contracts = within(LOOKUP_TIMEOUT, "the contracts of the storage", async {
+            let nodes = self.indexer.select_nodes(1, &[]).await?;
+            let node = nodes.first().context("the storage index names no node")?;
+            let status = node.get_status().await?;
+            anyhow::ensure!(
+                status.network_identity.chain_id == self.chain_id,
+                "the storage node {} is on chain {}, the attestor on {}",
+                node.url,
+                status.network_identity.chain_id,
+                self.chain_id
+            );
+            let flow = status.network_identity.flow_address;
+            is_the_one_to_pay(Address::from_slice(flow.as_bytes()), self.flow)?;
+            let market = ZgsFlow::new(flow, self.owns_nothing.clone()).market().call().await?;
+            Ok(Contracts { flow, market })
+        })
+        .await?;
         *known = Some((Instant::now(), contracts));
         Ok(contracts)
     }
+}
+
+fn is_the_one_to_pay(named: Address, flow: Option<Address>) -> Result<()> {
+    anyhow::ensure!(
+        flow.is_none_or(|flow| flow == named),
+        "a storage node names the contract {named}; ATTESTOR_STORAGE_FLOW_ADDR names another"
+    );
+    Ok(())
+}
+
+fn is_a_price(value: U256, bytes: usize) -> Result<()> {
+    anyhow::ensure!(
+        value <= MOST_FOR_A_FILE,
+        "the storage asks {value} wei for a file of {bytes} bytes; the attestor pays {MOST_FOR_A_FILE} at most"
+    );
+    Ok(())
 }
 
 async fn within<T>(
@@ -142,13 +166,15 @@ impl StorageClient for ZgStorage {
                 .await?;
             let mut value = [0u8; 32];
             submission.fee(&price).to_big_endian(&mut value);
+            let value = U256::from_be_bytes(value);
+            is_a_price(value, content.len())?;
             let input = ZgsFlow::new(contracts.flow, self.owns_nothing.clone())
                 .submit(submission)
                 .calldata()
                 .context("the call cannot be encoded")?;
             Ok(EntryCall {
                 to: Address::from_slice(contracts.flow.as_bytes()),
-                value: U256::from_be_bytes(value),
+                value,
                 input: Bytes::from(input.0),
             })
         })
@@ -267,6 +293,7 @@ mod tests {
             16602,
             submitter,
             "https://indexer-storage-testnet-turbo.0g.ai".into(),
+            Some("0x22e03a6a89b950f1c82ec5e74f8eca321a105296".parse().unwrap()),
         )
         .await
         .unwrap();
@@ -282,6 +309,18 @@ mod tests {
         assert!(!storage.knows(root).await.unwrap());
         let paid = storage.put(content).await.expect_err("nobody registered it");
         assert!(!storage.knows(root).await.unwrap(), "{paid:#}");
+    }
+
+    #[test]
+    fn a_node_that_lies_gets_nothing_from_the_wallet() {
+        let (ours, theirs) = (Address::repeat_byte(1), Address::repeat_byte(2));
+        is_the_one_to_pay(ours, Some(ours)).unwrap();
+        is_the_one_to_pay(theirs, None).unwrap();
+        is_the_one_to_pay(theirs, Some(ours)).unwrap_err();
+        let of_32_mb = U256::from(30_733_644_962u64) * U256::from((32u64 << 20) / 256);
+        is_a_price(of_32_mb, 32 << 20).unwrap();
+        is_a_price(MOST_FOR_A_FILE, 1).unwrap();
+        is_a_price(MOST_FOR_A_FILE + U256::from(1u64), 1).unwrap_err();
     }
 
     #[tokio::test]

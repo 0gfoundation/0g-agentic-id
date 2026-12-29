@@ -670,3 +670,4 @@ CREATE INDEX IF NOT EXISTS first_data_of ON first_data (seal_id);
 CREATE INDEX IF NOT EXISTS first_data_due ON first_data (next_try) WHERE stored_at IS NULL;
 CREATE INDEX IF NOT EXISTS first_data_stored ON first_data (stored_at) WHERE stored_at IS NOT NULL;
 ALTER TABLE deployments ADD COLUMN IF NOT EXISTS credentials_awaited_until TIMESTAMPTZ;
+ALTER TABLE deployments ADD COLUMN IF NOT EXISTS storage_card_awaited_until TIMESTAMPTZ;

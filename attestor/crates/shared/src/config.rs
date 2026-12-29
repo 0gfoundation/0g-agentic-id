@@ -275,6 +275,17 @@ pub struct Config {
     pub agent_dashboard_path: String,
 }
 
+pub fn storage_flow_addr() -> anyhow::Result<Option<Address>> {
+    match std::env::var("ATTESTOR_STORAGE_FLOW_ADDR") {
+        Ok(named) if !named.trim().is_empty() => named
+            .trim()
+            .parse()
+            .map(Some)
+            .map_err(|e| anyhow::anyhow!("ATTESTOR_STORAGE_FLOW_ADDR: {e}")),
+        _ => Ok(None),
+    }
+}
+
 impl Config {
     /// Supported framework names only — the deploy edge validates the
     /// binding's name against this (images are the SDK's concern at signing).

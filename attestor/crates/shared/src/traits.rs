@@ -589,19 +589,19 @@ pub trait DeploymentRepo: Send + Sync {
         Ok(Vec::new())
     }
 
-    async fn await_credentials(
+    async fn await_from_owner(
         &self,
         _seal_id: SealId,
-        _until: chrono::DateTime<chrono::Utc>,
+        _awaited: crate::AwaitedFromOwner,
     ) -> anyhow::Result<()> {
-        anyhow::bail!("waiting for a credential set is not implemented")
+        anyhow::bail!("waiting for the owner is not implemented")
     }
 
-    async fn credentials_awaited_until(
+    async fn awaited_from_owner(
         &self,
         _seal_id: SealId,
-    ) -> anyhow::Result<Option<chrono::DateTime<chrono::Utc>>> {
-        Ok(None)
+    ) -> anyhow::Result<crate::AwaitedFromOwner> {
+        Ok(crate::AwaitedFromOwner::default())
     }
 
     async fn unpublished_cards(

@@ -348,6 +348,7 @@ fn deploy() -> JobPayload {
         image: None,
         sandbox_envelope: Some(envelope("create", "")),
         await_credentials: false,
+        await_storage_card: false,
     }
 }
 
@@ -491,7 +492,7 @@ async fn a_worker_killed_while_the_mint_is_awaited_leaves_the_rest_to_the_passes
             assert_eq!(d.sandbox_id.as_deref(), Some("mock-id"));
             is_older(&w, 3);
             minute(&w).await;
-            assert_eq!(row(&w).await.agent_uri.is_empty(), boot == Boot::Provisioned);
+            assert!(!row(&w).await.agent_uri.is_empty(), "the mint has named its card");
         } else {
             minute(&w).await;
             holds_nothing(&w).await;
@@ -620,8 +621,8 @@ async fn a_node_that_does_not_know_the_agent_yet_costs_no_second_transaction() {
 }
 
 #[tokio::test]
-async fn a_deploy_whose_model_key_follows_says_until_when_it_is_awaited() {
-    for awaited in [true, false] {
+async fn a_deploy_whose_owner_sends_something_after_it_says_until_when_it_is_awaited() {
+    for (key, card) in [(true, false), (false, true), (true, true), (false, false)] {
         let w = world();
         let JobPayload::Deploy { seal_id, owner, i_data, name, description, image, sandbox_envelope, .. } = deploy() else {
             unreachable!()
@@ -634,14 +635,19 @@ async fn a_deploy_whose_model_key_follows_says_until_when_it_is_awaited() {
             description,
             image,
             sandbox_envelope,
-            await_credentials: awaited,
+            await_credentials: key,
+            await_storage_card: card,
         };
         let began = tokio::time::Instant::now();
         jobs::run(&w.ctx, payload).await.unwrap();
         assert!(began.elapsed() < std::time::Duration::from_secs(5), "the job itself waits for nobody");
         assert_eq!(w.sandbox.create_calls.load(Ordering::SeqCst), 1);
-        let until = w.repo.credentials_awaited_until(seal()).await.unwrap();
-        assert_eq!(until.is_some_and(|at| at > Utc::now() + Duration::seconds(50)), awaited);
+        let awaited = w.repo.awaited_from_owner(seal()).await.unwrap();
+        let within = |until: Option<chrono::DateTime<Utc>>, seconds: i64| {
+            until.map(|at| (at - Utc::now()).num_seconds() > seconds - 10 && at <= Utc::now() + Duration::seconds(seconds))
+        };
+        assert_eq!(within(awaited.credentials_until, 60), key.then_some(true));
+        assert_eq!(within(awaited.storage_card_until, 20), card.then_some(true));
     }
 }
 

@@ -775,6 +775,7 @@ mod tests {
                 image: None,
                 sandbox_envelope: None,
                 await_credentials: false,
+                await_storage_card: false,
             })
             .await
             .unwrap();

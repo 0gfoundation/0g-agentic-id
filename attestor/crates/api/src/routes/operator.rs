@@ -1754,6 +1754,7 @@ mod tests {
             i_data,
             sandbox_envelope: None,
             await_credentials: false,
+            await_storage_card: false,
         };
         let response = super::super::deploy::handle(State(s.state.clone()), Json(request))
             .await

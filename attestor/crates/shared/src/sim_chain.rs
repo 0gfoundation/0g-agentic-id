@@ -90,6 +90,7 @@ pub struct World {
     pub refuses: Option<Arc<dyn Fn(&PoolTx) -> Option<String> + Send + Sync>>,
     pub reverts: usize,
     pub slots: Option<usize>,
+    pub most_in_a_block: Option<usize>,
     pub answers_only: Vec<bool>,
     on_the_way: Vec<(Duration, usize, PoolTx)>,
     start: tokio::time::Instant,
@@ -122,7 +123,7 @@ impl World {
         let number = self.blocks.len() as u64;
         let at = self.since();
         let mut state: Option<State> = None;
-        loop {
+        for _ in 0..self.most_in_a_block.unwrap_or(usize::MAX) {
             let nonce = state.as_ref().map_or(self.state().nonce, |s| s.nonce);
             let best = self
                 .pools
@@ -513,6 +514,7 @@ impl Sim {
             refuses: None,
             reverts: 0,
             slots: None,
+            most_in_a_block: None,
             answers_only: vec![false; nodes],
             on_the_way: vec![],
             start: tokio::time::Instant::now(),

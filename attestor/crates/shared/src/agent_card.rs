@@ -31,7 +31,7 @@ pub struct AgentCardInputs<'a> {
     pub image: Option<&'a str>,
 
     // Chain identity
-    pub agent_id: AgentId,
+    pub agent_id: Option<AgentId>,
     pub agent_seal_addr: Address,
     pub chain_id: u64,
     /// Seeds the deterministic pixel-art avatar when `image` is None.
@@ -86,11 +86,17 @@ pub fn build_agent_card(i: AgentCardInputs<'_>) -> Value {
 
     // ── registrations: [{ agentId, chainId, agentAddress }] ─────────────
     // alloy `Address` Display renders the EIP-55 checksummed "0x..." form.
-    let registrations = json!([{
-        "agentId":      i.agent_id.to_string(),
-        "chainId":      i.chain_id,
-        "agentAddress": i.agent_seal_addr.to_string(),
-    }]);
+    let registrations: Vec<Value> = i
+        .agent_id
+        .iter()
+        .map(|agent_id| {
+            json!({
+                "agentId":      agent_id.to_string(),
+                "chainId":      i.chain_id,
+                "agentAddress": i.agent_seal_addr.to_string(),
+            })
+        })
+        .collect();
 
     json!({
         // ── ERC-721 Metadata JSON Schema ──
@@ -286,7 +292,7 @@ mod tests {
             name: "Sage",
             description: "DeFi helper",
             image: None,
-            agent_id: U256::from(9u64),
+            agent_id: Some(U256::from(9u64)),
             agent_seal_addr: seal_addr,
             chain_id: 16602,
             seal_id: &seed,
@@ -317,7 +323,7 @@ mod tests {
             name: "Sage",
             description: "DeFi helper",
             image: None,
-            agent_id: U256::from(7u64),
+            agent_id: Some(U256::from(7u64)),
             agent_seal_addr: seal_addr,
             chain_id: 16602,
             seal_id: &seed,
@@ -363,7 +369,7 @@ mod tests {
             name: "A",
             description: "B",
             image: Some("https://my.custom.logo/png"),
-            agent_id: U256::from(1u64),
+            agent_id: Some(U256::from(1u64)),
             agent_seal_addr: Address::ZERO,
             chain_id: 1,
             seal_id: &seed,

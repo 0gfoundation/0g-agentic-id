@@ -36,6 +36,7 @@ pub struct StorageAccountsInfo {
     pub account_url: String,
     pub signin_domain: String,
     pub card_micros: i64,
+    pub deploy_awaits_card: bool,
     /// Where the owner confirms a card in their own account; there is no
     /// page of ours yet.
     pub confirm_url: Option<String>,
@@ -179,6 +180,7 @@ pub async fn handle(
             account_url: accounts.account_url.clone(),
             signin_domain: accounts.signin_domain.clone(),
             card_micros: accounts.card_micros,
+            deploy_awaits_card: true,
             confirm_url: None,
         }
     });
@@ -420,6 +422,7 @@ mod storage_accounts_tests {
         assert_eq!(storage["account_url"], "https://account.test", "{set}");
         assert_eq!(storage["signin_domain"], "account.test", "{set}");
         assert_eq!(storage["card_micros"], 1_000_000, "{set}");
+        assert_eq!(storage["deploy_awaits_card"], true, "{set}");
         assert_eq!(storage["confirm_url"], serde_json::Value::Null, "{set}");
         assert!(
             storage.get("payouts").is_none(),

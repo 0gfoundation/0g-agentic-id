@@ -80,7 +80,7 @@ impl FirstData for PostgresFirstData {
         for file in files {
             sqlx::query(
                 "INSERT INTO first_data (root, seal_id, content, created_at, next_try) VALUES ($1, $2, $3, $4, $4)
-                 ON CONFLICT (root) DO NOTHING",
+                 ON CONFLICT (root) DO UPDATE SET created_at = excluded.created_at WHERE first_data.stored_at IS NULL",
             )
             .bind(file.root.as_slice())
             .bind(seal_id.as_slice())
@@ -234,6 +234,9 @@ impl FirstData for InMemoryFirstData {
         let now = clock::now();
         let mut kept = self.kept.lock().unwrap();
         for file in files {
+            if let Some(had) = kept.get_mut(&file.root).filter(|k| k.stored_at.is_none()) {
+                had.due.kept_since = now;
+            }
             kept.entry(file.root).or_insert_with(|| Kept {
                 due: DueFile {
                     root: file.root,

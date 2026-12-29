@@ -231,17 +231,16 @@ where
     pub async fn send(&self, what: &'static str, tx: TransactionRequest) -> anyhow::Result<TxHash> {
         let until = tokio::time::Instant::now() + ROOM_WAIT;
         let mut full = self.book.open().await?.len() >= MOST_OPEN;
-        while full && tokio::time::Instant::now() < until {
-            tokio::time::sleep(LOOK_FOR_ROOM).await;
-            full = self.ledger().await.map_or(true, |l| l.open.len() >= MOST_OPEN);
+        loop {
+            while full && tokio::time::Instant::now() < until {
+                tokio::time::sleep(LOOK_FOR_ROOM).await;
+                full = self.ledger().await.map_or(true, |l| l.open.len() >= MOST_OPEN);
+            }
+            match self.send_beside(what, tx.clone(), MOST_OPEN).await {
+                Err(error) if error.is::<NoRoom>() && tokio::time::Instant::now() < until => full = true,
+                sent => return sent,
+            }
         }
-        let sent = self
-            .lock
-            .hold(self.address.as_slice(), what, SUBMIT_TIMEOUT, || {
-                self.send_next(what, tx, MOST_OPEN)
-            })
-            .await?;
-        Ok(sent?)
     }
 
     pub async fn is_out(&self, what: &str, tx: &TransactionRequest) -> anyhow::Result<Option<(TxHash, u128)>> {

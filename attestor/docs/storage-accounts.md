@@ -4,7 +4,9 @@ An agent's files can be paid by a **card**: a monthly sponsorship somebody's 0G 
 
 The card's **amount a month** (default 1 USD, `ATTESTOR_STORAGE_CARD_MICROS`) is what the agent may *use*: once it is spent this month nothing new is written or read, but what is stored goes on costing until 30 days after the card has ended. The amount also caps what the agent may *hold*: `max_bytes`, what the amount pays for a whole month (20 GiB for 1 USD at 50,000 micro-USD a GiB).
 
-Storage from 0G accounts is on only when the attestor has the settings `ATTESTOR_ACCOUNT_URL`, `ATTESTOR_ACCOUNT_SIGNIN_DOMAIN`, `ATTESTOR_STORAGE_V2_RELAYER` and `ATTESTOR_STORAGE_V2_PAYOUTS` (all four or none). `GET /config` says they are on as `"storage": {"relayer","chain_id","account_url","signin_domain","card_micros","confirm_url":null}`.
+Storage from 0G accounts is on only when the attestor has the settings `ATTESTOR_ACCOUNT_URL`, `ATTESTOR_ACCOUNT_SIGNIN_DOMAIN`, `ATTESTOR_STORAGE_V2_RELAYER` and `ATTESTOR_STORAGE_V2_PAYOUTS` (all four or none). `GET /config` says they are on as `"storage": {"relayer","chain_id","account_url","signin_domain","card_micros","confirm_url":null,"deploy_awaits_card":true}`.
+
+**A new agent's card.** A container learns at its boot where the agent's data goes. A deploy with `await_storage_card: true` says that the card follows: the container is created with the mint, and its first `/provision` waits until the card is in force (its key made), 20 seconds from the start of the deploy's job at most. Then it boots without: that run keeps the data as before, and the data moves at the next start.
 
 ## The owner's routes
 
