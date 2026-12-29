@@ -2213,6 +2213,12 @@ export class AgenticID {
     return this.attestor.sandboxOffer(opts);
   }
 
+  /** Which 0G account stands behind the wallet, and how it stands. Null: the
+   *  wallet has none. The wallet signs the question; nothing is changed. */
+  sandboxAccount(): Promise<import('./SandboxAccount').SandboxAccount | null> {
+    return this.attestor.sandboxAccount();
+  }
+
   /** The caller wallet's NATIVE gas balance (wei) — the funds that pay tx
    *  fees AND back a deposit's principal. A prepaid top-up can't exceed it. */
   async nativeBalance(address?: Address): Promise<bigint> {

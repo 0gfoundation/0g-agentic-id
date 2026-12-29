@@ -39,6 +39,7 @@ export type { GiveCardOpts, GiverSignIn, OfferStorageCardOpts, GiverWallet, Stor
 export { storageReasonWords, storageCardMissingWords, storageWarningWords } from './StorageWords';
 export type { StorageWords } from './StorageWords';
 export type { AgentStorageStatus, StorageConfig, StorageOffer, CardState, StorageRowOfDeployment } from './AgentStorage';
+export type { SandboxAccount } from './SandboxAccount';
 export { AccountServiceError, walletSigninMessage } from './AccountService';
 export type { AccountRow, Sponsorship, ProductBalance } from './AccountService';
 export { sandboxOffer, SandboxOfferError } from './SandboxOffer';

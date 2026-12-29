@@ -24,6 +24,7 @@ import {
   requireDelegatedPermission, requireWallet, requireRequestSigner, type Ctx, type AttestorPublicConfig, type SandboxPayFrom,
 } from './context';
 import { SandboxSellerError, accountAnswerOf, wayOfDepositOrAccount } from './SandboxSeller';
+import { SANDBOX_ACCOUNT_QUESTION, sandboxAccountOf, type SandboxAccount } from './SandboxAccount';
 import {
   assertMaxHourlyMicros,
   defaultMaxHourlyMicros,
@@ -544,6 +545,26 @@ export class AttestorClient {
 
   async sandboxOffer(opts: { snapshot?: string } = {}): Promise<SandboxOffer> {
     return fetchSandboxOffer(this.baseUrl(), { snapshot: opts.snapshot });
+  }
+
+  async sandboxAccount(): Promise<SandboxAccount | null> {
+    if (holderSigns(this.ctx)) throw new OwnerWalletRequiredError('a wallet asks about its own 0G account');
+    const { walletClient, account } = requireRequestSigner(this.ctx);
+    const message = sandboxCanonical({
+      action: SANDBOX_ACCOUNT_QUESTION, resourceId: '', payload: {}, provider: await this.accountSeller(), ttlSec: 180, body: '',
+    });
+    const signature = await walletClient.signMessage({ account, message });
+    const res = await fetch(`${this.baseUrl()}/sandbox-account`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sandbox_envelope: { wallet_address: account.address, signed_message_b64: b64encode(message), wallet_signature: signature } }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    const text = await res.text();
+    const answer = sandboxAccountOf(res.status, text);
+    if (answer !== undefined) return answer;
+    const refusal = httpRefusal('/sandbox-account', res.status, text);
+    throw accountAnswerOf(res.status, text, () => refusal) ?? refusal;
   }
 
   private async createPayload(parts: {
