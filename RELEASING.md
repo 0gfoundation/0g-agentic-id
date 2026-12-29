@@ -46,6 +46,22 @@ mainnet after it.
 
 - **Image.** The release ships the image (`sealed/images/harness/Dockerfile`)
   that was tested live on dev as dev's default (§1); it is not rebuilt. The tag `v<version>` marks the code.
+- **The ready image.** Every release makes one: the image above by its digest,
+  with the release's sealed program and harness package already in it, so that a
+  new sandbox downloads and unpacks nothing
+  (`sealed/images/harness/ready.Dockerfile`; [`sealed/LAYERS.md`](sealed/LAYERS.md) §3).
+  Build it once both are on the `artifacts` release:
+
+  ```
+  cd sealed && docker build -f images/harness/ready.Dockerfile \
+    --build-arg BASE=<image>@sha256:<digest> \
+    --build-arg SEALED=<sha256> --build-arg HARNESS=<sha256> -t <name> .
+  ```
+
+  It is the image that is listed, imported and made the default in §4, and the
+  one tested on dev. An agent made from an earlier one needs no reset: it moves to
+  listed versions in place, and gains the shared files with its next reset. So
+  `migrate` (§2) names an image only when what is below them changes.
 - **Attestor image.** Build it from a clean checkout of `v<version>` and push
   it to the registry. It carries the version: `/config` reports it as
   `attestor_version`.
@@ -69,13 +85,12 @@ mainnet after it.
    [`contracts/README.md`](contracts/README.md)), before the images become the
    default. A hash that is already listed makes `list` revert, so batch only
    the new ones.
-3. **Snapshot.** When the release changes the image (§3), import it as the
+3. **Snapshot.** Import the release's ready image (§3) as the
    environment's sandbox snapshot named `agentdna-base-<first 8 hex digits of
-   the image digest>` (image `09cf0b57…` → `agentdna-base-09cf0b57`). A
-   release that keeps the image keeps its snapshot.
+   the image digest>` (image `09cf0b57…` → `agentdna-base-09cf0b57`).
 4. **Attestor.**
    - Deploy the new attestor image.
-   - When step 3 made a new snapshot, point `ATTESTOR_SANDBOX_SNAPSHOT` at it
+   - Point `ATTESTOR_SANDBOX_SNAPSHOT` at the snapshot of step 3
      and leave `ATTESTOR_FRAMEWORKS` unset (remove the line if the `.env` has
      one): `0g-harness` then runs on `ATTESTOR_SANDBOX_SNAPSHOT`.
    - Generate the release file and put it on the host:
