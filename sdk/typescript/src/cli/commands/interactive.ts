@@ -1151,13 +1151,15 @@ let chatModelIds: string[] = [];
 let completionProvider = '0g-compute';
 const providerModelIds: Record<string, string[]> = {};
 let knownProviders: InferenceProvider[] = listInferenceProviders();
+/** How long the providers read last do for a list and its questions; what is signed reads them anew. */
+const PROVIDERS_STAND_MS = 60_000;
 function prefetchModelIds(ag: AgenticID): void {
   completionProvider = loadConfig().inferenceProvider ?? '0g-compute';
   chatModelIds = providerModelIds[completionProvider] ?? [];
-  ag.agent.refreshProviders().then((providers) => {
+  ag.agent.refreshProviders({ maxAgeMs: PROVIDERS_STAND_MS }).then((providers) => {
     knownProviders = providers;
     for (const provider of providers) {
-      ag.agent.listModelCaps({ provider: provider.id }).then((caps) => {
+      cachedModelCaps(ag, provider.id).then((caps) => {
         providerModelIds[provider.id] = caps.filter((m) => m.chat).map((m) => m.id);
         if (provider.id === completionProvider) chatModelIds = providerModelIds[provider.id];
       }).catch(() => { /* completion must not block the prompt */ });
@@ -2269,6 +2271,14 @@ function printCardPlain(s: Session): void {
   for (const a of v.alerts) out(`⚠ ${a}\n`);
 }
 
+/** The main conversation, asked for before the session's screen is there to show it. */
+function conversationAhead(s: Session): ReturnType<typeof readConversationKept> | undefined {
+  if (!s.client?.sessionMessages) return undefined;
+  const reading = readConversationKept(s.client, `${s.agentId}:owner-chat`, 'owner-chat');
+  reading.catch(() => undefined);
+  return reading;
+}
+
 /** A session switch: a new screen with that session's conversation (and, at the plain prompt, the agent's card under it). */
 async function sessionScreen(s: Session, note?: string, conv?: ReturnType<typeof readConversationKept>): Promise<void> {
   newScreen();
@@ -2344,6 +2354,8 @@ interface Session {
   sealId: `0x${string}`;
   agentId: string;
   agentSeal?: `0x${string}`; // for /topup; from deploy//hello, else read from chain on demand
+  /** Asked for as the agent was connected ({@link conversationAhead}): what its screen opens with. */
+  conversation?: ReturnType<typeof readConversationKept>;
   operator?: string | null;
   payFrom?: '0g-account' | 'deposit' | null;
   payer?: `0x${string}` | null;
@@ -3130,7 +3142,13 @@ async function connectSession(s: Session, url: string): Promise<void> {
   // /hello's proof envelope, which a container without VERIFIED_FEEDBACK_ADDR
   // does not emit — and without it the handle would lose owner reauth.
   const agentId = /^\d+$/.test(s.agentId) ? BigInt(s.agentId) : undefined;
-  s.client = await s.ag.agent.client(url, { instanceId: clientInstanceId, agentId });
+  // A /hello signed by the agent's key on chain says at once that the URL is
+  // the agent's; without one the chain's card has to name the URL.
+  const proven = agentId === undefined ? undefined
+    : await s.ag.agent.client(agentId, { instanceId: clientInstanceId, known: { url } }).catch(() => undefined);
+  s.client = proven && new URL(proven.base).origin === new URL(url).origin
+    ? proven : await s.ag.agent.client(url, { instanceId: clientInstanceId, agentId });
+  s.agentSeal ??= s.client.identity?.agentSeal;
   s.phase = 'running';
   // Take the single-driver seat (WeChat: the new login just wins; whoever
   // held it is told on their next message). Best-effort — a pre-seat
@@ -3178,7 +3196,7 @@ function proxyAddrOf(attestorUrl: string): Promise<string | undefined> {
     p = fetch(`${attestorUrl}/config`)
       .then((r) => r.json())
       .then((c) => (c as { sandbox_proxy_addr?: string }).sandbox_proxy_addr)
-      .catch(() => undefined);
+      .catch(() => { proxyAddrCache.delete(attestorUrl); return undefined; });
     proxyAddrCache.set(attestorUrl, p);
   }
   return p;
@@ -3302,6 +3320,19 @@ export async function lifecycleBaseline(attestorUrl: string, sealId: `0x${string
   }
 }
 
+/** A row read longer ago than this, e.g. before a question was answered, is read again. */
+const BASELINE_STANDS_MS = 5_000;
+
+/** The row before a request ({@link lifecycleBaseline}), read while `ready`
+ *  checks whether the request may go out. Null when it may not. */
+export async function baselineWhile(ready: () => Promise<boolean>, attestorUrl: string, sealId: `0x${string}`): Promise<LifecycleBaseline | null> {
+  const began = Date.now();
+  const early = lifecycleBaseline(attestorUrl, sealId).catch(() => null);
+  if (!(await ready())) return null;
+  const row = await early;
+  return row && Date.now() - began < BASELINE_STANDS_MS ? row : lifecycleBaseline(attestorUrl, sealId);
+}
+
 function readLifecycleRow(attestorUrl: string, sealId: `0x${string}`): Promise<LifecycleBaseline | null> {
   return fetch(`${attestorUrl}/deployment/${sealId}`, { signal: AbortSignal.timeout(10_000) })
     .then(async (res) => {
@@ -3343,7 +3374,7 @@ export async function pollRunning(
   signal?: AbortSignal,
   opts: { baseline?: LifecycleBaseline; intervalMs?: number; request?: 'start' | 'reset' } = {},
 ): Promise<{ url: string }> {
-  const { baseline, intervalMs = 4000, request } = opts;
+  const { baseline, intervalMs = 1000, request } = opts;
   const deadline = Date.now() + timeoutMs;
   const t0 = Date.now();
   let lastPhase = 'contacting attestor';
@@ -3376,13 +3407,10 @@ export async function pollRunning(
       }, 1000)
     : null;
   try {
-  // The DETAIL endpoint carries no `url` field (only the listing does), so a
-  // running agent's URL is constructed from its sandbox_id + the sandbox
-  // proxy address the attestor /config advertises.
-  const cfg = (await (await fetch(`${attestorUrl}/config`)).json().catch(() => ({}))) as { sandbox_proxy_addr?: string };
   for (;;) {
+    const next = Date.now() + intervalMs;
     try {
-      const d = (await (await fetch(`${attestorUrl}/deployment/${sealId}`)).json()) as {
+      const d = (await (await fetch(`${attestorUrl}/deployment/${sealId}`, { signal: AbortSignal.timeout(10_000) })).json()) as {
         phase?: string; url?: string; sandbox_id?: string; sandbox_way?: string;
         agent_card?: { url?: string };
         container_stage?: { state?: string; reason?: string; at?: string };
@@ -3413,8 +3441,12 @@ export async function pollRunning(
           remedy: request === 'reset' ? `run \`reset ${agentId}\` again once the cause is fixed` : `run \`start ${agentId}\` again once the cause is fixed`,
         });
       }
-      const url = agentUrlOf(d, cfg.sandbox_proxy_addr ?? null) ?? undefined;
-      if (progressed && d.phase === 'running' && url) return { url };
+      if (progressed && d.phase === 'running') {
+        // The record names no `url` of its own: its card's or a preview's, else
+        // one made from the sandbox's id and the proxy GET /config names.
+        const url = agentUrlOf(d, null) ?? agentUrlOf(d, await proxyAddrOf(attestorUrl) ?? null);
+        if (url) return { url };
+      }
       const reason = d.container_stage?.state === 'failed' ? d.container_stage?.reason : undefined;
       if (progressed && (d.phase === 'failed' || reason)) {
         throw new CliError('UNKNOWN', `agent ${agentId} did not start: ${reason ?? `phase=${d.phase}`}`, {
@@ -3436,7 +3468,7 @@ export async function pollRunning(
       });
     }
     if (signal?.aborted) throw new WaitCancelled();
-    await new Promise((r) => setTimeout(r, intervalMs));
+    await new Promise((r) => setTimeout(r, Math.max(0, next - Date.now())));
     if (signal?.aborted) throw new WaitCancelled();
   }
   } finally {
@@ -3991,16 +4023,23 @@ export function subagentPicker(
   });
 }
 
-/** Providers' model catalogs read in this run, for MODEL_CAPS_TTL_MS: the picker opens at once the second time. */
-const modelCapsCache = new Map<string, { at: number; caps: Array<{ id: string; chat: boolean; tools: boolean }> }>();
+type ModelCaps = Array<{ id: string; chat: boolean; tools: boolean }>;
+/** Providers' model catalogs read with a client, for MODEL_CAPS_TTL_MS: the picker opens at once the second time. */
+const modelCapsCache = new WeakMap<AgenticID, Map<string, { at: number; caps: Promise<ModelCaps> }>>();
 const MODEL_CAPS_TTL_MS = 10 * 60_000;
 
 /** A provider's models with their capabilities: from the cache, else read (once more after a failure: the 0G router's catalog can take 9 s of the 10 s allowed). Rejects when both reads fail. */
-function cachedModelCaps(ag: AgenticID, provider: string): Promise<Array<{ id: string; chat: boolean; tools: boolean }>> {
-  const hit = modelCapsCache.get(provider);
-  if (hit && Date.now() - hit.at < MODEL_CAPS_TTL_MS) return Promise.resolve(hit.caps);
-  const read = (): Promise<Array<{ id: string; chat: boolean; tools: boolean }>> => ag.agent.listModelCaps({ provider });
-  return read().catch(() => read()).then((caps) => { modelCapsCache.set(provider, { at: Date.now(), caps }); return caps; });
+function cachedModelCaps(ag: AgenticID, provider: string): Promise<ModelCaps> {
+  let mine = modelCapsCache.get(ag);
+  if (!mine) modelCapsCache.set(ag, mine = new Map());
+  const cache = mine;
+  const hit = cache.get(provider);
+  if (hit && Date.now() - hit.at < MODEL_CAPS_TTL_MS) return hit.caps;
+  const read = (): Promise<ModelCaps> => ag.agent.listModelCaps({ provider, maxAgeMs: PROVIDERS_STAND_MS });
+  const made = { at: Date.now(), caps: read().catch(() => read()) };
+  cache.set(provider, made);
+  made.caps.catch(() => { if (cache.get(provider) === made) cache.delete(provider); });
+  return made.caps;
 }
 
 /** The hosts a provider's key is used on: its preset's (credentials.ts), else its endpoints'. */
@@ -4092,7 +4131,7 @@ async function chooseSubagentModels(ag: AgenticID, sealId: `0x${string}`, doc: S
   let providers: InferenceProvider[];
   let models: Array<string[] | null>;
   try {
-    providers = await ag.agent.refreshProviders().catch(() => knownProviders);
+    providers = await ag.agent.refreshProviders({ maxAgeMs: PROVIDERS_STAND_MS }).catch(() => knownProviders);
     if (!providers.some((p) => p.id === main)) providers = [...providers, { id: main, name: main, formats: [] } as InferenceProvider];
     // The attestor's providers: sealed resolves a subagent's provider through
     // the image's built-in registry, else through the attestor's signed one.
@@ -4739,6 +4778,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
   if (framed) {
     await openManagerInk(agentsEntered > 0 ? 'clear' : 'start', () => { void readMine(); });
     managerInk?.status('connecting…');
+    void readMine();
   } else if (process.stdout.isTTY && !process.env.NO_COLOR) {
     // Pixel splash (the avatar generator's panda) when the terminal can show
     // it; the plain box otherwise (pipes, NO_COLOR, dumb terminals).
@@ -4831,7 +4871,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
       commands: () => L1_WORDS,
     };
     scr.status('reading your agents…');
-    await Promise.race([readMine(), new Promise((r) => setTimeout(r, 8000).unref())]);
+    await Promise.race([mine.rows && Date.now() - mine.readAt < 3000 ? undefined : readMine(), new Promise((r) => setTimeout(r, 8000).unref())]);
     scr.status(null);
     const paint = { width: scr.rowWidth(), colors: !process.env.NO_COLOR };
     const b = (t: string): string => (paint.colors ? `\u001b[1m${t}\u001b[0m` : t);
@@ -5444,9 +5484,9 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
             }
             if (row.phase !== 'stopped') { say(`agent ${row.agentId} is ${row.phase} — a plain start cannot revive it; run: reset ${row.agentId}\n`); continue; }
             if (way === '0g-account' && !(await accountSteps(ag, ask, ctx, irq))) { say(`start cancelled — ${AS_IT_IS}\n`); continue; }
-            if (!(await ensureOwnerReady(ag, ask, way, 'start', 'start', ctx))) { if (way !== '0g-account') say('start cancelled\n'); continue; }
+            const baseline = await baselineWhile(() => ensureOwnerReady(ag, ask, way, 'start', 'start', ctx), attestorUrl, row.sealId);
+            if (!baseline) { if (way !== '0g-account') say('start cancelled\n'); continue; }
             say(`starting agent ${row.agentId}…\n`);
-            const baseline = await lifecycleBaseline(attestorUrl, row.sealId);
             await ag.agent.start(row.sealId, row.sandboxId);
             const r = await waitRunningInterruptible(irq, attestorUrl, row.sealId, row.agentId, baseline, 'start');
             if (r) out(`running — enter with: use ${row.agentId}\n`);
@@ -5454,14 +5494,14 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
           }
           const way = await resetPayFrom({ ag, ask, given: pay, row: { sandboxId: undefined, payFrom: row.payFrom ?? null } });
           if (way === '0g-account' && !(await accountSteps(ag, ask, ctx, irq))) { say(`start cancelled — ${AS_IT_IS}\n`); continue; }
-          if (!(await ensureOwnerReady(ag, ask, way, undefined, 'start', ctx))) { if (way !== '0g-account') say('start cancelled\n'); continue; }
+          const baseline = await baselineWhile(() => ensureOwnerReady(ag, ask, way, undefined, 'start', ctx), attestorUrl, row.sealId);
+          if (!baseline) { if (way !== '0g-account') say('start cancelled\n'); continue; }
           let startMax: { limit: number; image: string } | 'none' | undefined;
           if (way === '0g-account') {
             startMax = await sayAccountPrice(ag, say, row.placement?.hourlyMicros ?? null);
             if (startMax === 'none') { say('start cancelled — nothing was signed\n'); continue; }
           }
           say(`starting agent ${row.agentId}…\n`);
-          const baseline = await lifecycleBaseline(attestorUrl, row.sealId);
           await ag.agent.start(row.sealId, { payFrom: way, ...(typeof startMax === 'object' ? { maxHourlyMicros: startMax.limit, sealedImage: startMax.image } : {}) });
           const r = await waitRunningInterruptible(irq, attestorUrl, row.sealId, row.agentId, baseline, 'start');
           if (r) out(`running — enter with: use ${row.agentId}\n`);
@@ -5470,14 +5510,15 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         // reset — every agent runs on 0g-harness; one on a retired framework
         // is converted at the boot this reset starts.
         // LEGACY(framework-migration): the retired-framework note.
-        say(retiredFrameworkNote(row.framework, await offeredFrameworks(attestorUrl)));
+        say(await retiredNote(row.framework, attestorUrl));
         const way = await resetPayFrom({ ag, ask, given: parsePayArg(args[1]), row });
-        const plan = await resetInferencePlan(ag, row.sealId, await readDeploymentFacts(attestorUrl, row.sealId));
+        const plan = await resetInferencePlan(ag, row.sealId, readDeploymentFacts(attestorUrl, row.sealId));
         const provider = plan.provider;
-        await ag.agent.assertProviderSupported(provider, { sealId: row.sealId });
+        await ag.agent.assertProviderSupported(provider, { sealId: row.sealId, maxAgeMs: PROVIDERS_STAND_MS });
         const key = await resetModelKey(ag.credentials, row.sealId, provider, keyPrompt(ask));
         if (way === '0g-account' && !(await accountSteps(ag, ask, ctx, irq))) { say(`reset cancelled — ${AS_IT_IS}\n`); continue; }
-        if (!(await ensureOwnerReady(ag, ask, way, undefined, 'reset', ctx))) { if (way !== '0g-account') say('reset cancelled\n'); continue; }
+        const baseline = await baselineWhile(() => ensureOwnerReady(ag, ask, way, undefined, 'reset', ctx), attestorUrl, row.sealId);
+        if (!baseline) { if (way !== '0g-account') say('reset cancelled\n'); continue; }
         let resetMax: { limit: number; image: string } | 'none' | undefined;
         if (way === '0g-account') {
           resetMax = await sayAccountPrice(ag, say, row.placement?.hourlyMicros ?? null);
@@ -5486,7 +5527,6 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         await applyResetInference(ag, row.sealId, plan, out);
         say(`resetting agent ${row.agentId}…\n`);
         forgetAgentConversations(String(row.agentId));
-        const baseline = await lifecycleBaseline(attestorUrl, row.sealId);
         await ag.agent.reset(row.sealId, { provider, ...key, payFrom: way, ...(typeof resetMax === 'object' ? { maxHourlyMicros: resetMax.limit, sealedImage: resetMax.image } : {}), onWarn: (w) => say(`⚠ ${w}\n`) });
         const r = await waitRunningInterruptible(irq, attestorUrl, row.sealId, row.agentId, baseline, 'reset');
         if (r) {
@@ -5888,7 +5928,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
  *  rebuilding the SDK (a /config fetch + viem clients) on EVERY command is
  *  what made the REPL feel slow. login/env changes invalidate naturally
  *  because the cache key changes. */
-let cachedClient: { key: string; ag: AgenticID } | null = null;
+let cachedClient: { key: string; ag: Promise<AgenticID> } | null = null;
 /**
  * Show, or merge-and-write, an agent's settings document — the owner's
  * configuration (which model it thinks with, and how hard). Shared by L1
@@ -6076,9 +6116,10 @@ async function settingsOp(
 async function clientFor(ctx: CommandContext, withWalletOpt: boolean): Promise<AgenticID> {
   const cacheKey = `${ctx.env.attestorUrl}|${withWalletOpt ? ctx.env.privateKey ?? '' : ''}`;
   if (cachedClient?.key === cacheKey) return cachedClient.ag;
-  const ag = await buildClient(ctx.env, withWalletOpt ? { withWallet: true } : {});
-  cachedClient = { key: cacheKey, ag };
-  return ag;
+  const made = { key: cacheKey, ag: buildClient(ctx.env, withWalletOpt ? { withWallet: true } : {}) };
+  cachedClient = made;
+  made.ag.catch(() => { if (cachedClient === made) cachedClient = null; });
+  return made.ag;
 }
 
 /** The agent's avatar as terminal art. Source of truth is the CARD's stored
@@ -6792,11 +6833,11 @@ async function deployWizard(ag: AgenticID, attestorUrl: string, ask: (q: string)
   // also lists image/audio models), and function-calling ones — a chat-only
   // model deploys "successfully" and then fails EVERY turn, with no way to
   // fix it in-CLI (feedback.md F14).
-  knownProviders = await ag.agent.refreshProviders();
+  knownProviders = await ag.agent.refreshProviders({ maxAgeMs: PROVIDERS_STAND_MS });
   const provider = await pickInferenceProvider(ask, loadConfig().inferenceProvider ?? '0g-compute');
   const definition = knownProviders.find((entry) => entry.id === provider)!;
-  await ag.agent.assertProviderSupported(provider);
-  const caps = await ag.agent.listModelCaps({ provider });
+  await ag.agent.assertProviderSupported(provider, { maxAgeMs: PROVIDERS_STAND_MS });
+  const caps = await cachedModelCaps(ag, provider);
   const models = caps.filter((model) => model.chat)
     // LEGACY(framework-migration): the framework test, always true for 0g-harness.
     .filter((model) => !frameworkNeedsToolModels(framework) || model.tools)
@@ -6944,9 +6985,12 @@ export function sessionCardFields(c: {
 
 async function attach(ag: AgenticID, attestorUrl: string, refInput: string, ask: (q: string) => Promise<string>): Promise<Session> {
   const ref = parseAgentRef(refInput);
-  const rows = await ag.agent.listDeployments();
-  const row = pickRow(ref, refInput, rows as { agentId?: unknown; sealId?: string }[]) as
-    { sealId: `0x${string}`; agentId?: unknown; phase?: string; url?: string; name?: string | null; framework?: string | null } | undefined;
+  // Your own agents first: their rows say all there is, the container's last
+  // report too. The public listing is read for an agent that is none of them,
+  // or when yours could not be read (undefined).
+  const own = await ag.agent.listMyDeployments().then((rs) => { noteRunning(rs); return rs; }).catch(() => undefined);
+  const mine = own && pickRow(ref, refInput, own);
+  const row = mine ?? pickRow(ref, refInput, await ag.agent.listDeployments());
   if (!row) {
     throw new CliError('AGENT_NOT_FOUND', `agent ${cleanCell(refInput)} does not exist on this attestor`, {
       remedy: listRemedy(),
@@ -6965,6 +7009,14 @@ async function attach(ag: AgenticID, attestorUrl: string, refInput: string, ask:
     });
   }
   const agentId = String(row.agentId);
+  // The session is the owner's cockpit — a foreign agent's public surface is
+  // L1 `hello <id>`. Undetermined ownership (listing fetch failed) enters
+  // anyway; the attestor's auth still guards every owner action.
+  if (own && !mine) {
+    throw new CliError('AGENT_NOT_FOUND', `agent ${agentId} is not yours`, {
+      remedy: shellTo(`hello ${agentId}`, 'see its public surface'),
+    });
+  }
 
   // `use` selects the agent in ANY phase — lifecycle stays explicit inside
   // the session (/start, /reset). Only a running agent gets a connection.
@@ -6978,30 +7030,21 @@ async function attach(ag: AgenticID, attestorUrl: string, refInput: string, ask:
     // fall back to the old ask-once flow.
     framework: row.framework ?? undefined,
   };
-  if (row.phase === 'running' && row.url) await connectSession(s, row.url);
   // The agent's card: its own pixel avatar (the attestor renders it from the
   // sealId — the exact image its AgentCard carries), its balances and the
   // container's last report. Each read degrades to absence on failure.
   const wantArt = !!process.stdout.isTTY && !process.env.NO_COLOR;
-  const [art, rc, mine] = await Promise.all([
+  const [art, rc, balance, failure] = await Promise.all([
     wantArt ? fetchAvatarLines(attestorUrl, row.sealId) : Promise.resolve(null),
     /^\d+$/.test(agentId) ? ag.agent.runtimeCosts(BigInt(agentId)).catch(() => null) : Promise.resolve(null),
-    // Ownership up front, so owner-only commands can refuse plainly instead
-    // of failing phase checks or bouncing off the attestor's auth later. The
-    // owner's row also carries the container's last status report.
-    ag.agent.listMyDeployments().then((rs) => { noteRunning(rs); return rs.find((r) => r.sealId === row.sealId) ?? false; }).catch(() => undefined),
+    availableBalance(ag),
+    row.phase === 'running' && row.url
+      ? connectSession(s, row.url).then(() => { s.conversation = conversationAhead(s); return undefined; })
+      : failureReasonOf(attestorUrl, row.sealId),
   ]);
-  // The session is the owner's cockpit — a foreign agent's public surface is
-  // L1 `hello <id>`. Undetermined ownership (listing fetch failed) enters
-  // anyway; the attestor's auth still guards every owner action.
-  if (mine === false) {
-    throw new CliError('AGENT_NOT_FOUND', `agent ${agentId} is not yours`, {
-      remedy: shellTo(`hello ${agentId}`, 'see its public surface'),
-    });
-  }
   // A running agent can still report a warning, e.g. its data not reaching
   // chain because the agentSeal wallet cannot pay: the card says so.
-  const avail = rc ? await availableBalance(s.ag) : null;
+  const avail = rc ? balance : null;
   s.card = {
     name: row.name,
     gasWei: rc ? rc.sealGasWei : null,
@@ -7016,8 +7059,6 @@ async function attach(ag: AgenticID, attestorUrl: string, refInput: string, ask:
   s.payer = mine ? mine.placement?.payer ?? null : null;
   if (mine) await noteWhoPaysSaves(s, mine.storage);
   s.avatar = art;
-  const connected = s.phase === 'running' && !!s.url;
-  const failure = connected ? undefined : await failureReasonOf(attestorUrl, row.sealId);
   if (failure) s.failure = failure;
   setSurface('shell'); // a direct `0g-agentdna <agent>` is in the shell from here
   return s;
@@ -7092,6 +7133,11 @@ export function retiredFrameworkNote(framework: string | null | undefined, offer
   if (!framework || framework === AGENT_FRAMEWORK || framework === 'dsh' || offered.includes(framework)) return '';
   return `this agent runs on ${framework}, which is retired: the reset moves it to ${AGENT_FRAMEWORK}, ` +
     'keeping its persona, memory, skills and files (other files are kept in its skills as legacy-' + framework + ')\n';
+}
+
+/** LEGACY(framework-migration): that line, the attestor asked only about a retired framework. */
+async function retiredNote(framework: string | null | undefined, attestorUrl: string): Promise<string> {
+  return retiredFrameworkNote(framework) && retiredFrameworkNote(framework, await offeredFrameworks(attestorUrl));
 }
 
 // ── L2: session REPL ─────────────────────────────────────────────────────────
@@ -7694,7 +7740,8 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
   }
   // The conversation so far, whole; at the plain prompt the agent's card
   // follows it (no view pins it there).
-  await showConversation(s);
+  await showConversation(s, s.conversation);
+  s.conversation = undefined;
   if (!activeInk) {
     printEntryCard(s);
     out(`${sessionHeader(s)}\n`);
@@ -8074,9 +8121,10 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         const info = await payWayRowOf(s.ag, s.sealId);
         if (!info.payFrom) { out("the agent's /deployment row does not say how its sandbox is paid for; try again\n"); continue; }
         if (info.payFrom === '0g-account' && !(await accountSteps(s.ag, ask, ctx, irq))) { out(`start cancelled — ${AS_IT_IS}\n`); continue; }
-        if (!(await ensureOwnerReady(s.ag, ask, info.payFrom, 'start', 'start', ctx))) { if (info.payFrom !== '0g-account') out('start cancelled\n'); continue; }
+        const way = info.payFrom;
+        const baseline = await baselineWhile(() => ensureOwnerReady(s.ag, ask, way, 'start', 'start', ctx), s.attestorUrl, s.sealId);
+        if (!baseline) { if (way !== '0g-account') out('start cancelled\n'); continue; }
         out('starting…\n');
-        const baseline = await lifecycleBaseline(s.attestorUrl, s.sealId);
         await s.ag.agent.start(s.sealId, s.sandboxId);
         const r = await waitRunningInterruptible(irq, s.attestorUrl, s.sealId, s.agentId, baseline, 'start');
         if (!r) continue;
@@ -8087,7 +8135,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         // Every agent runs on 0g-harness; one on a retired framework is
         // converted at the boot this reset starts.
         // LEGACY(framework-migration): the retired-framework note.
-        out(retiredFrameworkNote(s.framework, await offeredFrameworks(s.attestorUrl)));
+        out(await retiredNote(s.framework, s.attestorUrl));
         if (await operatorRuns(s)) continue;
         const unsaved = !!(s.card?.warning && /not committed to chain/.test(s.card.warning));
         if (!(await confirmImpact([
@@ -8097,13 +8145,14 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
           '- it asks for the model key, and clears this window\'s chat history',
         ]))) { out('not reset\n'); continue; }
         forgetAgentConversations(String(s.agentId));
-        const plan = await resetInferencePlan(s.ag, s.sealId, await readDeploymentFacts(s.attestorUrl, s.sealId));
+        const plan = await resetInferencePlan(s.ag, s.sealId, readDeploymentFacts(s.attestorUrl, s.sealId));
         const provider = plan.provider;
-        await s.ag.agent.assertProviderSupported(provider, { sealId: s.sealId });
+        await s.ag.agent.assertProviderSupported(provider, { sealId: s.sealId, maxAgeMs: PROVIDERS_STAND_MS });
         const key = await resetModelKey(s.ag.credentials, s.sealId, provider, keyPrompt(ask));
         const way = await resetPayFrom({ ag: s.ag, ask, given: null, row: { sandboxId: s.sandboxId ?? undefined, payFrom: (await payWayRowOf(s.ag, s.sealId)).payFrom } });
         if (way === '0g-account' && !(await accountSteps(s.ag, ask, ctx, irq))) { out(`reset cancelled — ${AS_IT_IS}\n`); continue; }
-        if (!(await ensureOwnerReady(s.ag, ask, way, undefined, 'reset', ctx))) { if (way !== '0g-account') out('reset cancelled\n'); continue; }
+        const baseline = await baselineWhile(() => ensureOwnerReady(s.ag, ask, way, undefined, 'reset', ctx), s.attestorUrl, s.sealId);
+        if (!baseline) { if (way !== '0g-account') out('reset cancelled\n'); continue; }
         let sessionResetMax: { limit: number; image: string } | 'none' | undefined;
         if (way === '0g-account') {
           sessionResetMax = await sayAccountPrice(s.ag, out, s.card?.hourlyMicros ?? null);
@@ -8111,7 +8160,6 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         }
         await applyResetInference(s.ag, s.sealId, plan, out);
         out('resetting…\n');
-        const baseline = await lifecycleBaseline(s.attestorUrl, s.sealId);
         await s.ag.agent.reset(s.sealId, { provider, ...key, payFrom: way, ...(typeof sessionResetMax === 'object' ? { maxHourlyMicros: sessionResetMax.limit, sealedImage: sessionResetMax.image } : {}), onWarn: (w) => out(`⚠ ${w}\n`) });
         s.framework = AGENT_FRAMEWORK;
         const r = await waitRunningInterruptible(irq, s.attestorUrl, s.sealId, s.agentId, baseline, 'reset');

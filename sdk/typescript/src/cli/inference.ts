@@ -14,6 +14,8 @@ export type CardAtStart = 'given' | 'refused' | 'late';
 
 /** A start waits this long for the storage card, from the accepted deploy on. */
 const CARD_WAIT_MS = 60_000;
+/** The attestor's own wait for it (`deploy_awaits_card`) is 20 s. */
+const HELD_CARD_WAIT_MS = 19_000;
 
 async function cardWithin(card: Promise<unknown>, ms: number): Promise<CardAtStart> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -34,29 +36,34 @@ export async function deployWithInference(ag: AgenticID, params: {
   maxHourlyMicros?: number;
   sealedImage?: string;
   /** Gives the new agent its storage card; called as soon as the deploy is
-   *  accepted. A container learns at its boot where the agent's data goes, so
-   *  it is asked for only once the agent is minted and the card is in force.
-   *  A card that is refused, or takes longer than a minute, holds nothing up:
-   *  that first run keeps the data without a card. */
+   *  accepted. A container learns at its boot where the agent's data goes: an
+   *  attestor that says so holds the boot for the card (`deploy_awaits_card`),
+   *  at another one the container is asked for only once the agent is minted
+   *  and the card is in force. A card that is refused, or takes too long (20 s
+   *  or a minute), holds nothing up: that first run keeps the data without. */
   giveCard?: (sealId: Hash) => Promise<unknown>;
   cardWaitMs?: number;
-  /** When the container is asked for on its own: called at the mint, and
-   *  right before that start. */
+  /** When the container is asked for on its own: called at the mint.
+   *  `beforeStart`: how the card stands, right before that start or, with the
+   *  container already on its way, once the agent is minted. */
   onMinted?: (agentId: string, sealId: Hash) => void;
   beforeStart?: (at: { agentId: string; sealId: Hash; card: CardAtStart | null }) => void | Promise<void>;
 }) {
   const definition = (await ag.agent.refreshProviders()).find((p) => p.id === params.provider);
   if (!definition) throw new CliError('INFERENCE_PROVIDER_UNSUPPORTED', `unknown provider: ${params.provider}`);
-  const mintFirst = requiresMintFirst(definition) || (params.provision && !!params.giveCard);
-  await ag.agent.assertProviderSupported(params.provider);
+  const withCard = params.provision && !!params.giveCard;
+  const isHeld = withCard && !!(await ag.attestorConfig().catch(() => null))?.storage?.deploy_awaits_card;
+  const mintFirst = requiresMintFirst(definition) || (withCard && !isHeld);
+  await ag.agent.assertProviderSupported(params.provider, { maxAgeMs: 10_000 });
   const deployment = await ag.agent.deploy({
     name: params.name,
     description: 'deployed from 0g-agentdna',
     inference: { provider: params.provider, model: params.model },
     ...(params.provision && !mintFirst ? { sandbox: { apiKey: params.apiKey, ...(params.payFrom ? { payFrom: params.payFrom } : {}), ...(params.maxHourlyMicros !== undefined ? { maxHourlyMicros: params.maxHourlyMicros } : {}), ...(params.sealedImage ? { sealedImage: params.sealedImage } : {}) } } : {}),
+    ...(isHeld && !mintFirst ? { awaitStorageCard: true } : {}),
   });
   const card = params.provision ? params.giveCard?.(deployment.sealId) : undefined;
-  const cardUntil = Date.now() + (params.cardWaitMs ?? CARD_WAIT_MS);
+  const cardUntil = Date.now() + (params.cardWaitMs ?? (mintFirst ? CARD_WAIT_MS : HELD_CARD_WAIT_MS));
   card?.catch(() => undefined);
   const mint = await ag.agent.waitForMint(deployment.sealId, { timeoutMs: 180000, before: deployment.stagesBefore, ...(mintFirst ? { pollIntervalMs: 1_000 } : {}) });
   const agentId = String((mint as { agentId?: unknown }).agentId ?? mint);
@@ -73,9 +80,11 @@ export async function deployWithInference(ag: AgenticID, params: {
   if (mintFirst || !params.provision) {
     await ag.agent.setSettings(deployment.sealId, { provider: params.provider, model: params.model }, { baseVersion: 0 });
   }
-  if (mintFirst && params.provision) {
+  if (params.provision && (mintFirst || card)) {
     const cardStands = card ? await cardWithin(card, cardUntil - Date.now()) : null;
     await params.beforeStart?.({ agentId, sealId: deployment.sealId, card: cardStands });
+  }
+  if (mintFirst && params.provision) {
     await ag.agent.start(deployment.sealId, {
       provider: params.provider, apiKey: params.apiKey, secretEnv: 'sealed',
       ...(params.payFrom ? { payFrom: params.payFrom } : {}),
@@ -138,10 +147,10 @@ export interface ResetInferencePlan {
  * document once the owner has passed the reset's prompts, so a reset
  * cancelled at a prompt writes nothing.
  */
-export async function resetInferencePlan(ag: AgenticID, sealId: Hash, facts: DeploymentFacts): Promise<ResetInferencePlan> {
-  const { settings, version } = await ag.agent.getSettings(sealId);
+export async function resetInferencePlan(ag: AgenticID, sealId: Hash, facts: DeploymentFacts | Promise<DeploymentFacts>): Promise<ResetInferencePlan> {
+  const [row, { settings, version }] = await Promise.all([facts, ag.agent.getSettings(sealId)]);
   if (settings === null && version === 0) {
-    if (needsDefaultSettings(facts, version)) {
+    if (needsDefaultSettings(row, version)) {
       const seed = { ...DEFAULT_PERSONA_INFERENCE };
       return { provider: seed.provider, seed };
     }

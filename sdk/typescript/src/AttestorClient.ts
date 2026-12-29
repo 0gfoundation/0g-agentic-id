@@ -21,7 +21,7 @@ import type { RevokedDelegations } from './AgenticID';
 import type { StoredLogin } from './DelegationLogin';
 import {
   MissingPermissionError, OwnerWalletRequiredError, holderLacks, holderSigns, recordHeaders, requestOwner, requireDelegatedAgent,
-  requireDelegatedPermission, requireWallet, requireRequestSigner, type Ctx, type AttestorPublicConfig, type SandboxPayFrom,
+  requireDelegatedPermission, requireWallet, requireRequestSigner, sharedConfig, type Ctx, type AttestorPublicConfig, type SandboxPayFrom,
 } from './context';
 import { SandboxSellerError, accountAnswerOf, wayOfDepositOrAccount } from './SandboxSeller';
 import { SANDBOX_ACCOUNT_QUESTION, sandboxAccountOf, type SandboxAccount } from './SandboxAccount';
@@ -271,6 +271,13 @@ export interface DeployParams {
    *  boot gets the set. Signed with the deploy; an attestor from before
    *  ignores it. Only with `sandbox`. */
   awaitCredentials?: boolean;
+  /** The caller gives the agent its storage card right after the attestor
+   *  accepts the deploy: the container's first boot waits until the card is in
+   *  force, 20 seconds at most, so its first run keeps its data on 0G Storage.
+   *  Only with `sandbox`, and only from an attestor whose GET /config says
+   *  `storage.deploy_awaits_card`: another one ignores it, and the first run
+   *  then goes on without the card. */
+  awaitStorageCard?: boolean;
 }
 
 /** The provider a deploy's model key is for: the persona's (the caller's own
@@ -390,11 +397,17 @@ function schemeUnsupported(what: string): SecretEnvRefusedError {
   );
 }
 
+/** How old an inference provider registry may be that was accepted before; without it, it is read anew. */
+export interface ProviderRead { maxAgeMs?: number }
+
 export class AttestorClient {
   /** LEGACY(model-key): in-memory half of the secret-env sticky pin (see secretEnvScheme). */
   private schemeSeen = false;
 
+  private readonly config: Pick<Ctx, 'attestorConfig' | 'forgetConfig'>;
+
   constructor(private readonly ctx: Ctx, initialConfig?: AttestorPublicConfig) {
+    this.config = 'forgetConfig' in ctx ? ctx : sharedConfig((ctx as Ctx).attestorUrl, initialConfig);
     this.remoteRegistrySeen = initialConfig?.provider_registry_schema === 1;
     this.schemeSeen = initialConfig?.secret_env_scheme === SECRET_ENV_SCHEME;
   }
@@ -452,27 +465,12 @@ export class AttestorClient {
    * ({action, expires_at, nonce, payload, resource_id}) or the recovered
    * signer won't match.
    */
-  /** One cached /config fetch per client instance — the provider address
-   *  (0g-sandbox#93 envelope binding), sandbox endpoint (effective balance),
-   *  and future needs ride the same round-trip. {} on failure: every
-   *  consumer already degrades on missing fields. */
-  private cfgPromise: Promise<AttestorPublicConfig> | undefined;
-  private attestorConfig(opts?: { fresh?: boolean }): Promise<AttestorPublicConfig> {
-    // `fresh` re-reads (and re-memoizes) /config: the secret-env decision
-    // must see an operator's flag change on a long-lived client.
-    if (opts?.fresh) this.cfgPromise = undefined;
-    // Memoize SUCCESS only: a transient /config failure at session start must
-    // not go sticky for the instance's lifetime (review #154 N3b) — clear the
-    // memo on failure so the next caller retries.
-    this.cfgPromise ??= fetch(`${this.baseUrl()}/config`, { signal: AbortSignal.timeout(10_000) })
-      .then((r) => {
-        // An error page is not a config: treat a non-2xx like a network
-        // failure (consumers degrade on {}, and the memo is cleared).
-        if (!r.ok) throw new Error(`GET /config: HTTP ${r.status}`);
-        return r.json() as Promise<AttestorPublicConfig>;
-      })
-      .catch(() => { this.cfgPromise = undefined; return {}; });
-    return this.cfgPromise;
+  /** The attestor's /config, {} on failure: every consumer already degrades
+   *  on missing fields. `fresh` reads it anew: the secret-env decision must
+   *  see an operator's flag change on a long-lived client. */
+  private async attestorConfig(opts?: { fresh?: boolean }): Promise<AttestorPublicConfig> {
+    this.baseUrl();
+    return (await this.config.attestorConfig(opts)) ?? {};
   }
   async readableAttestorConfig(): Promise<AttestorPublicConfig> {
     const cfg = await this.attestorConfig();
@@ -984,22 +982,31 @@ export class AttestorClient {
 
   listProviders(): InferenceProvider[] { return this.providerRegistry?.list() ?? listInferenceProviders(); }
 
-  async getProviderRegistry(): Promise<ProviderRegistrySnapshot> {
+  private accepted?: { at: number; snapshot: ProviderRegistrySnapshot };
+
+  async getProviderRegistry(opts: ProviderRead & { config?: AttestorPublicConfig } = {}): Promise<ProviderRegistrySnapshot> {
     if (!this.ctx.attestorUrl) return { version: 0, providers: listInferenceProviders() };
-    const cfg = await this.attestorConfig({ fresh: true });
+    if (opts.maxAgeMs && this.accepted && Date.now() - this.accepted.at < opts.maxAgeMs) return structuredClone(this.accepted.snapshot);
+    const cfg = opts.config ?? await this.attestorConfig({ fresh: true });
     this.providerRegistry ??= new ProviderRegistryClient(this.ctx.attestorUrl);
     if (Object.keys(cfg).length === 0) throw new SecretEnvRefusedError('config_unreadable', 'cannot read GET /config to resolve inference providers');
     if (cfg.provider_registry_schema !== 1) {
       if (this.remoteRegistrySeen) throw new Error('provider registry capability was withdrawn');
-      return { version: 0, providers: this.listProviders() };
+      return this.accept({ version: 0, providers: this.listProviders() });
     }
     this.remoteRegistrySeen = true;
-    return this.providerRegistry.refresh({ chainId: this.ctx.chain?.id,
+    const snapshot = await this.providerRegistry.refresh({ chainId: this.ctx.chain?.id,
       contract: this.ctx.addresses?.agenticID, appId: cfg.attestor_app_id, tappRegistry: this.ctx.addresses?.tappRegistry, version: cfg.provider_registry_version, digest: cfg.provider_registry_digest });
+    return this.accept(snapshot);
   }
 
-  async providerDefinition(id: string): Promise<InferenceProvider> {
-    const provider = (await this.getProviderRegistry()).providers.find((entry) => entry.id === id);
+  private accept(snapshot: ProviderRegistrySnapshot): ProviderRegistrySnapshot {
+    this.accepted = { at: Date.now(), snapshot: structuredClone(snapshot) };
+    return snapshot;
+  }
+
+  async providerDefinition(id: string, opts: ProviderRead = {}): Promise<InferenceProvider> {
+    const provider = (await this.getProviderRegistry(opts)).providers.find((entry) => entry.id === id);
     if (!provider) throw new Error(`UNSUPPORTED_INFERENCE_PROVIDER: ${id}`);
     return provider;
   }
@@ -1027,6 +1034,7 @@ export class AttestorClient {
   async publishSignedProviders(update: { document: string; signature: `0x${string}` }): Promise<{ version: number }> {
     const response = await fetch(`${this.baseUrl()}/admin/inference/providers`, { method: 'PUT',
       headers: { 'content-type': 'application/json' }, body: JSON.stringify(update), signal: AbortSignal.timeout(15_000) });
+    this.accepted = undefined;
     if (!response.ok) throw new Error(`provider update: HTTP ${response.status} ${await response.text()}`);
     return response.json() as Promise<{ version: number }>;
   }
@@ -1077,8 +1085,8 @@ export class AttestorClient {
    *  action: the image's capabilities the attestor advertises. Whether the
    *  request copy of a key can be sealed (`secret_env_scheme`) is not part of
    *  it; {@link keyEnv} checks that for the copy it builds. */
-  async assertProviderSupported(provider: string, options: { sealId?: `0x${string}`; sealedImage?: string } = {}): Promise<void> {
-    const definition = await this.providerDefinition(provider);
+  async assertProviderSupported(provider: string, options: { sealId?: `0x${string}`; sealedImage?: string } & ProviderRead = {}): Promise<void> {
+    const definition = await this.providerDefinition(provider, options);
     const builtin = listInferenceProviders().find((entry) => entry.id === provider);
     const changed = !builtin || routeHash(builtin) !== routeHash(definition);
     if (provider === '0g-compute' && !changed) return;
@@ -1895,6 +1903,7 @@ export class AttestorClient {
     // Owner canonical — must match CanonicalDeploy (order is irrelevant; the
     // attestor deserializes then re-checks each field).
     const awaitCredentials = !!(params.awaitCredentials && params.sandbox);
+    const awaitStorageCard = !!(params.awaitStorageCard && params.sandbox);
     const canonical = JSON.stringify({
       domain: DEPLOY_DOMAIN,
       idempotency_key: idempotencyKey,
@@ -1904,6 +1913,7 @@ export class AttestorClient {
       image: params.image ?? null,
       i_data: iData,
       ...(awaitCredentials ? { await_credentials: true } : {}),
+      ...(awaitStorageCard ? { await_storage_card: true } : {}),
     });
     const ownerSig = await walletClient.signMessage({ account, message: canonical });
     // Provision only when a sandbox is given; omit it → mint-only deploy
@@ -1923,6 +1933,7 @@ export class AttestorClient {
       i_data: iData,
       ...(sandbox_envelope ? { sandbox_envelope } : {}),
       ...(awaitCredentials ? { await_credentials: true } : {}),
+      ...(awaitStorageCard ? { await_storage_card: true } : {}),
     });
   }
 
@@ -2056,7 +2067,7 @@ export class AttestorClient {
   private async refusalOf(path: string, res: Response, op: SandboxGrantMissingError['action']): Promise<Error> {
     const text = await res.text().catch(() => '');
     const grantee = (await this.attestorConfig()).sandbox_grantee ?? '';
-    if (res.status < 500) this.cfgPromise = undefined;
+    if (res.status < 500) this.config.forgetConfig();
     const typed = accountAnswerOf(res.status, text, (action, payFrom, message) =>
       new SandboxGrantMissingError(grantee, (action ?? op) as SandboxGrantMissingError['action'], message, payFrom));
     if (typed) return typed;

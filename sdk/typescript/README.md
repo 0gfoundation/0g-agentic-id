@@ -661,12 +661,20 @@ s = await ag.storage.accept('0x<seal id>', offerId);
 A container learns at its boot where the agent's data goes. A running agent
 that gets a card moves its data at its next start; until then its own wallet
 pays for what it saves. A new agent has its data there from the first run when
-it is minted without `sandbox`, given the card, and only then started:
+the attestor holds its container for the card, 20 seconds at most:
 
 ```ts
-const dep = await ag.agent.deploy({ name, description, inference });
+const holds = !!(await ag.attestorConfig()).storage?.deploy_awaits_card;
+const dep = await ag.agent.deploy({ name, description, inference,
+  ...(holds ? { sandbox: { payFrom: '0g-account' }, awaitStorageCard: true } : {}) });
 const { account } = await ag.storage.open(dep.sealId);
 await ag.storage.accept(dep.sealId, await offerCard(account!)); // offerCard: yours
+```
+
+At an attestor that does not, the agent is minted without `sandbox`, given the
+card, and only then started:
+
+```ts
 await ag.agent.waitForMint(dep.sealId, { before: dep.stagesBefore });
 await ag.agent.start(dep.sealId, { payFrom: '0g-account' });
 ```

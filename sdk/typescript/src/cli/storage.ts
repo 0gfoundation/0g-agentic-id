@@ -353,7 +353,7 @@ export async function cardBeforeStart(
   p: { agentId: string; sealId: string; capMicros: number | null; card: 'given' | 'refused' | 'late' },
 ): Promise<void> {
   if (p.card !== 'late') { await deployCardEnd(io, outcome, { ...p, firstRun: true }); return; }
-  io.say(`the storage card is not through after a minute — the agent starts without it; ${OWN_WALLET_LINE}\n`);
+  io.say(`the storage card is not through yet — the agent starts without it; ${OWN_WALLET_LINE}\n`);
   void deployCardEnd(io, outcome, p);
 }
 

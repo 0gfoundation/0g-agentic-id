@@ -21,9 +21,9 @@ const word = (hex) => `0x${hex.replace(/^0x/, '').toLowerCase().padStart(64, '0'
 /** An attestor, its chain and the 0G account service in one, and the order in
  *  which they were asked. The mint is through once `minted(asked)` says so. A
  *  start is refused at once ('route'), or taken and refused after ('worker'). */
-async function world({ balance = 5_000_000, minted = () => true, refused = null } = {}) {
+async function world({ balance = 5_000_000, minted = () => true, refused = null, holds = false } = {}) {
   const asked = [];
-  let card = 'none'; let started = false; let account = null;
+  let card = 'none'; let started = false; let account = null; let held = false; let deployedAt = 0;
   const server = createServer((req, res) => {
     const chunks = [];
     req.on('data', (c) => chunks.push(c));
@@ -54,7 +54,7 @@ async function world({ balance = 5_000_000, minted = () => true, refused = null 
         };
         return json(200, Array.isArray(body) ? body.map(one) : one(body));
       }
-      const up = () => started && !refused;
+      const up = () => (started || (held && Date.now() - deployedAt > 1_500)) && !refused;
       const row = () => ({
         seal_id: SEAL, agent_id: mint ? 43 : null, owner: ME, framework: '0g-harness', phase: up() ? 'running' : mint ? 'offline' : 'deploying',
         agent_card: { name: 'st', url: `${base}/agent` }, created_at: '2026-12-29T00:00:00Z',
@@ -69,15 +69,15 @@ async function world({ balance = 5_000_000, minted = () => true, refused = null 
           chain_id: 31337, chain_rpc: `${base}/rpc`, frameworks: [{ name: '0g-harness' }], sandbox_provider_addr: `0x${'77'.repeat(20)}`,
           sandbox_broker: { app_id: 'broker', url: base, signer: `0x${'55'.repeat(20)}` }, sandbox_grantee: `0x${'88'.repeat(20)}`,
           attestor_app_id: 'app-attestor', kms_app_id: 'app-kms', sandbox_app_id: 'app-sandbox', sandbox_endpoint: base,
-          storage: { chain_id: 31337, card_micros: 1_000_000, confirm_url: null, account_url: base },
+          storage: { chain_id: 31337, card_micros: 1_000_000, confirm_url: null, account_url: base, ...(holds ? { deploy_awaits_card: true } : {}) },
         }),
         'GET /api/balance': () => ({ balance: '0x8ac7230489e80000', reserved: '0x0', outstanding_debt: '0x0', pending_settlement: '0x0', available: '0x8ac7230489e80000' }),
         'GET /deployments': () => (mint ? [row()] : []),
         [`GET /deployment/${SEAL}`]: row,
-        'POST /deploy': () => { started = !!body.sandbox_envelope; return { seal_id: SEAL, agent_seal_addr: `0x${'33'.repeat(20)}` }; },
+        'POST /deploy': () => { deployedAt = Date.now(); held = !!body.sandbox_envelope && !!body.await_storage_card; started = !!body.sandbox_envelope && !held; return { seal_id: SEAL, agent_seal_addr: `0x${'33'.repeat(20)}` }; },
         'GET /storage/account': storage,
         'POST /storage/account': () => { account = STORAGE; return storage(); },
-        'POST /storage/account/accept': () => { card = 'active'; return storage(); },
+        'POST /storage/account/accept': () => { card = 'active'; if (held) started = true; return storage(); },
         'POST /settings': () => ({ version: 1 }),
         'POST /start': () => { started = true; return { ok: true, seal_id: SEAL }; },
         'POST /sandbox-account': () => ({ account_id: GIVER, serve: true, reason: '', sponsored: false, balance_micros: 5000000, left_micros: 5000000, resets_at: null, running_hourly_micros: 0, spent: { today_micros: 0, month_micros: 0 } }),
@@ -132,6 +132,28 @@ test('a deploy with a card: signed in first, the card in force, then the contain
     assert.match(said, /… running/);
     assert.doesNotMatch(said, /wallet low/);
   } finally { w.close(); }
+});
+
+test('a deploy with a card, at an attestor that holds the boot for it: the container comes with the deploy', async () => {
+  const w = await world({ holds: true });
+  try {
+    const r = await shell(w, LINES);
+    const at = w.asked.map((x) => x.at);
+    const deploy = w.asked.find((x) => x.at === 'POST /deploy').body;
+    assert.ok(deploy.sandbox_envelope && deploy.await_storage_card, `${r.out}\n${r.err}`);
+    const signed = JSON.parse(Buffer.from(deploy.owner_signed_message_b64, 'base64').toString());
+    assert.equal(signed.await_storage_card, true, 'in what the owner signs');
+    assert.ok(!at.includes('POST /start'), 'nothing is started a second time');
+    assert.match(r.out, /storage card given — its data is on 0G Storage from its first run \(agent 43\)/);
+    assert.match(r.out, /minted agentId 43 — waiting for the container/);
+    assert.match(r.out, /… running/);
+  } finally { w.close(); }
+  const poor = await world({ holds: true, balance: 0 });
+  try {
+    const r = await shell(poor, LINES);
+    assert.match(r.out, /no storage card/, `${r.out}\n${r.err}`);
+    assert.ok(!poor.asked.some((x) => x.at === 'POST /start'));
+  } finally { poor.close(); }
 });
 
 test('a deploy whose container is refused after the mint names the agent and the way on', async () => {

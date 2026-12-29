@@ -169,8 +169,11 @@ export interface Ctx {
    *  attestorUrl is configured or the fetch fails). Environment-specific
    *  values (component appIds, sandbox provider) default from here so
    *  callers don't hand-copy them per deployment — the hardcoded-default
-   *  footgun that made ack() revert "app not found" on non-prod envs. */
-  attestorConfig: () => Promise<AttestorPublicConfig | null>;
+   *  footgun that made ack() revert "app not found" on non-prod envs.
+   *  `fresh` reads it anew, for everybody who asks from then on. */
+  attestorConfig: (opts?: { fresh?: boolean }) => Promise<AttestorPublicConfig | null>;
+  /** The next {@link Ctx.attestorConfig} reads it anew. */
+  forgetConfig: () => void;
   /** See {@link AgenticIDConfig.payFrom}. */
   payFrom?: SandboxPayFrom;
   /** See {@link AgenticIDConfig.secretEnvPin}. */
@@ -184,7 +187,32 @@ export interface Ctx {
 
 const DEFAULT_COMPONENT_APP_IDS = ['0g-attestor', '0g-kms', '0g-sandbox-provider'];
 
-export function buildCtx(config: AgenticIDConfig): Ctx {
+/** One memoized read of GET /config for all who share it, begun with one that
+ *  was made already (`known`). A failure answers null — callers fall back to
+ *  explicit config / built-in defaults — and is not kept: the next caller
+ *  asks again. */
+export function sharedConfig(url: string | undefined, known?: AttestorPublicConfig): Pick<Ctx, 'attestorConfig' | 'forgetConfig'> {
+  const base = url?.replace(/\/$/, '');
+  let kept: Promise<AttestorPublicConfig | null> | undefined = known && Promise.resolve(known);
+  return {
+    attestorConfig: (opts) => {
+      if (!base) return Promise.resolve(null);
+      if (kept && !opts?.fresh) return kept;
+      const read: Promise<AttestorPublicConfig | null> = fetch(`${base}/config`, { signal: AbortSignal.timeout(10_000) })
+        .then((r) => (r.ok ? (r.json() as Promise<AttestorPublicConfig>) : null))
+        .catch(() => null)
+        .then((cfg) => {
+          if (cfg === null && kept === read) kept = undefined;
+          return cfg;
+        });
+      kept = read;
+      return read;
+    },
+    forgetConfig: () => { kept = undefined; },
+  };
+}
+
+export function buildCtx(config: AgenticIDConfig, known?: AttestorPublicConfig): Ctx {
   const chain = (config.chain ?? ZERO_G_TESTNET) as Chain;
   const rpcUrl = config.rpcUrl ?? RPC_URL;
 
@@ -203,22 +231,6 @@ export function buildCtx(config: AgenticIDConfig): Ctx {
     walletClient = createWalletClient({ account, chain, transport: http(rpcUrl) });
   }
 
-  // One shared, memoized /config fetch per Ctx. A failure answers null —
-  // callers fall back to explicit config / built-in defaults — and is not
-  // kept: the next caller asks again.
-  let cfgPromise: Promise<AttestorPublicConfig | null> | undefined;
-  const attestorUrl = config.attestorUrl?.replace(/\/$/, '');
-  const attestorConfig = () => {
-    if (!attestorUrl) return Promise.resolve(null);
-    cfgPromise ??= fetch(`${attestorUrl}/config`)
-      .then((r) => (r.ok ? (r.json() as Promise<AttestorPublicConfig>) : null))
-      .catch(() => null)
-      .then((cfg) => {
-        if (cfg === null) cfgPromise = undefined;
-        return cfg;
-      });
-    return cfgPromise;
-  };
 
   let delegation: DelegationCtx | undefined;
   if (config.delegation) {
@@ -239,7 +251,7 @@ export function buildCtx(config: AgenticIDConfig): Ctx {
     delegation,
     componentAppIds: config.componentAppIds ?? DEFAULT_COMPONENT_APP_IDS,
     componentAppIdsExplicit: config.componentAppIds !== undefined,
-    attestorConfig,
+    ...sharedConfig(config.attestorUrl, known),
     payFrom: config.payFrom,
     secretEnvPin: config.secretEnvPin,
     credentialMarks: config.credentialMarks,

@@ -206,13 +206,31 @@ test('encrypted credentials pin the old publication while a later reset authoriz
 });
 
 
-test('factory discovery pins provider support before its second config read',async()=>{
+test('a client is made of one config read, and pins the provider support it named',async()=>{
   for (const override of [503,{provider_registry_schema:undefined}]) {
     const s=await server();try {
+      const ag=await AgentDNA.fromAttestor(s.base);
+      await ag.attestorConfig();
+      assert.equal(s.configReads(),1);
       s.configAt(2,override);
-      await assert.rejects(AgentDNA.fromAttestor(s.base),override===503?/cannot read GET \/config/:/capability was withdrawn/);
+      await assert.rejects(ag.agent.refreshProviders(),override===503?/cannot read GET \/config/:/capability was withdrawn/);
     } finally {s.close();}
   }
+});
+
+test('providers accepted a moment ago do for a list; what is asked anew is read anew',async()=>{
+  const s=await server();try {
+    const ag=await AgentDNA.fromAttestor(s.base);
+    s.set(fixture.snapshot);
+    const ids=(list)=>list.map(p=>p.id);
+    assert.ok(!ids(await ag.agent.refreshProviders({maxAgeMs:60_000})).includes('partner'));
+    await ag.agent.assertProviderSupported('0g-compute',{maxAgeMs:60_000});
+    assert.equal(s.configReads(),1);
+    assert.ok(ids(await ag.agent.refreshProviders()).includes('partner'));
+    assert.equal(s.configReads(),2);
+    assert.ok(ids(await ag.agent.refreshProviders({maxAgeMs:60_000})).includes('partner'));
+    assert.equal(s.configReads(),2);
+  } finally {s.close();}
 });
 
 test('a transient config failure refuses sealing even when the next read would recover',async()=>{
