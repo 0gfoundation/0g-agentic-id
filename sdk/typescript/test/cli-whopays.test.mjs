@@ -6,7 +6,7 @@ import { join } from 'node:path';
 
 process.env.XDG_CONFIG_HOME ??= mkdtempSync(join(tmpdir(), 'whopays-xdg'));
 
-const { whoPaysQuestion, enterPayFrom, canPayNow, noServeWords, pickPayFrom, priceMicros, ogWei, ensureAccountPermission, readWhoPays } = await import('../dist/cli/payFrom.js');
+const { whoPaysQuestion, enterPayFrom, canPayNow, noServeWords, pickPayFrom, price, dollars, lastsWords, ogWei, ensureAccountPermission, readWhoPays } = await import('../dist/cli/payFrom.js');
 const { AccountRefusedError } = await import('../dist/index.js');
 const { explainError } = await import('../dist/cli/plain.js');
 const { momentWords } = await import('../dist/cli/moment.js');
@@ -59,19 +59,21 @@ test('prices that did not come are left out, not shown as $0.00', () => {
   assert.doesNotMatch(q.split('\n')[2], /an hour/);
 });
 
-test('Enter takes the way chosen last time, when it can pay now', () => {
-  assert.equal(enterPayFrom({ ...base, lastPayFrom: 'deposit' }), 'deposit');
-  assert.equal(enterPayFrom({ ...base, lastPayFrom: '0g-account' }), '0g-account');
-});
-
-test('Enter takes the only way that can pay', () => {
-  assert.equal(enterPayFrom({ ...base, lastPayFrom: 'deposit', depositWei: 0n }), '0g-account');
-  assert.equal(enterPayFrom({ ...base, lastPayFrom: 'deposit', account: { serve: false, reason: 'closed', balanceMicros: 0, leftMicros: 0 } }), 'deposit');
-  assert.equal(enterPayFrom({ ...base, lastPayFrom: null }), '0g-account');
-});
-
-test('Enter falls back to the 0G account when neither way can pay', () => {
-  assert.equal(enterPayFrom({ ...base, account: { serve: false, reason: 'no_funds', balanceMicros: 0, leftMicros: 0 }, depositWei: 0n }), '0g-account');
+test('Enter takes the way of last time while it can pay, otherwise the one that can, otherwise the 0G account', () => {
+  const shut = { serve: false, reason: 'no_funds', balanceMicros: 0, leftMicros: 0 };
+  for (const [last, account, depositWei, enter] of [
+    ['deposit', base.account, 10n ** 18n, 'deposit'],
+    ['0g-account', base.account, 10n ** 18n, '0g-account'],
+    [null, base.account, 10n ** 18n, '0g-account'],
+    ['deposit', base.account, 0n, '0g-account'],
+    [null, base.account, 0n, '0g-account'],
+    ['0g-account', shut, 10n ** 18n, 'deposit'],
+    [null, shut, 10n ** 18n, 'deposit'],
+    [null, null, 10n ** 18n, 'deposit'],
+    [null, 'unreadable', 10n ** 18n, 'deposit'],
+    ['deposit', shut, 0n, '0g-account'],
+    [null, null, null, '0g-account'],
+  ]) assert.equal(enterPayFrom({ ...base, lastPayFrom: last, account, depositWei }), enter, JSON.stringify([last, account, String(depositWei)]));
 });
 
 test('a deposit can pay with at least 0.1 OG, and one cent less cannot', () => {
@@ -88,15 +90,35 @@ test('a way that answers serve can pay', () => {
   assert.equal(canPayNow('0g-account', { ...base, account: { serve: false, reason: 'closed', balanceMicros: 1, leftMicros: 1 } }), false);
 });
 
-test('another answer than 1, 2, a word or Enter is refused', async () => {
-  await assert.rejects(() => pickPayFrom({ ask: async () => '3', say: () => {} }, null), /answer 1 \(0G account\) or 2 \(sandbox deposit\)/);
+test('who pays: a number or a word names a way, Enter takes the one it names, anything else is asked again', async () => {
+  const pick = async (reads, ...answers) => {
+    const asked = [];
+    const said = [];
+    const way = await pickPayFrom({ ask: async (q) => { asked.push(q); return answers.shift(); }, say: (t) => said.push(t) }, { ...base, ...reads });
+    assert.deepEqual(answers, []);
+    return { way, asked, said: said.join('') };
+  };
+  for (const [answer, way] of [['1', '0g-account'], ['account', '0g-account'], ['0G Account', '0g-account'], ['2', 'deposit'], ['deposit', 'deposit']]) {
+    assert.equal((await pick({}, answer)).way, way, answer);
+  }
+  for (const [lastPayFrom, label] of [['0g-account', '0G account'], ['deposit', 'sandbox deposit']]) {
+    const r = await pick({ lastPayFrom, account: { serve: true, reason: '', balanceMicros: 5, leftMicros: 5 }, depositWei: 10n ** 18n }, '');
+    assert.equal(r.way, lastPayFrom);
+    assert.ok(r.asked[0].endsWith(`[Enter = ${label}]: `), r.asked[0]);
+  }
+  const twice = await pick({}, '3', '2');
+  assert.deepEqual([twice.way, twice.asked.length, twice.said], ['deposit', 2, 'answer 1 (0G account) or 2 (sandbox deposit)\n']);
 });
 
-test('prices in the question: dollars to three places when they matter, trimmed when they do not', () => {
-  assert.equal(priceMicros(83000), '$0.083');
-  assert.equal(priceMicros(3000), '$0.003');
-  assert.equal(priceMicros(50000), '$0.05');
-  assert.equal(priceMicros(20000000), '$20.00');
+test('a price is never written smaller than it is, a sum of money to the cent', () => {
+  for (const [micros, text] of [[83000, '$0.083'], [3000, '$0.003'], [50000, '$0.05'], [20000000, '$20.00'], [60, '$0.00006'], [1, '$0.000001'], [0, '$0.00'], [1234567, '$1.24']]) assert.equal(price(micros), text);
+  for (const [micros, text] of [[19930000, '$19.93'], [19934999, '$19.93'], [10000, '$0.01'], [9999, '$0.009999'], [60, '$0.00006'], [0, '$0.00'], [-400000, '$-0.40']]) assert.equal(dollars(micros), text);
+});
+
+test('how long a sum lasts', () => {
+  for (const [micros, hourly, text] of [[20_000_000, 83_333, 'about 10 days'], [250_000, 83_333, 'about 3 hours'], [83_333, 83_333, 'about 1 hour'], [50_000, 83_333, 'about 36 minutes'], [1_389, 83_333, 'about 1 minute'], [1_000, 83_333, 'less than a minute'], [-5, 83_333, 'less than a minute']]) {
+    assert.equal(lastsWords(micros, hourly), text);
+  }
 });
 
 test('OG prices in the question', () => {
@@ -121,7 +143,7 @@ for (const reason of ['account_budget', 'principal_budget', 'key_budget']) {
 }
 
 test('a spent sponsor cap names its limit', () => {
-  assert.equal(noServeWords({ reason: 'sponsor_cap' }).lead, 'whoever pays for this account has set a monthly limit, and it is used up');
+  assert.deepEqual(noServeWords({ reason: 'sponsor_cap' }), { lead: 'whoever pays for this account has set a monthly limit, and it is used up', next: 'end' });
 });
 
 test('a closed account says so and ends', () => {

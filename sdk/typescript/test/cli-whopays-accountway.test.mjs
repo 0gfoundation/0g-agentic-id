@@ -22,14 +22,17 @@ test('the reads stand on the screen within their limit, whatever does not answer
   assert.equal(reads.walletWei, 1n);
 });
 
-test('reads that all answer are all read', async () => {
+test('reads that all answer are all read, and nothing of them keeps the program open', async () => {
+  const timers = () => process.getActiveResourcesInfo().filter((r) => r === 'Timeout').length;
+  const before = timers();
   const reads = await readWhoPays({
     sandboxOffer: async () => ({ hourlyMicros: 83000, stoppedHourlyMicros: null }),
     sandboxAccount: async () => ({ accountId: 'a', serve: true, reason: '', sponsored: false, balanceMicros: 1, leftMicros: 1, resetsAt: null, runningHourlyMicros: 0, spentTodayMicros: 0, spentMonthMicros: 0 }),
     nativeBalance: async () => 3n,
     agent: { estimateCosts: async () => ({ costPerMinWei: 1000000000000000n }) },
     depositBalance: async () => 4n,
-  }, 'deposit', 200);
+  }, 'deposit', 60_000);
+  assert.equal(timers(), before);
   assert.equal(reads.account.serve, true);
   assert.equal(reads.perHourWei, 60000000000000000n);
   assert.equal(reads.depositWei, 4n);

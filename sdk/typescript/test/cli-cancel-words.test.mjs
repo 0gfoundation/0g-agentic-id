@@ -22,17 +22,10 @@ const GRANTEE = `0x${'ee'.repeat(20)}`;
 
 const askRejecting = async () => { throw new Error('cancelled'); };
 
-test('pickPayFrom: a bare Enter without a remembered answer cancels and says nothing', async () => {
-  const { pickPayFrom } = await import('../dist/cli/payFrom.js');
-  const said = [];
-  assert.equal(await pickPayFrom({ ask: async () => '', say: (t) => said.push(t) }, null), null);
-  assert.deepEqual(said, [], 'the command says the line, not the question');
-});
-
 test('pickPayFrom: a rejected question (Ctrl+C) leaves nothing said, nothing signed', async () => {
   const { pickPayFrom } = await import('../dist/cli/payFrom.js');
   const said = [];
-  await assert.rejects(() => pickPayFrom({ ask: askRejecting, say: (t) => said.push(t) }, null), /cancelled/);
+  await assert.rejects(() => pickPayFrom({ ask: askRejecting, say: (t) => said.push(t) }, { account: null, lastPayFrom: null }), /cancelled/);
   assert.deepEqual(said, []);
 });
 

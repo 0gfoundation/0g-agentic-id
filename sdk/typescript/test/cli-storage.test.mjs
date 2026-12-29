@@ -171,7 +171,7 @@ test('storage offer <account> and storage <id> accept: both ask once', async () 
   const signed = [];
   const wallet = { account: { address: '0x094b970A09912f2988C3085cb5c3EDcBE7E42Fad' }, signMessage: async ({ message }) => { signed.push(message); return '0x'; } };
   const offer = ioOf({ replies: ['y'], wallet });
-  offer.io.offerStorageCard = async (p) => { offer.calls.offers.push(p); return { offerId: 'off-9' }; };
+  offer.io.offerStorageCard = async (ag, p) => { offer.calls.offers.push(p); return { offerId: 'off-9' }; };
   await storageOp(offer.io, ['offer', STORAGE_ACCOUNT]);
   assert.equal(offer.asked.length, 1);
   assert.equal(offer.asked[0], `your 0G account offers the storage account ${STORAGE_ACCOUNT} a card of at most $1.00 a month — sign in and offer it? [y/N]: `);
@@ -229,7 +229,7 @@ test('the deploy wizard: the question after pay-from, Enter for no, and the one-
   const cap = await askStorageCardAtDeploy(no.io);
   assert.equal(cap, null, 'Enter for no');
   assert.equal(no.asked.length, 1, 'asked once');
-  assert.equal(no.asked[0], 'keep its data on 0G Storage, paid by a card from your 0G account? It then needs no OG of its own to save. A monthly limit in dollars, or Enter for no: ');
+  assert.equal(no.asked[0], 'keep its data on 0G Storage, paid by a card from your 0G account? It then needs no OG of its own to save. A monthly limit in dollars, or Enter for no (its own wallet then pays each upload in OG): ');
 
   const one = io(['1.00']);
   assert.equal(await askStorageCardAtDeploy(one.io), 1_000_000);
@@ -511,46 +511,25 @@ test('AGENTDNA_ACCOUNT_URL and AGENTDNA_ACCOUNT_DOMAIN: both or neither', async 
   }
 });
 
-test('storage offer takes its chain from the attestor, and a network with no account service signs nothing', async () => {
+test('storage offer goes to the account service the user set; a network without one signs nothing', async () => {
   const { storageOp } = await mod();
-  const signed = [];
-  const wallet = { account: { address: '0x094b970A09912f2988C3085cb5c3EDcBE7E42Fad' }, signMessage: async ({ message }) => { signed.push(message); return '0x'; } };
+  const wallet = { account: { address: '0x094b970A09912f2988C3085cb5c3EDcBE7E42Fad' }, signMessage: async () => assert.fail('signed') };
+  const offer = async (chain, more) => {
+    const said = [];
+    const ag = { attestorConfig: async () => ({ ...chain, storage: { card_micros: 1000000, confirm_url: null } }) };
+    await storageOp({ ag, wallet, ask: async () => 'y', say: (t) => said.push(t), findRow: async () => null, accountServiceFromEnv: () => null, ...more(ag) }, ['offer', STORAGE_ACCOUNT, '2.00']);
+    return said.join('');
+  };
+  assert.equal(await offer({ chain_id: 16661 }, () => ({})), 'no 0G account service is known for this network\n');
+  assert.equal(await offer({}, () => ({})), 'the attestor does not name its network; nothing was signed\n');
+  const service = { url: 'https://account.example', signinDomain: 'account.example' };
   const made = [];
-  const cfg16661 = { storage: { chain_id: 16661, card_micros: 1000000, confirm_url: null } };
-  const me = (cfg, service) => ({
-    ag: {
-      attestorConfig: async () => cfg,
-      agent: { listMyDeployments: async () => [] },
-      storage: { status: async () => null, open: async () => null, accept: async () => null },
-    },
-    ask: async (q) => { askedOf.push(q); return 'y'; },
-    say: (t) => saidOf.push(t),
-    findRow: async (ref) => (ref === '812' ? { sealId: SEAL, agentId: 812n, name: 'x' } : null),
-    wallet,
-    offerStorageCard: async (p) => { made.push(p); return { offerId: 'off-1' }; },
-    accountServiceFromEnv: service ? () => service : () => null,
-  });
-  let askedOf = [];
-  let saidOf = [];
-  const noService = me(cfg16661, null);
-  noService.offerStorageCard = undefined;
-  await storageOp(noService, ['offer', STORAGE_ACCOUNT, '2.00']);
-  assert.ok(signed.length === 0, 'nothing signed for a chain with no known service');
-  assert.match(saidOf.join('\n'), /no 0G account service is known for chain 16661/);
-  assert.equal(made.length, 0);
-
-  const withEnv = me({ storage: { chain_id: 16661, card_micros: 1000000, confirm_url: null } }, { url: 'https://account.example', signinDomain: 'account.example' });
-  await storageOp(withEnv, ['offer', STORAGE_ACCOUNT, '2.00']);
-  assert.equal(made.length, 1, 'with the env account service it goes there');
-  assert.equal(made[0].chainId, 16661);
-  assert.deepEqual(made[0].giver.service, { url: 'https://account.example', signinDomain: 'account.example' });
-
-  const noChain = me({ storage: { card_micros: 1000000, confirm_url: null } }, null);
-  noChain.offerStorageCard = undefined;
-  saidOf = []; made.length = 0;
-  await storageOp(noChain, ['offer', STORAGE_ACCOUNT]);
-  assert.equal(made.length, 0, 'nothing signed without a chain');
-  assert.match(saidOf.join('\n'), /this attestor does not name its chain/);
+  const said = await offer({ chain_id: 16661 }, (ag) => ({
+    accountServiceFromEnv: () => service,
+    offerStorageCard: async (client, p) => { assert.equal(client, ag); made.push(p); return { offerId: 'off-1' }; },
+  }));
+  assert.deepEqual(made, [{ account: STORAGE_ACCOUNT, capMicros: 2_000_000, giver: { wallet, service } }]);
+  assert.match(said, /^offer off-1 — /);
 });
 
 test('an attestor that cannot be read is not an attestor without cards', async () => {

@@ -10,7 +10,7 @@ import { privateKeyToAccount } from 'viem/accounts';
 process.env.XDG_CONFIG_HOME ??= mkdtempSync(join(tmpdir(), 'storage-card-xdg'));
 
 const { AgentStorage } = await import('../dist/AgentStorage.js');
-const { giveCard, offerStorageCard, signInGiver } = await import('../dist/cli/account/cards.js');
+const { accountServiceOf, giveCard, offerStorageCard, signInGiver } = await import('../dist/cli/account/cards.js');
 const { accountStandIn } = await import('./standins/account.mjs');
 
 const SEAL = `0x${'7d'.repeat(32)}`;
@@ -69,7 +69,7 @@ function attestorServer(p = {}) {
 /** The CLI's client as giveCard sees it, against `att`, and the wallet that pays. */
 function clientOf(attPort, storage, { ctx = {}, timing } = {}) {
   return {
-    attestorConfig: async () => ({ storage: { chain_id: 16602, card_micros: 1000000, confirm_url: null, ...storage } }),
+    attestorConfig: async () => ({ chain_id: 16602, storage: { chain_id: 16602, card_micros: 1000000, confirm_url: null, ...storage } }),
     storage: new AgentStorage({
       attestorUrl: `http://127.0.0.1:${attPort}`,
       account: OWNER,
@@ -198,7 +198,7 @@ test('a first card needs no seven days of money', async () => {
 
 test('without an amount the card is of the size the attestor names', async () => {
   const p = await pair({ state: 'none' }, {}, { config: null });
-  p.ag.attestorConfig = async () => ({ storage: { chain_id: 16602, card_micros: 3000000, confirm_url: null, account_url: p.service.url } });
+  p.ag.attestorConfig = async () => ({ chain_id: 16602, storage: { chain_id: 16602, card_micros: 3000000, confirm_url: null, account_url: p.service.url } });
   await p.give();
   assert.equal(p.acc.cards()[0].capMicros, 3000000);
   p.att.server.close(); p.acc.server.close();
@@ -290,7 +290,7 @@ test('an account service that /config names differently: nothing is signed, both
 });
 
 test('an attestor without storage takes no card, and one that cannot be read is not such an attestor', async () => {
-  for (const [config, words] of [[{}, /does not take cards/], [{ storage: null }, /does not take cards/], [null, /the attestor could not be reached/]]) {
+  for (const [config, words] of [[{ chain_id: 16602 }, /does not take cards/], [{ chain_id: 16602, storage: null }, /does not take cards/], [null, /the attestor could not be reached/]]) {
     const { att, acc, give } = await pair({ account: null }, {}, { config });
     await assert.rejects(give(), words);
     assert.equal(acc.seen().length, 0, 'nobody was asked to sign in');
@@ -341,13 +341,14 @@ test('a sign-in ahead that failed, or was for something else, is made again', as
   }
   const { att, acc, service, give } = await pair({ state: 'none' });
   const signed = [];
+  acc.world.sessions.set('old', 'u-giver');
   await give({ signedIn: { ...good, url: service.url, address: GIVER_ADDR.toLowerCase() } }, { wallet: walletStub(signed) });
   assert.equal(signed.length, 0, 'an address is the same in any spelling');
   att.server.close(); acc.server.close();
 });
 
 test('a sign-in ahead that fails says nothing before the card is given, and refuses what giveCard refuses', async () => {
-  const p = await pair({ state: 'none' }, { kill: (method, path, n) => path === '/v1/auth/wallet/nonce' && n < 3 });
+  const p = await pair({ state: 'none' }, { refuse: (method, path, n) => (path === '/v1/auth/wallet/nonce' && n <= 3 ? 'dead' : undefined) });
   const signedIn = signInGiver(p.ag, { wallet: walletStub([]), service: p.service });
   for (let i = 0; i < 400 && p.acc.seen().length < 3; i += 1) await new Promise((r) => setTimeout(r, 10));
   await new Promise((r) => setTimeout(r, 50));
@@ -358,7 +359,7 @@ test('a sign-in ahead that fails says nothing before the card is given, and refu
   const signed = [];
   const elsewhere = await pair({}, {}, { configUrl: 'https://other-account.example' });
   await assert.rejects(signInGiver(elsewhere.ag, { wallet: walletStub(signed), service: elsewhere.service }), /other-account\.example/);
-  const without = await pair({}, {}, { config: {} });
+  const without = await pair({}, {}, { config: { chain_id: 16602 } });
   await assert.rejects(signInGiver(without.ag, { wallet: walletStub(signed), service: without.service }), /does not take cards/);
   assert.deepEqual([signed.length, elsewhere.acc.seen().length, without.acc.seen().length], [0, 0, 0], 'nothing signed, nothing sent');
   for (const q of [elsewhere, without]) { q.att.server.close(); q.acc.server.close(); }
@@ -384,7 +385,7 @@ test('offer_pending: the cards are read again once, and the offer that waits is 
 
 test('killed after each request: the next call finds the account, the offer or the card — one card, one offer', async () => {
   const first = await pair({ account: null, state: 'none', afterOpen: STORAGE_ACCOUNT },
-    { kill: (method, path) => method === 'POST' && path === '/v1/auth/wallet/verify' });
+    { refuse: (method, path) => (path === '/v1/auth/wallet/verify' ? 'dead' : undefined) });
   const outcome = await first.give().then(() => 'ok', (e) => `died: ${e.message}`);
   assert.match(outcome, /died/, 'the first run dies at the sign-in');
   assert.equal(first.att.seen().filter((r) => r.method === 'POST' && r.path === '/storage/account').length, 1, 'the account was opened once');
@@ -416,29 +417,44 @@ test('killed after each request: the next call finds the account, the offer or t
 });
 
 test('offerStorageCard: the offer alone, for whoever pays for somebody else\'s agent', async () => {
-  const acc = await accountStandIn({});
-  const service = { url: `http://127.0.0.1:${acc.port}`, signinDomain: ACCOUNT_DOMAIN };
+  const { att, acc, ag, service } = await pair();
   const signed = [];
-  const { offerId } = await offerStorageCard({ account: STORAGE_ACCOUNT, capMicros: 1000000, chainId: 16602, giver: { wallet: walletStub(signed), service } });
+  const { offerId } = await offerStorageCard(ag, { account: STORAGE_ACCOUNT, capMicros: 1000000, giver: { wallet: walletStub(signed), service } });
   assert.equal(offerId, acc.cards()[0].id);
   assert.equal(acc.cards()[0].beneficiaryId, STORAGE_ACCOUNT);
   assert.equal(acc.cards()[0].sponsorId, GIVER_ID);
   assert.equal(signed.length, 1, 'one wallet signature, the sign-in');
   assert.match(signed[0], /galileo-account\.0g\.ai/);
-  acc.server.close();
+  assert.match(signed[0], /\nChain ID: 16602\n/);
+  att.server.close(); acc.server.close();
 
-  const acc2 = await accountStandIn({});
-  const fromRun = await offerStorageCard({ account: STORAGE_ACCOUNT, capMicros: 1500000, chainId: 16602,
-    giver: { wallet: walletStub([]), from: GIVER_ID, service: { ...service, url: `http://127.0.0.1:${acc2.port}` } } });
+  const from = await pair();
+  const fromRun = await offerStorageCard(from.ag, { account: STORAGE_ACCOUNT, capMicros: 1500000, giver: { wallet: walletStub([]), from: GIVER_ID, service: from.service } });
   assert.match(fromRun.offerId, /^off-/);
-  assert.equal(acc2.cards()[0].capMicros, 1500000);
-  acc2.server.close();
-
+  assert.equal(from.acc.cards()[0].capMicros, 1500000);
   const nothing = [];
-  await assert.rejects(offerStorageCard({ account: STORAGE_ACCOUNT, capMicros: 1000000, chainId: 16661, giver: { wallet: walletStub(nothing) } }),
-    /no 0G account service is known for chain 16661/);
-  await assert.rejects(offerStorageCard({ account: STORAGE_ACCOUNT, capMicros: 1.5, chainId: 16602, giver: { wallet: walletStub(nothing), service } }), /whole number/);
+  await assert.rejects(offerStorageCard(from.ag, { account: STORAGE_ACCOUNT, capMicros: 1.5, giver: { wallet: walletStub(nothing), service: from.service } }), /whole number/);
+  await assert.rejects(offerStorageCard({ attestorConfig: async () => ({ chain_id: 16661 }) }, { account: STORAGE_ACCOUNT, capMicros: 1000000, giver: { wallet: walletStub(nothing) } }),
+    /no 0G account service is known for this network/);
   assert.equal(nothing.length, 0, 'nothing signed for either');
+  from.att.server.close(); from.acc.server.close();
+});
+
+test('whom a wallet signs in with: the service of the attestor\'s network, or the one the user set', async () => {
+  const known = { url: 'https://galileo-account-server.0g.ai', signinDomain: ACCOUNT_DOMAIN };
+  const own = { url: 'https://account.example', signinDomain: 'sign.example' };
+  const at = (cfg, set) => accountServiceOf({ attestorConfig: async () => { if (cfg instanceof Error) throw cfg; return cfg; } }, set)
+    .then((r) => [r.service, r.chainId], (e) => e.message);
+  const names = (account_url) => ({ chain_id: 16602, storage: { chain_id: 16602, account_url, signin_domain: 'evil.example' } });
+  for (const [what, cfg, set, want] of [
+    ['the known one', { chain_id: 16602 }, null, [known, 16602]],
+    ['named by the attestor in another spelling', names('https://Galileo-account-server.0g.ai/'), null, [known, 16602]],
+    ['set by the user', { chain_id: 16661 }, own, [own, 16661]],
+    ['no service for the network', { chain_id: 16661 }, null, 'no 0G account service is known for this network'],
+    ['another one than the attestor works with', names('https://evil.example\n'), null, `this attestor works with the 0G account service https://evil.example , but this would sign in at ${known.url}; nothing was signed`],
+    ['the attestor does not answer', new Error('down'), null, 'the attestor could not be reached; nothing was signed'],
+    ['the attestor names no network', { storage: { chain_id: 16602 } }, own, 'the attestor does not name its network; nothing was signed'],
+  ]) assert.deepEqual(await at(cfg, set), want, what);
 });
 
 test('a card counts only when it pays for storage', async () => {

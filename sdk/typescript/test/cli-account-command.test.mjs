@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { privateKeyToAccount } from 'viem/accounts';
+import { accountStandIn } from './standins/account.mjs';
 
 const MAIN = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist', 'cli', 'main.js');
 const KEY = `0x${'11'.repeat(32)}`;
@@ -59,22 +60,20 @@ const shell = (att, acc, input) => new Promise((resolve, reject) => {
 
 test('account shows the 0G account behind the wallet, its money, its spend and its permission', async () => {
   const att = await attestor();
-  const { accountStandIn } = await import('./standins/account.mjs');
-  const acc = await accountStandIn({ emails: {}, accounts: [{ id: ACC, kind: 'personal', name: '', status: 'active', role: 'owner' }] });
+  const acc = await accountStandIn({ accounts: [{ id: ACC, kind: 'personal', name: '', status: 'active', role: 'owner' }] });
   try {
     const r = await shell(att, acc, 'account\nquit\n');
     const said = r.out;
     assert.ok(said.includes(`0G account   ${ACC}`), said);
     assert.ok(said.includes('money        $19.93 (sandboxes may use $4.98 of it now)'), said);
-    assert.ok(/spent        \$0\.40 today, \$2\.10 this month; now \$0\.083 an hour/.test(said), said);
+    assert.ok(/spent        \$0\.40 today, \$2\.10 this month; now \$0\.083333\/h/.test(said), said);
     assert.ok(/permission   create, start, stop, delete — until/.test(said), said);
   } finally { att.close(); acc.server.close(); }
 });
 
 test('account topup 5 adds five dollars by card', async () => {
   const att = await attestor();
-  const { accountStandIn } = await import('./standins/account.mjs');
-  const acc = await accountStandIn({ emails: {}, accounts: [{ id: ACC, kind: 'personal', name: '', status: 'active', role: 'owner' }] });
+  const acc = await accountStandIn({ accounts: [{ id: ACC, kind: 'personal', name: '', status: 'active', role: 'owner' }] });
   try {
     const r = await shell(att, acc, 'account topup 5\nquit\n');
     const said = r.out;
@@ -86,8 +85,7 @@ test('account topup 5 adds five dollars by card', async () => {
 
 test('account with none behind the wallet asks the questions that open one', async () => {
   const att = await attestor({ openNew: true });
-  const { accountStandIn } = await import('./standins/account.mjs');
-  const acc = await accountStandIn({ emails: {}, accounts: [{ id: ACC, kind: 'personal', name: '', status: 'active', role: 'owner' }] });
+  const acc = await accountStandIn({ accounts: [{ id: ACC, kind: 'personal', name: '', status: 'active', role: 'owner' }] });
   try {
     const r = await shell(att, acc, 'account\n3\n\nquit\nquit\n');
     const said = r.out;

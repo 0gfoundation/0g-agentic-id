@@ -103,6 +103,7 @@ function attestor({ field, broker = false, depositAcked = true, grant = null, ro
       }
       if (req.method === 'GET' && url.pathname.startsWith('/settings')) return json(200, { settings: { provider: '0g-compute' }, version: 1 });
       if (req.method === 'GET' && url.pathname === '/api/balance') return json(200, { balance: '0x8ac7230489e7ffff', reserved: '0x0', outstanding_debt: '0x0', pending_settlement: '0x0', available: '0x8ac7230489e7ffff' });
+      if (url.pathname === '/sandbox-account') return json(503, { error: 'account_unavailable' });
       if (req.method === 'POST') {
         rows[0] = { ...rows[0], phase: 'running', container_stage: { state: 'started', at: new Date().toISOString() }, url: 'https://8080-sb-1.proxy.example/hello' };
         return json(202, { ok: true });

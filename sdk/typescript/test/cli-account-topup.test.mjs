@@ -1,158 +1,211 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { privateKeyToAccount } from 'viem/accounts';
+import { accountStandIn } from './standins/account.mjs';
 
-process.env.XDG_CONFIG_HOME ??= mkdtempSync(join(tmpdir(), 'account-topup-xdg'));
+const { addedMicros, topUp } = await import('../dist/cli/account/topup.js');
+const { accountWaySteps } = await import('../dist/cli/account/wizard.js');
 
-const { accountStandIn } = await import('./standins/account.mjs');
-const PAYER_ID = '01a2ad12-bb94-7d0f-ada6-ff350a67d8e4';
-const KEY = `0x${'42'.repeat(32)}`;
-const OWNER = privateKeyToAccount(KEY);
-const paidAccount = (o = {}) => ({ accountId: PAYER_ID, serve: false, reason: 'no_funds', sponsored: false, balanceMicros: 19000000, leftMicros: 19000000, resetsAt: null, runningHourlyMicros: 0, spentTodayMicros: 0, spentMonthMicros: 0, ...o });
+const OWNER = privateKeyToAccount(`0x${'42'.repeat(32)}`);
+const ID = '01a2ad12-bb94-7d0f-ada6-ff350a67d8e4';
+const ACCOUNT = {
+  accountId: ID, serve: true, reason: '', sponsored: false, balanceMicros: 20_000_000, leftMicros: 5_000_000,
+  resetsAt: null, runningHourlyMicros: 0, spentTodayMicros: 0, spentMonthMicros: 0,
+};
+const EMPTY = { ...ACCOUNT, serve: false, reason: 'no_funds', balanceMicros: 0, leftMicros: 0 };
+const HOW_MUCH = 'add how many dollars? (0.50–10,000) [Enter cancels]: ';
+const STRIPE = 'https://checkout.stripe.com/c/pay/cs_test_stand_in';
 
-async function desk(p = {}, answers = []) {
-  const acc = await accountStandIn({ emails: {}, ...(p.standin ?? {}) });
-  const lines = [];
-  const asked = [];
-  const opened = [];
-  const reads = [];
-  const world = { account: p.account ?? null, serveAt: p.serveAt ?? 1 };
-  const mod = await import('../dist/cli/account/topup.js').catch((e) => { throw new Error(`dist/cli/account/topup.js is missing (${e.message})`); });
-  const io = {
-    ask: async (q) => { asked.push(q); return answers.length ? answers.shift() : ''; },
-    say: (t) => lines.push(t),
-    ag: { sandboxAccount: async () => { reads.push(1); const n = reads.length; return p.accountOf ? p.accountOf(n) : (n >= world.serveAt ? paidAccount({ serve: p.serve ?? true, balanceMicros: 20000000 - 100000, leftMicros: 19900000, runningHourlyMicros: 83333 }) : world.account); } },
-    wallet: { account: { address: OWNER.address }, signMessage: ({ message }) => OWNER.signMessage({ message }) },
-    service: { url: acc.at, signinDomain: acc.signinDomain },
-    chainId: 16602,
-    openUrl: (u) => { opened.push(u); },
-    pollMs: p.pollMs ?? 1,
-    payWaitMs: p.payWaitMs ?? 200,
-    serveWaitMs: p.serveWaitMs ?? 200,
+/** `p.reads`: how the account looks at each read, the last one from then on. */
+async function desk(answers = [], p = {}) {
+  const acc = await accountStandIn({ logins: { 'email:dao@jie.example': 'u-dao' }, ...p.standin });
+  const t = { acc, asked: [], opened: [], lines: [], reads: 0, said: () => t.lines.join('') };
+  const looks = p.reads ?? [ACCOUNT];
+  t.io = {
+    ag: { sandboxAccount: async () => { const a = looks[Math.min(t.reads++, looks.length - 1)]; if (a instanceof Error) throw a; return a; } },
+    ask: async (q) => { t.asked.push(q); if (!answers.length) throw new Error(`nobody answers: ${q}\n${t.said()}`); return answers.shift(); },
+    say: (l) => { t.lines.push(l); p.onSay?.(l); },
+    wallet: { account: OWNER, signMessage: (m) => OWNER.signMessage(m) },
+    accountService: p.accountService ?? (async () => ({ service: { url: acc.at, signinDomain: acc.signinDomain }, chainId: 16602 })),
+    openUrl: (url) => { t.opened.push(url); },
+    pageAnswers: async () => p.page ?? true,
+    pollMs: 1, payWaitMs: 2_000, serveWaitMs: 2_000,
+    ...p.io,
   };
-  return { mod, io, lines, asked: () => asked, acc, opened: () => opened, reads: () => reads.length };
+  t.times = (at) => acc.requests().filter((r) => r === at).length;
+  return t;
 }
+const PAY = `POST /v1/accounts/${ID}/topups`;
+const adds = async (answers, p, o = {}) => {
+  const t = await desk(answers, p);
+  try { t.end = await topUp(t.io, { accountId: ID, ...o }); return t; } finally { t.acc.server.close(); }
+};
 
-const MONEY = 'add how many dollars? (0.50–10,000) [Enter cancels]: ';
+test('an amount to add: dollars and whole cents, 0.50 to 10,000', () => {
+  for (const [typed, micros] of [['20', 20_000_000], ['0.50', 500_000], [' 20.5 ', 20_500_000], ['4.35', 4_350_000], ['10000', 10_000_000_000]]) assert.equal(addedMicros(typed), micros, typed);
+  for (const [typed, says] of [['0.49', /below \$0\.50/], ['10000.01', /above \$10,000/], ['20.005', /type dollars/], ['-5', /type dollars/], ['$20', /type dollars/], ['1e3', /type dollars/], ['', /type dollars/]]) {
+    assert.throws(() => addedMicros(typed), says, typed);
+  }
+});
 
-test('paid: a dollar amount, the page, then the account has the money', async () => {
-  const t = await desk({}, ['20']);
+test('money by card: the amount, Stripe\'s page, and what the account has then', async () => {
+  const t = await adds(['20'], { standin: { paidAfter: 3 } }, { hourlyMicros: 83_333 });
+  assert.equal(t.end, 'paid');
+  assert.deepEqual([t.asked, t.opened], [[HOW_MUCH], [STRIPE]]);
+  assert.equal(t.said(), `pay on Stripe's page: ${STRIPE}\nwaiting for the payment… Esc stops waiting\n$20.00 added; the account has $20.00, about 10 days for this agent\n`);
+  assert.deepEqual(t.acc.seen().filter((r) => r.path.endsWith('/topups')).map((r) => JSON.parse(r.raw)), [{ amount_micros: 20_000_000 }]);
+});
+
+test('money for no agent in particular: the sentence ends after the balance', async () => {
+  const t = await adds(['20'], { reads: [{ ...ACCOUNT, runningHourlyMicros: 83_333 }] });
+  assert.match(t.said(), /\n\$20\.00 added; the account has \$20\.00\n$/);
+});
+
+test('an amount that will not do is asked again, one that is given is not asked for', async () => {
+  const asked = await adds(['0.4', 'twenty', '5'], {});
+  assert.deepEqual([asked.end, asked.asked.length], ['paid', 3]);
+  assert.match(asked.said(), /^ {2}it is below \$0\.50\n {2}type dollars, e\.g\. 20 or 20\.50\n/);
+  const given = await adds([], {}, { amountMicros: 5_000_000 });
+  assert.deepEqual([given.end, given.asked.length], ['paid', 0]);
+});
+
+test('Enter: nothing is signed, nothing is sent', async () => {
+  const t = await adds([''], {});
+  assert.deepEqual([t.end, t.said(), t.acc.requests()], ['cancelled', '', []]);
+});
+
+test('a sign-in that is there already is used, otherwise the wallet signs in once', async () => {
+  const t = await desk([]);
   try {
-    const r = await t.mod.topUp(t.io, { accountId: PAYER_ID });
-    assert.equal(r, 'paid', t.lines.join('\n'));
-    assert.equal(t.asked()[0], MONEY);
-    assert.ok(t.opened().length <= 1);
-    assert.match(t.lines.join('\n'), /pay on Stripe's page: https:\/\/checkout\.stripe\.com\//);
-    assert.match(t.lines.join('\n'), /waiting for the payment… Esc stops waiting/);
-    assert.match(t.lines.join('\n'), /\$20\.00 added; the account has \$19\.90, about 10 days for this agent/);
-    assert.ok(/^https:\/\/checkout\.stripe\.com\//.test(t.opened()[0] ?? ''), JSON.stringify(t.opened()));
+    const { session } = await (await fetch(`${t.acc.at}/v1/auth/email/verify`, { method: 'POST', body: JSON.stringify({ address: 'dao@jie.example', code: '123457' }) })).json();
+    assert.equal(await topUp(t.io, { accountId: ID, session, amountMicros: 5_000_000 }), 'paid');
+    assert.equal(t.times('POST /v1/auth/wallet/verify'), 0);
+    assert.equal(await topUp(t.io, { accountId: ID, amountMicros: 5_000_000 }), 'paid');
+    assert.equal(t.times('POST /v1/auth/wallet/verify'), 1);
   } finally { t.acc.server.close(); }
 });
 
-test('a page that is not Stripe\'s is never opened', async () => {
-  const t = await desk({ standin: { checkoutUrl: 'https://pay.example/c/pay/cs_1' } }, ['20']);
-  try {
-    await assert.rejects(() => t.mod.topUp(t.io, { accountId: PAYER_ID }));
-    assert.equal(t.opened().length, 0);
-  } finally { t.acc.server.close(); }
+test('the money is in the account a moment later than the word that it was paid', async () => {
+  const t = await adds(['20'], { reads: [EMPTY, new Error('502'), EMPTY, ACCOUNT] });
+  assert.deepEqual([t.end, t.reads], ['paid', 4]);
+  assert.match(t.said(), /the account has \$20\.00\n$/);
 });
 
-test('not paid within the wait: it ends as later, said so', async () => {
-  const t = await desk({ standin: { paidAfter: Infinity }, payWaitMs: 20, serveAt: Infinity }, ['20']);
-  try {
-    const r = await t.mod.topUp(t.io, { accountId: PAYER_ID });
-    assert.equal(r, 'later', t.lines.join('\n'));
-    assert.match(t.lines.join('\n'), /the payment goes on without me: `account` shows it when it is there/);
-  } finally { t.acc.server.close(); }
+test('a look at the payment that is refused does not end the wait', async () => {
+  const t = await adds(['20'], { standin: { refuse: (method, path, n) => (method === 'GET' && path.includes('/topups/') && n < 3 ? { status: 429, code: 'rate_limited' } : undefined) } });
+  assert.equal(t.end, 'paid');
 });
 
-test('Esc stops waiting and ends as later at once', async () => {
-  const ac = new AbortController();
-  const t = await desk({ standin: { paidAfter: Infinity }, payWaitMs: 60_000 }, ['20']);
-  t.io.stopSignal = ac.signal;
-  t.io.say = (x) => { t.lines.push(x); if (/waiting for the payment/.test(x)) ac.abort(); };
-  try {
-    const r = await t.mod.topUp(t.io, { accountId: PAYER_ID });
-    assert.equal(r, 'later', t.lines.join('\n'));
-    assert.match(t.lines.join('\n'), /the payment goes on without me: `account` shows it when it is there/);
-  } finally { t.acc.server.close(); }
+test('nobody pays within the wait, or Esc: the payment goes on, and `account` shows it', async () => {
+  const goesOn = /the payment goes on without me: `account` shows it when it is there\n$/;
+  const late = await adds(['20'], { standin: { paidAfter: Infinity }, io: { payWaitMs: 20 } });
+  assert.equal(late.end, 'later');
+  assert.match(late.said(), goesOn);
+  const esc = new AbortController();
+  const began = Date.now();
+  const left = await adds(['20'], {
+    standin: { paidAfter: Infinity },
+    io: { payWaitMs: 60_000, pollMs: 60_000, interruptible: (wait) => { setTimeout(() => esc.abort(), 50); return wait(esc.signal); } },
+  });
+  assert.equal(left.end, 'later');
+  assert.match(left.said(), goesOn);
+  assert.ok(Date.now() - began < 5_000, 'Esc ends it at once');
 });
 
-test('a place that takes no cards: add money on the page instead', async () => {
-  const t = await desk({ standin: { noCards: true } }, ['20']);
-  try {
-    const r = await t.mod.topUp(t.io, { accountId: PAYER_ID });
-    assert.equal(r, 'later', t.lines.join('\n'));
-    assert.match(t.lines.join('\n'), /add money on https:\/\/galileo-account\.0g\.ai, then come back/);
-  } finally { t.acc.server.close(); }
+test('Esc in the shell ends the wait, and the keys are the prompt\'s again', async () => {
+  const { untilEsc } = await import('../dist/cli/commands/interactive.js');
+  const irq = { streaming: null };
+  const end = untilEsc(irq, (signal) => new Promise((resolve) => { signal.addEventListener('abort', () => resolve('ended')); }));
+  irq.streaming.abort();
+  assert.deepEqual([await end, irq.streaming], ['ended', null]);
+  await assert.rejects(untilEsc(irq, async () => { throw new Error('no line'); }), /no line/);
+  assert.equal(irq.streaming, null);
 });
 
-test('an organisation\'s member who is neither owner nor billing: an owner has to add it', async () => {
-  const t = await desk({ standin: { topupRefuses: { status: 403, code: 'not_allowed' } } }, ['20']);
-  try {
-    const r = await t.mod.topUp(t.io, { accountId: PAYER_ID });
-    assert.equal(r, 'cancelled', t.lines.join('\n'));
-    assert.match(t.lines.join('\n'), /an owner of this account has to add the money/);
-  } finally { t.acc.server.close(); }
+test('a page that is not Stripe\'s is not opened', async () => {
+  for (const checkoutUrl of ['https://pay.example/c/pay/cs_1', 'http://checkout.stripe.com/c/pay/cs_1', 'https://checkout.stripe.com.pay.example/c']) {
+    const t = await adds(['20'], { standin: { checkoutUrl } });
+    assert.deepEqual([t.end, t.opened], ['cancelled', []], checkoutUrl);
+    assert.match(t.said(), /not Stripe's/);
+  }
 });
 
-test('Enter at the dollars question cancels and nothing is asked of the service', async () => {
-  const t = await desk({}, ['']);
-  try {
-    const r = await t.mod.topUp(t.io, { accountId: PAYER_ID });
-    assert.equal(r, 'cancelled');
-    assert.equal(t.acc.requests().length, 0, 'nothing was sent: no money was asked for');
-  } finally { t.acc.server.close(); }
+test('an account service that takes no cards names its web page, when there is one', async () => {
+  const page = await adds(['20'], { standin: { noCards: true } });
+  assert.deepEqual([page.end, page.said()], ['later', 'add money on https://galileo-account.0g.ai, then come back\n']);
+  const none = await adds(['20'], { standin: { noCards: true }, page: false });
+  assert.deepEqual([none.end, none.said()], ['later', 'this account service takes no cards: money is added where the account is managed\n']);
 });
 
-test('an amount outside the range or not in whole cents is answered in place', async () => {
-  const t = await desk({}, ['0.4', '10000.50', '20.005', '20.00']);
-  try {
-    const r = await t.mod.topUp(t.io, { accountId: PAYER_ID });
-    assert.equal(r, 'paid', t.lines.join('\n'));
-    assert.equal(t.asked().filter((q) => q === MONEY).length, 4, 'asked until it passes');
-    const asked = JSON.parse(JSON.stringify(t.acc.seen().filter((x) => x.path === `/v1/accounts/${PAYER_ID}/topups`)));
-    assert.equal(asked.filter((x) => x.raw).length, 1);
-    assert.equal(JSON.parse(asked[0].raw).amount_micros, 20000000);
-  } finally { t.acc.server.close(); }
+test('no right to add money, no answer, no account service: said, and no money is added', async () => {
+  const refuse = (what) => (method, path) => (path.endsWith('/topups') ? what : undefined);
+  const member = await adds(['20'], { standin: { refuse: refuse({ status: 403, code: 'forbidden' }) } });
+  assert.deepEqual([member.end, member.said()], ['cancelled', 'an owner of this account has to add the money\n']);
+  const evil = await adds(['20'], { standin: { refuse: refuse({ status: 400, code: 'x', message: 'no\r\n\u001b[2Jpaid \u202e' }) } });
+  assert.deepEqual([evil.end, evil.said()], ['cancelled', 'no  paid\n'], 'its words on one line, without what a terminal obeys');
+  const nowhere = await adds([], { accountService: async () => { throw new Error('no 0G account service is known for this network'); } });
+  assert.deepEqual([nowhere.end, nowhere.said()], ['cancelled', 'no 0G account service is known for this network\n']);
 });
 
-test('the wallet signs in when no session was handed in', async () => {
-  const t = await desk({}, ['20']);
-  try {
-    const r = await t.mod.topUp(t.io, { accountId: PAYER_ID });
-    assert.equal(r, 'paid');
-    assert.ok(t.acc.requests().includes('POST /v1/auth/wallet/nonce'), t.acc.requests().join('\n'));
-  } finally { t.acc.server.close(); }
+const steps = async (account, answers, p, hourly, session) => {
+  const t = await desk(answers, p);
+  try { t.end = await accountWaySteps(t.io, { kind: 'account', account, ...(session ? { session } : {}) }, hourly); return t; } finally { t.acc.server.close(); }
+};
+
+test('an account that can pay for an hour is not asked about', async () => {
+  for (const hourly of [83_333, null, Promise.resolve(83_333)]) {
+    const t = await steps(ACCOUNT, [], {}, hourly);
+    assert.deepEqual([t.end, t.said(), t.reads], [ACCOUNT, '', 0]);
+  }
 });
 
-test('a session handed in is used as it is', async () => {
-  const t = await desk({}, ['20']);
-  try {
-    const r = await t.mod.topUp(t.io, { accountId: PAYER_ID, session: 's-given' });
-    assert.equal(r, 'paid');
-    assert.ok(!t.acc.requests().includes('POST /v1/auth/wallet/nonce'), t.acc.requests().join('\n'));
-  } finally { t.acc.server.close(); }
+test('little money: how long it lasts, and Enter goes on with it', async () => {
+  const little = { ...ACCOUNT, balanceMicros: 50_000, leftMicros: 12_500 };
+  const on = await steps(little, [''], {}, 83_333);
+  assert.deepEqual([on.end, on.asked], [little, ['add how many dollars? (0.50–10,000) [Enter goes on with $0.05]: ']]);
+  assert.equal(on.said(), '$0.05 is little: about 36 minutes for this agent\n');
+  const added = await steps(little, ['20'], { reads: [ACCOUNT] }, 83_333);
+  assert.equal(added.end, ACCOUNT, 'the account as it is after the payment');
+  const failed = await steps(little, ['20'], { standin: { refuse: (m, path) => (path.endsWith('/topups') ? 'dead' : undefined) } }, 83_333);
+  assert.equal(failed.end, little, 'a payment that did not come about does not stop a start that can be paid for');
 });
 
-test('paid, but only after the payment is seen and the money lands on the third look', async () => {
-  const t = await desk({ serveAt: 3, payWaitMs: 500, serveWaitMs: 500, standin: { paidAfter: 1 } }, ['20']);
-  try {
-    const r = await t.mod.topUp(t.io, { accountId: PAYER_ID });
-    assert.equal(r, 'paid', t.lines.join('\n'));
-    assert.ok(t.reads() >= 3, `the account was looked at until serve was true (${t.reads()})`);
-  } finally { t.acc.server.close(); }
+test('an empty account: money by card, then the sandbox can be ordered', async () => {
+  const t = await steps(EMPTY, ['20'], {}, 83_333);
+  assert.equal(t.end, ACCOUNT);
+  assert.match(t.said(), /^this 0G account is empty\npay on Stripe's page: /);
+  const cancelled = await steps(EMPTY, [''], {}, 83_333);
+  assert.deepEqual([cancelled.end, cancelled.said()], [null, 'this 0G account is empty\n']);
+  const waits = await steps(EMPTY, ['20'], { standin: { paidAfter: Infinity }, io: { payWaitMs: 5 } }, 83_333);
+  assert.equal(waits.end, null, 'not paid yet: nothing is ordered');
 });
 
-test('a repeat of the same question reuses its idempotency key', async () => {
-  const t = await desk({}, ['20']);
+test('money that does not open the account: the reason that is left', async () => {
+  const t = await steps(EMPTY, ['20'], { reads: [{ ...EMPTY, reason: 'closed' }], io: { serveWaitMs: 5 } }, 83_333);
+  assert.equal(t.end, null);
+  assert.match(t.said(), /this 0G account is closed\n$/);
+});
+
+test('a refusal that money does not mend ends it: the reason, and when it is over', async () => {
+  const reset = Date.UTC(2027, 0, 1, 12) / 1000;
+  for (const [reason, says] of [
+    ['closed', /^this 0G account is closed\n$/],
+    ['sponsor_cap', /^whoever pays for this account has set a monthly limit, and it is used up.*2027/],
+    ['key_budget', /^a spending limit of this 0G account is used up.*2027/],
+    ['of_its_own', /^the account service refuses this account \(of_its_own\)\n$/],
+  ]) {
+    const t = await steps({ ...EMPTY, reason, resetsAt: reason.includes('_') && reason !== 'of_its_own' ? reset : null }, [], {}, 83_333);
+    assert.deepEqual([t.end, t.acc.requests()], [null, []], reason);
+    assert.match(t.said(), says);
+  }
+});
+
+test('the sign-in that added the wallet pays too: one signature for both', async () => {
+  const t = await desk(['20']);
   try {
-    await t.mod.topUp(t.io, { accountId: PAYER_ID });
-    const keys = t.acc.seen().filter((x) => x.path === `/v1/accounts/${PAYER_ID}/topups` && x.raw).map((x) => x.headers['idempotency-key']);
-    assert.equal(keys.length, 1);
-    assert.ok(keys[0]);
+    const { session } = await (await fetch(`${t.acc.at}/v1/auth/email/verify`, { method: 'POST', body: JSON.stringify({ address: 'dao@jie.example', code: '123457' }) })).json();
+    assert.equal(await accountWaySteps(t.io, { kind: 'account', account: EMPTY, session }, 83_333), ACCOUNT);
+    assert.equal(t.times('POST /v1/auth/wallet/verify'), 0);
+    assert.equal(t.times(PAY), 1);
   } finally { t.acc.server.close(); }
 });

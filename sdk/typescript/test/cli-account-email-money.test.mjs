@@ -1,147 +1,88 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { mkdtempSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-
-process.env.XDG_CONFIG_HOME ??= mkdtempSync(join(tmpdir(), 'account-email-xdg'));
+import { privateKeyToAccount } from 'viem/accounts';
+import { accountStandIn } from './standins/account.mjs';
 
 const { AccountService, AccountServiceError } = await import('../dist/cli/account/service.js');
-const { accountStandIn } = await import('./standins/account.mjs');
 
-const WALLET = { account: { address: '0x094b970A09912f2988C3085cb5c3EDcBE7E42Fad' }, signMessage: async () => '0x' + 'ab'.repeat(32) };
-const DAOJIE = 'dao@jie.example';
-const svcOf = async (p = {}, wallet = WALLET, opts = {}) => {
-  const s = await accountStandIn(p);
-  return { svc: new AccountService(s.at, { wallet, ...opts }), s };
-};
-const refuses = (code, status) => (e) => e instanceof AccountServiceError && e.code === code && e.status === status;
+const OWNER = privateKeyToAccount(`0x${'42'.repeat(32)}`);
+const EMAIL = 'dao@jie.example';
+const ID = '01a2ad12-bb94-7d0f-ada6-ff350a67d8e4';
+const refused = (status, code) => (e) => e instanceof AccountServiceError && e.status === status && e.code === code;
 
-test('emailStart posts the address and takes 202 with no answer', async () => {
-  const t = await svcOf();
-  try {
-    await t.svc.emailStart(DAOJIE);
-    const asked = t.s.seen().find((r) => r.path === '/v1/auth/email/start');
-    assert.ok(asked, t.s.requests().join('\n'));
-    assert.deepEqual(JSON.parse(asked.raw), { address: DAOJIE });
-  } finally { t.s.server.close(); }
+async function client(t, p = {}) {
+  const acc = await accountStandIn({ logins: { [`email:${EMAIL}`]: 'u-dao' }, ...p });
+  t.after(() => acc.server.close());
+  return { acc, svc: new AccountService(acc.at, { wallet: { account: OWNER, signMessage: (m) => OWNER.signMessage(m) } }) };
+}
+
+test('an address and its code sign in; a wrong code is told by its name', async (t) => {
+  const { acc, svc } = await client(t);
+  await svc.emailStart(EMAIL);
+  await assert.rejects(svc.emailVerify(EMAIL, '000000'), refused(401, 'bad_code'));
+  const known = await svc.emailVerify(EMAIL, '123457');
+  assert.deepEqual([known.created, acc.world.sessions.get(known.session)], [false, 'u-dao']);
+  assert.equal((await svc.emailVerify('new@jie.example', '123457')).created, true);
+  assert.deepEqual(acc.seen().slice(0, 2).map((r) => JSON.parse(r.raw)), [{ address: EMAIL }, { address: EMAIL, code: '000000' }]);
 });
 
-test('emailStart keeps a refusal named rate_limited', async () => {
-  const t = await svcOf({ emailStartRefuses: { status: 429, code: 'rate_limited' } });
-  try {
-    await assert.rejects(() => t.svc.emailStart(DAOJIE), refuses('rate_limited', 429));
-  } finally { t.s.server.close(); }
+test('a wallet is bound under the session, with the text that it signs in with', async (t) => {
+  const { acc, svc } = await client(t);
+  const { session } = await svc.emailVerify(EMAIL, '123457');
+  await svc.bindWallet(session, 'galileo-account.0g.ai', 16602);
+  assert.equal(acc.userOf(`wallet:${OWNER.address}`), 'u-dao');
+  const { message } = JSON.parse(acc.seen().at(-1).raw);
+  assert.match(message, new RegExp(`^galileo-account\\.0g\\.ai wants you to sign in with your Ethereum account:\n${OWNER.address}\n`));
+  assert.match(message, /\nChain ID: 16602\n/);
+  await assert.rejects(svc.bindWallet('none', 'galileo-account.0g.ai', 16602), refused(401, 'invalid_credential'));
+  await svc.emailBindStart(session, 'too@jie.example');
+  await svc.emailBind(session, 'too@jie.example', '123457');
+  assert.equal(acc.userOf('email:too@jie.example'), 'u-dao');
 });
 
-test('emailVerify answers a session and whether the account is new', async () => {
-  const t = await svcOf({ emailCreated: false, emails: { [DAOJIE]: { created: false } } });
-  try {
-    const a = await t.svc.emailVerify(DAOJIE, '123457');
-    assert.equal(typeof a.session, 'string');
-    assert.equal(a.created, false);
-    const asked = t.s.seen().find((r) => r.path === '/v1/auth/email/verify');
-    assert.deepEqual(JSON.parse(asked.raw), { address: DAOJIE, code: '123457' });
-  } finally { t.s.server.close(); }
+test('a payment whose answer is lost is asked for again under the same key: one payment', async (t) => {
+  const { acc, svc } = await client(t, { paidAfter: 2, refuse: (method, path, n) => (path.endsWith('/topups') && n === 1 ? 'dead' : undefined) });
+  const { session } = await svc.emailVerify(EMAIL, '123457');
+  const { id, url } = await svc.topUp(session, ID, 20_000_000);
+  assert.equal(url, 'https://checkout.stripe.com/c/pay/cs_test_stand_in');
+  const keys = acc.seen().filter((r) => r.path.endsWith('/topups')).map((r) => r.headers['idempotency-key']);
+  assert.equal(keys.length, 2);
+  assert.ok(keys[0] && keys[0] === keys[1]);
+  assert.deepEqual([await svc.topUpPaid(session, ID, id), await svc.topUpPaid(session, ID, id)], [false, true]);
+  await svc.topUp(session, ID, 20_000_000);
+  assert.equal(acc.world.topups.length, 2, 'a second payment is one of its own');
 });
 
-test('a wrong code is refused under its own name, bad_code', async () => {
-  const t = await svcOf();
-  try {
-    await assert.rejects(() => t.svc.emailVerify(DAOJIE, '000000'), refuses('bad_code', 401));
-  } finally { t.s.server.close(); }
+test('a code is ordered and sent in once: when the answer is lost, whoever types it decides', async (t) => {
+  const { acc, svc } = await client(t, { refuse: (method, path, n) => (path.startsWith('/v1/auth/email/') && n === 1 ? 'dead' : undefined) });
+  await assert.rejects(svc.emailStart(EMAIL), refused(0, 'no_answer'));
+  await assert.rejects(svc.emailVerify(EMAIL, '123457'), refused(0, 'no_answer'));
+  assert.deepEqual(acc.requests(), ['POST /v1/auth/email/start', 'POST /v1/auth/email/verify']);
 });
 
-test('an answer of the wrong shape is bad_answer, never a crash', async () => {
-  let answered = 0;
-  const broken = await new Promise((resolve) => {
-    const s = createServer((req, res) => {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ session: 7 }));
-      answered++;
-    });
-    s.unref();
-    s.listen(0, '127.0.0.1', () => resolve({ server: s, at: `http://127.0.0.1:${s.address().port}` }));
-  });
-  try {
-    const svc = new AccountService(broken.at, { wallet: WALLET });
-    await assert.rejects(() => svc.emailVerify(DAOJIE, '123457'), (e) => e instanceof AccountServiceError && e.code === 'bad_answer');
-    assert.equal(answered, 1);
-  } finally { broken.server.close(); }
+test('amounts that the service does not take', async (t) => {
+  const { svc } = await client(t);
+  const { session } = await svc.emailVerify(EMAIL, '123457');
+  for (const [micros, code] of [[490_000, 'topup_below_minimum'], [10_000_010_000, 'topup_above_maximum'], [505_000, 'bad_amount']]) {
+    await assert.rejects(svc.topUp(session, ID, micros), refused(400, code), code);
+  }
 });
 
-test('bindWallet signs the sign-in text and posts it under the session', async () => {
-  const t = await svcOf();
-  try {
-    await t.svc.bindWallet('sess-1', 'galileo-account.0g.ai', 16602);
-    const nonce = t.s.seen().find((r) => r.path === '/v1/auth/wallet/nonce');
-    const login = t.s.seen().find((r) => r.path === '/v1/me/logins');
-    assert.ok(nonce && login, t.s.requests().join('\n'));
-    const body = JSON.parse(login.raw);
-    assert.equal(body.kind, 'wallet');
-    assert.equal(body.message.split('\n')[0], 'galileo-account.0g.ai wants you to sign in with your Ethereum account:');
-    assert.equal(typeof body.signature, 'string');
-    assert.equal(login.headers.authorization, 'Bearer sess-1');
-  } finally { t.s.server.close(); }
-});
-
-test('bindWallet keeps the refusals of who one may sign in as', async () => {
-  const loginTaken = await svcOf({ bindRefuses: { status: 409, code: 'login_taken' } });
-  try { await assert.rejects(() => loginTaken.svc.bindWallet('sess-1', 'galileo-account.0g.ai', 16602), refuses('login_taken', 409)); }
-  finally { loginTaken.s.server.close(); }
-  const disabled = await svcOf({ bindRefuses: { status: 403, code: 'login_disabled' } });
-  try { await assert.rejects(() => disabled.svc.bindWallet('sess-1', 'galileo-account.0g.ai', 16602), refuses('login_disabled', 403)); }
-  finally { disabled.s.server.close(); }
-});
-
-test('a top-up posts whole cents with an idempotency key, and a repeat of the same answer reuses it', async () => {
-  const t = await svcOf();
-  try {
-    const idem = await import('node:crypto').then((c) => c.randomBytes(16).toString('hex'));
-    const a = await t.svc.topUp('sess-1', '01a2ad12-bb94-7d0f-ada6-ff350a67d8e4', 2_000_000_00, idem);
-    const b = await t.svc.topUp('sess-1', '01a2ad12-bb94-7d0f-ada6-ff350a67d8e4', 2_000_000_00, idem);
-    assert.equal(a.id, b.id, 'the same key answers the same top-up');
-    const asked = t.s.seen().filter((r) => r.path.endsWith('/topups') && r.raw);
-    assert.equal(asked.length, 2);
-    assert.deepEqual(JSON.parse(asked[0].raw), { amount_micros: 2_000_000_00 });
-    assert.equal(asked[0].headers['idempotency-key'], idem);
-    assert.equal(asked[1].headers['idempotency-key'], idem);
-    assert.match(a.url, /^https:\/\/checkout\.stripe\.com\//);
-  } finally { t.s.server.close(); }
-});
-
-test('a checkout page that is not Stripe\'s is bad_answer and is never handed back', async () => {
-  const t = await svcOf({ checkoutUrl: 'https://pay.example/c/pay/cs_1' });
-  try {
-    await assert.rejects(() => t.svc.topUp('sess-1', '01a2ad12-bb94-7d0f-ada6-ff350a67d8e4', 500000, undefined), (e) => e instanceof AccountServiceError && e.code === 'bad_answer');
-  } finally { t.s.server.close(); }
-  const http = await svcOf({ checkoutUrl: 'http://checkout.stripe.com/c/pay/cs_1' });
-  try {
-    await assert.rejects(() => http.svc.topUp('sess-1', '01a2ad12-bb94-7d0f-ada6-ff350a67d8e4', 500000, undefined), (e) => e instanceof AccountServiceError && e.code === 'bad_answer');
-  } finally { http.s.server.close(); }
-});
-
-test('a place that takes no cards answers 404, and the error keeps its status', async () => {
-  const t = await svcOf({ noCards: true });
-  try {
-    await assert.rejects(() => t.svc.topUp('sess-1', '01a2ad12-bb94-7d0f-ada6-ff350a67d8e4', 500000, undefined), (e) => e instanceof AccountServiceError && e.status === 404);
-  } finally { t.s.server.close(); }
-});
-
-test('topUpPaid reads paid and pending as plain truth', async () => {
-  const t = await svcOf({ paidAfter: 2 });
-  try {
-    const { id } = await t.svc.topUp('sess-1', '01a2ad12-bb94-7d0f-ada6-ff350a67d8e4', 500000, 'k1');
-    assert.equal(await t.svc.topUpPaid('sess-1', '01a2ad12-bb94-7d0f-ada6-ff350a67d8e4', id), false);
-    assert.equal(await t.svc.topUpPaid('sess-1', '01a2ad12-bb94-7d0f-ada6-ff350a67d8e4', id), true);
-  } finally { t.s.server.close(); }
-});
-
-test('an amount outside 0.50–10,000 or not in whole cents is refused by the service', async () => {
-  const t = await svcOf();
-  try {
-    await assert.rejects(() => t.svc.topUp('sess-1', '01a2ad12-bb94-7d0f-ada6-ff350a67d8e4', 499999, 'k2'), (e) => e instanceof AccountServiceError && e.status === 422);
-    await assert.rejects(() => t.svc.topUp('sess-1', '01a2ad12-bb94-7d0f-ada6-ff350a67d8e4', 10_000_000_001, 'k3'), (e) => e instanceof AccountServiceError && e.status === 422);
-  } finally { t.s.server.close(); }
+test('an answer that says something else than it should is no answer', async (t) => {
+  let answer = {};
+  const server = createServer((req, res) => { res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(answer)); });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const svc = new AccountService(`http://127.0.0.1:${server.address().port}`, { wallet: { account: OWNER, signMessage: (m) => OWNER.signMessage(m) } });
+  for (const [what, says, call] of [
+    ['a session that is no text', { session: 7, created: true }, () => svc.emailVerify(EMAIL, '123457')],
+    ['nothing about the account', { session: 's' }, () => svc.emailVerify(EMAIL, '123457')],
+    ['a payment of another shape', { status: 'paid', credited_micros: 20_000_000 }, () => svc.topUpPaid('s', ID, 'topup-1')],
+    ['no page', { id: 'topup-1' }, () => svc.topUp('s', ID, 20_000_000)],
+    ['a page of somebody else', { id: 'topup-1', url: 'https://pay.example/' }, () => svc.topUp('s', ID, 20_000_000)],
+  ]) {
+    answer = says;
+    await assert.rejects(call(), (e) => refused(e.status, 'bad_answer')(e), what);
+  }
 });

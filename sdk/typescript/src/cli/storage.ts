@@ -208,15 +208,13 @@ export async function storageOp(io: StorageIo, args: string[]): Promise<void> {
     if (!parsed) { io.say('usage: storage offer <storage account id> [dollars] [from=<0G account id>]\n'); return; }
     if (!io.wallet) { io.say('a wallet is needed to offer a card — run `login` first\n'); return; }
     const capMicros = parsed.capMicros ?? cfg.card_micros ?? 1_000_000;
-    const chainId = cfg.chain_id;
-    if (chainId === undefined) { io.say('this attestor does not name its chain\n'); return; }
     const question = `your 0G account offers the storage account ${account} a card of at most $${dollarsOf(capMicros)} a month — sign in and offer it? [y/N]: `;
     const answer = (await io.ask(question)).trim().toLowerCase();
     if (answer !== 'y' && answer !== 'yes') { io.say('no offer made\n'); return; }
     const service = io.accountServiceFromEnv?.() ?? undefined;
     try {
-      const { offerId } = await (io.offerStorageCard ?? offerStorageCard)({
-        account, capMicros, chainId,
+      const { offerId } = await (io.offerStorageCard ?? offerStorageCard)(io.ag, {
+        account, capMicros,
         giver: { wallet: io.wallet, ...(parsed.from !== undefined ? { from: parsed.from } : {}), ...(service ? { service } : {}) },
       });
       io.say(`offer ${offerId} — the agent's owner takes it with: storage <their agent id> accept ${offerId}\n`);
@@ -319,9 +317,9 @@ export async function storageOp(io: StorageIo, args: string[]): Promise<void> {
   io.say(`usage: storage [id] [open | card [dollars] [from=<0G account id>] | accept <offer id>] | offer <storage account id> [dollars] [from=<0G account id>]\n`);
 }
 
-export async function askStorageCardAtDeploy(io: { ask: (q: string) => Promise<string>; attestorConfig(): Promise<{ storage?: unknown } | null>; hasAccount: boolean }): Promise<number | null> {
+export async function askStorageCardAtDeploy(io: { ask: (q: string) => Promise<string>; attestorConfig(): Promise<{ storage?: unknown } | null> }): Promise<number | null> {
   const cfg = await io.attestorConfig().catch(() => null);
-  if (!cfg?.storage || !io.hasAccount) return null;
+  if (!cfg?.storage) return null;
   for (;;) {
     const answer = (await io.ask('keep its data on 0G Storage, paid by a card from your 0G account? It then needs no OG of its own to save. A monthly limit in dollars, or Enter for no (its own wallet then pays each upload in OG): ')).trim();
     if (!answer) return null;

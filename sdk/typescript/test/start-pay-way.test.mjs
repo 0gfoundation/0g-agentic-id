@@ -88,7 +88,8 @@ function attestor({ rows, grant, offer } = {}) {
   return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({
     url: `http://127.0.0.1:${server.address().port}`,
     log,
-    posts: () => log.filter((l) => l.method === 'POST' && l.path !== '/rpc'),
+    // Asking for the account's money is a POST too, and changes nothing.
+    posts: () => log.filter((l) => l.method === 'POST' && l.path !== '/rpc' && l.path !== '/sandbox-account'),
     close: () => { server.closeAllConnections?.(); server.close(); },
   })));
 }
@@ -135,7 +136,7 @@ test('start: an agent without a sandbox starts as reset does — the way is aske
   const att = await attestor({ rows: [offlineRow()] });
   try {
     const r = await run(att, 'start 42\n1\n30\nquit\n');
-    assert.match(r.stdout, /pay for the sandbox from: 1\) 0G account {2}2\) sandbox deposit \[Enter cancels\]: /, r.stdout);
+    assert.match(r.stdout, /who pays for its sandbox\?\n {2}1\) 0G account .*\n {2}2\) deposit /, r.stdout);
     assert.match(r.stdout, /starting agent 42…/);
     const startReq = att.posts().filter((l) => l.path === '/start');
     assert.ok(startReq.length, 'the start request was sent');
@@ -154,12 +155,13 @@ test('the usage text names pay= for reset and retry only', async () => {
   } finally { att.close(); }
 });
 
-test('five questions: Enter at the pay question of a sandbox-less start cancels, nothing signed or sent', async () => {
+test('Enter at the pay question of a sandbox-less start takes the way that it names', async () => {
   const att = await attestor({ rows: [offlineRow()] });
   try {
     const r = await run(att, 'start 42\n\nquit\n');
-    assert.match(r.stdout, /start cancelled/, r.stdout);
-    assert.equal(att.posts().length, 0, `nothing was sent: ${JSON.stringify(att.posts())}`);
+    assert.match(r.stdout, /\[Enter = sandbox deposit\]: \nstarting agent 42…/, r.stdout);
+    assert.doesNotMatch(r.stdout, /this lets AgentDNA/, 'the 0G account is not asked for anything');
+    assert.deepEqual(att.posts().map((l) => l.path), ['/start']);
   } finally { att.close(); }
 });
 

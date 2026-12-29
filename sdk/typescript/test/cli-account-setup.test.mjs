@@ -1,265 +1,252 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { createServer } from 'node:http';
 import { privateKeyToAccount } from 'viem/accounts';
+import { accountStandIn } from './standins/account.mjs';
 
-process.env.XDG_CONFIG_HOME ??= mkdtempSync(join(tmpdir(), 'account-setup-xdg'));
+const { accountBehind } = await import('../dist/cli/account/setup.js');
+const { pageAnswers } = await import('../dist/cli/account/io.js');
 
-const { accountStandIn } = await import('./standins/account.mjs');
-const KEY = `0x${'42'.repeat(32)}`;
-const OWNER = privateKeyToAccount(KEY);
-const ACC_ID = '01a2c05e-7a2a-75d0-9fee-000000000001';
+const OWNER = privateKeyToAccount(`0x${'42'.repeat(32)}`);
+const WALLET = `wallet:${OWNER.address}`;
 const EMAIL = 'dao@jie.example';
 const CODE = '123457';
+const ACCOUNT = {
+  accountId: '01a2c05e-7a2a-75d0-9fee-000000000001', serve: true, reason: '', sponsored: false, balanceMicros: 0, leftMicros: 0,
+  resetsAt: null, runningHourlyMicros: 0, spentTodayMicros: 0, spentMonthMicros: 0,
+};
 
-const says = (lines) => (t) => lines.push(t);
-const said = (lines, want) => lines.some((l) => l.includes(want));
-async function setup(p = {}, answers = [], oauthRows = {}) {
-  const lines = [];
-  const acc = await accountStandIn({ ...p.standin, wallets: {}, emails: { [EMAIL]: { userId: 'u-email', created: false, wallet: null } , ...((p.standin ?? {}).emails ?? {}) } });
+const ADDRESS = 'e-mail address [Enter cancels]: ';
+const ITS_CODE = 'code [Enter cancels]: ';
+const NOTICES = 'an e-mail address for notices about its money [Enter skips]: ';
+const NOTICES_CODE = 'code [Enter skips]: ';
+const PAGE = 'press Enter when it is done [q cancels]: ';
+const isTheQuestion = (q) => /^this wallet has no 0G account yet\./.test(q);
+
+/** Asks as `answers` answer; a question that nobody answers ends the test. The broker knows the account as soon as the
+ *  wallet is a login of somebody, `p.lateBy` looks later. */
+async function behind(answers, p = {}) {
+  const acc = await accountStandIn({ logins: { [`email:${EMAIL}`]: 'u-dao' }, ...p.standin });
   const asked = [];
+  const lines = [];
   let reads = 0;
-  const behindWorld = { account: p.behind ?? null, throws: p.throws ?? null };
-  const ag = {
-    async sandboxAccount() {
-      reads++;
-      if (behindWorld.throws) throw behindWorld.throws;
-      if (p.afterReads !== undefined && reads > p.afterReads) behindWorld.account = p.afterAccount;
-      return behindWorld.account;
-    },
-  };
-  const mod = await import('../dist/cli/account/setup.js').catch((e) => { throw new Error(`dist/cli/account/setup.js is missing (${e.message})`); });
+  let late = p.lateBy ?? 0;
   const io = {
-    ag,
-    ask: async (q) => { asked.push(q); return answers.length ? answers.shift() : ''; },
-    say: says(lines),
-    wallet: { account: { address: OWNER.address }, signMessage: ({ message }) => OWNER.signMessage({ message }) },
-    service: { url: acc.at, signinDomain: acc.signinDomain },
-    chainId: 16602,
-    settleMs: p.settleMs ?? 1,
+    ag: {
+      async sandboxAccount() {
+        reads++;
+        if (p.throws) throw p.throws;
+        if (p.pageAdds && asked.includes(PAGE)) acc.world.logins.set(WALLET.toLowerCase(), 'u-dao');
+        return acc.userOf(WALLET) && late-- <= 0 ? ACCOUNT : null;
+      },
+    },
+    ask: async (q) => {
+      asked.push(q);
+      if (!answers.length) throw new Error(`nobody answers: ${q}\n${lines.join('')}`);
+      return answers.shift();
+    },
+    say: (t) => lines.push(t),
+    wallet: { account: OWNER, signMessage: (m) => OWNER.signMessage(m) },
+    accountService: p.accountService ?? (async () => ({ service: { url: acc.at, signinDomain: acc.signinDomain }, chainId: 16602 })),
+    openUrl: () => assert.fail('nothing is opened here'),
+    pageAnswers: async (url) => { assert.equal(url, 'https://galileo-account.0g.ai'); return p.page ?? true; },
+    settleMs: 1,
   };
-  return { mod, io, lines, asked: () => asked, acc, reads: () => reads, behindWorld };
+  try {
+    const found = await accountBehind(io, { ask: p.ask ?? true });
+    assert.deepEqual(answers, [], `an answer was not asked for: ${asked.join('|')}`);
+    return { found, asked, said: lines.join(''), acc, reads };
+  } finally {
+    acc.server.close();
+  }
 }
 
-const OPTS_TEXT = [
-  /this wallet has no 0G account yet\. A 0G account pays in US dollars, by the minute, for sandboxes and for what agents keep\./,
-  /1\) I have one that I sign in to with an e-mail address: add this wallet to it/,
-  /2\) I have one that I sign in to with Google or GitHub/,
-  /3\) I have none: open one with this wallet/,
-  /\[Enter cancels\]: $/,
-];
+const times = (t, path) => t.acc.requests().filter((r) => r === `POST ${path}`).length;
 
-test('no wallet asks for one (login unchanged), so nothing is asked here', async () => {
-  const t = await setup({}, []);
-  try {
-    const { accountBehind } = t.mod;
-    const r = await accountBehind(t.io, { ask: false });
-    assert.equal(r.kind, 'none');
-    assert.equal(t.acc.requests().length, 0, 'the stand-in was never asked anything');
-  } finally { t.acc.server.close(); }
+test('an account is there: nobody is asked, and the account service is not needed', async () => {
+  const t = await behind([], { standin: { logins: { [WALLET]: 'u-dao' } }, accountService: () => assert.fail('looked up') });
+  assert.deepEqual(t.found, { kind: 'account', account: ACCOUNT });
 });
 
-test('an account behind the wallet is answered without a question', async () => {
-  const account = { accountId: ACC_ID, serve: true, reason: '', sponsored: false, balanceMicros: 19000000, leftMicros: 19000000, resetsAt: null, runningHourlyMicros: 0, spentTodayMicros: 0, spentMonthMicros: 0 };
-  const t = await setup({ behind: account }, []);
-  try {
-    const r = await t.mod.accountBehind(t.io, { ask: true });
-    assert.equal(r.kind, 'account');
-    assert.equal(r.account.accountId, ACC_ID);
-    assert.equal(t.asked().length, 0, 'nobody is asked anything when a wallet has an account');
-  } finally { t.acc.server.close(); }
+test('no account, and nobody is to be asked: none', async () => {
+  const t = await behind([], { ask: false });
+  assert.deepEqual([t.found, t.said, t.acc.requests()], [{ kind: 'none' }, '', []]);
 });
 
-test('a wallet with no account, asked: the three ways, the ones that cannot be undone last', async () => {
-  const t = await setup({}, []);
-  try {
-    const r = await t.mod.accountBehind(t.io, { ask: true });
-    assert.equal(r.kind, 'none');
-    const q = t.asked().join('\n');
-    for (const want of OPTS_TEXT) assert.match(q, want, q);
-    assert.equal(t.acc.requests().length, 0, 'Enter at the first question opens nothing');
-  } finally { t.acc.server.close(); }
+test('the attestor or the broker does not say: unreadable, without a question', async () => {
+  const t = await behind([], { throws: new Error('404') });
+  assert.deepEqual([t.found, t.said], [{ kind: 'unreadable' }, '']);
 });
 
-test('ask is false: no account and no question, just none', async () => {
-  const t = await setup({}, ['3']);
-  try {
-    const r = await t.mod.accountBehind(t.io, { ask: false });
-    assert.equal(r.kind, 'none');
-    assert.equal(t.asked().length, 0);
-    assert.equal(t.acc.requests().length, 0);
-  } finally { t.acc.server.close(); }
+test('the question: what cannot be taken back comes last, and Enter does nothing', async () => {
+  const t = await behind(['']);
+  assert.deepEqual([t.found, t.acc.requests()], [{ kind: 'none' }, []]);
+  assert.equal(t.asked[0], `this wallet has no 0G account yet. A 0G account pays in US dollars, by the minute, for sandboxes and for what agents keep.
+  1) I have one that I sign in to with an e-mail address: add this wallet to it
+  2) I have one that I sign in to with Google or GitHub
+  3) I have none: open one with this wallet
+[Enter cancels]: `);
 });
 
-test('an e-mail account: a code, then this wallet is added to it', async () => {
-  const account = { accountId: ACC_ID, serve: true, reason: '', sponsored: false, balanceMicros: null, leftMicros: null, resetsAt: null, runningHourlyMicros: 0, spentTodayMicros: 0, spentMonthMicros: 0 };
-  const t = await setup({ afterReads: 2, afterAccount: account, behind: null }, ['1', EMAIL, CODE]);
-  try {
-    const r = await t.mod.accountBehind(t.io, { ask: true });
-    assert.equal(r.kind, 'account', t.lines.join('\n'));
-    assert.equal(t.asked()[1], 'e-mail address [Enter cancels]: ');
-    assert.ok(said(t.lines, `a code is on its way to ${EMAIL}`), t.lines.join('\n'));
-    assert.equal(t.asked()[2], 'code [Enter cancels]: ');
-    const login = t.acc.seen().find((x) => x.path === '/v1/me/logins');
-    assert.ok(login, t.acc.requests().join('\n'));
-    assert.equal(JSON.parse(login.raw).kind, 'wallet');
-  } finally { t.acc.server.close(); }
+test('another answer than 1, 2 or 3 is asked again', async () => {
+  const t = await behind(['yes', '']);
+  assert.equal(t.said, 'answer 1, 2 or 3\n');
+  assert.equal(t.asked.filter(isTheQuestion).length, 2);
 });
 
-test('a wrong code twice, then the right one: said in place, without starting over', async () => {
-  const account = { accountId: ACC_ID, serve: true, reason: '', sponsored: false, balanceMicros: null, leftMicros: null, resetsAt: null, runningHourlyMicros: 0, spentTodayMicros: 0, spentMonthMicros: 0 };
-  const t = await setup({ afterReads: 2, afterAccount: account }, ['1', EMAIL, '000000', '000001', CODE, '']);
-  try {
-    const r = await t.mod.accountBehind(t.io, { ask: true });
-    assert.equal(r.kind, 'account');
-    assert.ok(said(t.lines, 'that code is not right (2 tries left)'), t.lines.join('\n'));
-    assert.ok(said(t.lines, 'that code is not right (1 try left)'), t.lines.join('\n'));
-    assert.ok(said(t.lines, `a code is on its way to ${EMAIL}`));
-    assert.equal(t.acc.seen().filter((x) => x.path === '/v1/auth/email/verify').length, 3);
-  } finally { t.acc.server.close(); }
+test('a network without a 0G account service: said, and nothing is asked', async () => {
+  const t = await behind([], { accountService: async () => { throw new Error('no 0G account service is known for this network'); } });
+  assert.deepEqual(t.found, { kind: 'none' });
+  assert.equal(t.said, 'this wallet has no 0G account yet, and no 0G account service is known for this network\n');
 });
 
-test('three wrong codes end it as none', async () => {
-  const t = await setup({}, ['1', EMAIL, '000000', '000001', '000002', '']);
-  try {
-    const r = await t.mod.accountBehind(t.io, { ask: true });
-    assert.equal(r.kind, 'none');
-    assert.ok(said(t.lines, 'that code is not right (2 tries left)'), t.lines.join('\n'));
-    assert.ok(said(t.lines, 'that code is not right (1 try left)'), t.lines.join('\n'));
-    assert.ok(said(t.lines, 'that code is not right'), t.lines.join('\n'));
-    assert.equal(t.acc.seen().filter((x) => x.path === '/v1/auth/email/verify').length, 3);
-    assert.equal(t.acc.seen().find((x) => x.path === '/v1/me/logins'), undefined, 'nothing is bound after three wrong codes');
-  } finally { t.acc.server.close(); }
+test('an account with an e-mail address: a code, and this wallet is a login of that account', async () => {
+  const t = await behind(['1', EMAIL, CODE]);
+  assert.equal(t.found.kind, 'account');
+  assert.equal(t.acc.userOf(WALLET), 'u-dao');
+  assert.deepEqual(t.asked.slice(1), [ADDRESS, ITS_CODE]);
+  assert.equal(t.said, `a code is on its way to ${EMAIL}\n`);
+  assert.equal(t.acc.world.sessions.get(t.found.session), 'u-dao', 'the sign-in goes on to whoever adds the money');
+  assert.equal(times(t, '/v1/auth/wallet/verify'), 0, 'the wallet does not sign in by itself: that opened an account of its own');
 });
 
-test('a wallet that signs in to another 0G account is refused, and the way ends as none', async () => {
-  const t = await setup({ standin: { bindRefuses: { status: 409, code: 'login_taken' } } }, ['1', EMAIL, CODE, '']);
-  try {
-    const r = await t.mod.accountBehind(t.io, { ask: true });
-    assert.equal(r.kind, 'none');
-    assert.ok(said(t.lines, 'this wallet signs in to another 0G account already; a wallet can be in one only'), t.lines.join('\n'));
-  } finally { t.acc.server.close(); }
+test('an address without an account: one is opened, and it is said', async () => {
+  const t = await behind(['1', 'new@jie.example', CODE]);
+  assert.equal(t.found.kind, 'account');
+  assert.match(t.said, /there was no account for new@jie\.example yet: one is open now\n$/);
 });
 
-test('there was no account for the address yet: one is open now', async () => {
-  const account = { accountId: ACC_ID, serve: true, reason: '', sponsored: false, balanceMicros: null, leftMicros: null, resetsAt: null, runningHourlyMicros: 0, spentTodayMicros: 0, spentMonthMicros: 0 };
-  const t = await setup({ afterReads: 2, afterAccount: account, standin: { emailCreated: true, emails: { [EMAIL]: { userId: 'u-email', created: true } } } }, ['1', EMAIL, CODE]);
-  try {
-    const r = await t.mod.accountBehind(t.io, { ask: true });
-    assert.equal(r.kind, 'account');
-    assert.ok(said(t.lines, `there was no account for ${EMAIL} yet: one is open now`), t.lines.join('\n'));
-  } finally { t.acc.server.close(); }
+test('a wrong code costs a try: the right one goes on, three wrong ones end it', async () => {
+  const right = await behind(['1', EMAIL, '000000', '000001', CODE]);
+  assert.equal(right.found.kind, 'account');
+  assert.match(right.said, /that code is not right \(2 tries left\)\nthat code is not right \(1 try left\)\n$/);
+  const wrong = await behind(['1', EMAIL, '000000', '000001', '000002']);
+  assert.deepEqual([wrong.found, wrong.acc.userOf(WALLET)], [{ kind: 'none' }, null]);
+  assert.match(wrong.said, /\(1 try left\)\nthat code is not right\n$/);
 });
 
-test('too many codes for now: said once, nothing else opened', async () => {
-  const t = await setup({ standin: { emailStartRefuses: { status: 429, code: 'rate_limited' } } }, ['1', EMAIL, '']);
-  try {
-    const r = await t.mod.accountBehind(t.io, { ask: true });
-    assert.equal(r.kind, 'none');
-    assert.ok(said(t.lines, 'too many codes for now: try again in a few minutes'), t.lines.join('\n'));
-    assert.equal(t.acc.seen().find((x) => x.path === '/v1/me/logins'), undefined);
-  } finally { t.acc.server.close(); }
+test('no answer while the code is checked costs no try', async () => {
+  const dead = (method, path, n) => (path === '/v1/auth/email/verify' && n <= 3 ? (n === 2 ? { status: 503, code: 'unavailable' } : 'dead') : undefined);
+  const t = await behind(['1', EMAIL, CODE, CODE, CODE, '000000', CODE], { standin: { logins: { [`email:${EMAIL}`]: 'u-dao' }, refuse: dead } });
+  assert.equal(t.found.kind, 'account');
+  assert.equal(t.said.split('the 0G account service did not answer: type the code again\n').length - 1, 3, t.said);
+  assert.match(t.said, /that code is not right \(2 tries left\)\n$/);
 });
 
-test('an address without an @ is answered in place', async () => {
-  const account = { accountId: ACC_ID, serve: true, reason: '', sponsored: false, balanceMicros: null, leftMicros: null, resetsAt: null, runningHourlyMicros: 0, spentTodayMicros: 0, spentMonthMicros: 0 };
-  const t = await setup({ afterReads: 2, afterAccount: account }, ['1', 'dao.jie.example', EMAIL, CODE]);
-  try {
-    const r = await t.mod.accountBehind(t.io, { ask: true });
-    assert.equal(r.kind, 'account');
-    assert.match(t.lines.join('\n'), /an e-mail address has an @ in it/);
-    assert.equal(t.acc.seen().filter((x) => x.path === '/v1/auth/email/start').length, 1, 'the bad address never left the CLI');
-  } finally { t.acc.server.close(); }
+test('too many codes, a login that may not come in: said, and it ends', async () => {
+  for (const [path, status, code, says] of [
+    ['/v1/auth/email/start', 429, 'rate_limited', 'too many codes for now: try again in a few minutes\n'],
+    ['/v1/auth/email/verify', 429, 'locked_out', 'too many codes for now: try again in a few minutes\n'],
+    ['/v1/auth/email/verify', 403, 'not_allowed', 'that login may not sign in here\n'],
+  ]) {
+    const refuse = (method, at) => (at === path ? { status, code, message: 'that login may not sign in here' } : undefined);
+    const t = await behind(['1', EMAIL, ...(path.endsWith('verify') ? [CODE] : [])], { standin: { refuse } });
+    assert.deepEqual(t.found, { kind: 'none' }, code);
+    assert.ok(t.said.endsWith(says), `${code}: ${t.said}`);
+  }
 });
 
-test('Google or GitHub: the page names the console, the wallet is added there', async () => {
-  const account = { accountId: ACC_ID, serve: true, reason: '', sponsored: false, balanceMicros: null, leftMicros: null, resetsAt: null, runningHourlyMicros: 0, spentTodayMicros: 0, spentMonthMicros: 0 };
-  const t = await setup({ afterReads: 2, afterAccount: account }, ['2', '', '']);
-  try {
-    const r = await t.mod.accountBehind(t.io, { ask: true });
-    assert.equal(r.kind, 'account');
-    assert.match(t.lines.join('\n'), new RegExp(`open https://galileo-account\\.0g\\.ai, sign in as you always do, add the wallet 0x[0-9a-fA-F]{4}…[0-9a-fA-F]{4} under "Logins", then come back`));
-    assert.match(t.asked().join('\n'), /press Enter when it is done \[q cancels\]: $/);
-  } finally { t.acc.server.close(); }
+test('the code could not be sent: the reason, and the address is asked again', async () => {
+  const refuse = (method, path, n) => (path === '/v1/auth/email/start' && n === 1 ? 'dead' : undefined);
+  const t = await behind(['1', EMAIL, EMAIL, CODE], { standin: { logins: { [`email:${EMAIL}`]: 'u-dao' }, refuse } });
+  assert.equal(t.found.kind, 'account');
+  assert.match(t.said, /^the 0G account service did not answer\na code is on its way/);
 });
 
-test('q at the page ends it as none', async () => {
-  const t = await setup({}, ['2', 'q', '']);
-  try {
-    const r = await t.mod.accountBehind(t.io, { ask: true });
-    assert.equal(r.kind, 'none');
-    assert.equal(t.acc.requests().length, 0);
-  } finally { t.acc.server.close(); }
+test('a wallet that somebody else signs in with is not moved', async () => {
+  const t = await behind(['1', EMAIL, CODE], { standin: { logins: { [`email:${EMAIL}`]: 'u-dao', [WALLET]: 'u-else' } }, lateBy: 1 });
+  assert.deepEqual([t.found, t.acc.userOf(WALLET)], [{ kind: 'none' }, 'u-else']);
+  assert.match(t.said, /this wallet signs in to another 0G account already; a wallet can be in one only\n$/);
 });
 
-test('a wallet that has none: one is opened with the wallet, then notices', async () => {
-  const account = { accountId: ACC_ID, serve: true, reason: '', sponsored: false, balanceMicros: 0, leftMicros: 0, resetsAt: null, runningHourlyMicros: 0, spentTodayMicros: 0, spentMonthMicros: 0 };
-  const t = await setup({ afterReads: 2, afterAccount: account }, ['3', EMAIL, CODE]);
-  try {
-    const r = await t.mod.accountBehind(t.io, { ask: true });
-    assert.equal(r.kind, 'account', t.lines.join('\n'));
-    assert.match(t.lines.join('\n'), /opening a 0G account for 0x/);
-    const verify = t.acc.seen().find((x) => x.path === '/v1/auth/wallet/verify');
-    assert.ok(verify, 'the wallet signed in');
-    assert.ok(t.asked().includes('an e-mail address for notices about its money [Enter skips]: '));
-  } finally { t.acc.server.close(); }
+test('the answer to the binding is lost: it is sent once more, with a new text', async () => {
+  const refuse = (method, path, n) => (path === '/v1/me/logins' && n === 1 ? 'dead' : undefined);
+  const t = await behind(['1', EMAIL, CODE], { standin: { logins: { [`email:${EMAIL}`]: 'u-dao' }, refuse } });
+  assert.equal(t.found.kind, 'account');
+  const sent = t.acc.seen().filter((r) => r.path === '/v1/me/logins').map((r) => JSON.parse(r.raw).message);
+  assert.equal(new Set(sent).size, 2);
 });
 
-test('a notices address that has a 0G account of its own goes without', async () => {
-  const account = { accountId: ACC_ID, serve: true, reason: '', sponsored: false, balanceMicros: 0, leftMicros: 0, resetsAt: null, runningHourlyMicros: 0, spentTodayMicros: 0, spentMonthMicros: 0 };
-  const t = await setup({ afterReads: 2, afterAccount: account, standin: { emailBindRefuses: { status: 409, code: 'login_taken' } } }, ['3', EMAIL, CODE]);
-  try {
-    const r = await t.mod.accountBehind(t.io, { ask: true });
-    assert.equal(r.kind, 'account', t.lines.join('\n'));
-    assert.match(t.lines.join('\n'), /that address has a 0G account of its own; this wallet's new one goes without it/);
-  } finally { t.acc.server.close(); }
+test('an address needs an @, wherever it is asked for', async () => {
+  const own = await behind(['1', 'dao.jie.example', EMAIL, CODE]);
+  assert.equal(own.found.kind, 'account');
+  assert.match(own.said, /^an e-mail address has an @ in it — try again\n/);
+  assert.equal(times(own, '/v1/auth/email/start'), 1, 'the one without an @ was not sent');
+  const notices = await behind(['3', 'dao.jie.example', 'new@jie.example', CODE]);
+  assert.equal(notices.acc.userOf('email:new@jie.example'), notices.acc.userOf(WALLET));
+  assert.match(notices.said, /an e-mail address has an @ in it — try again\n/);
 });
 
-test('the notices address is skipped with Enter, and the account stays', async () => {
-  const account = { accountId: ACC_ID, serve: true, reason: '', sponsored: false, balanceMicros: 0, leftMicros: 0, resetsAt: null, runningHourlyMicros: 0, spentTodayMicros: 0, spentMonthMicros: 0 };
-  const t = await setup({ afterReads: 2, afterAccount: account }, ['3', '']);
-  try {
-    const r = await t.mod.accountBehind(t.io, { ask: true });
-    assert.equal(r.kind, 'account');
-    assert.equal(t.acc.seen().find((x) => x.path === '/v1/me/logins/email/start'), undefined, 'no code is sent for a skipped address');
-  } finally { t.acc.server.close(); }
+test('Google or GitHub, and the web page does not answer: said, and the question stands again', async () => {
+  const t = await behind(['2', '1', EMAIL, CODE], { page: false });
+  assert.equal(t.found.kind, 'account');
+  assert.match(t.said, /^https:\/\/galileo-account\.0g\.ai does not answer now\. An account that has an e-mail address too can take this wallet with 1\.\n/);
+  assert.equal(t.asked.filter(isTheQuestion).length, 2);
 });
 
-test('a broker that still does not know the account sees it after one more try in a few seconds', async () => {
-  const account = { accountId: ACC_ID, serve: true, reason: '', sponsored: false, balanceMicros: null, leftMicros: null, resetsAt: null, runningHourlyMicros: 0, spentTodayMicros: 0, spentMonthMicros: 0 };
-  const t = await setup({ afterReads: 2, afterAccount: account, settleMs: 1 }, ['2', '']);
-  try {
-    const r = await t.mod.accountBehind(t.io, { ask: true });
-    assert.equal(r.kind, 'account');
-    assert.ok(t.reads() >= 2, 'the broker was looked at again after a moment');
-  } finally { t.acc.server.close(); }
+test('Google or GitHub: an e-mail address is added on the page, and the wallet comes in with it', async () => {
+  const t = await behind(['2', '', EMAIL, CODE]);
+  assert.equal(t.found.kind, 'account');
+  assert.equal(t.said, `open https://galileo-account.0g.ai, sign in as you always do and add an e-mail address under "Logins", then come back\na code is on its way to ${EMAIL}\n`);
+  assert.deepEqual(t.asked.slice(1), [PAGE, ADDRESS, ITS_CODE]);
 });
 
-test('the account is there but the broker does not see it: one more look, then it ends as none', async () => {
-  const t = await setup({}, ['1', EMAIL, CODE]);
-  try {
-    const r = await t.mod.accountBehind(t.io, { ask: true });
-    assert.equal(r.kind, 'none');
-    assert.match(t.lines.join('\n'), /the account is there, but the sandbox broker does not see it yet: try again in a minute/);
-    assert.ok(t.reads() >= 3, `read again (${t.reads()})`);
-  } finally { t.acc.server.close(); }
+test('Google or GitHub: whoever could add the wallet on the page is done', async () => {
+  const t = await behind(['2', ''], { pageAdds: true });
+  assert.equal(t.found.kind, 'account');
+  assert.deepEqual(t.asked.slice(1), [PAGE]);
 });
 
-test('an attestor that does not answer about accounts ends the question as unreadable, and the caller goes on', async () => {
-  const t = await setup({ throws: new Error('boom'), behind: null }, ['1']);
-  try {
-    const r = await t.mod.accountBehind(t.io, { ask: true });
-    assert.equal(r.kind, 'unreadable');
-    assert.equal(t.asked().length, 0, 'nobody is asked anything when the broker said nothing');
-  } finally { t.acc.server.close(); }
+test('Google or GitHub: q at the page ends it', async () => {
+  const t = await behind(['2', 'q']);
+  assert.deepEqual([t.found, t.acc.requests()], [{ kind: 'none' }, []]);
 });
 
-test('an older attestor (404) is unreadable too', async () => {
-  const t = await setup({ throws: Object.assign(new Error('the attestor answered nothing about the account'), { status: 404 }) }, []);
-  try {
-    const r = await t.mod.accountBehind(t.io, { ask: true });
-    assert.equal(r.kind, 'unreadable');
-  } finally { t.acc.server.close(); }
+test('no account: one is opened with this wallet, and an address for notices is its own', async () => {
+  const t = await behind(['3', 'new@jie.example', '000000', CODE]);
+  assert.equal(t.found.kind, 'account');
+  assert.deepEqual(t.asked.slice(1), [NOTICES, NOTICES_CODE, NOTICES_CODE]);
+  assert.equal(t.said, `opening a 0G account for ${OWNER.address.slice(0, 6)}…${OWNER.address.slice(-4)}\na code is on its way to new@jie.example\nthat code is not right (2 tries left)\n`);
+  assert.equal(t.acc.userOf('email:new@jie.example'), t.acc.userOf(WALLET));
+  assert.equal(t.acc.world.sessions.get(t.found.session), t.acc.userOf(WALLET));
+});
+
+test('whatever happens to the address for notices, the account stays', async () => {
+  const skipped = await behind(['3', '']);
+  assert.equal(skipped.found.kind, 'account');
+  assert.equal(times(skipped, '/v1/me/logins/email/start'), 0);
+  const taken = await behind(['3', EMAIL, CODE]);
+  assert.deepEqual([taken.found.kind, taken.acc.userOf(`email:${EMAIL}`)], ['account', 'u-dao']);
+  assert.match(taken.said, /that address has a 0G account of its own; this wallet's new one goes without it\n$/);
+  const many = await behind(['3', 'new@jie.example'], { standin: { refuse: (m, path) => (path === '/v1/me/logins/email/start' ? { status: 429, code: 'rate_limited' } : undefined) } });
+  assert.equal(many.found.kind, 'account');
+  assert.match(many.said, /too many codes for now: try again in a few minutes\n$/);
+});
+
+test('an account that could not be opened: the reason, and none', async () => {
+  const t = await behind(['3'], { standin: { refuse: (m, path) => (path === '/v1/auth/wallet/verify' ? { status: 403, code: 'login_disabled', message: 'that kind of login is off' } : undefined) } });
+  assert.deepEqual(t.found, { kind: 'none' });
+  assert.match(t.said, /that kind of login is off — no account was opened\n$/);
+});
+
+test('the broker sees the account a moment later; when it does not, that is said', async () => {
+  const later = await behind(['1', EMAIL, CODE], { lateBy: 1 });
+  assert.deepEqual([later.found.kind, later.reads], ['account', 3]);
+  const never = await behind(['1', EMAIL, CODE], { lateBy: 9 });
+  assert.deepEqual([never.found, never.reads], [{ kind: 'none' }, 3]);
+  assert.match(never.said, /the account is there, but the sandbox broker does not see it yet: try again in a minute\n$/);
+});
+
+test('a web page answers when its server does: a login page too, an error of the server not', async () => {
+  let status = 200;
+  const server = createServer((req, res) => { if (status) res.writeHead(status, { location: 'http://127.0.0.1:1/' }).end('page'); });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const at = `http://127.0.0.1:${server.address().port}`;
+  const answers = [];
+  for (status of [200, 302, 403, 404, 500, 503]) answers.push(await pageAnswers(at));
+  status = 0;
+  answers.push(await pageAnswers(at, 50));
+  server.closeAllConnections();
+  server.close();
+  assert.deepEqual([...answers, await pageAnswers(at)], [true, true, true, true, false, false, false, false]);
 });

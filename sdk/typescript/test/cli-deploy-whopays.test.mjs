@@ -8,226 +8,212 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { privateKeyToAccount } from 'viem/accounts';
 import { toFunctionSelector } from 'viem';
+import { accountStandIn } from './standins/account.mjs';
 
 const MAIN = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist', 'cli', 'main.js');
 const MODEL_LIST = new URL('./model-list.mjs', import.meta.url).href;
 const KEY = `0x${'11'.repeat(32)}`;
 const ME = privateKeyToAccount(KEY).address;
+const MY_WALLET = `wallet:${ME}`;
 const SEAL = `0x${'99'.repeat(32)}`;
-const TOPUP_ID = '01a2ad12-bb94-7d0f-ada6-ff350a67d8e4';
+const ID = '01a2ad12-bb94-7d0f-ada6-ff350a67d8e4';
+const EMAIL = 'dao@jie.example';
 const word = (hex) => `0x${hex.replace(/^0x/, '').toLowerCase().padStart(64, '0')}`;
 
-const behind = (o = {}) => ({
-  account_id: TOPUP_ID, serve: false, reason: 'no_funds', sponsored: false,
-  balance_micros: 0, left_micros: 0, resets_at: null, running_hourly_micros: 83333,
-  spent: { today_micros: 0, month_micros: 0 }, sandboxes: [], ...o,
-});
-
-async function world(p = {}) {
+/** An attestor, its chain and an account service. The broker's word about the wallet is what the account service knows:
+ *  no login, no account; the money is what was paid in, or `p.account` whatever happens there.
+ *  p: account ('down': the broker does not say), standin, noBroker, native, grant (false: none yet), agent (one that is offline). */
+async function world(t, p = {}) {
+  const acc = await accountStandIn({ logins: { [`email:${EMAIL}`]: 'u-dao' }, ...p.standin });
   const asked = [];
-  let card = 'none';
   let started = false;
-  let topupReads = 0;
-  const state = { verified: false };
+  const accountNow = () => {
+    const row = (o) => ({ account_id: ID, serve: false, reason: 'no_funds', sponsored: false, balance_micros: 0, left_micros: 0, resets_at: null, running_hourly_micros: 0,
+      spent: { today_micros: 0, month_micros: 0 }, sandboxes: [], ...o });
+    if (p.account) return row(p.account);
+    if (!acc.userOf(MY_WALLET)) return null;
+    const micros = acc.world.topups.reduce((sum, x) => sum + (x.looks ? x.amount : 0), 0);
+    return row(micros ? { serve: true, reason: '', balance_micros: micros, left_micros: micros } : {});
+  };
   const server = createServer((req, res) => {
     const chunks = [];
     req.on('data', (c) => chunks.push(c));
     req.on('end', () => {
-      const url = new URL(req.url, 'http://x');
-      let body = null;
-      try { body = JSON.parse(Buffer.concat(chunks).toString()); } catch { body = null; }
       const base = `http://127.0.0.1:${server.address().port}`;
+      const at = `${req.method} ${new URL(req.url, base).pathname}`;
+      const body = chunks.length ? JSON.parse(Buffer.concat(chunks)) : null;
       const json = (status, o) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(o)); };
-      const at = `${req.method} ${url.pathname}`;
-      if (url.pathname !== '/rpc') asked.push({ at, body });
-
-      if (url.pathname === '/v1/auth/wallet/verify') {
-        if (p.verifyRefuses) return json(p.verifyRefuses[0], { error: { code: p.verifyRefuses[1], message: 'refused' } });
-        state.verified = true;
-        return json(200, { session: 's1', user_id: 'u', created: true });
-      }
-      const accountNow = () => {
-        if (p.behind === 'funded') return behind({ serve: true, reason: '', balance_micros: 20000000, left_micros: 20000000 });
-        if (p.behind === 'closed' || p.behind === 'cap') return behind(p.behind === 'closed' ? { serve: false, reason: 'closed' } : { serve: false, reason: 'sponsor_cap', resets_at: 1893456000 });
-        if (p.behind === 'inbox-empty') return state.verified ? behind() : null;
-        return null;
-      };
-      if (req.method === 'POST' && url.pathname === '/sandbox-account') {
-        const a = accountNow();
-        if (a === null) return json(403, { error: 'unknown_key' });
-        if (state.verified && p.behind === 'inbox-empty' && asked.filter((x) => x.at === 'POST /sandbox-account').length <= 2) return json(200, behind());
-        if (topupReads > 0) return json(200, behind({ serve: true, reason: '', balance_micros: 19900000, left_micros: 19900000, running_hourly_micros: 83333 }));
-        return json(200, a);
-      }
-
-      if (url.pathname === '/rpc') {
-        const one = (r) => {
-          const result = () => {
-            if (r.method === 'eth_chainId') return '0x7a69';
-            if (r.method === 'eth_getBalance') return p.native !== undefined ? p.native : '0x8ac7230489e80000';
-            if (r.method === 'eth_getCode') return '0x';
-            if (r.method !== 'eth_call') return word('0');
-            const to = (sig) => (r.params?.[0]?.data ?? '').startsWith(toFunctionSelector(sig));
-            if (to('isAcknowledged(address,string)')) return word('1');
-            if (to('getAgentIdBySealId(bytes32)')) return word(asked.some((x) => x.at === 'POST /deploy') && started ? '2b' : '0');
-            if (to('ownerOf(uint256)')) return word(ME);
-            if (to('getSealId(uint256)')) return SEAL;
-            return word('0');
-          };
-          return { jsonrpc: '2.0', id: r.id, result: result() };
+      if (at === 'POST /rpc') {
+        const one = ({ id, method, params }) => {
+          const to = (sig) => (params?.[0]?.data ?? '').startsWith(toFunctionSelector(sig));
+          const result = method === 'eth_chainId' ? '0x7a69' : method === 'eth_getBalance' ? p.native ?? '0x8ac7230489e80000' : method === 'eth_getCode' ? '0x'
+            : method !== 'eth_call' ? word('0')
+              : to('isAcknowledged(address,string)') ? word('1') : to('getAgentIdBySealId(bytes32)') ? word(started ? '2b' : '0')
+                : to('ownerOf(uint256)') ? word(ME) : to('getSealId(uint256)') ? SEAL : word('0');
+          return { jsonrpc: '2.0', id, result };
         };
         return json(200, Array.isArray(body) ? body.map(one) : one(body));
       }
-
+      asked.push(at);
+      const agent = () => ({
+        seal_id: SEAL, agent_id: started || p.agent ? 43 : null, owner: ME, framework: '0g-harness', phase: started ? 'running' : 'offline',
+        agent_card: { name: 'st', url: `${base}/agent` }, created_at: '2026-12-29T00:00:00Z', settings_version: 1,
+        ...(started ? { sandbox_id: 'sb-1', container_stage: { state: 'running', at: new Date().toISOString() } } : {}),
+        storage: { state: 'none', cap_micros: null, ends_at: null },
+      });
+      if (at === 'POST /sandbox-account' && p.account === 'down') return json(503, { error: 'account_unavailable' });
+      if (at === 'POST /sandbox-account') { const a = accountNow(); return a ? json(200, a) : json(403, { error: 'unknown_key' }); }
+      if (at.startsWith('GET /settings')) return json(200, { settings: { provider: '0g-compute' }, version: 1 });
+      if (at === 'POST /deploy') { started = !!body.sandbox_envelope; return json(200, { seal_id: SEAL, agent_seal_addr: `0x${'33'.repeat(20)}` }); }
       const answers = {
         'GET /config': () => ({
           chain_id: 31337, chain_rpc: `${base}/rpc`, frameworks: [{ name: '0g-harness' }],
           sandbox_provider_addr: `0x${'77'.repeat(20)}`, sandbox_grantee: `0x${'88'.repeat(20)}`,
           attestor_app_id: 'app-attestor', kms_app_id: 'app-kms', sandbox_app_id: 'app-sandbox', sandbox_endpoint: base,
           ...(p.noBroker ? {} : { sandbox_broker: { app_id: 'broker', url: base, signer: `0x${'55'.repeat(20)}` } }),
-          storage: { chain_id: 31337, card_micros: 1_000_000, confirm_url: null, account_url: base },
+          storage: { chain_id: 31337, card_micros: 1_000_000, confirm_url: null, account_url: acc.at },
         }),
-        'GET /sandbox-offer': () => ({ snapshot: 'img-1', hourly_micros: 83000, stopped_hourly_micros: 3000, providers: 2 }),
+        'GET /sandbox-offer': () => ({ snapshot: 'img-1', hourly_micros: 83_000, stopped_hourly_micros: 3_000, providers: 2 }),
         'GET /api/balance': () => ({ balance: '0x8ac7230489e80000', reserved: '0x0', outstanding_debt: '0x0', pending_settlement: '0x0', available: '0x8ac7230489e80000' }),
-        'GET /sandbox-grant': () => ({ grantee: 'g', grant: { actions: ['create', 'start', 'stop', 'delete'], valid_until: 1893456000 } }),
-        'GET /deployments': () => (started ? [row()] : []),
-        [`GET /deployment/${SEAL}`]: () => row(),
-        'POST /deploy': () => { started = !!body.sandbox_envelope; return { seal_id: SEAL, agent_seal_addr: `0x${'33'.repeat(20)}` }; },
-        'GET /storage/account': () => storage(),
-        'POST /storage/account': () => { card = 'active'; return storage(); },
-        'POST /v1/auth/wallet/nonce': () => ({ nonce: 'n1' }),
-        'POST /v1/me/logins': () => { res.writeHead(204); res.end(); return undefined; },
-        'POST /v1/auth/email/start': () => { res.writeHead(202); res.end(); return undefined; },
-        'POST /v1/accounts/01a2ad12-bb94-7d0f-ada6-ff350a67d8e4/topups': () => ({ id: 'tu-1', url: 'https://checkout.stripe.com/c/pay/cs_1' }),
-        'GET /v1/accounts/01a2ad12-bb94-7d0f-ada6-ff350a67d8e4/topups/tu-1': () => { topupReads++; return { status: topupReads >= (p.paidAt ?? 1) ? 'paid' : 'pending' }; },
+        'GET /sandbox-grant': () => ({ grantee: 'g', grant: p.grant === false ? null : { actions: ['create', 'start', 'stop', 'delete'], valid_until: 1893456000 } }),
+        'GET /deployments': () => (started || p.agent ? [agent()] : []),
+        [`GET /deployment/${SEAL}`]: agent,
+        'GET /storage/account': () => ({ account: null, state: 'none', cap_micros: null, used_micros: 0, held_bytes: 0, max_bytes: null, paid_until: null, kept_until: null, offers: [], needed: true }),
       };
-      const row = () => {
-        const up = started;
-        return {
-          seal_id: SEAL, agent_id: up ? 43 : null, owner: ME, framework: '0g-harness', phase: up ? 'running' : 'offline',
-          agent_card: { name: 'st', url: `${base}/agent` }, created_at: '2026-12-29T00:00:00Z',
-          ...(up ? { sandbox_id: 'sb-1', container_stage: { state: 'running', at: new Date().toISOString() } } : {}),
-          storage: { state: card, cap_micros: card === 'active' ? 1_000_000 : null, ends_at: null },
-        };
-      };
-      const storage = () => ({ account: '01a2ad12-bbd6-75f7-bba9-ed32da3b4745', state: card, cap_micros: 1_000_000, used_micros: 0, held_bytes: 0, max_bytes: 21474836480, paid_until: null, kept_until: null, offers: [], needed: false });
-      const hit = answers[at];
-      if (at === 'POST /deploy' || at.startsWith('GET /deployment') || at === 'GET /deployments') { if (!hit) return json(404, { error: 'not found' }); return json(200, hit()); }
-      if (hit) return json(200, hit());
-      if (answers[at.slice(0, at.length)] === undefined) return json(404, { error: 'not found' });
-      res.writeHead(404).end();
+      return answers[at] ? json(200, answers[at]()) : json(404, { error: 'not found' });
     });
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  return {
-    url: `http://127.0.0.1:${server.address().port}`,
-    asked: () => asked.map((x) => x.at),
-    raw: () => asked,
-    close: () => { server.closeAllConnections?.(); server.close(); },
-  };
+  t.after(() => { for (const s of [server, acc.server]) { s.closeAllConnections(); s.close(); } });
+  return { url: `http://127.0.0.1:${server.address().port}`, acc, asked, minted: () => asked.includes('POST /deploy') };
 }
 
-const shell = (w, input, env = {}) => new Promise((resolve, reject) => {
+/** Types `lines` into the shell, and answers what stood on the screen. */
+const shell = (w, lines) => new Promise((resolve, reject) => {
   const home = mkdtempSync(join(tmpdir(), 'deploy-whopays-'));
   const child = spawn(process.execPath, ['--import', MODEL_LIST, MAIN], {
     env: { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(home, '.config'), NO_COLOR: '1', AGENTIC_ATTESTOR_URL: w.url, AGENTIC_PRIVATE_KEY: KEY,
-      AGENTDNA_ACCOUNT_URL: w.url, AGENTDNA_ACCOUNT_DOMAIN: 'account.example', ...env },
+      AGENTDNA_ACCOUNT_URL: w.acc.at, AGENTDNA_ACCOUNT_DOMAIN: 'account.example' },
   });
   child.stdin.on('error', () => {});
-  child.stdin.end(input);
-  let out = ''; let err = '';
-  child.stderr.on('data', (d) => (err += d));
+  child.stdin.end([...lines, 'quit', 'quit', ''].join('\n'));
+  let out = '';
+  child.stderr.on('data', (d) => (out += d));
   child.stdout.on('data', (d) => (out += d));
   child.on('error', reject);
-  const t = setTimeout(() => child.kill('SIGKILL'), 60_000);
-  child.on('close', (code) => { clearTimeout(t); resolve({ code, out, err }); });
+  const limit = setTimeout(() => child.kill('SIGKILL'), 20_000);
+  child.on('close', () => { clearTimeout(limit); resolve(out); });
 });
 
-test('a wallet with no 0G account that wants dollars: one is opened, money is added by card, the agent runs', async () => {
-  const w = await world({ behind: 'inbox-empty', paidAt: 1 });
-  try {
-    const r = await shell(w, 'deploy\n\n\n\n\n1\n3\n\n20\n\n\nquit\nquit\n');
-    const said = r.out;
-    const at = w.asked();
-    assert.ok(said.includes('who pays for its sandbox?'), said);
-    assert.ok(/yours: none yet, opened in a minute/.test(said), said);
-    assert.ok(said.includes('opening a 0G account for 0x'), said);
-    assert.ok(said.includes('this 0G account is empty'), said);
-    assert.ok(said.includes("pay on Stripe's page: https://checkout.stripe.com/c/pay/cs_1"), said);
-    assert.ok(/\$20\.00 added; the account has \$19\.90, about 10 days for this agent/.test(said), said);
-    assert.ok(said.includes('minted agentId 43'), `${said}\n${r.err}\n${at.join('\n')}`);
-    assert.ok(at.includes('POST /deploy'), at.join('\n'));
-    assert.ok(/running/.test(said), said);
-  } finally { w.close(); }
+/** `deploy`, and Enter at its first four questions: provider, model, name, online. Then who pays, and so on. */
+const deploy = (...answers) => ['deploy', '', '', '', '', ...answers];
+const [NO_CARD, NO_KEY] = ['', ''];
+const signIns = (w) => w.acc.requests().filter((r) => r === 'POST /v1/auth/wallet/verify').length;
+
+test('a new user with nothing but a wallet: an account, money by card, a running agent, one sign-in', async (t) => {
+  const w = await world(t);
+  const said = await shell(w, deploy('1', '3', '', '20', NO_CARD, NO_KEY));
+  assert.match(said, /1\) 0G account .* yours: none yet, opened in a minute/);
+  assert.match(said, /opening a 0G account for 0x/);
+  assert.match(said, /this 0G account is empty/);
+  assert.match(said, /pay on Stripe's page: https:\/\/checkout\.stripe\.com\/c\/pay\/cs_test_stand_in/);
+  assert.match(said, /\$20\.00 added; the account has \$20\.00, about 10 days for this agent/);
+  assert.match(said, /minted agentId 43/);
+  assert.match(said, /— paid from the 0G account/);
+  assert.equal(signIns(w), 1);
 });
 
-test('an account with money: one Enter, both prices on the screen, the mint goes on', async () => {
-  const w = await world({ behind: 'funded' });
-  try {
-    const r = await shell(w, 'deploy\n\n\n\n\n\n\n\nquit\nquit\n');
-    const said = r.out;
-    assert.ok(said.includes('who pays for its sandbox?'), said);
-    assert.ok(/\$0\.083 an hour/.test(said), said);
-    assert.ok(/yours: \$20\.00/.test(said), said);
-    assert.ok(said.includes('[Enter = 0G account]'), said);
-    assert.ok(!said.includes('0G account? A wallet'), said);
-    assert.ok(said.includes('minted agentId 43'), `${said}\n${r.err}`);
-    assert.ok(w.asked().includes('POST /deploy'));
-  } finally { w.close(); }
+test('somebody with an e-mail account: the wallet is added to it, and it pays', async (t) => {
+  const w = await world(t);
+  const said = await shell(w, deploy('1', '1', EMAIL, '123457', '20', NO_CARD, NO_KEY));
+  assert.match(said, /minted agentId 43/);
+  assert.equal(w.acc.userOf(MY_WALLET), 'u-dao');
+  assert.equal(signIns(w), 0, 'the wallet opened no account of its own');
 });
 
-test('a closed 0G account: the name of it, and nothing minted', async () => {
-  const w = await world({ behind: 'closed' });
-  try {
-    const r = await shell(w, 'deploy\n\n\n\n\n1\nquit\nquit\n');
-    const at = w.asked();
-    assert.match(r.out, /this 0G account is closed/);
-    assert.ok(r.out.includes('deploy cancelled — nothing was created'), r.out);
-    assert.ok(!at.includes('POST /deploy'), at.join('\n'));
-  } finally { w.close(); }
+test('an account with money: both prices, one Enter', async (t) => {
+  const w = await world(t, { account: { serve: true, reason: '', balance_micros: 20_000_000, left_micros: 20_000_000 } });
+  const said = await shell(w, deploy('', NO_CARD, NO_KEY));
+  assert.match(said, /1\) 0G account .* \$0\.083 an hour, \$0\.003 while stopped +yours: \$20\.00\n/);
+  assert.match(said, /2\) deposit .* yours: 10\.0 OG, wallet 10\.0 OG\n\[Enter = 0G account\]: /);
+  assert.match(said, /minted agentId 43/);
+  assert.deepEqual(w.acc.requests(), []);
 });
 
-test('a spent monthly cap names when it is free again, and nothing is minted', async () => {
-  const w = await world({ behind: 'cap' });
-  try {
-    const r = await shell(w, 'deploy\n\n\n\n\n1\nquit\nquit\n');
-    const at = w.asked();
-    assert.match(r.out, /whoever pays for this account has set a monthly limit, and it is used up, free again on/);
-    assert.ok(!at.includes('POST /deploy'), at.join('\n'));
-  } finally { w.close(); }
+test('an account that may not pay: why, and nothing is minted', async (t) => {
+  for (const [account, says] of [
+    [{ reason: 'closed' }, /this 0G account is closed/],
+    [{ reason: 'sponsor_cap', resets_at: 1893456000 }, /whoever pays for this account has set a monthly limit, and it is used up, free again on 20/],
+  ]) {
+    const w = await world(t, { account });
+    const said = await shell(w, deploy('1'));
+    assert.match(said, says);
+    assert.match(said, /deploy cancelled — nothing was created/);
+    assert.equal(w.minted(), false);
+  }
 });
 
-test('an attestor without a broker asks not one question more than today: the deposit, straight', async () => {
-  const w = await world({ noBroker: true });
-  try {
-    const r = await shell(w, 'deploy\n\n\n\n\n1\n\n\n\nquit\nquit\n');
-    const said = r.out;
-    assert.ok(!said.includes('who pays for its sandbox?'), said);
-    assert.ok(said.includes('pay for the sandbox from: 1) 0G account  2) sandbox deposit') || said.includes('paid from the sandbox deposit'), `the old wording stays:\n${said}`);
-    assert.ok(said.includes('minted agentId 43'), `${said}\n${r.err}`);
-  } finally { w.close(); }
+test('no account and none wanted: who pays is asked once more, then the deploy ends; nothing is signed', async (t) => {
+  const w = await world(t);
+  const said = await shell(w, deploy('1', '', '1', ''));
+  assert.equal(said.split('who pays for its sandbox?').length - 1, 2);
+  assert.match(said, /deploy cancelled — nothing was created/);
+  assert.deepEqual([w.minted(), w.acc.requests()], [false, []]);
+  const other = await world(t);
+  assert.match(await shell(other, deploy('1', '', '2', NO_KEY)), /— paid from the sandbox deposit/, 'the other way is still there');
 });
 
-test('a deposit way chosen with an empty wallet says so and mints nothing', async () => {
-  const w = await world({ native: '0x0' });
-  try {
-    const r = await shell(w, 'deploy\n\n\n\n\n2\nquit\nquit\n');
-    const said = r.out;
-    assert.match(said, /your wallet 0x\w{4}…\w{4} holds 0 OG: send it some for fees and the deposit, then deploy again/);
-    assert.ok(said.includes('deploy cancelled — nothing was created'), said);
-    assert.ok(!w.asked().includes('POST /deploy'));
-  } finally { w.close(); }
+test('the deposit with an empty wallet: said before anything else is asked, with a broker and without', async (t) => {
+  for (const noBroker of [false, true]) {
+    const w = await world(t, { native: '0x0', noBroker });
+    const said = await shell(w, deploy(...(noBroker ? [] : ['2'])));
+    assert.match(said, new RegExp(`your wallet ${ME.slice(0, 6)}…${ME.slice(-4)} holds 0 OG: send it some for fees and the deposit, then deploy again\ndeploy cancelled — nothing was created`));
+    assert.equal(w.minted(), false);
+  }
 });
 
-test('Enter at the account questions opens nothing and signs nothing', async () => {
-  const w = await world({ behind: 'inbox-empty' });
-  try {
-    const r = await shell(w, 'deploy\n\n\n\n\n1\n\nquit\nquit\n');
-    const asked = w.asked();
-    const said = r.out;
-    assert.ok(!asked.includes('POST /deploy'), asked.join('\n'));
-    assert.ok(!asked.some((x) => x.startsWith('POST /v1/me/logins')), asked.join('\n'));
-    assert.ok(!asked.some((x) => x.startsWith('POST /v1/auth/wallet')), asked.join('\n'));
-    assert.ok(said.includes('[Enter cancels]'), said);
-  } finally { w.close(); }
+test('an attestor without a broker: the questions and the requests of before, and none about an account', async (t) => {
+  const w = await world(t, { noBroker: true });
+  const said = await shell(w, deploy(NO_CARD, NO_KEY));
+  assert.doesNotMatch(said, /who pays|0G account  /);
+  assert.match(said, /keep its data on 0G Storage, paid by a card from your 0G account\?/);
+  assert.match(said, /— paid from the sandbox deposit/);
+  assert.match(said, /minted agentId 43/);
+  assert.ok(!w.asked.some((r) => /sandbox-(account|offer|grant)/.test(r)), w.asked.join('\n'));
+  assert.deepEqual(w.acc.requests(), []);
+});
+
+test('start and reset without an account end there: no permission is asked for, nothing is signed', async (t) => {
+  const w = await world(t, { agent: true, grant: false });
+  for (const [command, ...answers] of [['start 43', '1', ''], ['reset 43', '1', NO_KEY, '']]) {
+    const said = await shell(w, [command, ...answers]);
+    assert.match(said, new RegExp(`\\[Enter cancels\\]: \\n?${command.split(' ')[0]} cancelled — nothing was signed`), said);
+    assert.doesNotMatch(said, /for how many days/);
+  }
+  assert.deepEqual(w.asked.filter((r) => r.startsWith('POST') && r !== 'POST /sandbox-account'), []);
+  assert.deepEqual(w.acc.requests(), []);
+});
+
+test('start with money that does not last an hour: how long it lasts, and Enter goes on with it', async (t) => {
+  const w = await world(t, { agent: true, grant: false, account: { serve: true, reason: '', balance_micros: 50_000, left_micros: 50_000 } });
+  const said = await shell(w, ['start 43', '1', '', '']);
+  assert.match(said, /\$0\.05 is little: about 36 minutes for this agent\nadd how many dollars\? \(0\.50–10,000\) \[Enter goes on with \$0\.05\]: /);
+  assert.match(said, /for how many days\?/, 'the start goes on to the permission');
+});
+
+test('login tells the account\'s money where a broker knows it, and asks nobody where there is none', async (t) => {
+  for (const [p, line] of [
+    [{ account: { serve: true, reason: '', balance_micros: 20_000_000, left_micros: 5_000_000 } }, '  0G account  $20.00\n'],
+    [{}, '  0G account  none yet\n'],
+    [{ account: 'down' }, null],
+    [{ noBroker: true }, null],
+  ]) {
+    const w = await world(t, p);
+    const said = await shell(w, ['login', '', '', '', '', '']);
+    assert.match(said, /  wallet      0x\w{40} holds 10\.000000 OG\n/);
+    if (line) assert.ok(said.includes(line), said);
+    else assert.doesNotMatch(said, /  0G account  (none yet|\$)/);
+    assert.equal(w.asked.includes('POST /sandbox-account'), !p.noBroker);
+    assert.deepEqual(w.acc.requests(), [], 'it only looks');
+  }
 });

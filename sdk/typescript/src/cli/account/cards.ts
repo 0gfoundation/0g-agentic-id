@@ -8,6 +8,7 @@
 
 import { StorageCardRefusedError } from '../../AgentStorage';
 import type { AgentStorageStatus, StorageCallOpts, StorageConfig } from '../../AgentStorage';
+import { cleanCell } from '../commands/cells';
 import { AccountService, type AccountRow, type AccountServiceWallet, type Sponsorship } from './service';
 
 export interface AccountServiceAt {
@@ -19,9 +20,18 @@ const KNOWN: Record<number, AccountServiceAt> = {
   16602: { url: 'https://galileo-account-server.0g.ai', signinDomain: 'galileo-account.0g.ai' },
 };
 
+/** An account service and the network it is for. */
+export interface AccountServiceOnChain {
+  service: AccountServiceAt;
+  chainId: number;
+}
+
+/** GET /config, as far as an account service is looked up by it. */
+export type AttestorTerms = { chain_id?: unknown; storage?: StorageConfig | null } | null;
+
 /** What a card needs of the SDK's client. */
 export interface CardAgent {
-  attestorConfig(): Promise<{ storage?: StorageConfig | null } | null>;
+  attestorConfig(): Promise<AttestorTerms>;
   storage: {
     status(sealId: `0x${string}`, opts?: StorageCallOpts): Promise<AgentStorageStatus>;
     open(sealId: `0x${string}`, opts?: StorageCallOpts): Promise<AgentStorageStatus>;
@@ -62,29 +72,29 @@ const RUNWAY_SECS_WHEN_REPLACING = 7 * 86400;
 
 /** The account service a wallet signs in at. A sign-in opens the whole 0G
  *  account, so it is one this program knows or the user set, never one that
- *  only an attestor names. */
-export function accountServiceFor(chainId: number | undefined, own?: AccountServiceAt): AccountServiceAt {
-  const service = own ?? (chainId !== undefined ? KNOWN[chainId] : undefined);
-  if (!service) {
-    throw new Error(`no 0G account service is known for chain ${String(chainId)}; set AGENTDNA_ACCOUNT_URL and AGENTDNA_ACCOUNT_DOMAIN`);
+ *  only an attestor names; which one goes by the attestor's network. */
+export async function accountServiceOf(
+  ag: { attestorConfig(): Promise<AttestorTerms> },
+  own?: AccountServiceAt | null,
+): Promise<AccountServiceOnChain & { storage: StorageConfig | null }> {
+  const settings = await ag.attestorConfig().catch(() => null);
+  if (!settings) throw new Error('the attestor could not be reached; nothing was signed');
+  const chainId = Number(settings.chain_id);
+  if (!Number.isSafeInteger(chainId) || chainId <= 0) throw new Error('the attestor does not name its network; nothing was signed');
+  const service = own ?? KNOWN[chainId];
+  if (!service) throw new Error('no 0G account service is known for this network');
+  const storage = settings.storage ?? null;
+  if (storage?.account_url && !sameService(storage.account_url, service.url)) {
+    throw new Error(`this attestor works with the 0G account service ${cleanCell(storage.account_url)}, but this would sign in at ${service.url}; nothing was signed`);
   }
-  return service;
+  return { service, chainId, storage };
 }
 
 /** Refuses whatever would sign for nothing. */
 async function termsOf(ag: CardAgent, giver: CardGiver): Promise<{ cfg: StorageConfig; service: AccountServiceAt; chainId: number }> {
-  const settings = await ag.attestorConfig().catch(() => null);
-  if (!settings) throw new Error('the attestor could not be reached; nothing was signed');
-  const cfg = settings.storage ?? null;
+  const { service, chainId, storage: cfg } = await accountServiceOf(ag, giver.service);
   if (!cfg) throw new Error('this attestor does not take cards for storage');
-  const service = accountServiceFor(cfg.chain_id, giver.service);
-  if (cfg.account_url && !sameService(cfg.account_url, service.url)) {
-    throw new Error(
-      `the attestor takes cards given through the 0G account service ${cfg.account_url}, ` +
-        `but this would sign in at ${service.url}; nothing was signed`,
-    );
-  }
-  return { cfg, service, chainId: cfg.chain_id ?? 16602 };
+  return { cfg, service, chainId };
 }
 
 async function signInAt(service: AccountServiceAt, chainId: number, giver: CardGiver, deadline: { at: number }): Promise<GiverSignIn> {
@@ -154,17 +164,16 @@ export async function giveCard(ag: CardAgent, sealId: `0x${string}`, giver: Card
 
 /** The offer alone, for whoever pays for somebody else's agent: the owner
  *  takes it. Nothing is accepted here. */
-export async function offerStorageCard(p: {
+export async function offerStorageCard(ag: CardAgent, p: {
   account: string;
   capMicros: number;
-  chainId: number;
   giver: CardGiver;
 }): Promise<{ offerId: string }> {
-  const service = accountServiceFor(p.chainId, p.giver.service);
   if (!p.account) throw new Error('offerStorageCard: account is required');
   const cap = checkedCap(p.capMicros);
+  const { service, chainId } = await accountServiceOf(ag, p.giver.service);
   const deadline = { at: Date.now() + WHOLE_LIMIT_MS };
-  const { session, accountId: payer } = await signInAt(service, p.chainId, p.giver, deadline);
+  const { session, accountId: payer } = await signInAt(service, chainId, p.giver, deadline);
   const svc = new AccountService(service.url, { wallet: p.giver.wallet });
   return { offerId: await offerTheCard(svc, session, payer, p.account, cap, deadline) };
 }

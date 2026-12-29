@@ -455,7 +455,9 @@ else account;  // accountId, serve (and reason, when not), balanceMicros, leftMi
 
 Opening an account, binding a wallet to it and topping it up belong to the
 application: the SDK does none of them, and the 0G account service has the API
-for it. The CLI does them for its user (`account`).
+for it. The CLI does them for its user: `deploy` asks who pays and leads through
+it, `account` opens an account or adds the wallet to one that you have, and
+`account topup [dollars]` adds money by card.
 
 ```ts
 // one grant: for this wallet's 0G account, this attestor may create, start,
@@ -479,8 +481,8 @@ await ag.agent.stop(rows[0].sealId, sandboxId ?? rows[0].sandboxId!);
 A deploy on this way needs a living grant naming `create`, and no acknowledgment (the broker checks the providers); a start
 needs the grant that names `start`; a stop needs none. In the CLI `deploy`
 asks once who pays, `reset <id> [pay=0g-account|deposit]` moves an agent
-between the ways (only a reset moves it), and `account [allow <days>|revoke]`
-manages the permission. Only a wallet that pays from a deposit acknowledges
+between the ways (only a reset moves it), and `account allow <days>` and
+`account revoke` manage the permission. Only a wallet that pays from a deposit acknowledges
 an app — the sandbox provider's; nobody acknowledges the attestor or the KMS
 ([what that means](https://github.com/0gfoundation/0g-agentic-id/blob/main/sealed/TRUST_MODEL.md#tapp-as-the-trust-ground)).
 
@@ -618,12 +620,6 @@ const pub  = await ag.agent.connect(agentId);        // explicit PUBLIC handle (
 - **[Addresses](./GUIDE.md#addresses)** — a deployment artifact, not baked into the SDK; `fromAttestor` fills them. Exported constants: `ZERO_G_TESTNET` / `ZERO_G_MAINNET` / `RPC_URL` / `CHAIN_ID` / `RECEIPT_WAIT`.
 - **[Advanced](./GUIDE.md#advanced)** — raw ABIs + serve-proof primitives (`buildServeProofMessageHash`, `buildServeProofSigningHash`, `signServeProof`, `verifyServeProofSignature`, the last three taking the VerifiedFeedbackRegistry as `validator`, all four picking v1 or v2 by the proof's `version`; `taskHashOf` / `requestUriOf` / `requestUriCandidates` for the taskHash commitment; trust-registry reads) and the canonical digest spec (EIP-191 version 0x00, intended validator = the registry; 0.2.0 is a hard cut from personal_sign).
 - **[CLI](./GUIDE.md#cli-0g-agentdna)** `npx @0gfoundation/0g-agentdna` — interactive shell (deploy/use agents, chat with Esc-interruptible turns); `doctor` / `status <agent>` / `list` subcommands with `--json` for scripts.
-
-### Paying
-
-A sandbox is paid one of two ways: by a **0G account** (US dollars, by the minute, added by card) or by the **sandbox deposit** (OG, paid in advance to the sandbox provider).
-`deploy` asks which one. `account` shows the 0G account behind your wallet and opens one when there is none; `account topup [dollars]` adds money by card.
-The deposit way needs nothing of this: `deposit` adds OG as before.
 
 ## Notes
 
