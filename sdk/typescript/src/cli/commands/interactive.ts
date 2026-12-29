@@ -866,6 +866,16 @@ export function commitAlert(warning: string, topped: boolean, card = false): str
 
 export const shortAddress = (a: string): string => (a.length > 12 ? `${a.slice(0, 6)}…${a.slice(-4)}` : a);
 
+/** The wallet line of an agent's own balance: what it pays on its own. A
+ *  card in force, its saves need none of it; on the old storage its wallet
+ *  pays only the uploads to 0G Storage (since 0.7.0 AgentDNA pays its
+ *  commits to chain). Exported for the tests. */
+export function walletPaysLine(walletPaysSaves: boolean | undefined): string {
+  return walletPaysSaves === false
+    ? 'agent — its own wallet; from its first start with a card on, its saves need none of it: the card pays the storage, AgentDNA the chain\n'
+    : 'agent — its own wallet, pays only the uploads to 0G Storage\n';
+}
+
 export function agentCardView(c: { agentId: string; phase: string; failure?: string; stale?: boolean; card?: AgentCardData; now?: number; operator?: string | null; payFrom?: '0g-account' | 'deposit' | null }): InkCard {
   const d = c.card ?? {};
   const running = c.phase === 'running';
@@ -885,7 +895,7 @@ export function agentCardView(c: { agentId: string; phase: string; failure?: str
   if (!running && c.failure && c.phase !== 'failed') alerts.push(`last error: ${c.failure}`);
   const cardPays = d.walletPaysSaves === false;
   const low = !cardPays && d.gasWei != null && d.gasWei < LOW_GAS_WEI;
-  const lowLine = 'agent wallet low — its commits to chain may fail; /topup';
+  const lowLine = 'agent wallet low — its uploads to 0G Storage may fail; /topup';
   if (d.warning) {
     // The container's last report can be older than the balance read: a
     // wallet topped up since clears it at the agent's next commit.
@@ -7848,9 +7858,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
           s.ag.agent.runtimeCosts(BigInt(s.agentId)),
           s.ag.getEffectiveBalance().catch((e: Error) => { effErr = e.message; return null; }),
         ]);
-        out(s.card?.walletPaysSaves === false
-          ? 'agent — its own wallet; from its first start with a card on, its saves need none of it: the card pays the storage, AgentDNA the chain\n'
-          : 'agent — its own wallet, pays its commits to chain\n');
+        out(walletPaysLine(s.card?.walletPaysSaves));
         out(`agentSeal gas   : ${og(rc.sealGasWei)}  (${s.agentSeal ?? '?'})  — /topup [amount OG]\n`);
         const op = await operatorOf(s);
         if (op) {

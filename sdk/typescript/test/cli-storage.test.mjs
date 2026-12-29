@@ -438,7 +438,7 @@ test('whether the data has moved is asked only where it matters, and once', asyn
 test('an agent whose card pays is not sent to its own wallet', async () => {
   const { agentCardView, commitAlert, sessionCardFields } = await import('../dist/cli/commands/interactive.js');
   const alerts = (card) => agentCardView({ agentId: '812', phase: 'running', card: { gasWei: 0n, ...card } }).alerts;
-  assert.deepEqual(alerts({}), ['agent wallet low — its commits to chain may fail; /topup']);
+  assert.deepEqual(alerts({}), ['agent wallet low — its uploads to 0G Storage may fail; /topup']);
   assert.deepEqual(alerts({ walletPaysSaves: false }), []);
   assert.deepEqual(alerts({ walletPaysSaves: false, warning: 'disk almost full' }), ['disk almost full']);
   const warn = "agent data not committed to chain: the agent's wallet 0x19d1 has 0 OG, about 0.76 OG is needed for its next transaction";
