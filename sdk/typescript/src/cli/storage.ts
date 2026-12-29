@@ -4,29 +4,25 @@ import {
   StorageRefusedError,
   AgentStorageError,
   type AgentStorageStatus,
-  offerStorageCard,
-  type GiverWallet,
 } from '../AgentStorage';
-import { storageCardMissingWords, storageReasonWords } from '../StorageWords';
+import { giveCard, offerStorageCard, type AccountServiceAt, type CardAgent } from './account/cards';
+import type { AccountServiceWallet } from './account/service';
 import { CliError } from './errors';
+import { storageCardMissingWords, storageReasonWords } from './storageWords';
 
 const NO_CARDS_LINE = 'this attestor does not take cards for storage';
 
 export interface StorageIo {
-  ag: {
-    attestorConfig(): Promise<{ storage?: { card_micros?: number; chain_id?: number; account_url?: string } } | null>;
+  ag: CardAgent & {
     agent: { listMyDeployments(): Promise<Array<{ agentId: bigint | null; sealId: string; name: string | null; phase: string; storage: { state: string; capMicros: number | null; endsAt: number | null } | null }>> };
-    storage: {
-      status(sealId: string): Promise<AgentStorageStatus>;
-      giveCard(sealId: string, opts?: Record<string, unknown>): Promise<AgentStorageStatus>;
-      accept(sealId: string, offerId: string): Promise<AgentStorageStatus>;
-    };
   };
   ask: (q: string) => Promise<string>;
   say: (text: string) => void;
   findRow: (ref: string) => Promise<{ sealId: string; agentId: bigint | null; name: string | null; phase?: string } | null>;
-  wallet?: GiverWallet;
-  accountServiceFromEnv?: () => { url: string; signinDomain: string } | null;
+  /** The wallet whose 0G account pays for the cards it gives. */
+  wallet?: AccountServiceWallet;
+  accountServiceFromEnv?: () => AccountServiceAt | null;
+  giveCard?: typeof giveCard;
   offerStorageCard?: typeof offerStorageCard;
 }
 
@@ -194,7 +190,8 @@ export async function storageOp(io: StorageIo, args: string[]): Promise<void> {
     const service = io.accountServiceFromEnv?.() ?? undefined;
     try {
       const { offerId } = await (io.offerStorageCard ?? offerStorageCard)({
-        account, capMicros, giver: io.wallet, ...(parsed.from !== undefined ? { from: parsed.from } : {}), chainId, ...(service ? { accountService: service } : {}),
+        account, capMicros, chainId,
+        giver: { wallet: io.wallet, ...(parsed.from !== undefined ? { from: parsed.from } : {}), ...(service ? { service } : {}) },
       });
       io.say(`offer ${offerId} — the agent's owner takes it with: storage <their agent id> accept ${offerId}\n`);
     } catch (e) {
@@ -207,7 +204,7 @@ export async function storageOp(io: StorageIo, args: string[]): Promise<void> {
   const resolved = await io.findRow(row);
   if (!resolved) { io.say(`no agent ${row} — \`list\` shows your agents\n`); return; }
   const id = resolved.agentId != null ? String(resolved.agentId) : row;
-  const sealId = resolved.sealId;
+  const sealId = resolved.sealId as `0x${string}`;
 
   if (words.length === 1) {
     let s: AgentStorageStatus;
@@ -235,17 +232,18 @@ export async function storageOp(io: StorageIo, args: string[]): Promise<void> {
   if (sub === 'card') {
     const parsed = parseCardArgs(words.slice(2));
     if (!parsed) { io.say(`usage: storage ${id} card [dollars] [from=<0G account id>]\n`); return; }
+    if (!io.wallet) { io.say('a wallet is needed to give a card — run `login` first\n'); return; }
     const capMicros = parsed.capMicros ?? cfg.card_micros ?? 1_000_000;
     const fromArg = parsed.from;
     const question = `your 0G account pays at most $${dollarsOf(capMicros)} a month for the storage of agent ${id} — sign in and give it the card? [y/N]: `;
     const answer = (await io.ask(question)).trim().toLowerCase();
     if (answer !== 'y' && answer !== 'yes') { io.say('no card given\n'); return; }
     try {
-      const result = await io.ag.storage.giveCard(sealId, {
+      const service = io.accountServiceFromEnv?.() ?? undefined;
+      const giver = { wallet: io.wallet, ...(fromArg !== undefined ? { from: fromArg } : {}), ...(service ? { service } : {}) };
+      const result = await (io.giveCard ?? giveCard)(io.ag, sealId, giver, {
         capMicros,
-        ...(fromArg !== undefined ? { from: fromArg } : {}),
-        ...(io.accountServiceFromEnv?.() ? { accountService: io.accountServiceFromEnv()! } : {}),
-        onStep: (step: string, detail?: { fromMicros: number; toMicros: number }) => {
+        onStep: (step, detail) => {
           if (step === 'change' && detail) {
             io.say(`changes the amount from $${dollarsOf(detail.fromMicros)} to $${dollarsOf(detail.toMicros)}\n`);
             return;
@@ -333,7 +331,7 @@ function refusedCard(io: { say: (t: string) => void }, e: unknown, id: string): 
   io.say(`no storage card — ${(e as Error).message}; give one later with: storage ${id} card\n`);
 }
 
-export function accountServiceFromEnv(env: NodeJS.ProcessEnv = process.env): { url: string; signinDomain: string } | null {
+export function accountServiceFromEnv(env: NodeJS.ProcessEnv = process.env): AccountServiceAt | null {
   const url = env.AGENTDNA_ACCOUNT_URL?.trim();
   const domain = env.AGENTDNA_ACCOUNT_DOMAIN?.trim();
   if (!url && !domain) return null;

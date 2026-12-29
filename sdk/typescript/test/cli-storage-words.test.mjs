@@ -6,8 +6,8 @@ import { join } from 'node:path';
 
 process.env.XDG_CONFIG_HOME ??= mkdtempSync(join(tmpdir(), 'storage-words-xdg'));
 
-const mod = () => import('../dist/StorageWords.js').catch((e) => {
-  throw new Error(`dist/StorageWords.js is missing — red until S4 lands (${e.message})`);
+const mod = () => import('../dist/cli/storageWords.js').catch((e) => {
+  throw new Error(`dist/cli/storageWords.js is missing (${e.message})`);
 });
 
 test('every reason of the table has its words and its help', async () => {

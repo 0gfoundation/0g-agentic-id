@@ -12,7 +12,7 @@ import { formatEther, parseEther } from 'viem';
 import { findViemError } from '../viemErrors';
 import { AccountRefusedError, SandboxSellerError } from '../SandboxSeller';
 import { StorageCardMissingError, StorageRefusedError, StorageCardRefusedError } from '../AgentStorage';
-import { storageCardMissingWords, storageReasonWords } from '../StorageWords';
+import { storageCardMissingWords, storageReasonWords } from './storageWords';
 import { SandboxGrantSupersededError } from '../SandboxGrant';
 import { SandboxGrantMissingError } from '../SandboxGrant';
 import { CliError, cmdStep, lifecycleTo, shellStep, shellTo, type ErrorCode } from './errors';

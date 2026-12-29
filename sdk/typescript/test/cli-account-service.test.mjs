@@ -12,8 +12,8 @@ process.env.XDG_CONFIG_HOME ??= mkdtempSync(join(tmpdir(), 'account-service-xdg'
 const GIVER = JSON.parse(readFileSync(fileURLToPath(new URL('./assets/storage-giver-answers.json', import.meta.url)), 'utf8'));
 const entryOf = (name) => GIVER.find((e) => e.name === name);
 
-const mod = () => import('../dist/AccountService.js').catch((e) => {
-  throw new Error(`dist/AccountService.js is missing — red until S2 lands (${e.message})`);
+const mod = () => import('../dist/cli/account/service.js').catch((e) => {
+  throw new Error(`dist/cli/account/service.js is missing (${e.message})`);
 });
 let cached = null;
 const loadOnce = async () => { cached ??= await mod(); return cached; };

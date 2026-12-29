@@ -1,6 +1,6 @@
 import { getAddress } from 'viem';
 
-import { randomBytes } from './secretEnv';
+import { randomBytes } from '../../secretEnv';
 
 
 export class AccountServiceError extends Error {
@@ -200,7 +200,9 @@ export class AccountService {
         domain, address: this.opts.wallet.account.address, nonce: nonceAnswer.nonce,
         issuedAt: issuedAtOf(this.opts.now ?? (() => Date.now())), chainId,
       });
+      const askedAt = Date.now();
       const signature = await this.opts.wallet.signMessage({ message });
+      if (deadline) deadline.at += Date.now() - askedAt;
       try {
         const verified = await this.call('/v1/auth/wallet/verify', 'POST', { message, signature }, null, false, true, deadline) as { session?: unknown };
         if (typeof verified.session !== 'string' || !verified.session) throw badAnswer(200, 'no session');

@@ -33,17 +33,11 @@ export { SandboxSellerError, AccountRefusedError } from './SandboxSeller';
 export {
   AgentStorageError, StorageCardMissingError, StorageCardRefusedError, StorageRefusedError,
   STORAGE_AUTH_DOMAIN, STORAGE_STATES, storageAuthMessage, storageOfRow, agentStorageOf,
-  offerStorageCard,
 } from './AgentStorage';
-export type { GiveCardOpts, GiverSignIn, OfferStorageCardOpts, GiverWallet, StorageAccountService } from './AgentStorage';
-export { storageReasonWords, storageCardMissingWords, storageWarningWords } from './StorageWords';
-export type { StorageWords } from './StorageWords';
-export type { AgentStorageStatus, StorageConfig, StorageOffer, CardState, StorageRowOfDeployment } from './AgentStorage';
-export type { SandboxAccount } from './SandboxAccount';
-export { AccountServiceError, walletSigninMessage } from './AccountService';
-export type { AccountRow, Sponsorship, ProductBalance } from './AccountService';
+export type { AgentStorageStatus, StorageCallOpts, StorageConfig, StorageOffer, CardState, StorageRowOfDeployment } from './AgentStorage';
 export { sandboxOffer, SandboxOfferError } from './SandboxOffer';
 export type { SandboxOffer } from './SandboxOffer';
+export type { SandboxAccount } from './SandboxAccount';
 export { StopRefusedError, RequestRefusedError } from './AgenticID';
 export type { LastRefused } from './AgenticID';
 export type { SandboxPayFrom, SandboxBrokerConfig, AttestorPublicConfig } from './context';

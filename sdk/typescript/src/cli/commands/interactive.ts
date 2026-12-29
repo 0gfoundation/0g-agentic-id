@@ -59,9 +59,11 @@ import { MODEL_KEY_PREFIX } from '../../Credentials';
 import { elapsedText, pickTurnWord, stepTokens, tokensText } from '../turnWords';
 import { configuredInferenceKey, requireConfiguredInferenceKey, resetInferencePlan, applyResetInference, readDeploymentFacts, requiresProviderReset, deployWithInference } from '../inference';
 import { burnAndRunway, ensureAccountPermission, parsePayArg, pickPayFrom, agentUrlOf, accountDaysToValidUntil, accountPriceLine, accountPhasePrice, accountAgentsPriceLine, usdPerHour } from '../payFrom';
-import { storageWarningWords } from '../../StorageWords';
+import { giveCard, signInGiver } from '../account/cards';
+import type { AccountServiceWallet } from '../account/service';
 import { storageOp, askStorageCardAtDeploy, cardBeforeStart, walletPaysSaves } from '../storage';
 import { accountServiceFromEnv } from '../storage';
+import { storageWarningWords } from '../storageWords';
 import type { AgentStorageStatus } from '../../AgentStorage';
 import { grantCoversAction } from '../../SandboxGrant';
 
@@ -5002,12 +5004,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
 
       if (cmd === 'storage') {
         const ag = await withWallet(ctx);
-        const wallet = ctx.env.privateKey
-          ? await import('viem/accounts').then(({ privateKeyToAccount }) => {
-              const account = privateKeyToAccount(ctx.env.privateKey as `0x${string}`);
-              return { account, signMessage: (a: { message: string }) => account.signMessage(a) };
-            })
-          : undefined;
+        const wallet = await payingWallet(ctx.env.privateKey);
         await storageOp({
           ag, ask, say,
           findRow: async (ref) => (await findAgentRow(ag, ref)) ?? null,
@@ -6599,6 +6596,14 @@ async function ensureCloneReady(ag: AgenticID, ask: (q: string) => Promise<strin
   return ensureOwnerReady(ag, ask);
 }
 
+/** The CLI's wallet as the 0G account service knows a wallet: it signs in with it. */
+async function payingWallet(privateKey: string | null | undefined): Promise<AccountServiceWallet | undefined> {
+  if (!privateKey) return undefined;
+  const { privateKeyToAccount } = await import('viem/accounts');
+  const account = privateKeyToAccount(privateKey as `0x${string}`);
+  return { account, signMessage: (a) => account.signMessage(a) };
+}
+
 async function deployPayFrom(ag: AgenticID, ask: (q: string) => Promise<string>): Promise<'0g-account' | 'deposit' | null> {
   if (!(await brokerOf(ag))) return 'deposit';
   const picked = await pickPayFrom({ ask, say }, loadConfig().payFrom ?? null);
@@ -6660,10 +6665,12 @@ async function deployWizard(ag: AgenticID, attestorUrl: string, ask: (q: string)
   const payFrom: '0g-account' | 'deposit' | null = provision ? await deployPayFrom(ag, ask) : null;
   if (provision && !payFrom) { say('deploy cancelled — nothing was created\n'); return null; }
   const storageCardMicros = provision ? await askStorageCardAtDeploy({ ask, attestorConfig: () => ag.attestorConfig() }) : null;
-  const accountService = storageCardMicros ? accountServiceFromEnv() : null;
+  const payer = storageCardMicros ? await payingWallet(ctx.env.privateKey) : undefined;
+  const accountService = payer ? accountServiceFromEnv() : null;
+  const giver = payer ? { wallet: payer, ...(accountService ? { service: accountService } : {}) } : undefined;
   // The card has to be in force when the container boots. Signing in for it
   // takes longest and needs no agent: it begins here.
-  const signedIn = storageCardMicros ? ag.storage.signInGiver(accountService ? { accountService } : {}) : undefined;
+  const signedIn = giver ? signInGiver(ag, giver) : undefined;
   const apiKey = provision ? (await pickModelKey(provider, keyPrompt(ask), { optional: mayGoKeyless(provider) })) ?? undefined : undefined;
   if (provision && !(await ensureOwnerReady(ag, ask, payFrom ?? undefined, 'create', 'deploy'))) {
     if (payFrom === '0g-account') return null;
@@ -6682,10 +6689,8 @@ async function deployWizard(ag: AgenticID, attestorUrl: string, ask: (q: string)
   const { deployment: dep, agentId } = await deployWithInference(ag, {
     name, provider, model, provision, apiKey, payFrom: payFrom ?? undefined,
     ...(typeof deployMax === 'object' ? { maxHourlyMicros: deployMax.limit, sealedImage: deployMax.image } : {}),
-    ...(storageCardMicros ? {
-      giveCard: (sealId: `0x${string}`) => (given = ag.storage.giveCard(sealId, {
-        capMicros: storageCardMicros, signedIn, ...(accountService ? { accountService } : {}),
-      })),
+    ...(storageCardMicros && giver ? {
+      giveCard: (sealId: `0x${string}`) => (given = giveCard(ag, sealId, giver, { capMicros: storageCardMicros, signedIn })),
     } : {}),
     onMinted: (id, sealId) => {
       minted = id;

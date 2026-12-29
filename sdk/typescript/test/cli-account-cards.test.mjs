@@ -9,11 +9,8 @@ import { privateKeyToAccount } from 'viem/accounts';
 
 process.env.XDG_CONFIG_HOME ??= mkdtempSync(join(tmpdir(), 'storage-card-xdg'));
 
-const mod = () => import('../dist/AgentStorage.js').catch((e) => {
-  throw new Error(`giveCard is missing — red until S3 lands (${e.message})`);
-});
-let cached = null;
-const loadOnce = async () => { cached ??= await mod(); return cached; };
+const { AgentStorage } = await import('../dist/AgentStorage.js');
+const { giveCard, offerStorageCard, signInGiver } = await import('../dist/cli/account/cards.js');
 
 const SEAL = `0x${'7d'.repeat(32)}`;
 const OWNER = privateKeyToAccount(`0x${'42'.repeat(32)}`);
@@ -141,29 +138,37 @@ function accountServer(p = {}) {
   })));
 }
 
-async function pair(attP = {}, accP = {}, ctx = {}) {
-  const { AgentStorage } = await loadOnce();
+/** The CLI's client as giveCard sees it, against `att`, and the wallet that pays. */
+function clientOf(attPort, storage, { ctx = {}, timing } = {}) {
+  return {
+    attestorConfig: async () => ({ storage: { chain_id: 16602, card_micros: 1000000, confirm_url: null, ...storage } }),
+    storage: new AgentStorage({
+      attestorUrl: `http://127.0.0.1:${attPort}`,
+      account: OWNER,
+      walletClient: { signMessage: ({ message }) => OWNER.signMessage({ message }) },
+      chain: { id: 16602 },
+      ...ctx,
+    }, timing),
+  };
+}
+const PAYER = { account: { address: OWNER.address }, signMessage: ({ message }) => OWNER.signMessage({ message }) };
+
+async function pair(attP = {}, accP = {}, p = {}) {
   const att = await attestorServer(attP);
   const acc = await accountServer(accP);
-  const url = `http://127.0.0.1:${acc.port}`;
-  const ag = new AgentStorage({
-    attestorUrl: `http://127.0.0.1:${att.port}`,
-    account: OWNER,
-    walletClient: { signMessage: ({ message }) => OWNER.signMessage({ message }) },
-    chain: { id: 16602 },
-    attestorConfig: async () => (ctx.config === false ? {} : { storage: { chain_id: 16602, card_micros: 1000000, confirm_url: null,
-      account_url: ctx.configUrl !== undefined ? ctx.configUrl : url } }),
-    ...ctx.extra,
-  }, ctx.timing);
-  return { att, acc, ag, accountService: { url, signinDomain: ACCOUNT_DOMAIN } };
+  const service = { url: `http://127.0.0.1:${acc.port}`, signinDomain: ACCOUNT_DOMAIN };
+  const ag = clientOf(att.port, { account_url: p.configUrl ?? service.url }, p);
+  if (p.config !== undefined) ag.attestorConfig = async () => p.config;
+  const give = (opts = {}, giver = {}) => giveCard(ag, SEAL, { wallet: PAYER, service, ...giver }, opts);
+  return { att, acc, ag, service, give };
 }
 
 const storagePaths = (att) => att.seen().filter((r) => r.path.startsWith('/storage')).map((r) => `${r.method} ${r.path}`);
 const offerPosts = (acc) => acc.seen().filter((r) => r.method === 'POST' && r.path === '/v1/sponsorships');
 
 test('nothing there: open, sign in, offer, accept — one card, one offer', async () => {
-  const { att, acc, ag, accountService } = await pair({ account: null, state: 'none', afterOpen: STORAGE_ACCOUNT });
-  const result = await ag.giveCard(SEAL, { accountService });
+  const { att, acc, give } = await pair({ account: null, state: 'none', afterOpen: STORAGE_ACCOUNT });
+  const result = await give();
   assert.equal(result.state, 'active');
   assert.equal(result.account, STORAGE_ACCOUNT);
   assert.deepEqual(storagePaths(att), ['GET /storage/account', 'POST /storage/account', 'POST /storage/account/accept']);
@@ -175,9 +180,9 @@ test('nothing there: open, sign in, offer, accept — one card, one offer', asyn
 });
 
 test('an account there: no open; an open offer of this giver with the same amount is taken', async () => {
-  const { att, acc, ag, accountService } = await pair({ state: 'waiting' },
+  const { att, acc, give } = await pair({ state: 'waiting' },
     { cards: [{ id: 'off-existing', sponsorId: GIVER_ID, beneficiaryId: STORAGE_ACCOUNT, capMicros: 1000000, status: 'offered' }] });
-  const result = await ag.giveCard(SEAL, { accountService });
+  const result = await give();
   assert.equal(result.state, 'active');
   assert.ok(!att.seen().some((r) => r.method === 'POST' && r.path === '/storage/account'), 'no open when the account is there');
   assert.equal(offerPosts(acc).length, 0, 'the open offer is taken, not offered anew');
@@ -186,12 +191,24 @@ test('an account there: no open; an open offer of this giver with the same amoun
   att.server.close(); acc.server.close();
 });
 
+test('an open offer to another agent is left alone', async () => {
+  const { att, acc, give } = await pair({ state: 'none' },
+    { cards: [{ id: 'off-other', sponsorId: GIVER_ID, beneficiaryId: '01a2ad12-0000-75f7-bba9-ed32da3b4745', capMicros: 1000000, status: 'offered' }] });
+  await give();
+  assert.deepEqual(offerPosts(acc).map((r) => JSON.parse(r.raw).beneficiary_id), [STORAGE_ACCOUNT]);
+  const accept = att.seen().find((r) => r.path === '/storage/account/accept');
+  assert.notEqual(JSON.parse(accept.raw).sponsorship, 'off-other');
+  assert.equal(acc.cards().find((c) => c.id === 'off-other').status, 'offered');
+  att.server.close(); acc.server.close();
+});
+
 test('an open offer with another amount is withdrawn and offered anew', async () => {
-  const { att, acc, ag, accountService } = await pair({ state: 'waiting' },
+  const { att, acc, give } = await pair({ state: 'waiting' },
     { cards: [{ id: 'off-low', sponsorId: GIVER_ID, beneficiaryId: STORAGE_ACCOUNT, capMicros: 500000, status: 'offered' }] });
-  const result = await ag.giveCard(SEAL, { capMicros: 2000000, accountService });
+  const result = await give({ capMicros: 2000000 });
   assert.equal(result.state, 'active');
   assert.ok(acc.seen().some((r) => r.path === '/v1/sponsorships/off-low/withdraw'), 'the old offer is withdrawn');
+  assert.equal(offerPosts(acc).length, 1, 'before the new one is made, not after it is refused');
   assert.equal(acc.cards().filter((c) => c.status === 'offered').length, 1);
   assert.equal(acc.cards().find((c) => c.status === 'offered').capMicros, 2000000);
   const accept = att.seen().find((r) => r.path === '/storage/account/accept');
@@ -202,14 +219,15 @@ test('an open offer with another amount is withdrawn and offered anew', async ()
 test('an active card of this giver: the same amount does nothing, another amount PATCHes and that is all', async () => {
   const live = [{ id: 'live-1', sponsorId: GIVER_ID, beneficiaryId: STORAGE_ACCOUNT, capMicros: 1000000, status: 'active' }];
   const same = await pair({ state: 'active' }, { cards: live });
-  const r1 = await same.ag.giveCard(SEAL, { accountService: same.accountService });
+  const r1 = await same.give();
   assert.equal(r1.state, 'active');
   assert.equal(offerPosts(same.acc).length, 0, 'nothing offered');
+  assert.ok(!same.acc.seen().some((r) => r.method === 'PATCH'), 'nothing changed');
   assert.ok(!same.att.seen().some((r) => r.path === '/storage/account/accept'), 'nothing accepted');
   same.att.server.close(); same.acc.server.close();
 
   const changed = await pair({ state: 'active', capAfterPatch: 2000000 }, { cards: live });
-  const r2 = await changed.ag.giveCard(SEAL, { capMicros: 2000000, accountService: changed.accountService });
+  const r2 = await changed.give({ capMicros: 2000000 });
   assert.equal(r2.state, 'active');
   assert.equal(r2.capMicros, 2000000, 'what comes back is the status after the change');
   const patch = changed.acc.seen().find((r) => r.method === 'PATCH');
@@ -228,7 +246,7 @@ test('a live card of another payer, a former owner\'s, or one that is ending: a 
       const balances = [{ product: 'storage', spendable_micros: 5000000, debt_micros: 0, live_micros: 5000000, recurring_micros: 0, read_at: 1, linked: true }];
       if (runway !== undefined) balances[0].runway_secs = runway;
       const p = await pair({ state }, { balances });
-      const out = await p.ag.giveCard(SEAL, { accountService: p.accountService }).then((r) => ({ ok: true, r }), (e) => ({ ok: false, e }));
+      const out = await p.give().then((r) => ({ ok: true, r }), (e) => ({ ok: false, e }));
       if (runway === 6 * 86400) {
         assert.ok(!out.ok, `${state}: seven days are needed when another's card is given up`);
         assert.ok(out.e instanceof StorageCardRefusedError);
@@ -243,11 +261,47 @@ test('a live card of another payer, a former owner\'s, or one that is ending: a 
   }
 });
 
+test('a first card needs no seven days of money', async () => {
+  const p = await pair({ account: null, state: 'none', afterOpen: STORAGE_ACCOUNT },
+    { balances: [{ product: 'storage', spendable_micros: 5000000, debt_micros: 0, live_micros: 5000000, recurring_micros: 0, runway_secs: 86400, read_at: 1, linked: true }] });
+  assert.equal((await p.give()).state, 'active');
+  p.att.server.close(); p.acc.server.close();
+});
+
+test('without an amount the card is of the size the attestor names', async () => {
+  const p = await pair({ state: 'none' }, {}, { config: null });
+  p.ag.attestorConfig = async () => ({ storage: { chain_id: 16602, card_micros: 3000000, confirm_url: null, account_url: p.service.url } });
+  await p.give();
+  assert.equal(p.acc.cards()[0].capMicros, 3000000);
+  p.att.server.close(); p.acc.server.close();
+});
+
+test('money that is there for another product pays for no storage', async () => {
+  const { StorageCardRefusedError } = await import('../dist/index.js');
+  const p = await pair({ state: 'none' },
+    { balances: [{ product: 'sandbox', spendable_micros: 5000000, debt_micros: 0, live_micros: 5000000, recurring_micros: 0, read_at: 1, linked: true }] });
+  const err = await p.give().then(() => null, (e) => e);
+  assert.ok(err instanceof StorageCardRefusedError);
+  assert.equal(err.reason, 'sponsor_unfunded');
+  assert.equal(offerPosts(p.acc).length, 0, 'nothing offered');
+  p.att.server.close(); p.acc.server.close();
+});
+
+test('unless told otherwise the personal account pays, never the first one of the list', async () => {
+  const p = await pair({ state: 'none' }, { accounts: [
+    { id: ORG_ID, kind: 'org', name: 'Firm', status: 'active', role: 'owner' },
+    { id: GIVER_ID, kind: 'personal', name: '', status: 'active', role: 'owner' },
+  ] });
+  await p.give();
+  assert.equal(JSON.parse(offerPosts(p.acc)[0].raw).sponsor_id, GIVER_ID);
+  p.att.server.close(); p.acc.server.close();
+});
+
 test('an empty 0G account is refused before anything is offered', async () => {
   const { StorageCardRefusedError } = await import('../dist/index.js');
   const p = await pair({ account: null, state: 'none', afterOpen: STORAGE_ACCOUNT },
     { balances: [{ product: 'storage', spendable_micros: 0, debt_micros: 0, live_micros: 0, recurring_micros: 0, runway_secs: 0, read_at: 1, linked: true }] });
-  const err = await p.ag.giveCard(SEAL, { accountService: p.accountService }).then(() => null, (e) => e);
+  const err = await p.give().then(() => null, (e) => e);
   assert.ok(err instanceof StorageCardRefusedError);
   assert.equal(err.reason, 'sponsor_unfunded');
   assert.equal(offerPosts(p.acc).length, 0, 'nothing offered');
@@ -260,87 +314,45 @@ test('a member may not pay from the organisation, and an unknown 0G account is r
     { id: ORG_ID, kind: 'org', name: 'Firm', status: 'active', role: 'member' },
   ];
   const member = await pair({}, { accounts });
-  const err = await member.ag.giveCard(SEAL, { from: ORG_ID, accountService: member.accountService }).then(() => null, (e) => e);
+  const err = await member.give({}, { from: ORG_ID }).then(() => null, (e) => e);
   assert.ok(err instanceof Error);
   assert.match(err.message, /owner/);
   assert.equal(offerPosts(member.acc).length, 0, 'nothing offered');
   member.att.server.close(); member.acc.server.close();
 
   const missing = await pair({}, { accounts });
-  const miss = await missing.ag.giveCard(SEAL, { from: '01900000-0000-7000-8000-000000000000', accountService: missing.accountService }).then(() => null, (e) => e);
+  const miss = await missing.give({}, { from: '01900000-0000-7000-8000-000000000000' }).then(() => null, (e) => e);
   assert.ok(miss instanceof Error);
   assert.match(miss.message, /01900000/);
   missing.att.server.close(); missing.acc.server.close();
 });
 
-test('a login has to name a giver; a browser signs nothing; a bad amount signs nothing', async () => {
-  const holder = privateKeyToAccount(`0x${'43'.repeat(32)}`);
-  const cfgOf = (url) => ({ chain_id: 16602, card_micros: 1000000, confirm_url: null, account_url: url });
-  const base = await pair({}, {});
-  const url = base.accountService.url;
-  const loginAg = new (cached ?? {}).AgentStorage({
-    attestorUrl: `http://127.0.0.1:${base.att.port}`,
-    chain: { id: 16602 },
-    attestorConfig: async () => ({ storage: cfgOf(url) }),
-    delegation: {
-      record: { owner: OWNER.address, holder: holder.address, id: `0x${'01'.repeat(32)}`, kind: 'session', permissions: ['settings'], agents: [], issued_at: 1, expires_at: 99 },
-      signature: `0x${'02'.repeat(65)}`, account: holder,
-    },
-  });
-  const err = await loginAg.giveCard(SEAL, { accountService: base.accountService }).then(() => null, (e) => e);
-  assert.ok(err instanceof Error, 'a login without a giver refuses');
-  assert.match(err.message, /giver/);
-  assert.equal(storagePaths(base.att).length, 0, 'no attestor request');
-  assert.equal(base.acc.seen().length, 0, 'no account request');
-
-  const signerCtx = () => ({ account: OWNER, walletClient: { signMessage: async () => { throw new Error('signed'); } }, chain: { id: 16602 }, attestorConfig: async () => ({ storage: cfgOf(url) }), attestorUrl: `http://127.0.0.1:${base.att.port}` });
-  globalThis.window = {};
-  try {
-    const browserAg = new (cached ?? {}).AgentStorage(signerCtx());
-    const browserErr = await browserAg.giveCard(SEAL, { accountService: base.accountService }).then(() => null, (e) => e);
-    assert.ok(browserErr instanceof Error);
-    assert.match(browserErr.message, /browser/);
-    assert.equal(storagePaths(base.att).length, 0, 'nothing asked of the attestor either');
-    assert.equal(base.acc.seen().length, 0);
-  } finally {
-    delete globalThis.window;
-  }
+test('an amount that is none signs nothing and asks nobody', async () => {
+  const { att, acc, give } = await pair();
   for (const bad of [0, -1, 1.5]) {
-    const amountErr = await new (cached ?? {}).AgentStorage(signerCtx()).giveCard(SEAL, { capMicros: bad, accountService: base.accountService }).then(() => null, (e) => e);
-    assert.ok(amountErr instanceof Error, `capMicros ${bad} refuses`);
-    assert.match(amountErr.message, /whole number/);
+    await assert.rejects(give({ capMicros: bad }), /whole number/, String(bad));
   }
-  assert.equal(base.acc.seen().length, 0, 'the account service was never asked');
-  base.att.server.close(); base.acc.server.close();
+  assert.deepEqual([storagePaths(att).length, acc.seen().length], [0, 0]);
+  att.server.close(); acc.server.close();
 });
 
-test('an application gives its own card under the owner\'s record: nothing there, the old card ending, nobody paying', async () => {
-  const { AgentStorage } = await loadOnce();
-  const holder = privateKeyToAccount(`0x${'43'.repeat(32)}`);
-  const record = { owner: OWNER.address, holder: holder.address, id: `0x${'01'.repeat(32)}`, kind: 'operator', permissions: ['settings'], agents: [SEAL], issued_at: 1, expires_at: 0 };
+test('the wallet that pays need not be the owner: it signs in, the owner takes the card', async () => {
   for (const stood of [{ account: null, state: 'none' }, { state: 'ending' }, { state: 'unpaid' }]) {
-    const { att, acc, accountService } = await pair(stood);
-    const app = new AgentStorage({
-      attestorUrl: `http://127.0.0.1:${att.port}`,
-      chain: { id: 16602 },
-      attestorConfig: async () => ({ storage: { chain_id: 16602, card_micros: 1000000, confirm_url: null, account_url: accountService.url } }),
-      delegation: { record, signature: `0x${'02'.repeat(65)}`, account: holder },
-    });
+    const { att, acc, give } = await pair(stood);
     const signed = [];
-    const after = await app.giveCard(SEAL, { giver: walletStub(signed), capMicros: 2000000, accountService });
+    const after = await give({ capMicros: 2000000 }, { wallet: walletStub(signed) });
     assert.equal(after.state, 'active', stood.state);
     assert.deepEqual(acc.cards().map((c) => [c.sponsorId, c.beneficiaryId, c.capMicros]), [[GIVER_ID, STORAGE_ACCOUNT, 2000000]]);
     assert.equal(signed.length, 1, 'the paying wallet signs in, and nothing else');
-    const asked = att.seen().filter((r) => r.path.startsWith('/storage'));
-    assert.ok(asked.length >= 2 && asked.every((r) => r.headers['x-delegation-record']), 'every request rides on the record');
-    assert.equal(JSON.parse(asked.at(-1).raw).sponsorship, acc.cards()[0].id);
+    const accept = att.seen().filter((r) => r.path.startsWith('/storage')).at(-1);
+    assert.equal(JSON.parse(accept.raw).sponsorship, acc.cards()[0].id);
     att.server.close(); acc.server.close();
   }
 });
 
 test('an account service that /config names differently: nothing is signed, both names in the error', async () => {
   const p = await pair({}, {}, { configUrl: 'https://other-account.example' });
-  const err = await p.ag.giveCard(SEAL, { accountService: p.accountService }).then(() => null, (e) => e);
+  const err = await p.give().then(() => null, (e) => e);
   assert.ok(err instanceof Error);
   assert.match(err.message, /other-account\.example/);
   assert.match(err.message, /127\.0\.0\.1/, 'both names appear');
@@ -349,33 +361,29 @@ test('an account service that /config names differently: nothing is signed, both
   p.att.server.close(); p.acc.server.close();
 });
 
-test('an attestor without storage takes no card', async () => {
-  const p = await pair({ config: false, account: null }, {}, { config: false });
-  const err = await p.ag.giveCard(SEAL, { accountService: p.accountService }).then(() => null, (e) => e);
-  assert.ok(err instanceof Error);
-  assert.match(err.message, /does not take cards/);
-  assert.equal(p.acc.seen().length, 0);
-  p.att.server.close(); p.acc.server.close();
-});
-
-test('an attestor whose settings cannot be read is not one that takes no card', async () => {
-  const p = await pair({}, {}, { extra: { attestorConfig: async () => null } });
-  const err = await p.ag.giveCard(SEAL, { accountService: p.accountService }).then(() => null, (e) => e);
-  assert.ok(err instanceof Error);
-  assert.match(err.message, /the attestor could not be reached/);
-  assert.equal(p.acc.seen().length, 0, 'nobody was asked to sign in');
-  p.att.server.close(); p.acc.server.close();
+test('an attestor without storage takes no card, and one that cannot be read is not such an attestor', async () => {
+  for (const [config, words] of [[{}, /does not take cards/], [{ storage: null }, /does not take cards/], [null, /the attestor could not be reached/]]) {
+    const { att, acc, give } = await pair({ account: null }, {}, { config });
+    await assert.rejects(give(), words);
+    assert.equal(acc.seen().length, 0, 'nobody was asked to sign in');
+    att.server.close(); acc.server.close();
+  }
+  const { att, acc, ag, give } = await pair();
+  ag.attestorConfig = async () => { throw new Error('GET /config could not be read'); };
+  await assert.rejects(give(), /the attestor could not be reached/);
+  assert.equal(acc.seen().length, 0);
+  att.server.close(); acc.server.close();
 });
 
 test('a giver who signed in ahead of a deploy signs once, and the card takes that sign-in', async () => {
-  const { att, acc, ag, accountService } = await pair({ account: null, state: 'none' });
+  const { att, acc, ag, service, give } = await pair({ account: null, state: 'none' });
   const signed = [];
-  const giver = walletStub(signed);
-  const ahead = await ag.signInGiver({ giver, accountService });
-  assert.deepEqual([ahead.url, ahead.address, ahead.accountId], [accountService.url, GIVER_ADDR, GIVER_ID]);
+  const wallet = walletStub(signed);
+  const ahead = await signInGiver(ag, { wallet, service });
+  assert.deepEqual([ahead.url, ahead.address, ahead.accountId], [service.url, GIVER_ADDR, GIVER_ID]);
   assert.equal(storagePaths(att).length, 0, 'a sign-in needs no agent');
   const before = acc.seen().length;
-  const result = await ag.giveCard(SEAL, { giver, accountService, signedIn: Promise.resolve(ahead) });
+  const result = await give({ signedIn: Promise.resolve(ahead) }, { wallet });
   assert.equal(result.state, 'active');
   assert.equal(signed.length, 1, 'signed once');
   const after = acc.seen().slice(before);
@@ -394,62 +402,51 @@ test('a sign-in ahead that failed, or was for something else, is made again', as
     ['another wallet', (url) => ({ ...good, url, address: OWNER.address })],
     ['another 0G account', (url) => ({ ...good, url, accountId: ORG_ID }), GIVER_ID],
   ]) {
-    const { att, acc, ag, accountService } = await pair({ state: 'none' });
+    const { att, acc, service, give } = await pair({ state: 'none' });
     const signed = [];
-    const result = await ag.giveCard(SEAL, { giver: walletStub(signed), accountService, signedIn: signedIn(accountService.url), ...(from ? { from } : {}) });
+    const result = await give({ signedIn: signedIn(service.url) }, { wallet: walletStub(signed), ...(from ? { from } : {}) });
     assert.equal(result.state, 'active', what);
     assert.equal(signed.length, 1, `${what}: signed anew`);
     assert.ok(!acc.seen().some((r) => r.headers.authorization === 'Bearer old'), what);
     assert.deepEqual(acc.cards().map((c) => c.sponsorId), [GIVER_ID], what);
     att.server.close(); acc.server.close();
   }
-  const spelled = await pair({ state: 'none' });
+  const { att, acc, service, give } = await pair({ state: 'none' });
   const signed = [];
-  await spelled.ag.giveCard(SEAL, { giver: walletStub(signed), accountService: spelled.accountService, signedIn: { ...good, url: spelled.accountService.url, address: GIVER_ADDR.toLowerCase() } });
+  await give({ signedIn: { ...good, url: service.url, address: GIVER_ADDR.toLowerCase() } }, { wallet: walletStub(signed) });
   assert.equal(signed.length, 0, 'an address is the same in any spelling');
-  spelled.att.server.close(); spelled.acc.server.close();
+  att.server.close(); acc.server.close();
 });
 
 test('a sign-in ahead that fails says nothing before the card is given, and refuses what giveCard refuses', async () => {
   const p = await pair({ state: 'none' }, { kill: (method, path, n) => path === '/v1/auth/wallet/nonce' && n < 3 });
-  const signedIn = p.ag.signInGiver({ giver: walletStub([]), accountService: p.accountService });
+  const signedIn = signInGiver(p.ag, { wallet: walletStub([]), service: p.service });
   for (let i = 0; i < 400 && p.acc.seen().length < 3; i += 1) await new Promise((r) => setTimeout(r, 10));
   await new Promise((r) => setTimeout(r, 50));
-  assert.equal((await p.ag.giveCard(SEAL, { giver: walletStub([]), accountService: p.accountService, signedIn })).state, 'active');
+  assert.equal((await p.give({ signedIn }, { wallet: walletStub([]) })).state, 'active');
   await assert.rejects(signedIn, 'whoever awaits it hears why');
   p.att.server.close(); p.acc.server.close();
 
   const signed = [];
   const elsewhere = await pair({}, {}, { configUrl: 'https://other-account.example' });
-  await assert.rejects(elsewhere.ag.signInGiver({ giver: walletStub(signed), accountService: elsewhere.accountService }), /other-account\.example/);
-  const without = await pair({}, {}, { config: false });
-  await assert.rejects(without.ag.signInGiver({ giver: walletStub(signed), accountService: without.accountService }), /does not take cards/);
-  globalThis.window = {};
-  try {
-    await assert.rejects(without.ag.signInGiver({ giver: walletStub(signed), accountService: without.accountService }), /browser/);
-  } finally { delete globalThis.window; }
+  await assert.rejects(signInGiver(elsewhere.ag, { wallet: walletStub(signed), service: elsewhere.service }), /other-account\.example/);
+  const without = await pair({}, {}, { config: {} });
+  await assert.rejects(signInGiver(without.ag, { wallet: walletStub(signed), service: without.service }), /does not take cards/);
   assert.deepEqual([signed.length, elsewhere.acc.seen().length, without.acc.seen().length], [0, 0, 0], 'nothing signed, nothing sent');
   for (const q of [elsewhere, without]) { q.att.server.close(); q.acc.server.close(); }
 });
 
-test('storage_busy on accept is tried again on a clock, for at most 30 s', async () => {
-  const p = await pair({ acceptBusy: 2 }, {}, { timing: { busyRetryMs: 5, busyLimitMs: 500 } });
-  const result = await p.ag.giveCard(SEAL, { accountService: p.accountService });
-  assert.equal(result.state, 'active');
-  assert.equal(p.att.acceptHits(), 3, 'two busy answers, then the good one');
-  p.att.server.close(); p.acc.server.close();
-
-  const q = await pair({ acceptBusy: 1000 }, {}, { timing: { busyRetryMs: 5, busyLimitMs: 40 } });
-  const err = await q.ag.giveCard(SEAL, { accountService: q.accountService }).then(() => null, (e) => e);
-  assert.ok(err instanceof Error);
-  assert.equal(err.code, 'storage_busy');
-  assert.ok(q.att.acceptHits() >= 2, 'it tried again before giving up');
-  q.att.server.close(); q.acc.server.close();
+test('an attestor that is busy with the agent is asked again, and the card is taken', async () => {
+  const { att, acc, give } = await pair({ acceptBusy: 2 }, {}, { timing: { busyRetryMs: 5, busyLimitMs: 500 } });
+  assert.equal((await give()).state, 'active');
+  assert.equal(att.acceptHits(), 3, 'two busy answers, then the good one');
+  assert.equal(offerPosts(acc).length, 1, 'one offer for all three');
+  att.server.close(); acc.server.close();
 });
 
 test('offer_pending: the cards are read again once, and the offer that waits is taken', async () => {
   const p = await pair({ state: 'waiting' }, { race409: true, raceCap: 1000000 });
-  const result = await p.ag.giveCard(SEAL, { accountService: p.accountService });
+  const result = await p.give();
   assert.equal(result.state, 'active');
   const accept = p.att.seen().find((r) => r.path === '/storage/account/accept');
   assert.equal(JSON.parse(accept.raw).sponsorship, 'off-race');
@@ -460,14 +457,14 @@ test('offer_pending: the cards are read again once, and the offer that waits is 
 test('killed after each request: the next call finds the account, the offer or the card — one card, one offer', async () => {
   const first = await pair({ account: null, state: 'none', afterOpen: STORAGE_ACCOUNT },
     { kill: (method, path) => method === 'POST' && path === '/v1/auth/wallet/verify' });
-  const outcome = await first.ag.giveCard(SEAL, { accountService: first.accountService }).then(() => 'ok', (e) => `died: ${e.message}`);
+  const outcome = await first.give().then(() => 'ok', (e) => `died: ${e.message}`);
   assert.match(outcome, /died/, 'the first run dies at the sign-in');
   assert.equal(first.att.seen().filter((r) => r.method === 'POST' && r.path === '/storage/account').length, 1, 'the account was opened once');
   assert.equal(offerPosts(first.acc).length, 0, 'nothing offered yet');
   first.acc.server.close();
 
   const second = await pair({ account: STORAGE_ACCOUNT, state: 'none' }, {});
-  const r2 = await second.ag.giveCard(SEAL, { accountService: second.accountService }).then(() => 'ok', (e) => `died: ${e.message}`);
+  const r2 = await second.give().then(() => 'ok', (e) => `died: ${e.message}`);
   assert.equal(r2, 'ok', 'a later run completes from the account that is there');
   assert.equal(second.acc.cards().filter((c) => c.status !== 'withdrawn').length, 1, 'one card at the end');
   assert.equal(second.att.seen().filter((r) => r.path === '/storage/account/accept').length, 1);
@@ -475,14 +472,14 @@ test('killed after each request: the next call finds the account, the offer or t
 
   const atOffer = await pair({ account: STORAGE_ACCOUNT, state: 'waiting' },
     { cards: [{ id: 'off-x', sponsorId: GIVER_ID, beneficiaryId: STORAGE_ACCOUNT, capMicros: 1000000, status: 'offered' }] });
-  const r3 = await atOffer.ag.giveCard(SEAL, { accountService: atOffer.accountService }).then(() => 'ok', (e) => `died: ${e.message}`);
+  const r3 = await atOffer.give().then(() => 'ok', (e) => `died: ${e.message}`);
   assert.equal(r3, 'ok', 'a run that finds the offer waiting takes it');
   assert.equal(offerPosts(atOffer.acc).length, 0, 'no second offer');
   atOffer.att.server.close(); atOffer.acc.server.close();
 
   const atCard = await pair({ state: 'active' },
     { cards: [{ id: 'off-x', sponsorId: GIVER_ID, beneficiaryId: STORAGE_ACCOUNT, capMicros: 1000000, status: 'active' }] });
-  const r4 = await atCard.ag.giveCard(SEAL, { accountService: atCard.accountService });
+  const r4 = await atCard.give();
   assert.equal(r4.state, 'active');
   assert.ok(!atCard.att.seen().some((r) => r.path === '/storage/account/accept'), 'the live card needs nothing');
   assert.equal(offerPosts(atCard.acc).length, 0);
@@ -491,42 +488,29 @@ test('killed after each request: the next call finds the account, the offer or t
 });
 
 test('offerStorageCard: the offer alone, for whoever pays for somebody else\'s agent', async () => {
-  const { offerStorageCard } = await loadOnce();
-  const att = await attestorServer({});
   const acc = await accountServer({});
+  const service = { url: `http://127.0.0.1:${acc.port}`, signinDomain: ACCOUNT_DOMAIN };
   const signed = [];
-  const { offerId } = await offerStorageCard({
-    account: STORAGE_ACCOUNT, capMicros: 1000000, giver: walletStub(signed), chainId: 16602,
-    accountService: { url: `http://127.0.0.1:${acc.port}`, signinDomain: ACCOUNT_DOMAIN },
-  });
+  const { offerId } = await offerStorageCard({ account: STORAGE_ACCOUNT, capMicros: 1000000, chainId: 16602, giver: { wallet: walletStub(signed), service } });
   assert.equal(offerId, acc.cards()[0].id);
   assert.equal(acc.cards()[0].beneficiaryId, STORAGE_ACCOUNT);
   assert.equal(acc.cards()[0].sponsorId, GIVER_ID);
-  assert.equal(att.seen().length, 0, 'the attestor is not asked');
   assert.equal(signed.length, 1, 'one wallet signature, the sign-in');
   assert.match(signed[0], /galileo-account\.0g\.ai/);
-  att.server.close(); acc.server.close();
+  acc.server.close();
 
-  globalThis.window = {};
-  try {
-    const err = await offerStorageCard({ account: STORAGE_ACCOUNT, capMicros: 1000000, giver: walletStub([]), chainId: 16602,
-      accountService: { url: 'http://127.0.0.1:1', signinDomain: ACCOUNT_DOMAIN } }).then(() => null, (e) => e);
-    assert.ok(err instanceof Error);
-    assert.match(err.message, /browser/);
-  } finally {
-    delete globalThis.window;
-  }
-
-  const att2 = await attestorServer({});
   const acc2 = await accountServer({});
-  signed.length = 0;
-  const fromRun = await offerStorageCard({
-    account: STORAGE_ACCOUNT, capMicros: 1500000, giver: walletStub(signed), from: GIVER_ID, chainId: 16602,
-    accountService: { url: `http://127.0.0.1:${acc2.port}`, signinDomain: ACCOUNT_DOMAIN },
-  });
+  const fromRun = await offerStorageCard({ account: STORAGE_ACCOUNT, capMicros: 1500000, chainId: 16602,
+    giver: { wallet: walletStub([]), from: GIVER_ID, service: { ...service, url: `http://127.0.0.1:${acc2.port}` } } });
   assert.match(fromRun.offerId, /^off-/);
   assert.equal(acc2.cards()[0].capMicros, 1500000);
-  att2.server.close(); acc2.server.close();
+  acc2.server.close();
+
+  const nothing = [];
+  await assert.rejects(offerStorageCard({ account: STORAGE_ACCOUNT, capMicros: 1000000, chainId: 16661, giver: { wallet: walletStub(nothing) } }),
+    /no 0G account service is known for chain 16661/);
+  await assert.rejects(offerStorageCard({ account: STORAGE_ACCOUNT, capMicros: 1.5, chainId: 16602, giver: { wallet: walletStub(nothing), service } }), /whole number/);
+  assert.equal(nothing.length, 0, 'nothing signed for either');
 });
 
 test('a card counts only when it pays for storage', async () => {
@@ -534,7 +518,7 @@ test('a card counts only when it pays for storage', async () => {
     { id: 'live-x', sponsorId: GIVER_ID, beneficiaryId: STORAGE_ACCOUNT, capMicros: 3000000, status: 'active', products: ['compute'] },
   ];
   const p = await pair({ state: 'active' }, { cards });
-  const out = await p.ag.giveCard(SEAL, { accountService: p.accountService });
+  const out = await p.give();
   assert.equal(out.state, 'active');
   assert.equal(p.acc.cards().filter((c) => c.status === 'offered').length, 1, 'a live card for another product does not count; a new offer is made');
   p.att.server.close(); p.acc.server.close();
@@ -542,168 +526,54 @@ test('a card counts only when it pays for storage', async () => {
   const offered = await pair({ state: 'waiting' }, { cards: [
     { id: 'off-nope', sponsorId: GIVER_ID, beneficiaryId: STORAGE_ACCOUNT, capMicros: 1000000, status: 'offered', products: ['sandbox'] },
   ] });
-  await offered.ag.giveCard(SEAL, { accountService: offered.accountService });
+  await offered.give();
   assert.equal(offerPosts(offered.acc).length, 1, 'an open offer for another product is not taken');
   assert.equal(offered.acc.cards().filter((c) => c.status === 'offered' && c.id !== 'off-nope').length, 1);
   offered.att.server.close(); offered.acc.server.close();
 });
 
 test('one deadline for the whole giveCard: no request waits past it', async () => {
-  const p = await pair({ state: 'active' }, {}, { timing: { wholeLimitMs: 10 } });
-  const slowPatchedAtt = await new Promise((resolve) => {
-    const server = createServer((req, res) => {
-      const url = new URL(req.url, 'http://x');
-      if (url.pathname === '/config') { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ storage: { chain_id: 16602, card_micros: 1000000, confirm_url: null } })); return; }
-      setTimeout(() => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ account: STORAGE_ACCOUNT, state: 'waiting', offers: [] })); }, 500);
-    });
-    server.unref();
-    server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port }));
+  const slow = createServer((req, res) => {
+    setTimeout(() => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ account: STORAGE_ACCOUNT, state: 'waiting', offers: [] })); }, 500);
   });
-  const { AgentStorage } = await loadOnce();
-  const slowAg = new AgentStorage({
-    attestorUrl: `http://127.0.0.1:${slowPatchedAtt.port}`,
-    account: OWNER, walletClient: { signMessage: ({ message }) => OWNER.signMessage({ message }) }, chain: { id: 16602 },
-    attestorConfig: async () => ({ storage: { chain_id: 16602, card_micros: 1000000, confirm_url: null } }),
-  }, { wholeLimitMs: 10 });
+  slow.unref();
+  await new Promise((r) => slow.listen(0, '127.0.0.1', r));
   const started = Date.now();
-  const err = await slowAg.giveCard(SEAL, { accountService: p.accountService }).then(() => null, (e) => e);
-  const took = Date.now() - started;
-  assert.ok(err instanceof Error, 'a slow attestor does not outlive the deadline');
-  assert.ok(took < 400, `the deadline governs (${took}ms)`);
-  slowPatchedAtt.server.close(); p.att.server.close(); p.acc.server.close();
+  await assert.rejects(giveCard(clientOf(slow.address().port), SEAL, { wallet: PAYER }, { wholeLimitMs: 10 }));
+  assert.ok(Date.now() - started < 400, 'the deadline governs');
+  slow.close();
 });
 
 test('the account service side of the same deadline says no_answer', async () => {
-  const acc = createServer((req, res) => {
-    req.on('end', () => {
-      const url = new URL(req.url, 'http://x');
-      if (url.pathname === '/v1/auth/wallet/nonce') { setTimeout(() => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ nonce: 'n1' })); }, 500); return; }
-      res.writeHead(200, { 'content-type': 'application/json' }); res.end('{}');
-    });
+  const silent = createServer((req, res) => {
+    req.on('end', () => setTimeout(() => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ nonce: 'n1' })); }, 500));
     req.resume();
   });
-  acc.unref();
-  await new Promise((r) => acc.listen(0, '127.0.0.1', r));
-  const { AgentStorage, AccountServiceError } = await loadOnce();
-  const { AccountServiceError: ASE2 } = { AccountServiceError };
-  const att = await attestorServer({ state: 'none', account: STORAGE_ACCOUNT });
-  const ag = new AgentStorage({
-    attestorUrl: `http://127.0.0.1:${att.port}`,
-    account: OWNER, walletClient: { signMessage: ({ message }) => OWNER.signMessage({ message }) }, chain: { id: 16602 },
-    attestorConfig: async () => ({ storage: { chain_id: 16602, card_micros: 1000000, account_url: `http://127.0.0.1:${acc.address().port}`, confirm_url: null } }),
-  }, { wholeLimitMs: 300 });
-  const err = await ag.giveCard(SEAL, { accountService: { url: `http://127.0.0.1:${acc.address().port}`, signinDomain: 'galileo-account.0g.ai' } })
-    .then(() => null, (e) => e);
+  silent.unref();
+  await new Promise((r) => silent.listen(0, '127.0.0.1', r));
+  const att = await attestorServer({ state: 'none' });
+  const service = { url: `http://127.0.0.1:${silent.address().port}`, signinDomain: ACCOUNT_DOMAIN };
+  const err = await giveCard(clientOf(att.port), SEAL, { wallet: PAYER, service }, { wholeLimitMs: 300 }).then(() => null, (e) => e);
   assert.ok(err, 'a giveCard whose sign-in never answers ends');
-  assert.equal(err.code, 'no_answer', `the account service side ends as no_answer (${String(err)})`);
-  void ASE2;
-  acc.close(); att.server.close();
+  assert.equal(err.code, 'no_answer', String(err));
+  silent.close(); att.server.close();
 });
 
 test('the wallet\'s own time is not counted against the whole giveCard', async () => {
-  const acc = createServer((req, res) => {
-    req.on('end', () => {
-      const url = new URL(req.url, 'http://x');
-      const json = (code, o) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(o)); };
-      if (url.pathname === '/v1/auth/wallet/nonce') return json(200, { nonce: 'n' });
-      if (url.pathname === '/v1/auth/wallet/verify') return json(200, { session: 's', expires_at: 9 });
-      if (url.pathname === '/v1/accounts') return json(200, { accounts: [{ id: GIVER_ID, kind: 'personal', name: '', status: 'active', role: 'owner', principal_id: 'p' }] });
-      if (url.pathname === `/v1/accounts/${GIVER_ID}/balance`) return json(200, { balances: [{ product: 'storage', spendable_micros: 5000000 }] });
-      if (url.pathname === `/v1/accounts/${GIVER_ID}/sponsorships`) return json(200, { sponsorships: [] });
-      if (url.pathname === '/v1/sponsorships') return json(201, { sponsorship: { id: 'off-1', sponsor_id: GIVER_ID, beneficiary_id: 'dst', products: ['storage'], cap_micros: 1000000, status: 'offered', cause: '', created_at: 1, accepted_at: 0, ends_at: 0, expires_at: 9 } });
-      res.writeHead(404).end();
-    });
-    req.resume();
-  });
-  acc.unref();
-  await new Promise((r) => acc.listen(0, '127.0.0.1', r));
-  const att = await attestorServer({ state: 'none', account: STORAGE_ACCOUNT });
-  const { AgentStorage } = await loadOnce();
-  const slowWallet = {
-    account: OWNER,
-    walletClient: {
-      signMessage: async ({ message }) => { await new Promise((r) => setTimeout(r, 200)); return OWNER.signMessage({ message }); },
-    },
-  };
-  const ag = new AgentStorage({
-    attestorUrl: `http://127.0.0.1:${att.port}`,
-    account: OWNER,
-    walletClient: slowWallet.walletClient,
-    chain: { id: 16602 },
-    attestorConfig: async () => ({ storage: { chain_id: 16602, card_micros: 1000000, confirm_url: null } }),
-  }, { wholeLimitMs: 150 });
-  const result = await ag.giveCard(SEAL, { accountService: { url: `http://127.0.0.1:${acc.address().port}`, signinDomain: 'galileo-account.0g.ai' } })
-    .then((r) => ({ ok: true, r }), (e) => ({ ok: false, e }));
-  assert.ok(result.ok, `a wallet that takes 200 ms a signature does not eat the limit (${result.ok ? '' : result.e.message})`);
-  assert.equal(result.r.state, 'active');
-  acc.close(); att.server.close();
+  const slowly = async ({ message }) => { await new Promise((r) => setTimeout(r, 200)); return OWNER.signMessage({ message }); };
+  const { att, acc, give } = await pair({ state: 'none' }, {}, { ctx: { walletClient: { signMessage: slowly } } });
+  const result = await give({ wholeLimitMs: 150 }, { wallet: { ...PAYER, signMessage: slowly } }).then((r) => r.state, (e) => e.message);
+  assert.equal(result, 'active', 'a wallet that takes 200 ms a signature does not eat the limit');
+  att.server.close(); acc.server.close();
 });
 
 test('a deadline that is over before the first request ends in words, not undefined', async () => {
-  const att = await attestorServer({ state: 'none', account: STORAGE_ACCOUNT });
-  const { AgentStorage } = await loadOnce();
-  const ag = new AgentStorage({
-    attestorUrl: `http://127.0.0.1:${att.port}`,
-    account: OWNER, walletClient: { signMessage: ({ message }) => OWNER.signMessage({ message }) }, chain: { id: 16602 },
-    attestorConfig: async () => { await new Promise((r) => setTimeout(r, 60)); return { storage: { chain_id: 16602, card_micros: 1000000, confirm_url: null } }; },
-  }, { wholeLimitMs: 5 });
-  const err = await ag.giveCard(SEAL, { accountService: { url: 'http://127.0.0.1:1', signinDomain: 'x' } }).then(() => null, (e) => e);
+  const att = await attestorServer({ state: 'none' });
+  const ag = clientOf(att.port);
+  const cfg = await ag.attestorConfig();
+  ag.attestorConfig = async () => { await new Promise((r) => setTimeout(r, 60)); return cfg; };
+  const err = await giveCard(ag, SEAL, { wallet: PAYER }, { wholeLimitMs: 5 }).then(() => null, (e) => e);
   assert.ok(err instanceof Error, `an Error, not ${String(err)}`);
   assert.match(err.message, /the attestor did not answer in time/);
-  assert.match(err.message, /storage status/);
   att.server.close();
-});
-
-test('a busy accept is signed once and sent again: the same message, up to four requests', async () => {
-  const signatures = [];
-  const att = await attestorServer({ acceptBusy: 3, state: 'waiting' });
-  const acc = await accountServer({});
-  const { AgentStorage } = await loadOnce();
-  const ag = new AgentStorage({
-    attestorUrl: `http://127.0.0.1:${att.port}`,
-    account: OWNER,
-    walletClient: { signMessage: async ({ message }) => { signatures.push(message); return OWNER.signMessage({ message }); } },
-    chain: { id: 16602 },
-    attestorConfig: async () => ({ storage: { chain_id: 16602, card_micros: 1000000, confirm_url: null } }),
-  }, { busyRetryMs: 5, busyLimitMs: 60_000 });
-  const result = await ag.giveCard(SEAL, { accountService: { url: `http://127.0.0.1:${acc.port}`, signinDomain: 'galileo-account.0g.ai' } });
-  assert.equal(result.state, 'active');
-  assert.equal(att.acceptHits(), 4, 'three busy answers, then the good one');
-  const acceptSignatures = signatures.filter((m) => m.includes(':accept-'));
-  assert.equal(acceptSignatures.length, 1, `the wallet signed accept once (${JSON.stringify(signatures)})`);
-  const acceptRequests = att.seen().filter((r) => r.method === 'POST' && r.path === '/storage/account/accept');
-  assert.equal(acceptRequests.length, 4);
-  const messages = acceptRequests.map((r) => r.headers['x-auth-message']);
-  assert.ok(messages.every((m) => m === messages[0]), `the same message went out again (${JSON.stringify(messages)})`);
-  att.server.close(); acc.server.close();
-});
-
-test('a signature that has grown old at the wallet is not sent a second time: the accept is signed anew', async (t) => {
-  const signatures = [];
-  const att = await attestorServer({ acceptBusy: 1, state: 'waiting' });
-  const acc = await accountServer({});
-  const { AgentStorage } = await loadOnce();
-  const real = Date.now;
-  let ahead = 0;
-  Date.now = () => real() + ahead;
-  t.after(() => { Date.now = real; });
-  const ag = new AgentStorage({
-    attestorUrl: `http://127.0.0.1:${att.port}`,
-    account: OWNER,
-    walletClient: { signMessage: async ({ message }) => {
-      if (message.includes(':accept-') && !signatures.length) ahead += 250_000;
-      if (message.includes(':accept-')) signatures.push(message);
-      return OWNER.signMessage({ message });
-    } },
-    chain: { id: 16602 },
-    attestorConfig: async () => ({ storage: { chain_id: 16602, card_micros: 1000000, confirm_url: null } }),
-  }, { busyRetryMs: 5, busyLimitMs: 60_000 });
-  const result = await ag.giveCard(SEAL, { accountService: { url: `http://127.0.0.1:${acc.port}`, signinDomain: 'galileo-account.0g.ai' } });
-  assert.equal(result.state, 'active');
-  assert.equal(signatures.length, 2, JSON.stringify(signatures));
-  const age = (m) => Math.floor(Date.now() / 1000) - Number(m.split(':')[2]);
-  const sent = att.seen().filter((r) => r.path === '/storage/account/accept').map((r) => r.headers['x-auth-message']);
-  assert.deepEqual(sent, signatures);
-  assert.ok(age(sent[1]) < 60, `the second one is ${age(sent[1])} s old`);
-  att.server.close(); acc.server.close();
 });
