@@ -175,6 +175,11 @@ test('the home card: the alerts name the agents nobody pays for, the most urgent
 
   const paid = view([agent(636, 'active', END), agent(637, null, null)]);
   assert.deepEqual(paid, [], 'a card that pays, and a row that could not be read, warn nobody');
+
+  const unminted = view([{ agentId: null, sealId: `0x${'5e'.repeat(32)}`, phase: 'deploying', framework: '0g-harness', name: 'fresh', containerStatus: null, storage: { state: 'unpaid', capMicros: null, endsAt: END } }]);
+  assert.equal(unminted.length, 1, 'an agent without an agentId yet is named by its seal');
+  assert.match(unminted[0], /agent 0x5e5e5e5e5e · fresh: /);
+  assert.match(unminted[0], /storage 0x5e5e5e5e5e card/);
 });
 
 test('the refusals name the agent at hand instead of <id>; without one the sentence ends before the command', async () => {
