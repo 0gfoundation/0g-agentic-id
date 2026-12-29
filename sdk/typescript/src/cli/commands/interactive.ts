@@ -4449,12 +4449,14 @@ const L1_HELP_FULL = `manager commands
                           366 days) permits create, start, stop and delete;
                           revoke ends it — what runs goes on until it is
                           stopped
-  storage [id] [card [dollars] [from=…]]
+  storage [id] [open | card [dollars] [from=…]]
                           your agents whose data sits on 0G Storage, paid by
                           a card from a 0G account; storage <id> shows one
-                          agent's card and offers; storage <id> card
-                          [dollars] gives the card or changes its amount
-                          (a question first; Enter gives nothing);
+                          agent's card and offers; storage <id> open makes
+                          its storage account when it has none and prints
+                          the line to send to whoever pays; storage <id>
+                          card [dollars] gives the card or changes its
+                          amount (a question first; Enter gives nothing);
                           storage offer <storage account id> [dollars]
                           [from=…] offers a card for somebody else's agent,
                           storage <id> accept <offer id> takes one

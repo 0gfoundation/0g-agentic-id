@@ -234,6 +234,22 @@ export async function storageOp(io: StorageIo, args: string[]): Promise<void> {
   }
 
   const sub = words[1];
+  if (sub === 'open') {
+    if (words.length > 2) { io.say(`usage: storage ${id} open\n`); return; }
+    let s: AgentStorageStatus;
+    try {
+      s = await io.ag.storage.open(sealId);
+    } catch (e) {
+      refuseLine(io, e, id);
+      return;
+    }
+    if (json) { io.say(`${JSON.stringify(s)}\n`); return; }
+    if (!s.account) { io.say(`the attestor opened no storage account for this agent — try again in a minute\n`); return; }
+    io.say(`storage  ${s.account}\n`);
+    io.say(`send whoever pays: storage offer ${s.account} <dollars>\n`);
+    return;
+  }
+
   if (sub === 'card') {
     const parsed = parseCardArgs(words.slice(2));
     if (!parsed) { io.say(`usage: storage ${id} card [dollars] [from=<0G account id>]\n`); return; }
@@ -278,7 +294,7 @@ export async function storageOp(io: StorageIo, args: string[]): Promise<void> {
     return;
   }
 
-  io.say(`usage: storage [id] [card [dollars] [from=<0G account id>] | accept <offer id>] | offer <storage account id> [dollars] [from=<0G account id>]\n`);
+  io.say(`usage: storage [id] [open | card [dollars] [from=<0G account id>] | accept <offer id>] | offer <storage account id> [dollars] [from=<0G account id>]\n`);
 }
 
 export async function askStorageCardAtDeploy(io: { ask: (q: string) => Promise<string>; attestorConfig(): Promise<{ storage?: unknown } | null> }): Promise<number | null> {
