@@ -176,23 +176,23 @@ func (a *readAhead) tells(came func()) {
 	a.came = came
 }
 
-func (a *readAhead) take(ctx context.Context, root string) ([]byte, bool) {
+func (a *readAhead) take(ctx context.Context, root string) (content []byte, err error, was bool) {
 	if a == nil {
-		return nil, false
+		return nil, nil, false
 	}
 	a.mu.Lock()
 	run := a.runs[root]
 	delete(a.runs, root)
 	a.mu.Unlock()
 	if run == nil {
-		return nil, false
+		return nil, nil, false
 	}
 	defer a.room.Release(run.size)
 	select {
 	case <-run.done:
-		return run.got, run.err == nil
+		return run.got, run.err, run.err == nil || a.ctx.Err() == nil
 	case <-ctx.Done():
-		return nil, false
+		return nil, ctx.Err(), true
 	}
 }
 

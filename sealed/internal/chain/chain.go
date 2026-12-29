@@ -236,9 +236,34 @@ func (c *Client) IntelligentDatasOfAt(ctx context.Context, agentID, block *big.I
 	return arr, nil
 }
 
-// OwnerOf returns the ERC-721 NFT owner of agentID.
+// OwnerOf returns the ERC-721 NFT owner of agentID, never from a block before
+// the one NotBefore names.
 func (c *Client) OwnerOf(ctx context.Context, agentID *big.Int) (common.Address, error) {
-	return c.ownerAt(ctx, agentID, nil)
+	data, err := c.abi.Pack("ownerOf", agentID)
+	if err != nil {
+		return common.Address{}, err
+	}
+	floor := c.floor.Load()
+	behind := func(block uint64) error {
+		return fmt.Errorf("%w: at block %d, and the agent was read at block %d", ErrBehind, block, floor)
+	}
+	if block, replies, err := c.askAtOnce(ctx, []question{{Target: c.contract, CallData: data}}); err == nil && replies[0].Success {
+		if block < floor {
+			return common.Address{}, behind(block)
+		}
+		return addressIn(replies[0].ReturnData, "ownerOf")
+	}
+	if floor == 0 {
+		return c.ownerAt(ctx, agentID, nil)
+	}
+	head, err := c.eth.BlockNumber(ctx)
+	if err != nil {
+		return common.Address{}, fmt.Errorf("block number: %w", err)
+	}
+	if head < floor {
+		return common.Address{}, behind(head)
+	}
+	return c.ownerAt(ctx, agentID, new(big.Int).SetUint64(head))
 }
 
 func (c *Client) ownerAt(ctx context.Context, agentID, block *big.Int) (common.Address, error) {

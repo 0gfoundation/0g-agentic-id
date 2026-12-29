@@ -18,19 +18,23 @@ RUN set -eu; \
     install -d -o agent -g agent -m 0700 "/opt/0g-harness-cache/$HARNESS" /tmp/agent; \
     for run in first second; do \
       setpriv --reuid=agent --regid=agent --clear-groups env HOME=/tmp/agent TMPDIR=/tmp/agent \
-        NODE_COMPILE_CACHE="/opt/0g-harness-cache/$HARNESS" node /tmp/smoke.mjs "/opt/0g-harness/$HARNESS"; \
+        COMPILE_INTO="/opt/0g-harness-cache/$HARNESS" node /tmp/smoke.mjs "/opt/0g-harness/$HARNESS"; \
     done; \
     chown -R root:root "/opt/0g-harness-cache/$HARNESS"; \
     chmod -R u=rwX,go=rX "/opt/0g-harness-cache/$HARNESS"; \
-    test -n "$(find "/opt/0g-harness-cache/$HARNESS" -type f -print -quit)"; \
+    test "$(find "/opt/0g-harness-cache/$HARNESS" -type f | wc -l)" -gt 200; \
     test -z "$(find /opt/0g-harness /opt/0g-harness-cache /var/lib/loader ! -user root -print -quit)"; \
     test -z "$(find /opt/0g-harness /opt/0g-harness-cache /var/lib/loader ! -type l -perm /022 -print -quit)"
 
 FROM ${BASE}
+RUN rm -rf /usr/local/lib/sealed-browser-mcp
 COPY images/harness/browser/src /usr/local/lib/sealed-browser-mcp/src
-RUN chown -R root:root /usr/local/lib/sealed-browser-mcp/src \
- && chmod -R u=rwX,go=rX /usr/local/lib/sealed-browser-mcp/src \
- && chmod 0755 /usr/local/lib/sealed-browser-mcp/src/main.mjs
+COPY images/harness/browser/ui /usr/local/lib/sealed-browser-mcp/ui
+COPY images/harness/browser/vendor /usr/local/lib/sealed-browser-mcp/vendor
+RUN chown -R root:root /usr/local/lib/sealed-browser-mcp \
+ && chmod -R u=rwX,go=rX /usr/local/lib/sealed-browser-mcp \
+ && chmod 0755 /usr/local/lib/sealed-browser-mcp/src/main.mjs \
+ && test "$(readlink -f /usr/local/bin/sealed-browser-mcp)" = /usr/local/lib/sealed-browser-mcp/src/main.mjs
 COPY --from=layers /var/lib/loader /var/lib/loader
 COPY --from=layers /opt/0g-harness /opt/0g-harness
 COPY --from=layers /opt/0g-harness-cache /opt/0g-harness-cache

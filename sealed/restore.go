@@ -104,8 +104,8 @@ func (e *decryptedEntry) read(ctx context.Context) error {
 }
 
 func (e *decryptedEntry) fetch(ctx context.Context, what, root string) ([]byte, error) {
-	if content, ok := e.ahead.take(ctx, root); ok {
-		return content, nil
+	if content, err, was := e.ahead.take(ctx, root); was {
+		return content, err
 	}
 	return fetch(ctx, what, root, e.DataKey, e.At)
 }

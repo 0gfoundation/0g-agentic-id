@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -17,6 +16,7 @@ import (
 	"seal-verify/internal/inference"
 	"seal-verify/internal/layers"
 	"seal-verify/internal/logger"
+	"seal-verify/internal/provision"
 	"seal-verify/internal/uploader"
 )
 
@@ -25,7 +25,10 @@ const (
 	viewStaysFresh   = 10 * time.Second
 )
 
-var mintLook = 500 * time.Millisecond
+var (
+	mintLook   = 500 * time.Millisecond
+	openWithin = 90 * time.Second
+)
 
 type later[T any] struct {
 	done chan struct{}
@@ -57,8 +60,35 @@ type opened struct {
 	of     chain.Subject
 }
 
+type opening struct {
+	*later[opened]
+	mu     sync.Mutex
+	failed error
+}
+
+func (o *opening) fails(err error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.failed = err
+}
+
+func (o *opening) within(ctx context.Context, limit time.Duration) (opened, error) {
+	ctx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	got, err := o.wait(ctx)
+	if err == nil || ctx.Err() == nil {
+		return got, err
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.failed != nil {
+		err = o.failed
+	}
+	return got, transient(fmt.Errorf("the chain could not be read within %s: %w", limit, err))
+}
+
 type headStart struct {
-	chain *later[opened]
+	chain *opening
 	end   context.CancelFunc
 }
 
@@ -74,23 +104,26 @@ func beginBoot(cfg *config.Bootstrap) *headStart {
 	return h
 }
 
-func openAhead(ctx context.Context, rpcURL, contractHex, sealIDHex, validator string) *later[opened] {
-	return ahead(func() (opened, error) {
+func openAhead(ctx context.Context, rpcURL, contractHex, sealIDHex, validator string) *opening {
+	o := &opening{}
+	o.later = ahead(func() (opened, error) {
 		seal, err := chain.HexSealID(sealIDHex)
 		if err != nil {
 			return opened{}, err
 		}
 		of := chain.Subject{Seal: seal, Validator: common.HexToAddress(validator)}
-		for failed := 1; ; failed++ {
+		for {
 			c, view, err := chain.Open(ctx, rpcURL, contractHex, of)
 			if err == nil {
 				return opened{client: c, view: view, of: of}, nil
 			}
-			if failed == readsThatMayFail || !waited(ctx, chain.ReadPause) {
+			o.fails(err)
+			if !waited(ctx, chain.ReadPause) {
 				return opened{}, transient(err)
 			}
 		}
 	})
+	return o
 }
 
 func waited(ctx context.Context, d time.Duration) bool {
@@ -197,6 +230,20 @@ func (b bootLists) Versions(ctx context.Context, kind [32]byte) ([][32]byte, err
 	return b.now().Versions(ctx, kind)
 }
 
+type bootWants struct {
+	notBefore uint64
+	owner     string
+	askedFrom time.Time
+}
+
+func wantsOf(prov provision.Result, sealID string) bootWants {
+	want := bootWants{notBefore: max(prov.CommitBlock, lastSeenBlock(sealID)), owner: prov.Owner}
+	if want.owner == "" {
+		want.askedFrom = time.Now()
+	}
+	return want
+}
+
 func (o opened) missing(v chain.View, owner string) string {
 	switch floor := o.client.Floor(); {
 	case v.Block < floor:
@@ -207,13 +254,13 @@ func (o opened) missing(v chain.View, owner string) string {
 	return ""
 }
 
-func (o opened) current(ctx context.Context, owner string) (chain.View, error) {
+func (o opened) current(ctx context.Context, want bootWants) (chain.View, error) {
 	view := o.view
 	var behind time.Time
 	told, failed := false, 0
 	for {
 		pause := chain.ReadPause
-		missing := o.missing(view, owner)
+		missing := o.missing(view, want.owner)
 		switch {
 		case !view.Minted():
 			if !told {
@@ -228,7 +275,7 @@ func (o opened) current(ctx context.Context, owner string) (chain.View, error) {
 			if time.Since(behind) > floorTimeout {
 				return view, fmt.Errorf("%w: %s", chain.ErrBehind, missing)
 			}
-		case time.Since(view.At) < viewStaysFresh:
+		case time.Since(view.At) < viewStaysFresh && !view.At.Before(want.askedFrom):
 			return view, nil
 		default:
 			pause = 0
@@ -250,14 +297,11 @@ func (o opened) current(ctx context.Context, owner string) (chain.View, error) {
 	}
 }
 
-func bootstrapFrom(from *later[opened], agentSealPriv []byte, agentKEM *hybridkem.Key, fallbackIndexer string, notBefore uint64, owner string, onOpen func(context.Context, *chain.Client, chain.View)) (res *chainBootstrapResult, err error) {
+func bootstrapFrom(from *opening, agentSealPriv []byte, agentKEM *hybridkem.Key, fallbackIndexer string, want bootWants, onOpen func(context.Context, *chain.Client, chain.View)) (res *chainBootstrapResult, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), bootstrapTimeout)
 	defer cancel()
-	o, err := from.wait(ctx)
+	o, err := from.within(ctx, openWithin)
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
-			err = transient(err)
-		}
 		return nil, err
 	}
 	defer func() {
@@ -268,11 +312,12 @@ func bootstrapFrom(from *later[opened], agentSealPriv []byte, agentKEM *hybridke
 	if onOpen != nil {
 		onOpen(ctx, o.client, o.view)
 	}
-	o.client.NotBefore(notBefore)
-	view, err := o.current(ctx, owner)
+	o.client.NotBefore(want.notBefore)
+	view, err := o.current(ctx, want)
 	if err != nil {
 		return nil, transient(err)
 	}
+	o.client.NotBefore(view.Block)
 	logger.Logf("OK   minted agent_id: %s", view.AgentID)
 	logger.Logf("OK   intelligent_datas: %d entries with their sealedKeys (block %d)", len(view.Entries), view.Block)
 	entries := make([]decryptedEntry, 0, len(view.Entries))

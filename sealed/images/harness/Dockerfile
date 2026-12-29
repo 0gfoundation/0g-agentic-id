@@ -126,9 +126,10 @@ RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o bootstrap . \
 # not a boot.
 #
 # Of node_modules it leaves out what nothing reads at run time: type
-# declarations, source maps, sources and documents (licences stay), and the
-# prebuilt modules of other systems. smoke.mjs then starts the harness from
-# what is left, against no model, until it takes messages.
+# declarations, source maps, sources in C and TypeScript, and the prebuilt
+# modules of other systems. Documents stay: they hold licences, and a skill or a
+# prompt is one. smoke.mjs then starts the harness from what is left, as a user
+# who can change none of it, against no model, until it takes messages.
 #
 # The package is the installed directory as a deterministic tar (names
 # sorted, owner 0, mtime 0, hard links stored as files, gzip without a
@@ -155,11 +156,11 @@ RUN npm install -g --no-fund --no-audit "${HARNESS_REF}" \
  && if [ -z "$WANT" ] || [ "$GOT" != "$WANT" ]; then echo "installed 0g-harness $GOT but whitelist.go records $WANT" >&2; exit 1; fi \
  && echo "packaging 0g-harness $GOT with DSH $(node -p "require('$H/node_modules/@deepseek-ai/dsh-agent/package.json').version")" \
  && find "$H/node_modules" -type d \( -path '*/prebuilds/win32*' -o -path '*/prebuilds/darwin*' \) -prune -exec rm -rf {} + \
- && find "$H/node_modules" -type f \( -name '*.map' -o -name '*.ts' -o -name '*.mts' -o -name '*.cts' -o -name '*.tsx' -o -name '*.md' -o -name '*.markdown' -o -name '*.flow' -o -name '*.pdb' -o -name '*.exe' -o -name '*.cc' -o -name '*.c' -o -name '*.h' \) \
-      ! -iname 'licen[sc]e*' ! -iname 'notice*' ! -iname 'copying*' -delete \
+ && find "$H/node_modules" -type f \( -name '*.map' -o -name '*.ts' -o -name '*.mts' -o -name '*.cts' -o -name '*.tsx' -o -name '*.flow' -o -name '*.pdb' -o -name '*.exe' -o -name '*.cc' -o -name '*.c' -o -name '*.h' \) -delete \
  && find "$H/node_modules" -type d -empty -delete \
  && echo "the package holds $(find "$H" -type f | wc -l) files, $(du -sm "$H" | cut -f1) MB" \
- && node /tmp/smoke.mjs "$H" \
+ && install -d -o nobody -g nogroup -m 0700 /tmp/smoke \
+ && setpriv --reuid=nobody --regid=nogroup --clear-groups env HOME=/tmp/smoke TMPDIR=/tmp/smoke node /tmp/smoke.mjs "$H" \
  && if [ -n "$(find "$H" ! -type d ! -type f ! -type l)" ]; then echo "the package holds an entry that is not a directory, file or link" >&2; exit 1; fi \
  && if [ -n "$(find "$H" -type l -lname '/*')" ]; then echo "the package holds a link with an absolute target" >&2; exit 1; fi \
  && (cd "$H" && find . -type l | while read -r l; do r="$(realpath -m --relative-to=. "$(dirname "$l")/$(readlink "$l")")"; case "$r" in ..|../*) echo "link $l leaves the package" >&2; exit 1;; esac; done) \

@@ -269,8 +269,7 @@ func runMainPipeline(cfg *config.Bootstrap, adapter manager.Adapter, agent *stat
 		}
 		cfg.VerifiedFeedbackAddr = provenValidator(ctx, c, view, cfg.VerifiedFeedbackAddr)
 	}
-	notBefore := max(prov.CommitBlock, lastSeenBlock(cfg.Attestation.SealID))
-	res, err := bootstrapFrom(boot.chain, agentSealPriv, prov.AgentKEM, cfg.FallbackIndexer, notBefore, prov.Owner, onOpen)
+	res, err := bootstrapFrom(boot.chain, agentSealPriv, prov.AgentKEM, cfg.FallbackIndexer, wantsOf(prov, cfg.Attestation.SealID), onOpen)
 	if err != nil {
 		logger.Logf("FAIL bootstrap: %v", err)
 		report.Status(cfg.AttestorURL, agentSealPriv, cfg.Attestation.SealID, startFailureLevel(cfg, err), "bootstrap: "+err.Error(), cfg.StatusBinding)
@@ -1404,16 +1403,16 @@ func prepared(adapter framework.Framework, changed func()) bool {
 		return false
 	}
 	asked := time.Now()
-	ask := func(within time.Duration) error {
-		ctx, cancel := context.WithTimeout(context.Background(), within)
-		defer cancel()
+	ask := func(ctx context.Context) error {
 		err := p.Prepared(ctx)
 		if err == nil {
 			logger.Logf("OK   %s takes messages (%s after it opened)", adapter.Name(), time.Since(asked).Round(time.Millisecond))
 		}
 		return err
 	}
-	err := ask(preparedWithin)
+	ctx, cancel := context.WithTimeout(context.Background(), preparedWithin)
+	defer cancel()
+	err := ask(ctx)
 	if errors.Is(err, framework.ErrNoReadySignal) {
 		return false
 	}
@@ -1424,7 +1423,7 @@ func prepared(adapter framework.Framework, changed func()) bool {
 	currentStatus.NotReady(takesNoMessages)
 	go func() {
 		for err != nil && !errors.Is(err, framework.ErrNoReadySignal) {
-			err = ask(preparedWithin)
+			err = ask(context.Background())
 		}
 		if currentStatus.NotReady("") {
 			changed()

@@ -41,27 +41,33 @@ func TestReadAhead_ANewContainerReadsAllRolesAtOnce(t *testing.T) {
 	}
 }
 
-func TestReadAhead_WhatFailedAheadIsReadInItsTurn(t *testing.T) {
+func TestReadAhead_WhatCameOfItIsHandedOutOnce(t *testing.T) {
 	a := testReadAhead(t, 10)
-	a.start("0x1", 0, func() ([]byte, error) { return nil, errors.New("away") })
+	away := errors.New("away")
+	a.start("0x1", 0, func() ([]byte, error) { return nil, away })
 	a.start("0x2", 0, func() ([]byte, error) { return []byte("two"), nil })
-	if _, ok := a.take(context.Background(), "0x1"); ok {
-		t.Fatal("a read that failed passes for one that did not")
+	if _, err, was := a.take(context.Background(), "0x1"); !was || err != away {
+		t.Fatalf("a read that failed after all its tries is made again: %v %v", err, was)
 	}
-	if got, ok := a.take(context.Background(), "0x2"); !ok || string(got) != "two" {
-		t.Fatalf("%q %v", got, ok)
+	if got, err, was := a.take(context.Background(), "0x2"); !was || err != nil || string(got) != "two" {
+		t.Fatalf("%q %v %v", got, err, was)
 	}
-	if _, ok := a.take(context.Background(), "0x2"); ok {
+	if _, _, was := a.take(context.Background(), "0x2"); was {
 		t.Fatal("handed out twice")
 	}
-	if _, ok := (*readAhead)(nil).take(context.Background(), "0x2"); ok {
+	if _, _, was := (*readAhead)(nil).take(context.Background(), "0x2"); was {
 		t.Fatal("nothing was read ahead")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	a.start("0x3", 0, func() ([]byte, error) { <-a.ctx.Done(); return nil, a.ctx.Err() })
-	if _, ok := a.take(ctx, "0x3"); ok {
-		t.Fatal("took what never came")
+	if got, err, was := a.take(ctx, "0x3"); !was || err == nil || got != nil {
+		t.Fatalf("took what never came: %q %v %v", got, err, was)
+	}
+	a.start("0x4", 0, func() ([]byte, error) { <-a.ctx.Done(); return nil, a.ctx.Err() })
+	a.end()
+	if _, _, was := a.take(context.Background(), "0x4"); was {
+		t.Fatal("what the end of the reading cut off is not read any more")
 	}
 }
 
@@ -113,7 +119,7 @@ func TestReadAhead_EndsWithTheBoot(t *testing.T) {
 		t.Fatal("no room")
 	}
 	a.start("0x2", 5, func() ([]byte, error) { t.Error("a read began after the end"); return nil, nil })
-	if _, ok := a.take(context.Background(), "0x2"); ok {
+	if _, _, was := a.take(context.Background(), "0x2"); was {
 		t.Fatal("took from what is closed")
 	}
 	if !a.room.TryAcquire(10) {
@@ -167,8 +173,8 @@ func TestReadAhead_ReadsInOrderAndTellsWhatCame(t *testing.T) {
 		})
 	}
 	close(hold)
-	if got, ok := a.take(context.Background(), "0x4"); !ok || string(got) != "0x4" {
-		t.Fatalf("%q %v", got, ok)
+	if got, err, was := a.take(context.Background(), "0x4"); !was || err != nil || string(got) != "0x4" {
+		t.Fatalf("%q %v %v", got, err, was)
 	}
 	if fmt.Sprint(order) != "[0x1 0x2 0x3 0x4]" {
 		t.Fatalf("read in the order %v", order)

@@ -154,8 +154,7 @@ func HarnessFailed(hash string) bool {
 }
 
 // PrunePackages removes the unpacked packages none of keep names, and what
-// an install cut off left behind (CleanCutOffInstalls). Only while no
-// install runs.
+// an install cut off left behind (CleanCutOffInstalls).
 func PrunePackages(keep ...string) {
 	packagePins.Lock()
 	defer packagePins.Unlock()
@@ -192,10 +191,16 @@ func PrunePackages(keep ...string) {
 // harnessTempPrefix names InstallHarness's temporary directories.
 const harnessTempPrefix = "harness-"
 
+var installing sync.RWMutex
+
 // CleanCutOffInstalls removes what an install a stop or a crash cut off left
 // behind: stage directories under PackagesDir and the downloads' temporary
-// directories. Only while no install runs (at boot).
+// directories. While an install runs it leaves everything as it is.
 func CleanCutOffInstalls() {
+	if !installing.TryLock() {
+		return
+	}
+	defer installing.Unlock()
 	if entries, err := privsep.ReadDir(PackagesDir); err == nil {
 		for _, e := range entries {
 			if strings.HasPrefix(e.Name(), ".install-") {
@@ -215,6 +220,8 @@ func CleanCutOffInstalls() {
 // never unpacked. The unpacked tree is moved into place only once complete.
 // A package already in place is left as it is.
 func InstallHarness(r io.Reader, hash string) error {
+	installing.RLock()
+	defer installing.RUnlock()
 	if HarnessInstalled(hash) {
 		return nil
 	}

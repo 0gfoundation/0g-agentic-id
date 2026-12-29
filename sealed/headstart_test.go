@@ -22,10 +22,17 @@ import (
 	"seal-verify/internal/chain/chaintest"
 	"seal-verify/internal/hybridkem"
 	"seal-verify/internal/layers"
+	"seal-verify/internal/provision"
 )
 
 func chainBootstrap(rpcURL, contractHex, sealIDHex string, agentSealPriv []byte, agentKEM *hybridkem.Key, fallbackIndexer string, notBefore uint64, onOpen func(context.Context, *chain.Client, chain.View)) (*chainBootstrapResult, error) {
-	return bootstrapFrom(openAhead(context.Background(), rpcURL, contractHex, sealIDHex, ""), agentSealPriv, agentKEM, fallbackIndexer, notBefore, "", onOpen)
+	ctx, cancel := context.WithCancel(context.Background())
+	from := openAhead(ctx, rpcURL, contractHex, sealIDHex, "")
+	defer func() {
+		cancel()
+		_, _ = from.wait(context.Background())
+	}()
+	return bootstrapFrom(from, agentSealPriv, agentKEM, fallbackIndexer, bootWants{notBefore: notBefore}, onOpen)
 }
 
 const aSealID = "0x00000000000000000000000000000000000000000000000000000000000000a1"
@@ -143,14 +150,24 @@ func (n *bootNode) serve(t *testing.T) string {
 
 func quickly(t *testing.T) {
 	t.Helper()
-	pause, look, floor := chain.ReadPause, mintLook, floorTimeout
+	pause, look, floor, within := chain.ReadPause, mintLook, floorTimeout, openWithin
 	chain.ReadPause, mintLook = time.Millisecond, time.Millisecond
-	t.Cleanup(func() { chain.ReadPause, mintLook, floorTimeout = pause, look, floor })
+	t.Cleanup(func() { chain.ReadPause, mintLook, floorTimeout, openWithin = pause, look, floor, within })
+}
+
+func openFor(t *testing.T, url string) *opening {
+	ctx, cancel := context.WithCancel(context.Background())
+	from := openAhead(ctx, url, modelContract, aSealID, "")
+	t.Cleanup(func() {
+		cancel()
+		_, _ = from.wait(context.Background())
+	})
+	return from
 }
 
 func (n *bootNode) boot(t *testing.T, notBefore uint64) (*chainBootstrapResult, error) {
 	t.Helper()
-	return chainBootstrap(n.serve(t), modelContract, aSealID, make([]byte, 32), nil, "http://indexer", notBefore, nil)
+	return bootstrapFrom(openFor(t, n.serve(t)), make([]byte, 32), nil, "http://indexer", bootWants{notBefore: notBefore}, nil)
 }
 
 func TestBootstrap_WaitsForTheMint(t *testing.T) {
@@ -189,7 +206,7 @@ func TestBootstrap_WaitsForTheOwnerItWasStartedFor(t *testing.T) {
 	quickly(t)
 	n := &bootNode{block: 100, soldAt: 140, grows: 1}
 	bootFor := func(owner string) (*chainBootstrapResult, error) {
-		return bootstrapFrom(openAhead(context.Background(), n.serve(t), modelContract, aSealID, ""), make([]byte, 32), nil, "http://indexer", 0, owner, nil)
+		return bootstrapFrom(openFor(t, n.serve(t)), make([]byte, 32), nil, "http://indexer", bootWants{owner: owner}, nil)
 	}
 	if res, err := bootFor(strings.ToLower(buyer.Hex())); err != nil || res.owner != buyer.Hex() || res.view.Block < 140 {
 		t.Fatalf("%v, %v", res, err)
@@ -203,15 +220,68 @@ func TestBootstrap_WaitsForTheOwnerItWasStartedFor(t *testing.T) {
 func TestBootstrap_ReadsAgainWhatGotOldWhileItWaited(t *testing.T) {
 	quickly(t)
 	n := &bootNode{block: 100, grows: 1}
-	from := openAhead(context.Background(), n.serve(t), modelContract, aSealID, "")
+	from := openFor(t, n.serve(t))
 	first, err := from.wait(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
 	from.got.view.At = time.Now().Add(-viewStaysFresh)
-	res, err := bootstrapFrom(from, make([]byte, 32), nil, "http://indexer", 0, "", nil)
+	res, err := bootstrapFrom(from, make([]byte, 32), nil, "http://indexer", bootWants{}, nil)
 	if err != nil || res.view.Block <= first.view.Block {
 		t.Fatalf("block %d after %d: %v", res.view.Block, first.view.Block, err)
+	}
+}
+
+func TestBootstrap_AnAttestorThatNamesNoOwnerGetsAReadingFromAfterItsAnswer(t *testing.T) {
+	quickly(t)
+	for named, block := range map[string]uint64{common.BigToAddress(big.NewInt(100)).Hex(): 100, "": 101} {
+		n := &bootNode{block: 100}
+		from := openFor(t, n.serve(t))
+		if _, err := from.wait(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		n.mu.Lock()
+		n.block = 101
+		n.mu.Unlock()
+		want := wantsOf(provision.Result{Owner: named}, aSealID)
+		res, err := bootstrapFrom(from, make([]byte, 32), nil, "http://indexer", want, nil)
+		if err != nil || res.view.Block != block {
+			t.Fatalf("owner %q: %+v, %v", named, res, err)
+		}
+	}
+}
+
+func TestBootstrap_AnOutageThatEndsBeforeTheKeyComesCostsNothing(t *testing.T) {
+	quickly(t)
+	n := &bootNode{block: 100, fails: 3 * readsThatMayFail}
+	from := openFor(t, n.serve(t))
+	if _, err := from.wait(context.Background()); err != nil {
+		t.Fatalf("it gave up: %v", err)
+	}
+	if res, err := bootstrapFrom(from, make([]byte, 32), nil, "http://indexer", bootWants{}, nil); err != nil || res.agentID.Int64() != 42 {
+		t.Fatalf("%v, %v", res, err)
+	}
+}
+
+func TestOwnerOf_BelievesNoNodeFromBeforeTheBoot(t *testing.T) {
+	quickly(t)
+	n := &bootNode{block: 150, soldAt: 140}
+	want := bootWants{owner: buyer.Hex()}
+	res, err := bootstrapFrom(openFor(t, n.serve(t)), make([]byte, 32), nil, "http://indexer", want, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ask := func(block uint64) (common.Address, error) {
+		n.mu.Lock()
+		n.block = block
+		n.mu.Unlock()
+		return res.client.OwnerOf(context.Background(), res.agentID)
+	}
+	if owner, err := ask(139); !errors.Is(err, chain.ErrBehind) {
+		t.Fatalf("a node from before the sale says %s, %v", owner, err)
+	}
+	if owner, err := ask(150); err != nil || owner != buyer {
+		t.Fatalf("%s, %v", owner, err)
 	}
 }
 
@@ -221,8 +291,9 @@ func TestBootstrap_OutlastsANodeThatFails(t *testing.T) {
 	if _, err := n.boot(t, 0); err != nil {
 		t.Fatal(err)
 	}
+	openWithin = 50 * time.Millisecond
 	n = &bootNode{block: 100, fails: 1 << 20}
-	if res, err := n.boot(t, 0); err == nil || res != nil || !isTransient(err) {
+	if res, err := n.boot(t, 0); err == nil || res != nil || !isTransient(err) || !strings.Contains(err.Error(), "502") {
 		t.Fatalf("%v, %v", res, err)
 	}
 }
@@ -231,14 +302,14 @@ func TestBootstrap_ANodeThatFailsWhileTheMintIsAwaitedIsAskedOn(t *testing.T) {
 	quickly(t)
 	n := &bootNode{block: 100, mintedAt: 101}
 	url := n.serve(t)
-	from := openAhead(context.Background(), url, modelContract, aSealID, "")
+	from := openFor(t, url)
 	if _, err := from.wait(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	n.mu.Lock()
 	n.fails, n.grows = 4*readsThatMayFail, 1
 	n.mu.Unlock()
-	if res, err := bootstrapFrom(from, make([]byte, 32), nil, "http://indexer", 0, "", nil); err != nil || res.agentID.Int64() != 42 {
+	if res, err := bootstrapFrom(from, make([]byte, 32), nil, "http://indexer", bootWants{}, nil); err != nil || res.agentID.Int64() != 42 {
 		t.Fatalf("%v, %v", res, err)
 	}
 }

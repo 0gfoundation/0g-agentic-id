@@ -142,9 +142,12 @@ unpacks the harness package this container ran last or, in a new one, the newest
 listed. None of it is used unchecked:
 - What was read of the chain counts only when it is of the block of the last save
   or a later one, names the owner the attestor checked this boot against
-  (`owner` in the answer), and is at most 10 seconds old. Otherwise the chain is
-  read again, for two minutes at most; then the boot ends with a cause outside the
-  version. An agent that is not minted yet is looked for every half second.
+  (`owner` in the answer), and was asked for at most 10 seconds ago; when the
+  attestor names no owner, only what was asked for after its answer. Otherwise the
+  chain is read again, for two minutes at most; then the boot ends with a cause
+  outside the version. An agent that is not minted yet is looked for every half
+  second. From then on no node that is behind this reading is believed about the
+  owner either.
 - A package runs only after the harness list has been read and names it.
 
 The chain is asked in two calls, through Multicall3
@@ -157,7 +160,8 @@ once from 0G Storage v2 and 8 from v1, with at most 32 MB waiting. What is
 written, and that it fits its hash, is decided as before, one file after another.
 The first data of a new agent and of its clones comes from the attestor while the
 storage does not have it yet (`first_data` in its answer, `firstdata.go`); it has
-to have the root the chain names, and else the storage is read.
+to have the root the chain names. When the attestor does not hand it over, the
+storage is read, and the two are asked in turn until one of them has it.
 
 **The harness says when it takes messages.** Until then the agent is not reported
 as running. When it has not said so after a minute, the agent is reported as

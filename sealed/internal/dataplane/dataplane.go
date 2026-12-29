@@ -139,8 +139,8 @@ func NewDataKey() ([]byte, error) {
 
 func Download(ctx context.Context, root string, at Location) ([]byte, error) {
 	if !at.V2 {
-		if blob, ok := fromKeeper(ctx, root); ok {
-			return blob, nil
+		if isKept(root) {
+			return downloadKept(ctx, root, at)
 		}
 		return downloadV1(ctx, root, at.Indexer, at.attempts())
 	}

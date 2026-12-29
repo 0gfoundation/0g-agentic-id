@@ -589,8 +589,10 @@ func (a *Adapter) Readiness(ctx context.Context) error {
 }
 
 const (
-	listenLook = 25 * time.Millisecond
-	readyLook  = 50 * time.Millisecond
+	listenLook    = 25 * time.Millisecond
+	readyLook     = 50 * time.Millisecond
+	readyLongLook = time.Second
+	readySoon     = 10 * time.Second
 )
 
 var readyURL = fmt.Sprintf("http://127.0.0.1:%d/readyz", bridgePort)
@@ -598,6 +600,7 @@ var readyURL = fmt.Sprintf("http://127.0.0.1:%d/readyz", bridgePort)
 func (a *Adapter) Prepared(ctx context.Context) error {
 	client := &http.Client{Timeout: 3 * time.Second}
 	said := errors.New("no answer yet")
+	began, look := time.Now(), readyLook
 	for {
 		status, err := readyStatus(ctx, client)
 		switch {
@@ -610,10 +613,13 @@ func (a *Adapter) Prepared(ctx context.Context) error {
 		default:
 			return framework.ErrNoReadySignal
 		}
+		if time.Since(began) > readySoon {
+			look = readyLongLook
+		}
 		select {
 		case <-ctx.Done():
 			return fmt.Errorf("harness.Prepared: %w: %w", ctx.Err(), said)
-		case <-time.After(readyLook):
+		case <-time.After(look):
 		}
 	}
 }

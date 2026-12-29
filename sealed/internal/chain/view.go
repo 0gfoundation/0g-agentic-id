@@ -170,9 +170,10 @@ func (c *Client) openAtOnce(ctx context.Context, conn *rpc.Client, of Subject) (
 }
 
 func (c *Client) Look(ctx context.Context, of Subject) (View, error) {
+	asked := time.Now()
 	first, err := c.first(ctx, of)
 	if err == nil && first.agentID == nil {
-		return View{At: time.Now(), Unlisted: errNotAsked}, nil
+		return View{At: asked, Unlisted: errNotAsked}, nil
 	}
 	if err == nil {
 		var v View
@@ -268,11 +269,12 @@ func (c *Client) rest(ctx context.Context, of Subject, f facts) (View, error) {
 			asked = append(asked, question{Target: f.registry, CallData: append(slices.Clone(listedSelector), kind[:]...)})
 		}
 	}
+	v.At = time.Now()
 	block, replies, err := c.askAtOnce(ctx, asked)
 	if err != nil {
 		return View{}, err
 	}
-	v.At, v.Block = time.Now(), block
+	v.Block = block
 	if v.Minted() {
 		if err := c.takeAgent(&v, replies[:lists]); err != nil {
 			return View{}, err
@@ -365,6 +367,7 @@ func (c *Client) lookOneByOne(ctx context.Context, of Subject) (v View, err erro
 	if toldOneByOne.CompareAndSwap(false, true) {
 		logger.Logf("the chain node does not answer everything at once; asking one by one")
 	}
+	asked := time.Now()
 	id, err := c.GetAgentIdBySealId(ctx, of.Seal)
 	if err != nil {
 		return View{}, fmt.Errorf("getAgentIdBySealId: %w", err)
@@ -402,6 +405,6 @@ func (c *Client) lookOneByOne(ctx context.Context, of Subject) (v View, err erro
 			return View{}, err
 		}
 	}
-	v.At = time.Now()
+	v.At = asked
 	return v, nil
 }

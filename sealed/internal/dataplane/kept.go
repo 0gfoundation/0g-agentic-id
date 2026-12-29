@@ -28,11 +28,39 @@ func Kept(roots []string, ask Keeper) {
 	}
 }
 
+func isKept(root string) bool {
+	kept.RLock()
+	defer kept.RUnlock()
+	return kept.ask != nil && kept.roots[strings.ToLower(root)]
+}
+
+func downloadKept(ctx context.Context, root string, at Location) (blob []byte, err error) {
+	for i := range at.attempts() {
+		if i > 0 {
+			if err := keptPause(ctx, i); err != nil {
+				return nil, err
+			}
+		}
+		if blob, ok := fromKeeper(ctx, root); ok {
+			return blob, nil
+		}
+		if blob, err = fromStorage(ctx, root, at.Indexer, 1); err == nil || ctx.Err() != nil {
+			return blob, err
+		}
+	}
+	return nil, err
+}
+
+var (
+	fromStorage = downloadV1
+	keptPause   = func(ctx context.Context, attempt int) error { return backoff(ctx, min(attempt, 3)) }
+)
+
 func fromKeeper(ctx context.Context, root string) ([]byte, bool) {
 	kept.RLock()
-	ask, has := kept.ask, kept.roots[strings.ToLower(root)]
+	ask := kept.ask
 	kept.RUnlock()
-	if ask == nil || !has {
+	if ask == nil {
 		return nil, false
 	}
 	blob, err := ask(ctx, root)

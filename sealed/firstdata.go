@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,16 +14,20 @@ import (
 )
 
 const (
-	firstDataTries   = 3
+	firstDataTries   = 2
 	firstDataMaxSize = 32 << 20
 )
 
-var firstDataPause = 300 * time.Millisecond
+var (
+	firstDataPause  = 300 * time.Millisecond
+	firstDataWithin = 15 * time.Second
+)
 
 func firstDataFrom(attestorURL string) dataplane.Keeper {
 	return func(ctx context.Context, root string) (blob []byte, err error) {
 		for try := 1; ; try++ {
-			if blob, err = firstData(ctx, attestorURL, root); err == nil || try == firstDataTries || !waited(ctx, firstDataPause) {
+			blob, err = firstData(ctx, attestorURL, root)
+			if err == nil || try == firstDataTries || errors.Is(err, context.DeadlineExceeded) || !waited(ctx, firstDataPause) {
 				return blob, err
 			}
 		}
@@ -30,6 +35,8 @@ func firstDataFrom(attestorURL string) dataplane.Keeper {
 }
 
 func firstData(ctx context.Context, attestorURL, root string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, firstDataWithin)
+	defer cancel()
 	client, err := attestorhttp.Client(attestorURL)
 	if err != nil {
 		return nil, err

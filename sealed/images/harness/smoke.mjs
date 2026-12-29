@@ -31,7 +31,7 @@ const harness = spawn(process.execPath, [join(root, 'bin/0g-harness.mjs')], {
     SEAL_MODEL_API_KEY: 'smoke',
     SEAL_CONVERSATION_FILE: join(dir, 'conversation/owner-chat.session.jsonl'),
     SEAL_SIGN_SOCK: join(dir, 'none.sock'),
-    ...(process.env.NODE_COMPILE_CACHE ? { NODE_COMPILE_CACHE: process.env.NODE_COMPILE_CACHE } : {}),
+    ...(process.env.COMPILE_INTO ? { NODE_COMPILE_CACHE: process.env.COMPILE_INTO } : {}),
   },
   stdio: ['ignore', 'pipe', 'pipe'],
 })
@@ -47,11 +47,11 @@ while (!ready && harness.exitCode === null && performance.now() - from < LIMIT_M
 }
 const took = Math.round(performance.now() - from)
 harness.kill('SIGTERM')
-await Promise.race([exited, new Promise((r) => setTimeout(r, 15_000))])
+const ended = await Promise.race([exited.then(() => true), new Promise((r) => setTimeout(() => r(false), 15_000))])
 harness.kill('SIGKILL')
 rmSync(dir, { recursive: true, force: true })
-if (!ready) {
-  console.error(`the harness in ${root} did not take messages within ${took} ms:\n${log}`)
+if (!ready || !ended) {
+  console.error(`the harness in ${root} ${ready ? 'did not end by itself' : `did not take messages within ${took} ms`}:\n${log}`)
   process.exit(1)
 }
 console.log(`the harness in ${root} takes messages after ${took} ms`)
