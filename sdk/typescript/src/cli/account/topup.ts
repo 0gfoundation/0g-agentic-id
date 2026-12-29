@@ -11,6 +11,7 @@ export interface TopUpIo {
   service: AccountServiceAt;
   chainId: number;
   openUrl: (url: string) => Promise<void> | void;
+  hourlyMicros?: number;
   stopSignal?: AbortSignal;
   pollMs?: number;
   payWaitMs?: number;
@@ -68,7 +69,7 @@ async function announcePaid(io: TopUpIo, addedMicros: number, t: Timing): Promis
     account = await io.ag.sandboxAccount().catch(() => null);
   }
   const has = account?.balanceMicros ?? account?.leftMicros ?? null;
-  const hourly = account?.runningHourlyMicros ?? 0;
+  const hourly = account && account.runningHourlyMicros > 0 ? account.runningHourlyMicros : (io.hourlyMicros ?? 0);
   const forThis = account ? runwayWords(account.leftMicros ?? account.balanceMicros ?? 0, hourly) : '';
   io.say(`${dollars(addedMicros)} added${has !== null ? `; the account has ${dollars(has)}` : ''}${forThis ? `, ${forThis}` : ''}\n`);
 }

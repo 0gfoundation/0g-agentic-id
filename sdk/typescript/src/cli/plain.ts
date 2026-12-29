@@ -193,6 +193,12 @@ export function explainError(e: unknown): Plain {
     return { code: 'STORAGE_CARD_REFUSED', message: words.lead, remedy: words.helps.join(' · ') || undefined };
   }
   if (e instanceof AccountRefusedError) {
+    if (e.reason === 'unknown_key') {
+      return { code: 'ACCOUNT_REFUSED', message: 'this wallet has no 0G account', remedy: 'run account: it opens one or adds this wallet to yours' };
+    }
+    if (e.reason === 'no_funds') {
+      return { code: 'ACCOUNT_REFUSED', message: 'this 0G account is empty', remedy: 'account topup' };
+    }
     return { code: 'ACCOUNT_REFUSED', message: `${e.message}${e.reason ? ` (reason: ${e.reason})` : ''}`, remedy: 'check the 0G account — its service said what it can and cannot pay for' };
   }
   if (e instanceof SandboxSellerError) {

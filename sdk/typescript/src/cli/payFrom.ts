@@ -62,6 +62,7 @@ export interface AccountPermissionIo {
   say: (text: string) => void;
   ownerAddress?: string;
   nowSec?: number;
+  unknownKey?: () => Promise<boolean>;
 }
 
 export async function ensureAccountPermission(io: AccountPermissionIo, action: 'create' | 'start' = 'create'): Promise<boolean> {
@@ -73,12 +74,24 @@ export async function ensureAccountPermission(io: AccountPermissionIo, action: '
     const answer = (await io.ask(GRANT_DAYS_QUESTION)).trim();
     if (!answer) return false;
     const days = Number(answer);
+    let validUntil: number;
     try {
-      const validUntil = accountDaysToValidUntil(days, nowSec);
+      validUntil = accountDaysToValidUntil(days, nowSec);
+    } catch (e) {
+      io.say(`  ${(e as Error).message}\n`);
+      continue;
+    }
+    try {
       await io.ag.sandboxGrant.allow({ payFrom: '0g-account', actions: ['create', 'start', 'stop', 'delete'], validUntil });
       return true;
     } catch (e) {
-      io.say(`  ${(e as Error).message}\n`);
+      const refused = e as { name?: string; reason?: string; message?: string };
+      if (refused.reason === 'unknown_key') {
+        if (!io.unknownKey) throw e;
+        if (await io.unknownKey()) continue;
+        return false;
+      }
+      throw e;
     }
   }
 }
@@ -141,6 +154,115 @@ export function accountPriceLine(offer: { hourlyMicros: number | null; stoppedHo
 }
 
 const shortAccount = (a: string): string => (a.length > 12 ? `${a.slice(0, 6)}…${a.slice(-4)}` : a);
+
+const MIN_DEPOSIT_OG_WEI = 10n ** 17n;
+
+export function priceMicros(micros: number): string {
+  let s = (micros / 1_000_000).toFixed(3);
+  while (/\.\d{3,}$/.test(s) && s.endsWith('0')) s = s.slice(0, -1);
+  return `$${s}`;
+}
+
+export function ogWei(wei: bigint): string {
+  const n = Number(wei) / 1e18;
+  return `${(Math.abs(n) >= 100 ? n.toFixed(1) : Math.abs(n) >= 1 ? n.toFixed(2).replace(/0$/, '') : n.toFixed(3).replace(/0+$/, '').replace(/\.$/, ''))} OG`;
+}
+
+export interface WhoPaysReads {
+  account: { serve: boolean; reason: string; balanceMicros: number | null; leftMicros: number | null } | null | 'unreadable';
+  hourlyMicros: number | null;
+  stoppedHourlyMicros: number | null;
+  perHourWei: bigint | null;
+  depositWei: bigint | null;
+  walletWei: bigint | null;
+  lastPayFrom: SandboxPayFrom | null;
+}
+
+export interface WhoPaysAg {
+  sandboxOffer(): Promise<{ hourlyMicros: number | null; stoppedHourlyMicros: number | null }>;
+  sandboxAccount(): Promise<import('../SandboxAccount').SandboxAccount | null>;
+  nativeBalance(): Promise<bigint>;
+  agent: { estimateCosts(): Promise<{ costPerMinWei: bigint }> };
+  depositBalance?(): Promise<bigint | null>;
+}
+
+export async function readWhoPays(ag: WhoPaysAg, lastPayFrom: SandboxPayFrom | null, limitMs = 5000): Promise<WhoPaysReads> {
+  const deadline = { at: Date.now() + limitMs };
+  const timed = async <T>(p: Promise<T>, uponTimeout: () => T): Promise<T> => {
+    const ceiling = new Promise<T>((resolve) => setTimeout(() => resolve(uponTimeout()), Math.max(0, deadline.at - Date.now())));
+    return Promise.race([p, ceiling]);
+  };
+  const unreadableAccount = () => 'unreadable' as const;
+  const [account, offer, perMin, wallet, deposit] = await Promise.all([
+    timed(ag.sandboxAccount().then((a) => (a === null ? null : a), () => 'unreadable' as const), unreadableAccount),
+    timed(ag.sandboxOffer().catch(() => null), () => null),
+    timed(ag.agent.estimateCosts().catch(() => null), () => null),
+    timed(ag.nativeBalance().catch(() => null), () => null),
+    timed((ag.depositBalance ? ag.depositBalance() : Promise.resolve(null)).catch(() => null), () => null),
+  ]);
+  return {
+    account: account === 'unreadable' ? 'unreadable' as const : account,
+    hourlyMicros: offer?.hourlyMicros ?? null,
+    stoppedHourlyMicros: offer?.stoppedHourlyMicros ?? null,
+    perHourWei: perMin && perMin.costPerMinWei > 0n ? perMin.costPerMinWei * 60n : null,
+    depositWei: (deposit ?? null) as bigint | null,
+    walletWei: (wallet ?? null) as bigint | null,
+    lastPayFrom,
+  };
+}
+
+export function canPayNow(way: SandboxPayFrom, reads: WhoPaysReads): boolean {
+  if (way === '0g-account') return reads.account !== 'unreadable' && reads.account !== null && reads.account.serve;
+  return (reads.depositWei ?? 0n) >= MIN_DEPOSIT_OG_WEI;
+}
+
+export function enterPayFrom(reads: WhoPaysReads): SandboxPayFrom {
+  const last = reads.lastPayFrom;
+  if (last && canPayNow(last, reads)) return last;
+  const account = canPayNow('0g-account', reads);
+  const deposit = canPayNow('deposit', reads);
+  if (account && !deposit) return '0g-account';
+  if (deposit && !account) return 'deposit';
+  return '0g-account';
+}
+
+export function whoPaysQuestion(reads: WhoPaysReads, enter: SandboxPayFrom): string {
+  const pad = (s: string, w: number) => (s.length >= w ? s : `${s}${' '.repeat(w - s.length)}`);
+  const accYours = reads.account === 'unreadable'
+    ? 'yours: could not be read'
+    : reads.account === null
+      ? 'yours: none yet, opened in a minute'
+      : reads.account.balanceMicros !== null
+        ? `yours: $${(reads.account.balanceMicros / 1_000_000).toFixed(2)}`
+        : reads.account.leftMicros !== null
+          ? `yours to spend: $${(reads.account.leftMicros / 1_000_000).toFixed(2)}`
+          : '';
+  const accPrices: string[] = [];
+  if (reads.hourlyMicros !== null) accPrices.push(`${priceMicros(reads.hourlyMicros)} an hour`);
+  if (reads.stoppedHourlyMicros !== null) accPrices.push(`${priceMicros(reads.stoppedHourlyMicros)} while stopped`);
+  const accName = `${pad('0G account', 13)}${pad('US dollars, by the minute', 36)}${pad(accPrices.join(', '), accPrices.length ? 42 : 0)}${accYours}`;
+  const depBalances = [(reads.depositWei !== null ? `yours: ${ogWei(reads.depositWei)}` : ''), (reads.walletWei !== null ? `wallet ${ogWei(reads.walletWei)}` : '')].filter(Boolean).join(', ');
+  const depPrice = reads.perHourWei !== null ? `${ogWei(reads.perHourWei)} an hour` : '';
+  const depName = `${pad('deposit', 13)}${pad('OG, paid in advance to the provider', 36)}${pad(depPrice, depPrice ? 42 : 0)}${depBalances}`;
+  const hint = enter === '0g-account' ? 'Enter = 0G account' : 'Enter = sandbox deposit';
+  return `who pays for its sandbox?\n  1) ${accName}\n  2) ${depName}\n[${hint}]: `;
+}
+
+export interface ReasonWords { lead: string; next: 'topup' | 'end' }
+
+export function noServeWords(p: { reason: string; resetsAt?: number | null }, words: (unixSeconds: number) => string = (s) => String(s)): ReasonWords {
+  const tail = p.resetsAt ? `, free again on ${words(p.resetsAt)}` : '';
+  switch (p.reason) {
+    case 'no_funds': return { lead: 'this 0G account is empty', next: 'topup' };
+    case 'sponsor_ending': return { lead: 'whoever paid for this account has stopped: it needs money of its own', next: 'topup' };
+    case 'account_budget': case 'principal_budget': case 'key_budget':
+      return { lead: `a spending limit of this 0G account is used up${tail}`, next: 'end' };
+    case 'sponsor_cap':
+      return { lead: `whoever pays for this account has set a monthly limit, and it is used up${tail}`, next: 'end' };
+    case 'closed': return { lead: 'this 0G account is closed', next: 'end' };
+    default: return { lead: `the account service refuses this account (${p.reason || 'no reason given'})`, next: 'end' };
+  }
+}
 
 export function accountPhasePrice(
   phase: string,
