@@ -179,13 +179,13 @@ function httpFields(e: unknown): { status: number; what: string; body: string } 
  * plain; a viem error becomes its one sentence; an SDK error carrying an HTTP
  * answer becomes what the server said, in one line.
  */
-export function explainError(e: unknown): Plain {
+export function explainError(e: unknown, o: { now?: number } = {}): Plain {
   if (e instanceof StorageCardMissingError) {
     const words = storageCardMissingWords(e.state, { id: agentRefAtHand() });
     return { code: 'STORAGE_CARD_MISSING', message: words.lead, remedy: words.helps.join(' · ') || undefined };
   }
   if (e instanceof StorageRefusedError) {
-    const words = storageReasonWords(e.reason, { id: agentRefAtHand(), resetsAt: e.resetsAt, whose: e.whose });
+    const words = storageReasonWords(e.reason, { id: agentRefAtHand(), resetsAt: e.resetsAt, whose: e.whose, now: o.now });
     return { code: 'STORAGE_REFUSED', message: words.lead, remedy: words.helps.join(' · ') || undefined };
   }
   if (e instanceof StorageCardRefusedError) {

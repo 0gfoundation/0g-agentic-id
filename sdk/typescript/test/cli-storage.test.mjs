@@ -4,7 +4,10 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+process.env.TZ = 'Asia/Shanghai';
 process.env.XDG_CONFIG_HOME ??= mkdtempSync(join(tmpdir(), 'cli-storage-xdg'));
+
+const NOW = Date.UTC(2026, 11, 23, 3, 1, 50);
 
 const mod = () => import('../dist/cli/storage.js').catch((e) => {
   throw new Error(`dist/cli/storage.js is missing — red until S5 lands (${e.message})`);
@@ -22,7 +25,7 @@ const askOf = (replies) => {
 const WALLET = { account: { address: '0x094b970A09912f2988C3085cb5c3EDcBE7E42Fad' }, signMessage: async () => { throw new Error('signed'); } };
 const ACCOUNT_SERVICE = { url: 'http://account.test', signinDomain: 'galileo-account.0g.ai' };
 
-function ioOf({ replies = [], said = [], cfg = CFG, status = null, rows = [], wallet = WALLET } = {}) {
+function ioOf({ replies = [], said = [], cfg = CFG, status = null, rows = [], wallet = WALLET, now = () => NOW } = {}) {
   const { ask, asked } = askOf(replies);
   const calls = { giveCard: [], accept: [], offers: [] };
   const ag = {
@@ -38,7 +41,7 @@ function ioOf({ replies = [], said = [], cfg = CFG, status = null, rows = [], wa
     io: {
       ag, ask, say: (t) => said.push(t),
       findRow: async (ref) => (ref === '812' ? { sealId: SEAL, agentId: 812n, name: 'Li bot', phase: 'running' } : null),
-      wallet,
+      wallet, now,
       giveCard: async (client, sealId, giver, opts) => { assert.equal(client, ag); calls.giveCard.push({ sealId, giver, opts }); return status; },
       accountServiceFromEnv: () => ACCOUNT_SERVICE,
     },
@@ -455,14 +458,14 @@ test('a refused start reads the words table: the agent at hand fills the command
     const missing = explainError(new StorageCardMissingError('other', 'this agent needs a card from your 0G account'));
     assert.match(missing.message, /a former owner's card pays for this agent; it needs one of yours to start/);
     assert.match(missing.remedy ?? '', /storage 812 card/);
-    const refused = explainError(new StorageRefusedError('sponsor_cap', 1798761600, 'own', 'used up'));
+    const refused = explainError(new StorageRefusedError('sponsor_cap', 1798761600, 'own', 'used up'), { now: NOW });
     assert.match(refused.message, /used up what its card allows/);
     assert.match(refused.remedy ?? '', /storage 812 card <a higher amount>/);
     assert.match(refused.remedy ?? '', /2027-01-01/);
   } finally {
     setAgentAtHand(null);
   }
-  const noAgent = explainError(new StorageRefusedError('sponsor_cap', 1798761600, 'own', 'used up'));
+  const noAgent = explainError(new StorageRefusedError('sponsor_cap', 1798761600, 'own', 'used up'), { now: NOW });
   assert.equal(noAgent.remedy, 'or wait until 2027-01-01', 'no agent at hand: the remedy ends before the command');
 });
 

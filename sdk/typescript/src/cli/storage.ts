@@ -8,6 +8,7 @@ import {
 import { giveCard, offerStorageCard, type AccountServiceAt, type CardAgent } from './account/cards';
 import type { AccountServiceWallet } from './account/service';
 import { CliError } from './errors';
+import { momentWords } from './moment';
 import { storageCardMissingWords, storageReasonWords, storageWatchWords } from './storageWords';
 
 const NO_CARDS_LINE = 'this attestor does not take cards for storage';
@@ -90,8 +91,8 @@ function untilNextStart(phase: string | undefined, id: string): string {
   return phase === 'running' ? `; until then its saves need OG in its own wallet — stop ${id}, then start ${id} moves it now` : '';
 }
 
-function dateOf(unixSeconds: number | null | undefined): string {
-  return unixSeconds == null || unixSeconds === 0 ? '—' : new Date(unixSeconds * 1000).toISOString().slice(0, 10);
+function momentOf(unixSeconds: number | null | undefined, nowMs: number): string {
+  return unixSeconds == null || unixSeconds === 0 ? '—' : momentWords(unixSeconds, nowMs);
 }
 
 function gbOf(bytes: number | null | undefined): string {
@@ -172,7 +173,7 @@ export async function storageOp(io: StorageIo, args: string[]): Promise<void> {
     for (const r of withCards) {
       const ref = r.agentId != null ? String(r.agentId) : r.sealId.slice(0, 10);
       const watch = storageWatchWords({ id: ref, state: r.storage!.state, endsAt: r.storage!.endsAt, now: io.now?.() });
-      io.say(`${ref}  ${r.name ?? '(no name)'}  ${stateInWords(r.storage!.state)}${watch ? ` — ${watch}` : ''}  $${dollarsOf(r.storage!.capMicros)} a month  ends ${dateOf(r.storage!.endsAt)}\n`);
+      io.say(`${ref}  ${r.name ?? '(no name)'}  ${stateInWords(r.storage!.state)}${watch ? ` — ${watch}` : ''}  $${dollarsOf(r.storage!.capMicros)} a month  ends ${momentOf(r.storage!.endsAt, io.now?.() ?? Date.now())}\n`);
     }
     return;
   }
@@ -224,7 +225,8 @@ export async function storageOp(io: StorageIo, args: string[]): Promise<void> {
     if (s.capMicros != null) card += `, at most $${dollarsOf(s.capMicros)} a month; $${dollarsOf(s.usedMicros)} used this month`;
     io.say(`card     ${card}\n`);
     io.say(`stored   ${gbOf(s.heldBytes)} of ${gbOf(s.maxBytes)}\n`);
-    io.say(`until    ${dateOf(s.paidUntil)}${s.keptUntil ? `; kept until ${dateOf(s.keptUntil)}` : ''}\n`);
+    const nowMs = io.now?.() ?? Date.now();
+    io.say(`until    ${momentOf(s.paidUntil, nowMs)}${s.keptUntil ? `; kept until ${momentOf(s.keptUntil, nowMs)}` : ''}\n`);
     io.say(`offers   ${(s.offers ?? []).map((o) => o.id).join(', ') || '(none)'}\n`);
     const next = nextStepOf(s, id);
     if (next) io.say(`next     ${next}\n`);

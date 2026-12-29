@@ -44,7 +44,7 @@ const ioOf = (status, said, rows = []) => ({
 test('storage <id>: until and kept-until are moments (in under two days the time of day and the hours), a none date is —', async () => {
   const { storageOp } = await import('../dist/cli/storage.js');
   const said = [];
-  const status = { account: '01a2ad12-bbd6-75f7-bba9-ed32da3b4745', state: 'active', capMicros: null, usedMicros: 0, paidUntil: END + 30 * 3600, keptUntil: END, offers: [], needed: true };
+  const status = { account: '01a2ad12-bbd6-75f7-bba9-ed32da3b4745', state: 'active', capMicros: null, usedMicros: 0, paidUntil: NOW / 1000 + 30 * 3600, keptUntil: END, offers: [], needed: true };
   await storageOp(ioOf(status, said), ['812']);
   const until = said.find((l) => l.startsWith('until '));
   assert.equal(until, 'until    2026-12-30 17:01 (in 30 hours); kept until 2026-12-29 20:01 (in 9 hours)\n');
