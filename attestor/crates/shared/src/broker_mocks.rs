@@ -42,6 +42,11 @@ pub enum BrokerCall {
         body: Option<String>,
         revoke: bool,
     },
+    RelayAccount {
+        wallet: Address,
+        signed_message_b64: String,
+        signature: Bytes,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -376,6 +381,19 @@ impl BrokerApi for MockBroker {
                 signature: envelope.wallet_signature.clone(),
                 body: body.map(str::to_string),
                 revoke,
+            },
+        )
+        .await?;
+        Ok(self.relay_answer.lock().unwrap().clone())
+    }
+
+    async fn relay_account(&self, envelope: &SandboxEnvelope) -> anyhow::Result<(u16, String)> {
+        self.take(
+            "relay_account",
+            BrokerCall::RelayAccount {
+                wallet: envelope.wallet_address,
+                signed_message_b64: envelope.signed_message_b64.clone(),
+                signature: envelope.wallet_signature.clone(),
             },
         )
         .await?;

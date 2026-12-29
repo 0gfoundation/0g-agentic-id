@@ -1436,6 +1436,87 @@ async fn a_grant_waits_for_a_silent_broker_no_longer_than_the_broker_takes() {
     assert_eq!(asked.elapsed().as_secs(), 10);
 }
 
+fn account_question(edit: impl FnOnce(&mut Value)) -> SandboxEnvelope {
+    let mut message = request("GET:/v1/account", Some(BROKER_SIGNER));
+    message["resource_id"] = json!("");
+    message["body_sha256"] = json!(hex::encode(<sha2::Sha256 as sha2::Digest>::digest("")));
+    edit(&mut message);
+    signed_request(&OWNER, message)
+}
+
+async fn ask_account(w: &World, envelope: &SandboxEnvelope) -> (StatusCode, Value) {
+    let body = json!({ "sandbox_envelope": envelope });
+    w.call("POST", "/sandbox-account", HeaderMap::new(), Some(body))
+        .await
+}
+
+#[tokio::test]
+async fn a_wallet_that_asks_about_its_account_gets_the_brokers_answer_whatever_it_is() {
+    for (status, answer) in [
+        (200, json!({ "account_id": "a", "serve": false, "reason": "no_funds", "balance_micros": 0 })),
+        (403, json!({ "error": "unknown_key" })),
+        (429, json!({ "error": "busy" })),
+        (503, json!({ "error": "account_unavailable" })),
+    ] {
+        let w = world();
+        *w.broker.relay_answer.lock().unwrap() = (status, answer.to_string());
+        let envelope = account_question(|_| {});
+        assert_eq!(
+            ask_account(&w, &envelope).await,
+            (StatusCode::from_u16(status).unwrap(), answer)
+        );
+        assert_eq!(
+            w.broker.calls(),
+            vec![BrokerCall::RelayAccount {
+                wallet: envelope.wallet_address,
+                signed_message_b64: envelope.signed_message_b64.clone(),
+                signature: envelope.wallet_signature.clone(),
+            }]
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_question_about_an_account_that_is_none_reaches_nobody() {
+    let edits: [(&str, fn(&mut Value)); 4] = [
+        ("another action", |m| m["action"] = json!("GET:/api/sandbox")),
+        ("an action with a query", |m| m["action"] = json!("GET:/v1/account?on_behalf_of=0x1")),
+        ("a body", |m| m["body_sha256"] = json!("ab".repeat(32))),
+        ("no body hash", |m| {
+            m.as_object_mut().unwrap().remove("body_sha256");
+        }),
+    ];
+    let w = world();
+    for (name, edit) in edits {
+        let (status, answer) = ask_account(&w, &account_question(edit)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{name}: {answer}");
+    }
+    let mut forged = account_question(|_| {});
+    forged.wallet_address = SOMEBODY;
+    let (status, answer) = ask_account(&w, &forged).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{answer}");
+    assert!(w.broker.calls().is_empty());
+
+    let (status, answer) = ask_account(&world_without_a_broker(), &account_question(|_| {})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_question_about_an_account_waits_ten_seconds_for_a_broker_and_names_no_address() {
+    let w = world();
+    w.broker.takes.lock().unwrap().insert("relay_account", NEVER);
+    let asked = Instant::now();
+    let (status, answer) = within_an_hour(ask_account(&w, &account_question(|_| {}))).await;
+    assert_eq!((status, asked.elapsed().as_secs()), (StatusCode::SERVICE_UNAVAILABLE, 10));
+    assert_eq!(answer["error"]["code"], "sandbox_broker_unavailable");
+
+    let w = world();
+    *w.broker.relay_answer.lock().unwrap() = (502, "<html>http://10.0.0.1:8444</html>".into());
+    let (status, answer) = ask_account(&w, &account_question(|_| {})).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!answer.to_string().contains("10.0.0.1"), "{answer}");
+}
+
 #[tokio::test]
 async fn a_grant_waits_for_nobody_while_its_seller_is_down() {
     for revoke in [false, true] {

@@ -191,7 +191,7 @@ impl BrokerError {
             "no_grant" => "this wallet has not allowed AgentDNA to order sandboxes from its 0G account, or that permission has ended; allow it again, then bring the agent back online".into(),
             "grantee_not_allowed" => "the sandbox broker takes no requests from AgentDNA at the moment; try again later".into(),
             "payer_moved" => "the wallet that pays for this sandbox belongs to another 0G account now; reset the agent to run it on that one".into(),
-            "unknown_key" => "this wallet is not a key of a 0G account; add it to the account, then bring the agent back online".into(),
+            "unknown_key" => "this wallet has no 0G account; open one with it or bind it to yours, then bring the agent back online".into(),
             "key_not_usable" | "key_unusable" => "this wallet may not use sandboxes in its 0G account: the key has expired, is suspended or lacks the product".into(),
             "no_provider" => {
                 if self.price_has_risen() {
@@ -361,6 +361,10 @@ pub trait BrokerApi: Send + Sync {
         body: Option<&str>,
         revoke: bool,
     ) -> anyhow::Result<(u16, String)>;
+
+    /// Hands a wallet's own signed question about its 0G account on
+    /// (`GET /v1/account`), and the broker's answer back.
+    async fn relay_account(&self, envelope: &SandboxEnvelope) -> anyhow::Result<(u16, String)>;
 
     /// `GET /v1/listings`: the providers the broker places orders with.
     async fn offers(&self) -> anyhow::Result<Vec<Offer>>;
