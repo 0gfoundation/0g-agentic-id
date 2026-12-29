@@ -34,7 +34,7 @@ async function mockAgent(handle) {
     req.resume();
     req.on('end', () => { seen.push({ method: req.method, url: req.url }); handle(req, res); });
   });
-  await new Promise((r) => srv.listen(0, r));
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
   return { seen, base: `http://127.0.0.1:${srv.address().port}`, stop: () => { srv.closeAllConnections?.(); srv.close(); } };
 }
 const json = (res, status, body) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
