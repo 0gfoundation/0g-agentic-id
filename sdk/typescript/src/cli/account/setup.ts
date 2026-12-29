@@ -3,9 +3,14 @@
  * @description From a wallet to a 0G account: which one stands behind it, and
  * the questions of somebody who has none. Nothing is opened, bound or signed
  * before an answer that says so.
+ *
+ * The first sign-in with a wallet opens an account for it. So before every
+ * other sign-in somebody looks whether there is one (signsInToAccount), and
+ * where nobody can tell, the question that leads to it says so (MAY_OPEN).
  */
 
 import type { SandboxAccount } from '../../SandboxAccount';
+import { shortId } from '../payFrom';
 import type { AccountServiceOnChain } from './cards';
 import { type AccountIo, pageAnswers } from './io';
 import { AccountService, AccountServiceError } from './service';
@@ -18,7 +23,7 @@ export type Behind =
 const NONE: Behind = { kind: 'none' };
 const TRIES = 3;
 
-const QUESTION =
+const CHOICES =
   'this wallet has no 0G account yet. A 0G account pays in US dollars, by the minute, for sandboxes and for what agents keep.\n' +
   '  1) I have one that I sign in to with an e-mail address: add this wallet to it\n' +
   '  2) I have one that I sign in to with Google or GitHub\n' +
@@ -26,7 +31,10 @@ const QUESTION =
 const NOT_RIGHT = 'that code is not right';
 const TOO_MANY = 'too many codes for now: try again in a few minutes\n';
 
-const shortWallet = (a: string): string => (a.length > 12 ? `${a.slice(0, 6)}…${a.slice(-4)}` : a);
+export const MAY_OPEN = 'if this wallet has no 0G account yet, signing in opens one';
+export const OPENED = 'this wallet had no 0G account: one is open now';
+
+export const saysYes = (answer: string): boolean => /^y(es)?$/i.test(answer.trim());
 const wordsOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 const codeOf = (e: unknown): string => (e instanceof AccountServiceError ? e.code : '');
 const tooMany = (e: unknown): boolean => ['rate_limited', 'locked_out'].includes(codeOf(e));
@@ -73,7 +81,8 @@ async function askCode<T>(io: AccountIo, question: string, check: (code: string)
   }
 }
 
-async function emailAccount(io: AccountIo, svc: AccountService, at: AccountServiceOnChain): Promise<Behind> {
+/** Null: the address had no account and the wallet is not to join the new one, so the choices stand again. */
+async function emailAccount(io: AccountIo, svc: AccountService, at: AccountServiceOnChain): Promise<Behind | null> {
   let address: string;
   for (;;) {
     address = await askAddress(io, 'e-mail address [Enter cancels]: ');
@@ -90,7 +99,8 @@ async function emailAccount(io: AccountIo, svc: AccountService, at: AccountServi
   const verified = await askCode(io, 'code [Enter cancels]: ', (code) => svc.emailVerify(address, code), (e) => `${wordsOf(e)}\n`);
   if (!verified) return NONE;
   const { session, created } = verified.value;
-  if (created) io.say(`there was no account for ${address} yet: one is open now\n`);
+  // A slip of the pen, or an account that this address does not belong to: a wallet that joined the wrong one would be tied to it.
+  if (created && !saysYes(await io.ask(`there was no 0G account for ${address}: one is open now. Add this wallet to it? [y/N]: `))) return null;
   try {
     await svc.bindWallet(session, at.service.signinDomain, at.chainId);
   } catch (e) {
@@ -117,10 +127,10 @@ async function googleOrGithub(io: AccountIo, svc: AccountService, at: AccountSer
 }
 
 async function openAccount(io: AccountIo, svc: AccountService, at: AccountServiceOnChain): Promise<Behind> {
-  io.say(`opening a 0G account for ${shortWallet(io.wallet.account.address)}\n`);
+  io.say(`opening a 0G account for ${shortId(io.wallet.account.address)}\n`);
   let session: string;
   try {
-    session = await svc.signIn(at.service.signinDomain, at.chainId);
+    ({ session } = await svc.signIn(at.service.signinDomain, at.chainId));
   } catch (e) {
     io.say(`${wordsOf(e)} — no account was opened\n`);
     return NONE;
@@ -162,16 +172,25 @@ export async function accountBehind(io: AccountIo, opts: { ask: boolean }): Prom
     return NONE;
   }
   const svc = new AccountService(at.service.url, { wallet: io.wallet });
+  // A terminal asks on one line, so the choices are said before.
+  io.say(CHOICES);
   for (;;) {
-    const answer = (await io.ask(`${QUESTION}[Enter cancels]: `)).trim();
+    const answer = (await io.ask('1, 2 or 3? [Enter cancels]: ')).trim();
     if (!answer) return NONE;
-    if (answer === '1') return emailAccount(io, svc, at);
-    if (answer === '2') {
-      const behind = await googleOrGithub(io, svc, at);
+    if (answer === '3') return openAccount(io, svc, at);
+    if (answer === '1' || answer === '2') {
+      const behind = await (answer === '1' ? emailAccount : googleOrGithub)(io, svc, at);
       if (behind) return behind;
       continue;
     }
-    if (answer === '3') return openAccount(io, svc, at);
     io.say('answer 1, 2 or 3\n');
   }
+}
+
+/** Before a wallet signs in: whether it has an account that it signs in to. 'unsure' where nobody here can tell, also for
+ *  an access key, whose account may be somebody else's. Null: it has none, and none was wanted. */
+export async function signsInToAccount(io: AccountIo): Promise<'yes' | 'unsure' | null> {
+  const behind = await accountBehind(io, { ask: true });
+  if (behind.kind === 'none') return null;
+  return behind.kind === 'account' && behind.account.keyId === null ? 'yes' : 'unsure';
 }

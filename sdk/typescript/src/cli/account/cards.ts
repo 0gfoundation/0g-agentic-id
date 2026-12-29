@@ -55,9 +55,11 @@ export interface GiverSignIn {
   readonly address: string;
   readonly session: string;
   readonly accountId: string;
+  /** The wallet had no account: this sign-in opened one. */
+  readonly created: boolean;
 }
 
-export type CardStep = 'read' | 'signin' | 'change' | 'offer' | 'accept';
+export type CardStep = 'read' | 'signin' | 'opened' | 'change' | 'offer' | 'accept';
 
 export interface GiveCardOpts {
   capMicros?: number;
@@ -99,9 +101,9 @@ async function termsOf(ag: CardAgent, giver: CardGiver): Promise<{ cfg: StorageC
 
 async function signInAt(service: AccountServiceAt, chainId: number, giver: CardGiver, deadline: { at: number }): Promise<GiverSignIn> {
   const svc = new AccountService(service.url, { wallet: giver.wallet });
-  const session = await svc.signIn(service.signinDomain, chainId, deadline);
+  const { session, created } = await svc.signIn(service.signinDomain, chainId, deadline);
   const payer = await payingAccountOf(svc, session, giver.from, deadline);
-  return { url: service.url, address: giver.wallet.account.address, session, accountId: payer.id };
+  return { url: service.url, address: giver.wallet.account.address, session, accountId: payer.id, created };
 }
 
 /** Signs the giver in ahead of a giveCard, for a card that has to be there
@@ -131,7 +133,8 @@ export async function giveCard(ag: CardAgent, sealId: `0x${string}`, giver: Card
   const ahead = await signedIn;
   const fits = ahead && ahead.url === service.url && ahead.address.toLowerCase() === giver.wallet.account.address.toLowerCase()
     && (giver.from === undefined || giver.from === ahead.accountId);
-  const { session, accountId: payer } = fits ? ahead : await signInAt(service, chainId, giver, deadline);
+  const { session, accountId: payer, created } = fits ? ahead : await signInAt(service, chainId, giver, deadline);
+  if (created) step?.('opened');
   const svc = new AccountService(service.url, { wallet: giver.wallet });
   const beneficiary = s.account;
   const [cards, balances] = await Promise.all([
@@ -168,12 +171,14 @@ export async function offerStorageCard(ag: CardAgent, p: {
   account: string;
   capMicros: number;
   giver: CardGiver;
+  onStep?: (step: CardStep) => void;
 }): Promise<{ offerId: string }> {
   if (!p.account) throw new Error('offerStorageCard: account is required');
   const cap = checkedCap(p.capMicros);
   const { service, chainId } = await accountServiceOf(ag, p.giver.service);
   const deadline = { at: Date.now() + WHOLE_LIMIT_MS };
-  const { session, accountId: payer } = await signInAt(service, chainId, p.giver, deadline);
+  const { session, accountId: payer, created } = await signInAt(service, chainId, p.giver, deadline);
+  if (created) p.onStep?.('opened');
   const svc = new AccountService(service.url, { wallet: p.giver.wallet });
   return { offerId: await offerTheCard(svc, session, payer, p.account, cap, deadline) };
 }

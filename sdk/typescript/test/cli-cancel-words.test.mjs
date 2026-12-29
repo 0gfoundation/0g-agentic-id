@@ -22,11 +22,13 @@ const GRANTEE = `0x${'ee'.repeat(20)}`;
 
 const askRejecting = async () => { throw new Error('cancelled'); };
 
-test('pickPayFrom: a rejected question (Ctrl+C) leaves nothing said, nothing signed', async () => {
+test('pickPayFrom: after a rejected question (Ctrl+C) nothing more is said', async () => {
   const { pickPayFrom } = await import('../dist/cli/payFrom.js');
   const said = [];
-  await assert.rejects(() => pickPayFrom({ ask: askRejecting, say: (t) => said.push(t) }, { account: null, lastPayFrom: null }), /cancelled/);
-  assert.deepEqual(said, []);
+  let asked;
+  const ask = (q) => { asked = said.length; return askRejecting(q); };
+  await assert.rejects(() => pickPayFrom({ ask, say: (t) => said.push(t) }, { account: null, lastPayFrom: null }), /cancelled/);
+  assert.equal(said.length, asked);
 });
 
 test('ensureAccountPermission: a covering grant asks nothing and signs nothing', async () => {

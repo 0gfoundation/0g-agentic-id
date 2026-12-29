@@ -25,7 +25,7 @@ const askOf = (replies) => {
 const WALLET = { account: { address: '0x094b970A09912f2988C3085cb5c3EDcBE7E42Fad' }, signMessage: async () => { throw new Error('signed'); } };
 const ACCOUNT_SERVICE = { url: 'http://account.test', signinDomain: 'galileo-account.0g.ai' };
 
-function ioOf({ replies = [], said = [], cfg = CFG, status = null, rows = [], wallet = WALLET, now = () => NOW } = {}) {
+function ioOf({ replies = [], said = [], cfg = CFG, status = null, rows = [], wallet = WALLET, now = () => NOW, signsIn = 'yes' } = {}) {
   const { ask, asked } = askOf(replies);
   const calls = { giveCard: [], accept: [], offers: [] };
   const ag = {
@@ -41,7 +41,7 @@ function ioOf({ replies = [], said = [], cfg = CFG, status = null, rows = [], wa
     io: {
       ag, ask, say: (t) => said.push(t),
       findRow: async (ref) => (ref === '812' ? { sealId: SEAL, agentId: 812n, name: 'Li bot', phase: 'running' } : null),
-      wallet, now,
+      wallet, now, signsIn: async () => signsIn,
       giveCard: async (client, sealId, giver, opts) => { assert.equal(client, ag); calls.giveCard.push({ sealId, giver, opts }); return status; },
       accountServiceFromEnv: () => ACCOUNT_SERVICE,
     },
@@ -134,6 +134,40 @@ test('storage <id> card: says what it will do, asks once, Enter means no, then g
     assert.equal(wrong.calls.giveCard.length, 0, `${bad} gives nothing`);
     assert.ok(wrong.asked.length === 0, 'a wrong amount is refused before the question');
   }
+});
+
+test('a card comes from an account that is there, or the question says that signing in may open one', async () => {
+  const { storageOp } = await mod();
+  const status = { account: STORAGE_ACCOUNT, state: 'none', offers: null, needed: true, capMicros: null };
+  const ways = [
+    [['812', 'card'], 'no card given\n', (note) => `your 0G account pays at most $1.00 a month for the storage of agent 812${note} — sign in and give it the card? [y/N]: `],
+    [['offer', STORAGE_ACCOUNT], 'no offer made\n', (note) => `your 0G account offers the storage account ${STORAGE_ACCOUNT} a card of at most $1.00 a month${note} — sign in and offer it? [y/N]: `],
+  ];
+  for (const [args, declined, question] of ways) {
+    const none = ioOf({ replies: ['y'], status, signsIn: null });
+    none.io.offerStorageCard = async () => assert.fail('offered');
+    await storageOp(none.io, args);
+    assert.deepEqual([none.asked, none.calls.giveCard, none.said], [[], [], [declined]]);
+
+    const unsure = ioOf({ replies: ['n'], status, signsIn: 'unsure' });
+    await storageOp(unsure.io, args);
+    assert.deepEqual([unsure.asked, unsure.said], [[question(' (if this wallet has no 0G account yet, signing in opens one)')], [declined]]);
+
+    const opened = ioOf({ replies: ['y'], status, signsIn: 'unsure' });
+    opened.io.giveCard = async (ag, sealId, giver, opts) => { opts.onStep('opened'); return status; };
+    opened.io.offerStorageCard = async (ag, p) => { p.onStep('opened'); return { offerId: 'off-9' }; };
+    await storageOp(opened.io, args);
+    assert.equal(opened.said[0], 'this wallet had no 0G account: one is open now\n');
+  }
+});
+
+test('an account without money gives no card: what helps is money', async () => {
+  const { storageOp } = await mod();
+  const { StorageCardRefusedError } = await import('../dist/index.js');
+  const t = ioOf({ replies: ['y'], status: { account: STORAGE_ACCOUNT, state: 'none', offers: null, needed: true } });
+  t.io.giveCard = async () => { throw new StorageCardRefusedError('sponsor_unfunded', null, 'nothing spendable'); };
+  await storageOp(t.io, ['812', 'card']);
+  assert.deepEqual(t.said, ['the 0G account that gives this card has no money in it — account topup\n']);
 });
 
 test('storage <id> card: the amount on a live card that changes is said', async () => {
@@ -235,6 +269,10 @@ test('the deploy wizard: the question after pay-from, Enter for no, and the one-
   assert.equal(await askStorageCardAtDeploy(one.io), 1_000_000);
   const bad = io(['abc', '2.00']);
   assert.equal(await askStorageCardAtDeploy(bad.io), 2_000_000, 'a wrong amount is asked again, not taken');
+
+  const mayOpen = io(['']);
+  await askStorageCardAtDeploy({ ...mayOpen.io, mayOpen: true });
+  assert.equal(mayOpen.asked[0], 'keep its data on 0G Storage, paid by a card from your 0G account? It then needs no OG of its own to save. If this wallet has no 0G account yet, signing in opens one. A monthly limit in dollars, or Enter for no (its own wallet then pays each upload in OG): ');
 
   const none = io([], false);
   assert.equal(await askStorageCardAtDeploy(none.io), null, 'no question when /config has no storage');
@@ -372,7 +410,7 @@ test('before the first start: how the card stands, and what a run without it cos
   };
   assert.deepEqual(await told(Promise.resolve(active), 'given'), ['storage card given — its data is on 0G Storage from its first run (agent 812)\n']);
   const refused = await told(Promise.reject(new StorageCardRefusedError('sponsor_unfunded', null, 'nothing spendable')), 'refused');
-  assert.match(refused[0], /^no storage card — .*storage 812 card\n$/);
+  assert.equal(refused[0], 'no storage card — the 0G account that gives this card has no money in it (account topup) — give one later with: storage 812 card\n');
   assert.deepEqual(refused.slice(1), ['without a card its saves need OG in its own wallet: /topup\n']);
 
   let comes; const late = await told(new Promise((resolve) => { comes = resolve; }), 'late');
@@ -517,7 +555,7 @@ test('storage offer goes to the account service the user set; a network without 
   const offer = async (chain, more) => {
     const said = [];
     const ag = { attestorConfig: async () => ({ ...chain, storage: { card_micros: 1000000, confirm_url: null } }) };
-    await storageOp({ ag, wallet, ask: async () => 'y', say: (t) => said.push(t), findRow: async () => null, accountServiceFromEnv: () => null, ...more(ag) }, ['offer', STORAGE_ACCOUNT, '2.00']);
+    await storageOp({ ag, wallet, ask: async () => 'y', say: (t) => said.push(t), findRow: async () => null, accountServiceFromEnv: () => null, signsIn: async () => 'yes', ...more(ag) }, ['offer', STORAGE_ACCOUNT, '2.00']);
     return said.join('');
   };
   assert.equal(await offer({ chain_id: 16661 }, () => ({})), 'no 0G account service is known for this network\n');
@@ -526,7 +564,7 @@ test('storage offer goes to the account service the user set; a network without 
   const made = [];
   const said = await offer({ chain_id: 16661 }, (ag) => ({
     accountServiceFromEnv: () => service,
-    offerStorageCard: async (client, p) => { assert.equal(client, ag); made.push(p); return { offerId: 'off-1' }; },
+    offerStorageCard: async (client, { onStep, ...p }) => { assert.equal(client, ag); made.push(p); return { offerId: 'off-1' }; },
   }));
   assert.deepEqual(made, [{ account: STORAGE_ACCOUNT, capMicros: 2_000_000, giver: { wallet, service } }]);
   assert.match(said, /^offer off-1 — /);
@@ -575,7 +613,7 @@ const agent812 = async (args, status, phase) => {
     ag: { attestorConfig: async () => CFG, agent: { listMyDeployments: async () => [] }, storage: { status: async () => whole, open: async () => whole, accept: async () => whole } },
     say: (t) => said.push(t), ask: async () => 'y',
     findRow: async () => ({ sealId: SEAL, agentId: 812n, name: 'x', phase }),
-    wallet: WALLET, giveCard: async () => whole,
+    wallet: WALLET, signsIn: async () => 'yes', giveCard: async () => whole,
     accountServiceFromEnv: () => null,
   }, ['812', ...args]);
   return said.join('');
@@ -617,7 +655,7 @@ test('one amount and one from=, in either order; anything else is the usage line
   const active = { account: STORAGE_ACCOUNT, state: 'none', capMicros: null, usedMicros: 0, offers: null, needed: true, heldBytes: null, maxBytes: null, paidUntil: null, keptUntil: null };
   const ioOf = () => ({
     ag: { attestorConfig: async () => CFG, agent: { listMyDeployments: async () => [] }, storage: { status: async () => active, open: async () => active, accept: async () => active } },
-    ask: async () => 'y', say: () => {}, wallet: WALLET,
+    ask: async () => 'y', say: () => {}, wallet: WALLET, signsIn: async () => 'yes',
     giveCard: async (ag, sealId, giver, opts) => { gives.push({ ...giver, ...opts }); return active; },
     findRow: async () => ({ sealId: SEAL, agentId: 812n, name: 'x' }),
     accountServiceFromEnv: () => null,

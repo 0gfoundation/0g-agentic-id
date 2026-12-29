@@ -322,6 +322,25 @@ test('a giver who signed in ahead of a deploy signs once, and the card takes tha
   att.server.close(); acc.server.close();
 });
 
+test('a wallet that had no 0G account: the sign-in opened one, and the card says so', async () => {
+  for (const [logins, opened] of [[{}, ['opened']], [{ [`wallet:${GIVER_ADDR}`]: 'u-giver' }, []]]) {
+    const { att, acc, ag, service, give } = await pair({ state: 'none' }, { logins });
+    const giver = { wallet: walletStub([]), service };
+    const steps = [];
+    await give({ onStep: (step) => steps.push(step) }, giver);
+    assert.deepEqual(steps, ['read', 'signin', ...opened, 'offer', 'accept']);
+    acc.world.logins = new Map(Object.entries(logins).map(([login, user]) => [login.toLowerCase(), user]));
+    const ahead = [];
+    await give({ signedIn: signInGiver(ag, giver), onStep: (step) => ahead.push(step) }, giver);
+    assert.deepEqual(ahead.filter((step) => step === 'opened'), opened, 'ahead of a deploy too');
+    acc.world.logins = new Map(Object.entries(logins).map(([login, user]) => [login.toLowerCase(), user]));
+    const offer = [];
+    await offerStorageCard(ag, { account: STORAGE_ACCOUNT, capMicros: 1000000, giver, onStep: (step) => offer.push(step) });
+    assert.deepEqual(offer, opened);
+    att.server.close(); acc.server.close();
+  }
+});
+
 test('a sign-in ahead that failed, or was for something else, is made again', async () => {
   const good = { address: GIVER_ADDR, session: 'old', accountId: GIVER_ID };
   for (const [what, signedIn, from] of [

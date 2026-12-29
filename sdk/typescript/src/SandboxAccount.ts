@@ -2,6 +2,8 @@
  *  whole millionths of a US dollar. */
 export interface SandboxAccount {
   accountId: string;
+  /** The access key of the account that this wallet is. Null when the account's own user signs in with the wallet. */
+  keyId: string | null;
   /** Whether the broker orders sandboxes for this wallet now; `reason` says why not. */
   serve: boolean;
   reason: string;
@@ -40,6 +42,7 @@ export function sandboxAccountOf(status: number, text: string): SandboxAccount |
   const spent = (row.spent ?? {}) as { today_micros?: unknown; month_micros?: unknown };
   return {
     accountId: row.account_id,
+    keyId: typeof row.key_id === 'string' && row.key_id ? row.key_id : null,
     serve: row.serve,
     reason: typeof row.reason === 'string' ? row.reason : '',
     sponsored: row.sponsored === true,

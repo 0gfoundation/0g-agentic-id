@@ -143,13 +143,20 @@ export function lastsWords(micros: number, hourlyMicros: number): string {
   return `about ${Math.round(n)} ${unit}${Math.round(n) === 1 ? '' : 's'}`;
 }
 
+/** What has to be left before the broker starts one more sandbox: ten minutes of it, and of those that run already where
+ *  the wallet sees the whole account. A limit of the wallet's own is not used by the others. */
+export function neededToStart(account: { balanceMicros: number | null; runningHourlyMicros: number }, hourlyMicros: number): number {
+  return Math.ceil((hourlyMicros + (account.balanceMicros !== null ? account.runningHourlyMicros : 0)) / 6);
+}
+
 export function accountPriceLine(offer: { hourlyMicros: number | null; stoppedHourlyMicros: number | null }, limitMicros: number): string {
   const parts = [`${usdPerHour(offer.hourlyMicros ?? 0)} while it runs`];
   if (offer.stoppedHourlyMicros !== null) parts.push(`${usdPerHour(offer.stoppedHourlyMicros)} while it is stopped`);
   return `0G account: ${parts.join(', ')}. You sign for at most ${usdPerHour(limitMicros)}.`;
 }
 
-const shortAccount = (a: string): string => (a.length > 12 ? `${a.slice(0, 6)}…${a.slice(-4)}` : a);
+/** An address or an account's id in one short word. */
+export const shortId = (a: string): string => (a.length > 12 ? `${a.slice(0, 6)}…${a.slice(-4)}` : a);
 
 const MIN_DEPOSIT_OG_WEI = 10n ** 17n;
 
@@ -159,7 +166,7 @@ export function ogWei(wei: bigint): string {
 }
 
 export interface WhoPaysReads {
-  account: { serve: boolean; reason: string; balanceMicros: number | null; leftMicros: number | null } | null | 'unreadable';
+  account: { serve: boolean; reason: string; balanceMicros: number | null; leftMicros: number | null; keyId?: string | null } | null | 'unreadable';
   hourlyMicros: number | null;
   stoppedHourlyMicros: number | null;
   perHourWei: bigint | null;
@@ -176,23 +183,25 @@ export interface WhoPaysAg {
   depositBalance?(): Promise<bigint | null>;
 }
 
+/** What `read` answers, or `late` when it fails or takes longer than the limit. */
+export async function within<T, L>(limitMs: number, read: Promise<T>, late: L): Promise<T | L> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const limit = new Promise<L>((resolve) => { timer = setTimeout(() => resolve(late), limitMs); });
+  try {
+    return await Promise.race([read.catch(() => late), limit]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** The prices and the balances of both ways, asked for at the same time; what does not come within the limit is left out. */
 export async function readWhoPays(ag: WhoPaysAg, lastPayFrom: SandboxPayFrom | null, limitMs = 5000): Promise<WhoPaysReads> {
-  const within = async <T, L>(read: Promise<T>, late: L): Promise<T | L> => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const limit = new Promise<L>((resolve) => { timer = setTimeout(() => resolve(late), limitMs); });
-    try {
-      return await Promise.race([read.catch(() => late), limit]);
-    } finally {
-      clearTimeout(timer);
-    }
-  };
   const [account, offer, costs, walletWei, depositWei] = await Promise.all([
-    within(ag.sandboxAccount(), 'unreadable' as const),
-    within(ag.sandboxOffer(), null),
-    within(ag.agent.estimateCosts(), null),
-    within(ag.nativeBalance(), null),
-    within(ag.depositBalance?.() ?? Promise.resolve(null), null),
+    within(limitMs, ag.sandboxAccount(), 'unreadable' as const),
+    within(limitMs, ag.sandboxOffer(), null),
+    within(limitMs, ag.agent.estimateCosts(), null),
+    within(limitMs, ag.nativeBalance(), null),
+    within(limitMs, ag.depositBalance?.() ?? Promise.resolve(null), null),
   ]);
   return {
     account,
@@ -205,22 +214,21 @@ export async function readWhoPays(ag: WhoPaysAg, lastPayFrom: SandboxPayFrom | n
   };
 }
 
-export function canPayNow(way: SandboxPayFrom, reads: WhoPaysReads): boolean {
-  if (way === '0g-account') return reads.account !== 'unreadable' && reads.account !== null && reads.account.serve;
-  return (reads.depositWei ?? 0n) >= MIN_DEPOSIT_OG_WEI;
+/** Null: its money could not be read. */
+export function canPayNow(way: SandboxPayFrom, reads: Pick<WhoPaysReads, 'account' | 'depositWei'>): boolean | null {
+  if (way === '0g-account') return reads.account === 'unreadable' ? null : reads.account !== null && reads.account.serve;
+  return reads.depositWei === null ? null : reads.depositWei >= MIN_DEPOSIT_OG_WEI;
 }
 
+/** The way of last time, unless it cannot pay and the other one can. */
 export function enterPayFrom(reads: WhoPaysReads): SandboxPayFrom {
-  const last = reads.lastPayFrom;
-  if (last && canPayNow(last, reads)) return last;
-  const account = canPayNow('0g-account', reads);
-  const deposit = canPayNow('deposit', reads);
-  if (account && !deposit) return '0g-account';
-  if (deposit && !account) return 'deposit';
-  return '0g-account';
+  const way = reads.lastPayFrom ?? '0g-account';
+  const other = way === 'deposit' ? '0g-account' : 'deposit';
+  const can = canPayNow(way, reads);
+  return canPayNow(other, reads) && (can === false || (can === null && !reads.lastPayFrom)) ? other : way;
 }
 
-export function whoPaysQuestion(reads: WhoPaysReads, enter: SandboxPayFrom): string {
+export function whoPaysWays(reads: WhoPaysReads): string {
   const pad = (s: string, w: number) => (s.length >= w ? s : `${s}${' '.repeat(w - s.length)}`);
   const accYours = reads.account === 'unreadable'
     ? 'yours: could not be read'
@@ -235,18 +243,19 @@ export function whoPaysQuestion(reads: WhoPaysReads, enter: SandboxPayFrom): str
   if (reads.hourlyMicros !== null) accPrices.push(`${price(reads.hourlyMicros)} an hour`);
   if (reads.stoppedHourlyMicros !== null) accPrices.push(`${price(reads.stoppedHourlyMicros)} while stopped`);
   const accName = `${pad('0G account', 13)}${pad('US dollars, by the minute', 36)}${pad(accPrices.join(', '), accPrices.length ? 42 : 0)}${accYours}`;
-  const depBalances = [(reads.depositWei !== null ? `yours: ${ogWei(reads.depositWei)}` : ''), (reads.walletWei !== null ? `wallet ${ogWei(reads.walletWei)}` : '')].filter(Boolean).join(', ');
+  const depBalances = [`yours: ${reads.depositWei !== null ? ogWei(reads.depositWei) : 'could not be read'}`, (reads.walletWei !== null ? `wallet ${ogWei(reads.walletWei)}` : '')].filter(Boolean).join(', ');
   const depPrice = reads.perHourWei !== null ? `${ogWei(reads.perHourWei)} an hour` : '';
   const depName = `${pad('deposit', 13)}${pad('OG, paid in advance to the provider', 36)}${pad(depPrice, depPrice ? 42 : 0)}${depBalances}`;
-  const hint = enter === '0g-account' ? 'Enter = 0G account' : 'Enter = sandbox deposit';
-  return `who pays for its sandbox?\n  1) ${accName}\n  2) ${depName}\n[${hint}]: `;
+  return `who pays for its sandbox?\n  1) ${accName}\n  2) ${depName}\n`;
 }
 
 /** Asks until the answer is a way. */
 export async function pickPayFrom(io: { ask: (q: string) => Promise<string>; say: (text: string) => void }, reads: WhoPaysReads): Promise<SandboxPayFrom> {
   const enter = enterPayFrom(reads);
+  // A terminal asks on one line, so the ways are said before.
+  io.say(whoPaysWays(reads));
   for (;;) {
-    const answer = (await io.ask(whoPaysQuestion(reads, enter))).trim();
+    const answer = (await io.ask(`1 or 2? [Enter = ${enter === '0g-account' ? '0G account' : 'sandbox deposit'}]: `)).trim();
     if (!answer) return enter;
     if (answer === '1' || /account/i.test(answer)) return '0g-account';
     if (answer === '2' || /deposit/i.test(answer)) return 'deposit';
@@ -254,17 +263,21 @@ export async function pickPayFrom(io: { ask: (q: string) => Promise<string>; say
   }
 }
 
-export interface ReasonWords { lead: string; next: 'topup' | 'end' }
+/** What helps: money, whoever ends that another account pays, or nothing here. */
+export interface ReasonWords { lead: string; next: 'topup' | 'sponsor' | 'end' }
 
-export function noServeWords(p: { reason: string; resetsAt?: number | null }, words: (unixSeconds: number) => string = (s) => String(s)): ReasonWords {
+export function noServeWords(p: { reason: string; resetsAt?: number | null; sponsored?: boolean }, words: (unixSeconds: number) => string = (s) => String(s)): ReasonWords {
   const tail = p.resetsAt ? `, free again on ${words(p.resetsAt)}` : '';
   switch (p.reason) {
-    case 'no_funds': return { lead: 'this 0G account is empty', next: 'topup' };
-    case 'sponsor_ending': return { lead: 'whoever paid for this account has stopped: it needs money of its own', next: 'topup' };
+    case 'no_funds': return p.sponsored
+      ? { lead: 'the 0G account that pays for this one is empty', next: 'sponsor' }
+      : { lead: 'this 0G account is empty', next: 'topup' };
+    // As long as it has not ended, the account's own money is not used.
+    case 'sponsor_ending': return { lead: 'whoever pays for this account has stopped, and nothing new starts until that has ended', next: 'sponsor' };
     case 'account_budget': case 'principal_budget': case 'key_budget':
       return { lead: `a spending limit of this 0G account is used up${tail}`, next: 'end' };
     case 'sponsor_cap':
-      return { lead: `whoever pays for this account has set a monthly limit, and it is used up${tail}`, next: 'end' };
+      return { lead: `whoever pays for this account has set a monthly limit, and it is used up${tail}`, next: 'sponsor' };
     case 'closed': return { lead: 'this 0G account is closed', next: 'end' };
     default: return { lead: `the account service refuses this account (${p.reason || 'no reason given'})`, next: 'end' };
   }
@@ -278,10 +291,10 @@ export function accountPhasePrice(
 ): string | null {
   if (!payer) return null;
   if (phase === 'running' && hourlyMicros != null) {
-    return `${usdPerHour(hourlyMicros)} from the 0G account ${shortAccount(payer)}`;
+    return `${usdPerHour(hourlyMicros)} from the 0G account ${shortId(payer)}`;
   }
   if (phase === 'stopped' && stoppedHourlyMicros != null) {
-    return `${usdPerHour(stoppedHourlyMicros)} for its disk from the 0G account ${shortAccount(payer)}`;
+    return `${usdPerHour(stoppedHourlyMicros)} for its disk from the 0G account ${shortId(payer)}`;
   }
   return null;
 }

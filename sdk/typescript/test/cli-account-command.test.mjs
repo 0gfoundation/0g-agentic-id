@@ -31,7 +31,7 @@ async function attestor(p = {}) {
       if (url.pathname === '/config') return json(200, { chain_id: 31337, sandbox_broker: { app_id: 'b', url: 'http://127.0.0.1:1', signer: `0x${'55'.repeat(20)}` }, sandbox_grantee: `0x${'88'.repeat(20)}` });
       if (url.pathname === '/sandbox-account') {
         if (p.openNew && opens++ < 2) return json(403, { error: 'unknown_key' });
-        return json(200, behind(p.accountOf ?? {}));
+        return json(200, behind(p.accountOf?.() ?? {}));
       }
       if (url.pathname === '/sandbox-grant') return json(200, { grantee: 'g', grant: { actions: ['create', 'start', 'stop', 'delete'], valid_until: 1893456000 } });
       return json(404, { error: 'no' });
@@ -72,13 +72,13 @@ test('account shows the 0G account behind the wallet, its money, its spend and i
 });
 
 test('account topup 5 adds five dollars by card', async () => {
-  const att = await attestor();
-  const acc = await accountStandIn({ accounts: [{ id: ACC, kind: 'personal', name: '', status: 'active', role: 'owner' }] });
+  const acc = await accountStandIn({ accounts: [{ id: ACC, kind: 'personal', name: '', status: 'active', role: 'owner' }], logins: { [`wallet:${ME}`]: 'u-me' } });
+  const att = await attestor({ accountOf: () => ({ balance_micros: 19_930_000 + acc.world.topups.reduce((sum, x) => sum + (x.looks ? x.amount : 0), 0) }) });
   try {
     const r = await shell(att, acc, 'account topup 5\nquit\n');
     const said = r.out;
     assert.ok(said.includes("pay on Stripe's page: https://checkout.stripe.com/"), said);
-    assert.ok(/\$5\.00 added; the account has \$/.test(said), `${said}\n${r.err}`);
+    assert.ok(said.includes('$5.00 added; the account has $24.93\n'), `${said}\n${r.err}`);
     assert.ok(acc.requests().includes(`POST /v1/accounts/${ACC}/topups`), acc.requests().join('\n'));
   } finally { att.close(); acc.server.close(); }
 });

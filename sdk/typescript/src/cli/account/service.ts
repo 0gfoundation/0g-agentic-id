@@ -89,6 +89,8 @@ function sponsorshipOf(row: unknown): Sponsorship {
 export interface AccountServiceOpts {
   wallet: AccountServiceWallet;
   now?: () => number;
+  /** How long a sign-in or a binding may take in all, the wallet's own time not counted. */
+  signInLimitMs?: number;
 }
 
 export class AccountService {
@@ -195,14 +197,14 @@ export class AccountService {
   }
 
   /** Sends a sign-in text that the wallet has signed; when no answer comes,
-   *  once more with a new one. */
+   *  once more with a new one. It has its own limit when the caller has none. */
   private async withWallet(
     path: string,
     body: Record<string, unknown>,
     session: string | null,
     domain: string,
     chainId: number,
-    deadline?: { at: number },
+    deadline: { at: number } = { at: Date.now() + (this.opts.signInLimitMs ?? 30_000) },
   ): Promise<unknown> {
     for (let attempt = 0; attempt < 2; attempt++) {
       const nonceAnswer = await this.call('/v1/auth/wallet/nonce', 'POST', undefined, null, false, false, deadline) as { nonce?: unknown };
@@ -213,7 +215,7 @@ export class AccountService {
       });
       const askedAt = Date.now();
       const signature = await this.opts.wallet.signMessage({ message });
-      if (deadline) deadline.at += Date.now() - askedAt;
+      deadline.at += Date.now() - askedAt;
       try {
         return await this.call(path, 'POST', { ...body, message, signature }, session, false, true, deadline);
       } catch (e) {
@@ -224,10 +226,11 @@ export class AccountService {
     throw new AccountServiceError(0, 'no_answer', 'the 0G account service did not answer');
   }
 
-  async signIn(domain: string, chainId: number, deadline?: { at: number }): Promise<string> {
-    const verified = await this.withWallet('/v1/auth/wallet/verify', {}, null, domain, chainId, deadline) as { session?: unknown };
+  /** The first sign-in with a wallet opens an account for it: `created` says that this was one. */
+  async signIn(domain: string, chainId: number, deadline?: { at: number }): Promise<{ session: string; created: boolean }> {
+    const verified = await this.withWallet('/v1/auth/wallet/verify', {}, null, domain, chainId, deadline) as { session?: unknown; created?: unknown };
     if (typeof verified.session !== 'string' || !verified.session) throw badAnswer(200, 'no session');
-    return verified.session;
+    return { session: verified.session, created: verified.created === true };
   }
 
   /** Makes the wallet a login of the user that is signed in. */

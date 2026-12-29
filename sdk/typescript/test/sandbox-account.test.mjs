@@ -40,7 +40,7 @@ async function attestor(status, answer, signer = BROKER_SIGNER) {
 }
 
 const STANDS = {
-  account_id: '01a2', serve: false, reason: 'no_funds', sponsored: true, resets_at: 1798761600,
+  account_id: '01a2', key_id: 'key-7', serve: false, reason: 'no_funds', sponsored: true, resets_at: 1798761600,
   balance_micros: -12, left_micros: 0, running_hourly_micros: 82860,
   spent: { today_micros: 5, month_micros: 7 }, open_orders: 1, sandboxes: [],
 };
@@ -49,7 +49,7 @@ test('a wallet asks the broker which account stands behind it, signed for this o
   const a = await attestor(200, STANDS);
   t.after(a.close);
   assert.deepEqual(await a.ag.sandboxAccount(), {
-    accountId: '01a2', serve: false, reason: 'no_funds', sponsored: true, balanceMicros: -12, leftMicros: 0,
+    accountId: '01a2', keyId: 'key-7', serve: false, reason: 'no_funds', sponsored: true, balanceMicros: -12, leftMicros: 0,
     resetsAt: 1798761600, runningHourlyMicros: 82860, spentTodayMicros: 5, spentMonthMicros: 7,
   });
   assert.equal(a.asked.length, 1);
@@ -64,6 +64,14 @@ test('a wallet asks the broker which account stands behind it, signed for this o
   assert.deepEqual(said, { action: 'GET:/v1/account', body_sha256: sha256(stringToBytes('')), payload: {}, provider: BROKER_SIGNER, resource_id: '' });
   assert.ok(nonce.length >= 16);
   assert.ok(expires_at - Date.now() / 1000 <= 181);
+});
+
+test('a wallet that the account\'s user signs in with is no key', async (t) => {
+  for (const key_id of ['', undefined]) {
+    const a = await attestor(200, { ...STANDS, key_id });
+    t.after(a.close);
+    assert.equal((await a.ag.sandboxAccount()).keyId, null);
+  }
 });
 
 test('every question is signed anew: the broker takes a message once', async (t) => {
@@ -111,7 +119,7 @@ test('what a wallet may not see, or an older broker does not say, is null and no
   const a = await attestor(200, { account_id: '01a2', serve: true, reason: '', left_micros: null, resets_at: 0 });
   t.after(a.close);
   assert.deepEqual(await a.ag.sandboxAccount(), {
-    accountId: '01a2', serve: true, reason: '', sponsored: false, balanceMicros: null, leftMicros: null,
+    accountId: '01a2', keyId: null, serve: true, reason: '', sponsored: false, balanceMicros: null, leftMicros: null,
     resetsAt: null, runningHourlyMicros: 0, spentTodayMicros: 0, spentMonthMicros: 0,
   });
 });

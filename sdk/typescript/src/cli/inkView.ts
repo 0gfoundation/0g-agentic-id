@@ -1585,7 +1585,17 @@ export class InkScreen<A extends InkAsk = InkAsk> {
     const pre = cleanCell(prefix);
     const disp = pre + (this.masked ? '*'.repeat([...e.line].length) : safe(e.line));
     const at = pre.length + (this.masked ? [...e.line.slice(0, e.cursor)].length : e.cursor);
-    const rows = splitRows(disp, cols).map((r, i, all) => ({ start: i ? all[i - 1].end : 0, end: r.end }));
+    const rows: Array<{ start: number; end: number }> = [];
+    const row = (end: number): void => { rows.push({ start: rows[rows.length - 1]?.end ?? 0, end }); };
+    // A question wider than the terminal breaks between its words, what is typed where the row is full.
+    let asked = 0;
+    while (width(pre.slice(asked)) > cols) {
+      const full = asked + splitRows(pre.slice(asked), cols)[0].end;
+      const gap = pre.lastIndexOf(' ', full - 1) + 1;
+      asked = gap > asked ? gap : full;
+      row(asked);
+    }
+    for (const r of splitRows(disp.slice(asked), cols)) row(asked + r.end);
     const last = rows[rows.length - 1];
     if (at >= disp.length && width(disp.slice(last.start)) + 1 > cols) rows.push({ start: disp.length, end: disp.length });
     let cur = rows.findIndex((r) => at >= r.start && at < r.end);

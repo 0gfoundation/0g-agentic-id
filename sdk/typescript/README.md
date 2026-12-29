@@ -450,7 +450,8 @@ way always ends — days are the caller's to name, at most 366.
 const account = await ag.sandboxAccount();  // signed by the wallet, changes nothing
 if (account === null) { /* no 0G account stands behind this wallet */ }
 else account;  // accountId, serve (and reason, when not), balanceMicros, leftMicros,
-               // sponsored, runningHourlyMicros, spentTodayMicros, spentMonthMicros
+               // sponsored, runningHourlyMicros, spentTodayMicros, spentMonthMicros,
+               // keyId (null: the account's user signs in with this wallet)
 ```
 
 Opening an account, binding a wallet to it and topping it up belong to the

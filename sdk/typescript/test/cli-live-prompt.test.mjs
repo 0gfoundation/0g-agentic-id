@@ -577,6 +577,25 @@ test('what was entered during a turn answers no question; what was typed ahead a
   t.rl.close();
 });
 
+test('an Enter pressed while nothing asked answers no question; on a pipe an empty line is an answer', async () => {
+  const t = shell(60);
+  await t.type('\r');
+  await t.type('  \r');
+  const q = t.ask('who pays? [Enter = 0G account]: ');
+  await later(10);
+  await t.type('2\r');
+  assert.equal(await q, '2');
+  assert.deepEqual(t.ask.queued(), []);
+  t.rl.close();
+  const input = new PassThrough();
+  const rl = readline.createInterface({ input, output: new PassThrough(), terminal: false });
+  const ask = lineQueue(rl, () => false);
+  input.write('\n2\n');
+  await later(10);
+  assert.deepEqual([await ask('a: '), await ask('b: ')], ['', '2']);
+  rl.close();
+});
+
 test('Ctrl-U on a message of several lines clears all of it', async () => {
   const t = shell(60);
   const msg = t.ask.message('> ');

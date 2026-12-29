@@ -73,8 +73,7 @@ test('the sign-in text is the recording\'s, byte for byte, with no newline at it
     wallet: { account: { address: FIRM_WALLET.address }, signMessage: async () => '0x' + 'ab'.repeat(32) },
     now: () => Date.parse('2026-12-25T12:00:15Z'),
   });
-  const session = await s.signIn('console.example.com', 16602);
-  assert.equal(session, 'session-3');
+  assert.deepEqual(await s.signIn('console.example.com', 16602), { session: 'session-3', created: true });
   const verify = port.seen().find((r) => r.path === '/v1/auth/wallet/verify');
   assert.equal(JSON.parse(verify.raw).message, FIRM.body.message);
   assert.ok(!FIRM.body.message.endsWith('\n'));
@@ -307,12 +306,24 @@ test('a verify whose answer was lost begins again with a new nonce, once', async
   const s2 = new AccountService(`http://127.0.0.1:${port2.port}`, {
     wallet: { account: { address: FIRM_WALLET.address }, signMessage: async () => '0x' + 'ab'.repeat(32) },
   });
-  const session = await s2.signIn('console.example.com', 16602);
-  assert.equal(session, 'session-4');
+  assert.deepEqual(await s2.signIn('console.example.com', 16602), { session: 'session-4', created: false });
   assert.equal(verifies, 2, 'the verify went out twice');
   assert.equal(nonces, 2, 'each verify had its own nonce');
   const p2verify = port2.seen().filter((r) => r.path === '/v1/auth/wallet/verify').map((r) => JSON.parse(r.raw).message);
   assert.notEqual(p2verify[0], p2verify[1], 'the second verify signs a new nonce, not the spent one');
   void port; void AccountServiceError;
   port.server.close(); port2.server.close();
+});
+
+test('a sign-in and a binding end, however slowly the service answers', async () => {
+  const { AccountServiceError } = await loadOnce();
+  const silent = await recordingServer([{ method: 'POST', path: '/v1/auth/wallet/nonce', handle: () => {} }]);
+  const s = await svc(silent.port, undefined, { signInLimitMs: 200 });
+  for (const waits of [() => s.signIn('console.example.com', 16602), () => s.bindWallet('session-3', 'console.example.com', 16602)]) {
+    const began = Date.now();
+    await assert.rejects(waits(), (e) => e instanceof AccountServiceError && e.code === 'no_answer');
+    assert.ok(Date.now() - began < 3_000);
+  }
+  silent.server.closeAllConnections();
+  silent.server.close();
 });

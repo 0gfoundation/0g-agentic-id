@@ -6,7 +6,7 @@ import { join } from 'node:path';
 
 process.env.XDG_CONFIG_HOME ??= mkdtempSync(join(tmpdir(), 'whopays-xdg'));
 
-const { whoPaysQuestion, enterPayFrom, canPayNow, noServeWords, pickPayFrom, price, dollars, lastsWords, ogWei, ensureAccountPermission, readWhoPays } = await import('../dist/cli/payFrom.js');
+const { whoPaysWays, enterPayFrom, canPayNow, noServeWords, pickPayFrom, price, dollars, lastsWords, ogWei, ensureAccountPermission, readWhoPays } = await import('../dist/cli/payFrom.js');
 const { AccountRefusedError } = await import('../dist/index.js');
 const { explainError } = await import('../dist/cli/plain.js');
 const { momentWords } = await import('../dist/cli/moment.js');
@@ -22,44 +22,44 @@ const base = {
 };
 
 test('the question names both ways, their prices and whose money', () => {
-  const q = whoPaysQuestion(base, '0g-account');
-  const lines = q.split('\n');
+  const lines = whoPaysWays(base).split('\n');
   assert.match(lines[0], /^who pays for its sandbox\?$/);
   assert.match(lines[1], /^  1\) 0G account\s+US dollars, by the minute\s+\$0\.083 an hour, \$0\.003 while stopped\s+yours: \$19\.93$/);
   assert.match(lines[2], /^  2\) deposit\s+OG, paid in advance to the provider\s+0\.06 OG an hour\s+yours: 0\.42 OG, wallet 3\.1 OG$/);
-  assert.match(lines[3], /^\[Enter = 0G account\]: $/);
+  assert.deepEqual(lines.slice(3), ['']);
 });
 
 test('no account behind the wallet says so in the question', () => {
-  const q = whoPaysQuestion({ ...base, account: null }, '0g-account');
+  const q = whoPaysWays({ ...base, account: null });
   assert.match(q, /yours: none yet, opened in a minute/);
 });
 
 test('what could not be read says so, never a made-up number', () => {
-  const q = whoPaysQuestion({ ...base, account: 'unreadable' }, '0g-account');
+  const q = whoPaysWays({ ...base, account: 'unreadable' });
   assert.match(q, /yours: could not be read/);
 });
 
 test('a member of a sponsored account is told what it may spend', () => {
-  const q = whoPaysQuestion({ ...base, account: { serve: true, reason: '', balanceMicros: null, leftMicros: 4980000 } }, '0g-account');
+  const q = whoPaysWays({ ...base, account: { serve: true, reason: '', balanceMicros: null, leftMicros: 4980000 } });
   assert.match(q, /yours to spend: \$4\.98/);
-  const none = whoPaysQuestion({ ...base, account: { serve: true, reason: '', balanceMicros: null, leftMicros: null } }, '0g-account');
+  const none = whoPaysWays({ ...base, account: { serve: true, reason: '', balanceMicros: null, leftMicros: null } });
   assert.doesNotMatch(none.split('\n')[1], /yours/);
 });
 
 test('a debt shows with its minus', () => {
-  const q = whoPaysQuestion({ ...base, account: { serve: true, reason: '', balanceMicros: -400000, leftMicros: -400000 } }, '0g-account');
+  const q = whoPaysWays({ ...base, account: { serve: true, reason: '', balanceMicros: -400000, leftMicros: -400000 } });
   assert.match(q, /yours: \$-0\.40/);
 });
 
 test('prices that did not come are left out, not shown as $0.00', () => {
-  const q = whoPaysQuestion({ ...base, hourlyMicros: null, stoppedHourlyMicros: null, perHourWei: null, depositWei: null, walletWei: null }, '0g-account');
+  const q = whoPaysWays({ ...base, hourlyMicros: null, stoppedHourlyMicros: null, perHourWei: null, depositWei: null, walletWei: null });
   const line1 = q.split('\n')[1];
   assert.doesNotMatch(line1, /\$0\.00/);
-  assert.doesNotMatch(q.split('\n')[2], /an hour/);
+  assert.doesNotMatch(q.split('\n')[2], /an hour|wallet/);
+  assert.match(q.split('\n')[2], /yours: could not be read$/);
 });
 
-test('Enter takes the way of last time while it can pay, otherwise the one that can, otherwise the 0G account', () => {
+test('Enter takes the way of last time unless it cannot pay and the other can; without one the way that can, first the 0G account', () => {
   const shut = { serve: false, reason: 'no_funds', balanceMicros: 0, leftMicros: 0 };
   for (const [last, account, depositWei, enter] of [
     ['deposit', base.account, 10n ** 18n, 'deposit'],
@@ -71,8 +71,16 @@ test('Enter takes the way of last time while it can pay, otherwise the one that 
     [null, shut, 10n ** 18n, 'deposit'],
     [null, null, 10n ** 18n, 'deposit'],
     [null, 'unreadable', 10n ** 18n, 'deposit'],
-    ['deposit', shut, 0n, '0g-account'],
+    ['0g-account', null, 10n ** 18n, 'deposit'],
+    ['deposit', shut, 0n, 'deposit'],
+    ['0g-account', shut, 0n, '0g-account'],
+    [null, shut, 0n, '0g-account'],
     [null, null, null, '0g-account'],
+    // What could not be read is not empty.
+    ['deposit', base.account, null, 'deposit'],
+    ['deposit', 'unreadable', 0n, 'deposit'],
+    ['0g-account', 'unreadable', 10n ** 18n, '0g-account'],
+    ['0g-account', shut, null, '0g-account'],
   ]) assert.equal(enterPayFrom({ ...base, lastPayFrom: last, account, depositWei }), enter, JSON.stringify([last, account, String(depositWei)]));
 });
 
@@ -81,8 +89,10 @@ test('a deposit can pay with at least 0.1 OG, and one cent less cannot', () => {
   assert.equal(canPayNow('deposit', { ...base, depositWei: 99999999999999999n }), false);
 });
 
-test('an unreadable account cannot be said to pay', () => {
-  assert.equal(canPayNow('0g-account', { ...base, account: 'unreadable' }), false);
+test('whether a way can pay that could not be read, nobody knows', () => {
+  assert.equal(canPayNow('0g-account', { ...base, account: 'unreadable' }), null);
+  assert.equal(canPayNow('deposit', { ...base, depositWei: null }), null);
+  assert.equal(canPayNow('0g-account', { ...base, account: null }), false);
 });
 
 test('a way that answers serve can pay', () => {
@@ -94,8 +104,9 @@ test('who pays: a number or a word names a way, Enter takes the one it names, an
   const pick = async (reads, ...answers) => {
     const asked = [];
     const said = [];
-    const way = await pickPayFrom({ ask: async (q) => { asked.push(q); return answers.shift(); }, say: (t) => said.push(t) }, { ...base, ...reads });
-    assert.deepEqual(answers, []);
+    const now = { ...base, ...reads };
+    const way = await pickPayFrom({ ask: async (q) => { asked.push(q); return answers.shift(); }, say: (t) => said.push(t) }, now);
+    assert.deepEqual([answers, said.shift()], [[], whoPaysWays(now)]);
     return { way, asked, said: said.join('') };
   };
   for (const [answer, way] of [['1', '0g-account'], ['account', '0g-account'], ['0G Account', '0g-account'], ['2', 'deposit'], ['deposit', 'deposit']]) {
@@ -104,7 +115,7 @@ test('who pays: a number or a word names a way, Enter takes the one it names, an
   for (const [lastPayFrom, label] of [['0g-account', '0G account'], ['deposit', 'sandbox deposit']]) {
     const r = await pick({ lastPayFrom, account: { serve: true, reason: '', balanceMicros: 5, leftMicros: 5 }, depositWei: 10n ** 18n }, '');
     assert.equal(r.way, lastPayFrom);
-    assert.ok(r.asked[0].endsWith(`[Enter = ${label}]: `), r.asked[0]);
+    assert.deepEqual(r.asked, [`1 or 2? [Enter = ${label}]: `]);
   }
   const twice = await pick({}, '3', '2');
   assert.deepEqual([twice.way, twice.asked.length, twice.said], ['deposit', 2, 'answer 1 (0G account) or 2 (sandbox deposit)\n']);
@@ -127,12 +138,13 @@ test('OG prices in the question', () => {
   assert.equal(ogWei(3100000000000000000n), '3.1 OG');
 });
 
-test('no_funds: the account is empty, and the way out is money', () => {
+test('no_funds: the account is empty, and the way out is money; where another account pays, that one is', () => {
   assert.deepEqual(noServeWords({ reason: 'no_funds' }), { lead: 'this 0G account is empty', next: 'topup' });
+  assert.deepEqual(noServeWords({ reason: 'no_funds', sponsored: true }), { lead: 'the 0G account that pays for this one is empty', next: 'sponsor' });
 });
 
-test('sponsor_ending: the account needs money of its own', () => {
-  assert.deepEqual(noServeWords({ reason: 'sponsor_ending' }), { lead: 'whoever paid for this account has stopped: it needs money of its own', next: 'topup' });
+test('sponsor_ending: money of its own helps only when that has ended', () => {
+  assert.deepEqual(noServeWords({ reason: 'sponsor_ending' }), { lead: 'whoever pays for this account has stopped, and nothing new starts until that has ended', next: 'sponsor' });
 });
 
 for (const reason of ['account_budget', 'principal_budget', 'key_budget']) {
@@ -143,7 +155,7 @@ for (const reason of ['account_budget', 'principal_budget', 'key_budget']) {
 }
 
 test('a spent sponsor cap names its limit', () => {
-  assert.deepEqual(noServeWords({ reason: 'sponsor_cap' }), { lead: 'whoever pays for this account has set a monthly limit, and it is used up', next: 'end' });
+  assert.deepEqual(noServeWords({ reason: 'sponsor_cap' }), { lead: 'whoever pays for this account has set a monthly limit, and it is used up', next: 'sponsor' });
 });
 
 test('a closed account says so and ends', () => {

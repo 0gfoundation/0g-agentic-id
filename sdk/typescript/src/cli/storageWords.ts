@@ -23,6 +23,11 @@ const REASON_TABLE: readonly ReasonRow[] = [
     help: () => ['top it up at 0G Account'],
   },
   {
+    reasons: ['sponsor_unfunded'],
+    text: 'the 0G account that gives this card has no money in it',
+    help: () => ['account topup'],
+  },
+  {
     reasons: ['sponsor_ending'],
     text: 'the card of this agent has ended',
     help: (o) => [`storage ${o.id} card`],
