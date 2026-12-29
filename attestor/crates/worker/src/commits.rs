@@ -1160,9 +1160,6 @@ mod tests {
         async fn stay(&self, _: B256, _: &[attestor_shared::agent_storage::AgentFile], _: DateTime<Utc>) -> anyhow::Result<()> {
             unimplemented!()
         }
-        async fn kept_bytes(&self, _: B256, _: B256, _: &[B256]) -> anyhow::Result<Option<u64>> {
-            unimplemented!()
-        }
         async fn holds_up_a_start(&self, _: B256, _: [u8; 32], _: Option<DateTime<Utc>>) -> anyhow::Result<bool> {
             unimplemented!()
         }

@@ -2203,16 +2203,6 @@ async fn postgres_and_the_mock_let_go_what_nobody_needs_and_nothing_else() {
                     went += new.len();
                     watched.marked.extend(new.iter().map(|f| (*f, false)));
                     watched.marked_at.extend(new.into_iter().map(|f| (f, t)));
-                    let kept = pg.kept_bytes(seal, on_chain, &needed).await.unwrap();
-                    assert_eq!(kept, mock.kept_bytes(seal, on_chain, &needed).await.unwrap(), "{}", context());
-                    let stays = |f: &&str| {
-                        !watched.marked.contains_key(*f)
-                            && (watched.newest_six().iter().any(|files| files.contains(*f))
-                                || watched.done.iter().any(|(name, files)| names.contains(name) && files.contains(*f)))
-                    };
-                    let files: Vec<_> = FILES.into_iter().filter(stays).collect();
-                    let bytes: u64 = stored(seal, &files).iter().map(|f| f.size).sum();
-                    assert_eq!(kept, is_there.then_some(bytes), "{}", context());
                 }
                 10 | 11 => {
                     let file = *FILES.choose(&mut rng).unwrap();
@@ -2597,7 +2587,6 @@ async fn what_nobody_needs_goes(store: &dyn CommitStore, boots: &dyn Boots) {
     let bytes = |names: &[&str]| stored(seal, names).iter().map(|f| f.size).sum::<u64>();
     let account = files(&["skill"])[0].account.clone();
     let (first, second) = ([saves[0].version()], [saves[1].version()]);
-    let on_chain = newest.version();
     let last_six = ["framework", "skill", "m3", "m4", "m5", "m6", "m7", "m8"];
     let with = |more: &[&'static str]| [&last_six[..], more].concat();
 
@@ -2610,10 +2599,6 @@ async fn what_nobody_needs_goes(store: &dyn CommitStore, boots: &dyn Boots) {
     assert!(!store.with_files_to_go(seal, 1000, day).await.unwrap().contains(&seal), "only those after it");
     assert_eq!(store.with_files_to_go(B256::ZERO, 1, day).await.unwrap(), listed[..1]);
 
-    assert_eq!(store.kept_bytes(seal, on_chain, &nobody).await.unwrap(), Some(bytes(&last_six)));
-    assert_eq!(store.kept_bytes(seal, on_chain, &first).await.unwrap(), Some(bytes(&with(&["m1"]))));
-    assert_eq!(store.kept_bytes(seal, on_chain, &second).await.unwrap(), Some(bytes(&with(&["m2"]))));
-    assert_eq!(store.kept_bytes(seal, saves[6].version(), &nobody).await.unwrap(), None);
     let later = t + hours(26);
     assert_eq!(goes(store, &saves[6], &nobody, 100, later).await, vec![], "the chain is not at its newest save");
     let more = take(store, &remembers(seal, "never", &[]), t + hours(8)).await;
@@ -2628,7 +2613,6 @@ async fn what_nobody_needs_goes(store: &dyn CommitStore, boots: &dyn Boots) {
     assert_eq!(goes(store, newest, &nobody, 100, later).await, files(&["loose", "m1", "m2"]));
     assert_eq!(store.files_of(seal, saves[1].version()).await.unwrap(), None, "one of its files is on its way out");
     assert_eq!(store.files_of(seal, saves[2].version()).await.unwrap(), Some(saves[2].files.clone()));
-    assert_eq!(store.kept_bytes(seal, on_chain, &first).await.unwrap(), Some(bytes(&last_six)), "m1 cannot be kept any more");
     assert_eq!(store.held_bytes(&account).await.unwrap(), bytes(&with(&["loose", "m1", "m2", "never"])));
     for file in files(&["loose", "m1", "m2", "m3"]) {
         store.is_gone(seal, &file, later).await.unwrap();
@@ -2752,21 +2736,16 @@ async fn what_stays_is_said_by_the_chain_and_by_the_clones() {
         done(store.as_ref(), &save(source, &memory(&format!("s{n}")), &["framework", &format!("s{n}")], &[], &[]), now()).await;
     }
     let version = |name: &str| version_of(&memory(name));
-    let bytes = |names: &[&str]| stored(source, names).iter().map(|f| f.size).sum::<u64>();
-    let six = ["framework", "s3", "s4", "s5", "s6", "s7", "s8"];
     chain.seed_idata(memory("s8"), vec![]);
     chain.updates.head.store(8, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(known.what_stays(source).await.unwrap(), (version("s8"), vec![]));
-    assert_eq!(known.kept_bytes(source).await.unwrap(), bytes(&six));
     deployments.note_source_version(clone, version("s1")).await.unwrap();
     assert_eq!(known.what_stays(source).await.unwrap(), (version("s8"), vec![version("s1")]));
-    assert_eq!(known.kept_bytes(source).await.unwrap(), bytes(&[&six[..], &["s1"]].concat()));
 
     chain.updates.head.store(7, std::sync::atomic::Ordering::SeqCst);
     assert!(known.what_stays(source).await.is_err(), "a node that has not seen its last save");
     chain.updates.head.store(8, std::sync::atomic::Ordering::SeqCst);
     chain.seed_idata(memory("s7"), vec![]);
-    assert!(known.kept_bytes(source).await.is_err(), "the chain is not at its newest save");
     assert!(known.what_stays(unminted).await.is_err());
     assert!(known.what_stays(B256::ZERO).await.is_err());
 }

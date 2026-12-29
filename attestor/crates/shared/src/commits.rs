@@ -442,12 +442,6 @@ pub trait CommitStore: Send + Sync {
     ) -> anyhow::Result<Vec<AgentFile>>;
     async fn is_gone(&self, seal_id: SealId, file: &AgentFile, now: DateTime<Utc>) -> anyhow::Result<()>;
     async fn stay(&self, seal_id: SealId, files: &[AgentFile], chosen_at: DateTime<Utc>) -> anyhow::Result<()>;
-    async fn kept_bytes(
-        &self,
-        seal_id: SealId,
-        on_chain: B256,
-        needed: &[B256],
-    ) -> anyhow::Result<Option<u64>>;
     async fn has_open(&self, commit: &AgentCommit) -> anyhow::Result<bool>;
     async fn holds_up_a_start(
         &self,
@@ -544,14 +538,6 @@ impl AgentFiles for FilesOnChain {
 
     async fn held_bytes(&self, account: &str) -> anyhow::Result<u64> {
         self.commits.held_bytes(account).await
-    }
-
-    async fn kept_bytes(&self, agent: SealId) -> anyhow::Result<u64> {
-        let (on_chain, needed) = self.what_stays(agent).await?;
-        self.commits
-            .kept_bytes(agent, on_chain, &needed)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("the agent's version on chain is not its newest save"))
     }
 }
 
@@ -1085,9 +1071,6 @@ async fn kept_numbers(
         pinned,
     }))
 }
-
-const IS_NEEDED: &str = r#"(f.until IS NULL OR (f.since < f.until AND f.until > $2)
-    OR EXISTS (SELECT 1 FROM UNNEST($3::bigint[]) AS p(number) WHERE f.since <= p.number AND p.number < f.until))"#;
 
 type Columns<'a> = (Vec<&'a str>, Vec<&'a [u8]>, Vec<i64>);
 
@@ -1671,9 +1654,12 @@ impl CommitStore for PostgresCommitStore {
         };
         let Some(kept) = kept else { return Ok(Vec::new()) };
         if going < at_most {
-            sqlx::query(&format!(
+            sqlx::query(
                 r#"WITH spans AS (
-                     SELECT f.account, f.hash, f.until, {IS_NEEDED}
+                     SELECT f.account, f.hash, f.until,
+                            f.until IS NULL OR (f.since < f.until AND f.until > $2)
+                            OR EXISTS (SELECT 1 FROM UNNEST($3::bigint[]) AS p(number)
+                                        WHERE f.since <= p.number AND p.number < f.until)
                             OR EXISTS (SELECT 1 FROM agent_commits c
                                         WHERE c.seal_id = f.seal_id AND c.number = f.until AND c.settled_at > $4) AS stays
                        FROM agent_files f WHERE f.seal_id = $1 AND f.going IS NULL),
@@ -1681,8 +1667,8 @@ impl CommitStore for PostgresCommitStore {
                      SELECT account, hash FROM spans GROUP BY account, hash HAVING NOT bool_or(stays)
                       ORDER BY MAX(until), account, hash LIMIT $5)
                    UPDATE agent_files f SET going = $6 FROM goes
-                    WHERE f.seal_id = $1 AND f.account = goes.account AND f.hash = goes.hash"#
-            ))
+                    WHERE f.seal_id = $1 AND f.account = goes.account AND f.hash = goes.hash"#,
+            )
             .bind(seal_id.as_slice())
             .bind(kept.from)
             .bind(&kept.pinned)
@@ -1734,29 +1720,6 @@ impl CommitStore for PostgresCommitStore {
         .execute(&self.pool)
         .await?;
         Ok(())
-    }
-
-    async fn kept_bytes(
-        &self,
-        seal_id: SealId,
-        on_chain: B256,
-        needed: &[B256],
-    ) -> anyhow::Result<Option<u64>> {
-        let mut on = self.pool.acquire().await?;
-        let Some(kept) = kept_numbers(&mut on, seal_id, on_chain, needed).await? else {
-            return Ok(None);
-        };
-        let bytes: i64 = sqlx::query_scalar(&format!(
-            r#"SELECT COALESCE(SUM(size), 0)::bigint FROM (
-                 SELECT MAX(f.size) AS size FROM agent_files f
-                  WHERE f.seal_id = $1 AND f.going IS NULL AND {IS_NEEDED} GROUP BY f.account, f.hash) each"#
-        ))
-        .bind(seal_id.as_slice())
-        .bind(kept.from)
-        .bind(&kept.pinned)
-        .fetch_one(&mut *on)
-        .await?;
-        Ok(Some(u64::try_from(bytes)?))
     }
 
     async fn held_bytes(&self, account: &str) -> anyhow::Result<u64> {
@@ -2785,21 +2748,6 @@ impl CommitStore for InMemoryCommitStore {
         let unmark = |f: &mut StoredFile| f.going = f.going.filter(|at| f.gone || *at != chosen_at);
         files.iter().for_each(|file| self.mark(seal_id, file, unmark));
         Ok(())
-    }
-
-    async fn kept_bytes(
-        &self,
-        seal_id: SealId,
-        on_chain: B256,
-        needed: &[B256],
-    ) -> anyhow::Result<Option<u64>> {
-        let (agents, stored) = (self.agents.lock().unwrap(), self.stored.lock().unwrap());
-        let rows = agents.get(&seal_id).map_or(&[][..], Vec::as_slice);
-        Ok(kept_of(rows, on_chain, needed).map(|kept| {
-            let stored = stored.get(&seal_id).into_iter().flat_map(BTreeMap::values);
-            let stays = stored.filter(|f| f.going.is_none() && f.spans.iter().any(|s| kept.needs(s)));
-            stays.map(|f| f.size).sum()
-        }))
     }
 
     async fn held_bytes(&self, account: &str) -> anyhow::Result<u64> {
