@@ -109,10 +109,11 @@ export class AccountService {
     change: boolean,
     once: boolean = false,
     deadline?: { at: number },
+    want?: { emptyOk?: boolean; idem?: string },
   ): Promise<unknown> {
     const ATTEMPT_COUNT = once ? 1 : 3;
-    let idem: string | undefined;
-    if (change) idem = Array.from(randomBytes(16), (b) => b.toString(16).padStart(2, '0')).join('');
+    let idem: string | undefined = want?.idem;
+    if (change && idem === undefined) idem = Array.from(randomBytes(16), (b) => b.toString(16).padStart(2, '0')).join('');
     let lastErr: unknown;
     for (let attempt = 0; attempt < ATTEMPT_COUNT; attempt++) {
       if (deadline !== undefined && Date.now() >= deadline.at) {
@@ -152,6 +153,7 @@ export class AccountService {
         throw badAnswer(res.status, 'more than 1 MiB');
       }
       if (res.ok) {
+        if (want?.emptyOk && text.trim() === '') return {};
         try {
           return JSON.parse(text);
         } catch {
@@ -213,6 +215,60 @@ export class AccountService {
       }
     }
     throw new AccountServiceError(0, 'no_answer', 'the 0G account service did not answer');
+  }
+
+  async emailStart(address: string, deadline?: { at: number }): Promise<void> {
+    await this.call('/v1/auth/email/start', 'POST', { address }, null, false, true, deadline, { emptyOk: true });
+  }
+
+  async emailVerify(address: string, code: string, deadline?: { at: number }): Promise<{ session: string; created: boolean }> {
+    const answer = await this.call('/v1/auth/email/verify', 'POST', { address, code }, null, false, true, deadline) as { session?: unknown; created?: unknown };
+    if (typeof answer.session !== 'string' || !answer.session) throw badAnswer(200, 'no session');
+    if (typeof answer.created !== 'boolean') throw badAnswer(200, 'no created');
+    return { session: answer.session, created: answer.created };
+  }
+
+  async bindWallet(session: string, domain: string, chainId: number, deadline?: { at: number }): Promise<void> {
+    const nonceAnswer = await this.call('/v1/auth/wallet/nonce', 'POST', undefined, null, false, false, deadline) as { nonce?: unknown };
+    if (typeof nonceAnswer.nonce !== 'string' || !nonceAnswer.nonce) throw badAnswer(200, 'no nonce');
+    const message = walletSigninMessage({
+      domain, address: this.opts.wallet.account.address, nonce: nonceAnswer.nonce,
+      issuedAt: issuedAtOf(this.opts.now ?? (() => Date.now())), chainId,
+    });
+    const askedAt = Date.now();
+    const signature = await this.opts.wallet.signMessage({ message });
+    if (deadline) deadline.at += Date.now() - askedAt;
+    await this.call('/v1/me/logins', 'POST', { kind: 'wallet', message, signature }, session, false, true, deadline, { emptyOk: true });
+  }
+
+  async emailBindStart(session: string, address: string, deadline?: { at: number }): Promise<void> {
+    await this.call('/v1/me/logins/email/start', 'POST', { address }, session, false, true, deadline, { emptyOk: true });
+  }
+
+  async emailBind(session: string, address: string, code: string, deadline?: { at: number }): Promise<void> {
+    await this.call('/v1/me/logins', 'POST', { kind: 'email', address, code }, session, false, true, deadline, { emptyOk: true });
+  }
+
+  async topUp(session: string, accountId: string, amountMicros: number, idem?: string, deadline?: { at: number }): Promise<{ id: string; url: string }> {
+    const answer = await this.call(`/v1/accounts/${encodeURIComponent(accountId)}/topups`, 'POST', { amount_micros: amountMicros }, session, true, false, deadline, { idem }) as { id?: unknown; url?: unknown };
+    if (typeof answer.id !== 'string' || !answer.id) throw badAnswer(200, 'no top-up id');
+    if (typeof answer.url !== 'string' || !answer.url) throw badAnswer(200, 'no checkout url');
+    let checkout: URL;
+    try {
+      checkout = new URL(answer.url);
+    } catch {
+      throw badAnswer(200, 'a checkout url that is not one');
+    }
+    if (checkout.protocol !== 'https:' || checkout.hostname !== 'checkout.stripe.com') {
+      throw badAnswer(200, `a checkout url that is not Stripe's (${checkout.protocol}//${checkout.hostname})`);
+    }
+    return { id: answer.id, url: answer.url };
+  }
+
+  async topUpPaid(session: string, accountId: string, topUpId: string, deadline?: { at: number }): Promise<boolean> {
+    const answer = await this.call(`/v1/accounts/${encodeURIComponent(accountId)}/topups/${encodeURIComponent(topUpId)}`, 'GET', undefined, session, false, false, deadline) as { status?: unknown };
+    if (typeof answer.status !== 'string' || !answer.status) throw badAnswer(200, 'no top-up status');
+    return answer.status === 'paid';
   }
 
   async accounts(session: string, deadline?: { at: number }): Promise<AccountRow[]> {

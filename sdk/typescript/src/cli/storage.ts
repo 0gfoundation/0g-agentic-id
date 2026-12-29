@@ -319,11 +319,11 @@ export async function storageOp(io: StorageIo, args: string[]): Promise<void> {
   io.say(`usage: storage [id] [open | card [dollars] [from=<0G account id>] | accept <offer id>] | offer <storage account id> [dollars] [from=<0G account id>]\n`);
 }
 
-export async function askStorageCardAtDeploy(io: { ask: (q: string) => Promise<string>; attestorConfig(): Promise<{ storage?: unknown } | null> }): Promise<number | null> {
+export async function askStorageCardAtDeploy(io: { ask: (q: string) => Promise<string>; attestorConfig(): Promise<{ storage?: unknown } | null>; hasAccount: boolean }): Promise<number | null> {
   const cfg = await io.attestorConfig().catch(() => null);
-  if (!cfg?.storage) return null;
+  if (!cfg?.storage || !io.hasAccount) return null;
   for (;;) {
-    const answer = (await io.ask('keep its data on 0G Storage, paid by a card from your 0G account? It then needs no OG of its own to save. A monthly limit in dollars, or Enter for no: ')).trim();
+    const answer = (await io.ask('keep its data on 0G Storage, paid by a card from your 0G account? It then needs no OG of its own to save. A monthly limit in dollars, or Enter for no (its own wallet then pays each upload in OG): ')).trim();
     if (!answer) return null;
     try {
       return parseCardDollars(answer);

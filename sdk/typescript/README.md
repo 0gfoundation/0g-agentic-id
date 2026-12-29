@@ -619,6 +619,12 @@ const pub  = await ag.agent.connect(agentId);        // explicit PUBLIC handle (
 - **[Advanced](./GUIDE.md#advanced)** — raw ABIs + serve-proof primitives (`buildServeProofMessageHash`, `buildServeProofSigningHash`, `signServeProof`, `verifyServeProofSignature`, the last three taking the VerifiedFeedbackRegistry as `validator`, all four picking v1 or v2 by the proof's `version`; `taskHashOf` / `requestUriOf` / `requestUriCandidates` for the taskHash commitment; trust-registry reads) and the canonical digest spec (EIP-191 version 0x00, intended validator = the registry; 0.2.0 is a hard cut from personal_sign).
 - **[CLI](./GUIDE.md#cli-0g-agentdna)** `npx @0gfoundation/0g-agentdna` — interactive shell (deploy/use agents, chat with Esc-interruptible turns); `doctor` / `status <agent>` / `list` subcommands with `--json` for scripts.
 
+### Paying
+
+A sandbox is paid one of two ways: by a **0G account** (US dollars, by the minute, added by card) or by the **sandbox deposit** (OG, paid in advance to the sandbox provider).
+`deploy` asks which one. `account` shows the 0G account behind your wallet and opens one when there is none; `account topup [dollars]` adds money by card.
+The deposit way needs nothing of this: `deposit` adds OG as before.
+
 ## Notes
 
 - **Serve-proof binding** — attribution is `msg.sender` at submission; each proof also names a `submitter` (the redeemer) and is signed for exactly one VerifiedFeedbackRegistry. Treat proofs as sensitive regardless of transport.

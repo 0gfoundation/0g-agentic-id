@@ -203,7 +203,7 @@ function attestor({ rows = [], broker = true } = {}) {
 test('deploy: Enter at who pays — one line, nothing was created, nothing sent', async () => {
   const att = await attestor({});
   try {
-    const r = await run(att, 'deploy\n\n\n\n\n\n\nquit\n');
+    const r = await run(att, 'deploy\n\n\n\n\n\n\n\nquit\n');
     assert.match(r.stdout, /deploy cancelled — nothing was created\n/);
     const after = r.stdout.split('deploy cancelled — nothing was created\n')[1];
     assert.doesNotMatch(after, /error: |cancelled|not chosen|reset <id>/, after);
@@ -227,16 +227,17 @@ test('start, reset and retry: Enter at who pays — one line, nothing was signed
   const att = await attestor({ rows: [row] });
   const attFailed = await attestor({ rows: [failed] });
   try {
-    const s = await run(att, 'start 42\n\nquit\n');
+    const s = await run(att, 'start 42\n\n\nquit\n');
     assert.match(s.stdout, /start cancelled — nothing was signed\n/);
     const after = s.stdout.split('start cancelled — nothing was signed\n')[1];
     assert.doesNotMatch(after, /error: /);
-    const r = await run(att, 'reset 42\n\n\n\n\nquit\n');
+    const r = await run(att, 'reset 42\n\n\n\n\n\nquit\n');
     assert.match(r.stdout, /reset cancelled — nothing was signed\n/);
-    const y = await run(attFailed, 'retry 0x42424242\n\nquit\n');
+    const y = await run(attFailed, 'retry 0x42424242\n\n\nquit\n');
     assert.match(y.stdout, /retry cancelled — nothing was signed\n/);
-    assert.deepEqual(att.posts(), [], 'no POST at all, a stop or start or reset or deploy included');
-    assert.deepEqual(attFailed.posts(), [], 'no POST at all, a stop or start or reset or deploy included');
+    const read = (posts) => posts.filter((p) => p !== '/sandbox-account' && p !== '/v1/auth/wallet/nonce' && p !== '/v1/auth/wallet/verify');
+    assert.deepEqual(read(att.posts()), [], 'no POST at all, a stop or start or reset or deploy included');
+    assert.deepEqual(read(attFailed.posts()), [], 'no POST at all, a stop or start or reset or deploy included');
   } finally { att.close(); attFailed.close(); }
 });
 

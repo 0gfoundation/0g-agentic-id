@@ -11,6 +11,7 @@ process.env.XDG_CONFIG_HOME ??= mkdtempSync(join(tmpdir(), 'storage-card-xdg'));
 
 const { AgentStorage } = await import('../dist/AgentStorage.js');
 const { giveCard, offerStorageCard, signInGiver } = await import('../dist/cli/account/cards.js');
+const { accountStandIn } = await import('./standins/account.mjs');
 
 const SEAL = `0x${'7d'.repeat(32)}`;
 const OWNER = privateKeyToAccount(`0x${'42'.repeat(32)}`);
@@ -65,79 +66,6 @@ function attestorServer(p = {}) {
   })));
 }
 
-function accountServer(p = {}) {
-  const world = {
-    accounts: p.accounts ?? [{ id: GIVER_ID, kind: 'personal', name: '', status: 'active', role: 'owner' }],
-    balances: p.balances ?? [{ product: 'storage', spendable_micros: 5000000, debt_micros: 0, live_micros: 5000000, recurring_micros: 0, read_at: 1, linked: true }],
-    cards: (p.cards ?? []).map((c) => ({ ...c })),
-  };
-  const seen = [];
-  let offerSeq = 0;
-  let raceInjected = false;
-  const wireOf = (c) => ({ id: c.id, sponsor_id: c.sponsorId, beneficiary_id: c.beneficiaryId, products: c.products ?? ['storage'],
-    cap_micros: c.capMicros, status: c.status, cause: '', created_at: 1, accepted_at: c.status === 'offered' ? 0 : 1, ends_at: c.endsAt ?? 0, expires_at: 9 });
-  const server = createServer((req, res) => {
-    const chunks = [];
-    req.on('data', (c) => chunks.push(c));
-    req.on('end', () => {
-      const url = new URL(req.url, 'http://x');
-      const raw = Buffer.concat(chunks).toString('utf8');
-      seen.push({ method: req.method, path: url.pathname, raw, headers: req.headers });
-      const json = (code, o) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(o)); };
-      if (p.kill && p.kill(req.method, url.pathname, seen.length - 1)) { res.destroy(); return; }
-      if (req.method === 'POST' && url.pathname === '/v1/auth/wallet/nonce') return json(200, { nonce: 'n' + seen.length });
-      if (req.method === 'POST' && url.pathname === '/v1/auth/wallet/verify') return json(200, { session: 's' + seen.length, expires_at: 9, user_id: 'u', created: true, email_bound: false });
-      if (req.method === 'GET' && url.pathname === '/v1/accounts') return json(200, { accounts: world.accounts.map((a) => ({ ...a, principal_id: 'p' + a.id })) });
-      if (req.method === 'GET' && url.pathname === `/v1/accounts/${GIVER_ID}/balance`) return json(200, { balances: world.balances });
-      if (req.method === 'GET' && url.pathname === `/v1/accounts/${GIVER_ID}/sponsorships`) {
-        if (p.injectAfterFirstRead) {
-          const reads = seen.filter((r) => r.method === 'GET' && r.path.endsWith('/sponsorships')).length;
-          if (reads >= 2 && !raceInjected) {
-            raceInjected = true;
-            world.cards.unshift({ id: 'off-race', sponsorId: GIVER_ID, beneficiaryId: STORAGE_ACCOUNT, capMicros: p.raceCap ?? 1000000, status: 'offered' });
-          }
-        }
-        return json(200, { sponsorships: world.cards.map(wireOf) });
-      }
-      if (req.method === 'POST' && url.pathname === '/v1/sponsorships') {
-        const bp = JSON.parse(raw);
-        if (p.race409 && !raceInjected) {
-          raceInjected = true;
-          world.cards.unshift({ id: 'off-race', sponsorId: bp.sponsor_id, beneficiaryId: bp.beneficiary_id, capMicros: p.raceCap ?? 1000000, status: 'offered' });
-          return json(409, { error: { code: 'offer_pending', message: 'the sponsor has an offer pending to this account' } });
-        }
-        const open = world.cards.find((c) => c.status === 'offered' && c.beneficiaryId === bp.beneficiary_id && (c.products === undefined || c.products.includes('storage')));
-        if (open) {
-          if (open.capMicros === bp.cap_micros) return json(201, { sponsorship: wireOf(open) });
-          return json(409, { error: { code: 'offer_pending', message: 'the sponsor has an offer pending to this account' } });
-        }
-        const created = { id: `off-${++offerSeq}`, sponsorId: bp.sponsor_id, beneficiaryId: bp.beneficiary_id, capMicros: bp.cap_micros, status: 'offered', products: bp.products ?? ['storage'] };
-        world.cards.unshift(created);
-        return json(201, { sponsorship: wireOf(created) });
-      }
-      const withdraw = /^\/v1\/sponsorships\/([^/]+)\/withdraw$/.exec(url.pathname);
-      if (req.method === 'POST' && withdraw) {
-        const card = world.cards.find((c) => c.id === withdraw[1] && c.status === 'offered');
-        if (!card) return json(409, { error: { code: 'sponsorship_state', message: 'the sponsorship\'s state does not allow this' } });
-        card.status = 'withdrawn';
-        return json(200, { sponsorship: wireOf(card) });
-      }
-      const patch = /^\/v1\/sponsorships\/([^/]+)$/.exec(url.pathname);
-      if (req.method === 'PATCH' && patch) {
-        const card = world.cards.find((c) => c.id === patch[1]);
-        if (!card) return json(404, { error: { code: 'not_found', message: 'no such sponsorship' } });
-        card.capMicros = JSON.parse(raw).cap_micros;
-        return json(200, {});
-      }
-      res.writeHead(404).end('{}');
-    });
-  });
-  server.unref();
-  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({
-    server, port: server.address().port, seen: () => seen, cards: () => world.cards,
-  })));
-}
-
 /** The CLI's client as giveCard sees it, against `att`, and the wallet that pays. */
 function clientOf(attPort, storage, { ctx = {}, timing } = {}) {
   return {
@@ -155,7 +83,7 @@ const PAYER = { account: { address: OWNER.address }, signMessage: ({ message }) 
 
 async function pair(attP = {}, accP = {}, p = {}) {
   const att = await attestorServer(attP);
-  const acc = await accountServer(accP);
+  const acc = await accountStandIn(accP);
   const service = { url: `http://127.0.0.1:${acc.port}`, signinDomain: ACCOUNT_DOMAIN };
   const ag = clientOf(att.port, { account_url: p.configUrl ?? service.url }, p);
   if (p.config !== undefined) ag.attestorConfig = async () => p.config;
@@ -488,7 +416,7 @@ test('killed after each request: the next call finds the account, the offer or t
 });
 
 test('offerStorageCard: the offer alone, for whoever pays for somebody else\'s agent', async () => {
-  const acc = await accountServer({});
+  const acc = await accountStandIn({});
   const service = { url: `http://127.0.0.1:${acc.port}`, signinDomain: ACCOUNT_DOMAIN };
   const signed = [];
   const { offerId } = await offerStorageCard({ account: STORAGE_ACCOUNT, capMicros: 1000000, chainId: 16602, giver: { wallet: walletStub(signed), service } });
@@ -499,7 +427,7 @@ test('offerStorageCard: the offer alone, for whoever pays for somebody else\'s a
   assert.match(signed[0], /galileo-account\.0g\.ai/);
   acc.server.close();
 
-  const acc2 = await accountServer({});
+  const acc2 = await accountStandIn({});
   const fromRun = await offerStorageCard({ account: STORAGE_ACCOUNT, capMicros: 1500000, chainId: 16602,
     giver: { wallet: walletStub([]), from: GIVER_ID, service: { ...service, url: `http://127.0.0.1:${acc2.port}` } } });
   assert.match(fromRun.offerId, /^off-/);
