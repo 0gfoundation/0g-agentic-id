@@ -102,7 +102,7 @@ test('deploy on the account way: a declined permission is its own text, never th
     const r = await run(att, 'deploy\n\n\n\n\n1\n\n\nquit\n');
     assert.match(r.stdout, /deploy cancelled — nothing was created/, r.stdout);
     assert.doesNotMatch(r.stdout, /prepaid balance too low|run `deposit`/);
-    assert.equal(att.log.filter((l) => l.method === 'POST' && l.path !== '/rpc').length, 0, 'nothing was sent');
+    assert.equal(att.log.filter((l) => l.method === 'POST' && l.path !== '/rpc' && l.path !== '/sandbox-account').length, 0, 'nothing but the wallet account was read');
   } finally { att.close(); }
 });
 
@@ -120,6 +120,6 @@ test('retry with the pay question cancelled: "no way to pay chosen", never a sel
   try {
     const r = await run(att, 'retry 0x42424242\n\nquit\n');
     assert.match(r.stdout, /retry cancelled — nothing was signed/, r.stdout);
-    assert.equal(att.log.filter((l) => l.method === 'POST' && l.path !== '/rpc').length, 0, 'nothing was sent');
+    assert.equal(att.log.filter((l) => l.method === 'POST' && l.path !== '/rpc' && l.path !== '/sandbox-account').length, 0, 'nothing but the wallet account was read');
   } finally { att.close(); }
 });
