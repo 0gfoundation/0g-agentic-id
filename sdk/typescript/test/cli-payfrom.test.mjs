@@ -126,8 +126,8 @@ test('agentUrlOf never falls back to the proxy address on the account way', asyn
 
 test('explainError names the next step for every account-way refusal', () => {
   const refused = explainError(new AccountRefusedError('no_funds', 'this 0G account has no funds left'));
-  assert.match(refused.message, /no funds left/);
-  assert.ok(!/deposit/i.test(refused.remedy ?? ''), 'never tells the owner to deposit');
+  assert.equal(refused.message, 'this 0G account is empty');
+  assert.equal(refused.remedy, 'account topup');
   const seller = explainError(new SandboxSellerError('sandbox_broker_unavailable', 'the sandbox broker cannot be reached'));
   assert.match(seller.remedy ?? '', /try again later/);
   const wrongSeller = explainError(new SandboxSellerError('wrong_seller', "this agent's sandbox is paid from the 0G account"));

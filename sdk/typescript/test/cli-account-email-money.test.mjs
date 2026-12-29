@@ -130,11 +130,10 @@ test('a place that takes no cards answers 404, and the error keeps its status', 
 });
 
 test('topUpPaid reads paid and pending as plain truth', async () => {
-  const t = await svcOf();
+  const t = await svcOf({ paidAfter: 2 });
   try {
     const { id } = await t.svc.topUp('sess-1', '01a2ad12-bb94-7d0f-ada6-ff350a67d8e4', 500000, 'k1');
     assert.equal(await t.svc.topUpPaid('sess-1', '01a2ad12-bb94-7d0f-ada6-ff350a67d8e4', id), false);
-    t.s.payTopup(id);
     assert.equal(await t.svc.topUpPaid('sess-1', '01a2ad12-bb94-7d0f-ada6-ff350a67d8e4', id), true);
   } finally { t.s.server.close(); }
 });
