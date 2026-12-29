@@ -446,16 +446,24 @@ test('an agent whose card pays is not sent to its own wallet', async () => {
   assert.equal(gas(undefined), 'gas      0.000000 OG (agentSeal — fund with /topup)');
 });
 
-test('a refused start reads the words table: explainError of the storage refusals', async () => {
+test('a refused start reads the words table: the agent at hand fills the commands (once it existed as <id>)', async () => {
   const { explainError } = await import('../dist/cli/plain.js');
+  const { setAgentAtHand } = await import('../dist/cli/errors.js');
   const { StorageCardMissingError, StorageRefusedError } = await import('../dist/index.js');
-  const missing = explainError(new StorageCardMissingError('other', 'this agent needs a card from your 0G account'));
-  assert.match(missing.message, /a former owner's card pays for this agent; it needs one of yours to start/);
-  assert.match(missing.remedy ?? '', /storage <id> card/);
-  const refused = explainError(new StorageRefusedError('sponsor_cap', 1798761600, 'own', 'used up'));
-  assert.match(refused.message, /used up what its card allows/);
-  assert.match(refused.remedy ?? '', /storage <id> card <a higher amount>/);
-  assert.match(refused.remedy ?? '', /2027-01-01/);
+  try {
+    setAgentAtHand('812');
+    const missing = explainError(new StorageCardMissingError('other', 'this agent needs a card from your 0G account'));
+    assert.match(missing.message, /a former owner's card pays for this agent; it needs one of yours to start/);
+    assert.match(missing.remedy ?? '', /storage 812 card/);
+    const refused = explainError(new StorageRefusedError('sponsor_cap', 1798761600, 'own', 'used up'));
+    assert.match(refused.message, /used up what its card allows/);
+    assert.match(refused.remedy ?? '', /storage 812 card <a higher amount>/);
+    assert.match(refused.remedy ?? '', /2027-01-01/);
+  } finally {
+    setAgentAtHand(null);
+  }
+  const noAgent = explainError(new StorageRefusedError('sponsor_cap', 1798761600, 'own', 'used up'));
+  assert.equal(noAgent.remedy, 'or wait until 2027-01-01', 'no agent at hand: the remedy ends before the command');
 });
 
 test('the container warning reads the words table', async () => {

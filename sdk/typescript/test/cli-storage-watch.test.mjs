@@ -35,10 +35,10 @@ test('storageWatchWords: a card that ends is said as what happens when it does',
 });
 
 test('storageWatchWords: thirty hours left name the time of day and the hours, five days the date alone — one function for every such date', async () => {
-  const in30h = END + 30 * 3600;
+  const in30h = NOW / 1000 + 30 * 3600;
   assert.equal(
     await wordsOf('unpaid', in30h, NOW),
-    'nobody pays for its storage: its data is kept until 2026-12-30 02:01 (in 30 hours), then deleted — storage 893 card',
+    'nobody pays for its storage: its data is kept until 2026-12-30 17:01 (in 30 hours), then deleted — storage 893 card',
   );
   const in5d = END + 5 * 86400;
   assert.equal(
@@ -84,6 +84,7 @@ const ioOf = (rows, said) => ({
   say: (t) => said.push(t),
   findRow: async () => null,
   accountServiceFromEnv: () => null,
+  now: () => NOW,
 });
 
 test('the storage list: the state column of a row nobody pays for carries the same words', async () => {
@@ -169,7 +170,7 @@ test('the home card: the alerts name the agents nobody pays for, the most urgent
     agent(639, 'unpaid', END + 40 * 3600),
     agent(638, 'unpaid', END + 30 * 3600),
   ]);
-  assert.deepEqual(five.map((l) => /^agent (\d+)/.exec(l)?.[1]), ['637', '638', '639']);
+  assert.deepEqual(five.slice(0, 3).map((l) => /^agent (\d+)/.exec(l)?.[1]), ['637', '638', '639']);
   assert.equal(five[3], 'and 2 more: storage');
 
   const paid = view([agent(636, 'active', END), agent(637, null, null)]);

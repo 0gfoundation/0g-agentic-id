@@ -63,7 +63,7 @@ import { giveCard, signInGiver } from '../account/cards';
 import type { AccountServiceWallet } from '../account/service';
 import { storageOp, askStorageCardAtDeploy, cardBeforeStart, walletPaysSaves } from '../storage';
 import { accountServiceFromEnv } from '../storage';
-import { storageWarningWords } from '../storageWords';
+import { storageWarningWords, storageWatchWords } from '../storageWords';
 import type { AgentStorageStatus } from '../../AgentStorage';
 import { grantCoversAction } from '../../SandboxGrant';
 
@@ -824,6 +824,8 @@ export interface AgentCardData {
   /** The container's last warning report, and when it was made. */
   warning?: string | null;
   warningAt?: string;
+  /** How the storage card stands, as the listing row carries it (null: not read). */
+  storage?: { state: string; endsAt: number | null } | null;
   lastRefused?: import('../../AgenticID').LastRefused | null;
   hourlyMicros?: number | null;
   stoppedHourlyMicros?: number | null;
@@ -2230,7 +2232,7 @@ async function readCard(s: Session, whoPays = false): Promise<void> {
   const card = (s.card ??= {});
   const avail = rc ? await availableBalance(s.ag) : null;
   if (rc) { card.gasWei = rc.sealGasWei; card.prepaidWei = rc.prepaidBalanceWei; card.availableWei = avail; card.runwayMin = accountRunway(rc, undefined, avail); }
-  if (mine !== undefined) { card.warning = mine ? warningOf(mine.containerStatus) : null; card.warningAt = mine?.containerStatus?.at; }
+  if (mine !== undefined) { card.warning = mine ? warningOf(mine.containerStatus, s.agentId) : null; card.warningAt = mine?.containerStatus?.at; card.storage = mine ? mine.storage : null; }
   if (mine !== undefined && mine) { card.lastRefused = mine.lastRefused; }
   if (mine !== undefined && mine) {
     s.payFrom = mine.payFrom ?? null;
@@ -3794,8 +3796,8 @@ async function enterSession(s: Session, ask: (q: string) => Promise<string>, irq
 let switchTo: string | null = null;
 
 /** One of the owner's deployment rows as the manager shows it. */
-function homeAgentOf(r: { agentId: bigint | null; sealId: string; phase: string; name: string | null; containerStatus?: { at?: string } | null }): HomeAgent {
-  return { agentId: r.agentId, sealId: r.sealId, phase: r.phase, name: r.name, reportAt: r.containerStatus?.at ?? null };
+function homeAgentOf(r: { agentId: bigint | null; sealId: string; phase: string; name: string | null; containerStatus?: { at?: string } | null; storage?: { state: string; endsAt: number | null } | null }): HomeAgent {
+  return { agentId: r.agentId, sealId: r.sealId, phase: r.phase, name: r.name, reportAt: r.containerStatus?.at ?? null, storage: r.storage ?? null };
 }
 
 /**
@@ -4552,7 +4554,7 @@ export function sessionHelpShort(width?: number): string {
 const HOME_AGENTS = 8;
 
 /** One of the owner's agents as the manager shows it (the home, the Ctrl-O drawer). */
-export interface HomeAgent { agentId: bigint | string | null; sealId: string; phase: string; name: string | null; /** Its container's last report to the attestor (ISO). */ reportAt?: string | null }
+export interface HomeAgent { agentId: bigint | string | null; sealId: string; phase: string; name: string | null; /** Its container's last report to the attestor (ISO). */ reportAt?: string | null; /** How its storage card stands, as the listing row carries it (null: not read). */ storage?: { state: string; endsAt: number | null } | null }
 
 /** A running agent whose container has not reported for longer than this is shown as quiet: sealed reports every 5 min (its heartbeat), and the attestor calls it stopped only after 15 min and a look at its sandbox. */
 const QUIET_AFTER_MS = 7 * 60_000;
@@ -4611,7 +4613,7 @@ export function homeRows(rows: readonly HomeAgent[] | null, o: { width: number; 
 
 export interface WalletCardData { nativeWei?: bigint; prepaidWei?: bigint; availableWei?: bigint; burnPerMinWei?: bigint; runwayMin?: number | null; depositRunning?: number; accountRunning?: number; total?: number }
 
-export function walletCardView(o: { host: string; wallet: string | null; ack: string; modelKey: boolean; notices: readonly string[]; data: WalletCardData; stale?: boolean; broker?: boolean }): InkCard {
+export function walletCardView(o: { host: string; wallet: string | null; ack: string; modelKey: boolean; notices: readonly string[]; data: WalletCardData; stale?: boolean; broker?: boolean; agents?: readonly (HomeAgent & { storage?: { state: string; endsAt: number | null } | null })[] | null; now?: number }): InkCard {
   const d = o.data;
   const title = `${o.wallet ? `wallet ${o.wallet.slice(0, 6)}…${o.wallet.slice(-4)}` : 'no wallet'} · ${o.host || 'no attestor'}`;
   let status = 'ready';
@@ -4631,6 +4633,14 @@ export function walletCardView(o: { host: string; wallet: string | null; ack: st
     money.push(`prepaid ${cardOg(d.prepaidWei)}${d.availableWei !== undefined && d.availableWei < d.prepaidWei ? ` (available ${cardOg(d.availableWei)})` : ''}${runwayMin !== null ? ` ≈ ${runwayText(runwayMin)}` : ''}`);
   }
   const alerts: string[] = [];
+  const watch = (o.agents ?? []).map((a) => {
+    const id = a.agentId != null ? String(a.agentId) : `0x${a.sealId.slice(2, 12)}`;
+    const words = a.storage ? storageWatchWords({ id, state: a.storage.state, endsAt: a.storage.endsAt, now: o.now }) : null;
+    return words ? { at: a.storage?.endsAt ?? Number.POSITIVE_INFINITY, id, line: `agent ${id}${a.name ? ` · ${a.name}` : ''}: ${words}` } : null;
+  }).filter((w): w is { at: number; id: string; line: string } => w !== null)
+    .sort((x, y) => x.at - y.at || x.id.localeCompare(y.id));
+  for (const w of watch.slice(0, 3)) alerts.push(w.line);
+  if (watch.length > 3) alerts.push(`and ${watch.length - 3} more: storage`);
   if (o.stale) alerts.push('the attestor did not answer — balances as last read');
   if (d.availableWei !== undefined && d.availableWei < SPENDABLE_MIN_WEI
     && (!o.broker || (d.depositRunning ?? 0) > 0)) alerts.push(spentAlert(d.prepaidWei, d.availableWei));
@@ -4792,7 +4802,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
     scr.context = {
       agent: () => 'manager',
       counts: () => (mine.data.total !== undefined ? `${(mine.data.depositRunning ?? 0) + (mine.data.accountRunning ?? 0)} of ${mine.data.total} running` : ''),
-      card: () => walletCardView({ host: host(), wallet: cardWallet, ack, modelKey: cardModelKey, notices: cardNotices, data: mine.data, stale: mine.stale, broker: mine.broker }),
+      card: () => walletCardView({ host: host(), wallet: cardWallet, ack, modelKey: cardModelKey, notices: cardNotices, data: mine.data, stale: mine.stale, broker: mine.broker, agents: mine.rows }),
       keys: () => 'Tab completes · help · Ctrl-O picks an agent',
       commands: () => L1_WORDS,
     };
@@ -6725,10 +6735,10 @@ async function deployWizard(ag: AgenticID, attestorUrl: string, ask: (q: string)
 
 /** The reason of a container's last `warning` report, cleaned for one line;
  *  null for any other report or none. */
-export function warningOf(status: { level: string; reason: string | null } | null | undefined): string | null {
+export function warningOf(status: { level: string; reason: string | null } | null | undefined, id: string | null = null): string | null {
   if (!status || status.level !== 'warning' || !status.reason) return null;
   const line = status.reason.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim();
-  const refused = storageWarningWords(line, { id: '<id>' });
+  const refused = storageWarningWords(line, { id });
   const shown = refused ? refused.lead : line;
   return shown.length > 200 ? `${shown.slice(0, 199)}…` : shown;
 }
@@ -6744,6 +6754,8 @@ export function sessionCardFields(c: {
   warning: string | null; connected: boolean; failure?: string;
   /** When the container reported the warning (ISO time); `now` for the tests. */
   warningAt?: string; now?: number;
+  /** How the agent's storage card stands, as the listing row carries it (null: not read). */
+  storage?: { state: string; endsAt: number | null } | null;
 }): string[] {
   const fields = [
     `agent ${c.agentId}${c.name ? ` · ${c.name}` : ''}`,
@@ -6751,6 +6763,10 @@ export function sessionCardFields(c: {
     `sealId   ${c.sealId.slice(0, 10)}…${c.sealId.slice(-6)}`,
   ];
   if (c.gasWei != null) fields.push(`gas      ${og(c.gasWei)} (agentSeal — ${c.walletPaysSaves === false ? 'its card pays its saves' : 'fund with /topup'})`);
+  if (c.storage) {
+    const watch = storageWatchWords({ id: c.agentId, state: c.storage.state, endsAt: c.storage.endsAt, now: c.now });
+    if (watch) fields.push(`warning  ⚠ ${watch}`);
+  }
   if (c.warning) {
     // The container's last report, which can be older than the gas above:
     // when it was made, and, for a wallet that held too little, what it
@@ -6841,7 +6857,8 @@ async function attach(ag: AgenticID, attestorUrl: string, refInput: string, ask:
     prepaidWei: rc ? rc.prepaidBalanceWei : null,
     availableWei: avail,
     runwayMin: rc ? accountRunway(rc, undefined, avail) : null,
-    warning: mine ? warningOf(mine.containerStatus) : null,
+    warning: mine ? warningOf(mine.containerStatus, agentId) : null,
+    storage: mine ? mine.storage : null,
     warningAt: mine ? mine.containerStatus?.at : undefined,
   };
   s.payFrom = mine ? mine.payFrom ?? null : null;
@@ -6860,7 +6877,7 @@ async function attach(ag: AgenticID, attestorUrl: string, refInput: string, ask:
 function printEntryCard(s: Session): void {
   const d = s.card ?? {};
   const connected = s.phase === 'running' && !!s.url;
-  const fields = sessionCardFields({ agentId: s.agentId, name: d.name, phase: s.phase, sealId: s.sealId, gasWei: d.gasWei ?? null, walletPaysSaves: d.walletPaysSaves, warning: d.warning ?? null, connected, failure: s.failure, warningAt: d.warningAt });
+  const fields = sessionCardFields({ agentId: s.agentId, name: d.name, phase: s.phase, sealId: s.sealId, gasWei: d.gasWei ?? null, walletPaysSaves: d.walletPaysSaves, warning: d.warning ?? null, connected, failure: s.failure, warningAt: d.warningAt, storage: d.storage ?? null });
   out('\n');
   // On a terminal the fields wrap at words; beside the avatar while at least
   // 28 columns are left for them.

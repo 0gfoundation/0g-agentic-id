@@ -8,7 +8,7 @@ import {
 import { giveCard, offerStorageCard, type AccountServiceAt, type CardAgent } from './account/cards';
 import type { AccountServiceWallet } from './account/service';
 import { CliError } from './errors';
-import { storageCardMissingWords, storageReasonWords } from './storageWords';
+import { storageCardMissingWords, storageReasonWords, storageWatchWords } from './storageWords';
 
 const NO_CARDS_LINE = 'this attestor does not take cards for storage';
 
@@ -24,6 +24,7 @@ export interface StorageIo {
   accountServiceFromEnv?: () => AccountServiceAt | null;
   giveCard?: typeof giveCard;
   offerStorageCard?: typeof offerStorageCard;
+  now?: () => number;
 }
 
 export function parseCardDollars(input: string): number {
@@ -169,7 +170,9 @@ export async function storageOp(io: StorageIo, args: string[]): Promise<void> {
     }
     if (!withCards.length) { io.say('none of your agents keep data on 0G Storage\n'); return; }
     for (const r of withCards) {
-      io.say(`${r.agentId != null ? String(r.agentId) : r.sealId.slice(0, 10)}  ${r.name ?? '(no name)'}  ${stateInWords(r.storage!.state)}  $${dollarsOf(r.storage!.capMicros)} a month  ends ${dateOf(r.storage!.endsAt)}\n`);
+      const ref = r.agentId != null ? String(r.agentId) : r.sealId.slice(0, 10);
+      const watch = storageWatchWords({ id: ref, state: r.storage!.state, endsAt: r.storage!.endsAt, now: io.now?.() });
+      io.say(`${ref}  ${r.name ?? '(no name)'}  ${stateInWords(r.storage!.state)}${watch ? ` — ${watch}` : ''}  $${dollarsOf(r.storage!.capMicros)} a month  ends ${dateOf(r.storage!.endsAt)}\n`);
     }
     return;
   }

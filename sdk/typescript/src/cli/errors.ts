@@ -193,6 +193,12 @@ export function setAgentAtHand(ref: string | null, session = false): void {
   agentAtHand = ref ? { ref, session } : null;
 }
 
+/** The ref of the agent a command works on, if one is at hand — messages name
+ *  it in their commands; without it they end before the command. */
+export function agentRefAtHand(): string | null {
+  return agentAtHand?.ref ?? null;
+}
+
 /**
  * A `cred` or `settings` command for the agent at hand, as typed where the
  * owner is: `/cred ls` in its session, `cred 286 ls` at the manager,

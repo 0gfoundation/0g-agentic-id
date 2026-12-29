@@ -15,7 +15,7 @@ import { StorageCardMissingError, StorageRefusedError, StorageCardRefusedError }
 import { storageCardMissingWords, storageReasonWords } from './storageWords';
 import { SandboxGrantSupersededError } from '../SandboxGrant';
 import { SandboxGrantMissingError } from '../SandboxGrant';
-import { CliError, cmdStep, lifecycleTo, shellStep, shellTo, type ErrorCode } from './errors';
+import { agentRefAtHand, CliError, cmdStep, lifecycleTo, shellStep, shellTo, type ErrorCode } from './errors';
 
 /** An error as the owner reads it. */
 export interface Plain {
@@ -181,15 +181,15 @@ function httpFields(e: unknown): { status: number; what: string; body: string } 
  */
 export function explainError(e: unknown): Plain {
   if (e instanceof StorageCardMissingError) {
-    const words = storageCardMissingWords(e.state, { id: '<id>' });
-    return { code: 'STORAGE_CARD_MISSING', message: words.lead, remedy: words.helps.join(' · ') };
+    const words = storageCardMissingWords(e.state, { id: agentRefAtHand() });
+    return { code: 'STORAGE_CARD_MISSING', message: words.lead, remedy: words.helps.join(' · ') || undefined };
   }
   if (e instanceof StorageRefusedError) {
-    const words = storageReasonWords(e.reason, { id: '<id>', resetsAt: e.resetsAt, whose: e.whose });
+    const words = storageReasonWords(e.reason, { id: agentRefAtHand(), resetsAt: e.resetsAt, whose: e.whose });
     return { code: 'STORAGE_REFUSED', message: words.lead, remedy: words.helps.join(' · ') || undefined };
   }
   if (e instanceof StorageCardRefusedError) {
-    const words = storageReasonWords(e.reason, { id: '<id>' });
+    const words = storageReasonWords(e.reason, { id: agentRefAtHand() });
     return { code: 'STORAGE_CARD_REFUSED', message: words.lead, remedy: words.helps.join(' · ') || undefined };
   }
   if (e instanceof AccountRefusedError) {
