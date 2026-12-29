@@ -263,11 +263,11 @@ export function explainError(e: unknown, o: { now?: number } = {}): Plain {
       remedy: shellTo(`retry 0x${failed[1].slice(2, 12)}`, 'resume it under the same identity'),
     };
   }
-  const late = /^waitForMint: seal (0x[0-9a-fA-F]{64}) not minted within (\d+)ms/.exec(msg);
+  const late = /^waitForMint: seal (0x[0-9a-fA-F]{64}) not minted within (\d+)ms(?:; its sandbox was refused: ([\s\S]+))?/.exec(msg);
   if (late) {
     return {
       code: 'TIMEOUT',
-      message: `agent 0x${late[1].slice(2, 12)} is not minted after ${Math.round(Number(late[2]) / 1000)} s`,
+      message: `agent 0x${late[1].slice(2, 12)} is not minted after ${Math.round(Number(late[2]) / 1000)} s${late[3] ? `, and its sandbox was refused: ${late[3].split('\n')[0].trim()}` : ''}`,
       remedy: `${cmdStep('list')} shows when it is`,
     };
   }

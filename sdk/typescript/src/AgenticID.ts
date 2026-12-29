@@ -248,8 +248,8 @@ export class StagesUnreadableError extends Error {
   }
 }
 
-function freshFailedStage(stages: DeploymentStages, before: DeploymentStages): string | null {
-  for (const name of ['storage', 'mint', 'container'] as const) {
+function freshFailedStage(stages: DeploymentStages, before: DeploymentStages, names: readonly ('storage' | 'mint' | 'container')[] = ['storage', 'mint', 'container']): string | null {
+  for (const name of names) {
     const s = stages[name];
     if (!s || s.state !== 'failed') continue;
     if (s.at !== before[name]?.at) return s.reason ?? null;
@@ -1871,7 +1871,9 @@ export class AgentApi {
    * wait began counts, and `submitted` / `not_started` are not final, so a
    * retry that turns an old failure into a fresh run keeps polling until the
    * mint lands or the new stage fails. Throws on such a fresh pre-mint
-   * failure, surfacing its owner-scoped reason — or on timeout.
+   * failure, surfacing its owner-scoped reason — or on timeout. A sandbox that
+   * is refused while the mint is on its way does not end the wait: the agent
+   * exists then, and can be started.
    *
    * Without a `before` the wait reads the stages when it starts and counts
    * only later moves; that form is only for a request that has not been sent
@@ -1900,7 +1902,8 @@ export class AgentApi {
         this.deploymentStages(sealId),
       ]);
       if (agentId !== 0n) return agentId;
-      const fresh = freshFailedStage(stages, before);
+      const mintIsOut = ['submitted', 'confirmed'].includes(stages.mint?.state ?? '');
+      const fresh = freshFailedStage(stages, before, mintIsOut ? ['storage', 'mint'] : undefined);
       if (fresh !== null) {
         throw new Error(`waitForMint: seal ${sealId} failed — ${fresh ?? 'unknown'}`);
       }
@@ -1909,7 +1912,8 @@ export class AgentApi {
         throw new RequestRefusedError(refusal.request, refusal.reason);
       }
       if (Date.now() >= deadline) {
-        throw new Error(`waitForMint: seal ${sealId} not minted within ${timeoutMs}ms`);
+        const refused = freshFailedStage(stages, before);
+        throw new Error(`waitForMint: seal ${sealId} not minted within ${timeoutMs}ms${refused ? `; its sandbox was refused: ${refused}` : ''}`);
       }
       await until(next);
     }
