@@ -390,6 +390,40 @@ test('the card line begins with the state in words, the amounts only when known'
   assert.equal(await cardLine('active', 1000000, 120000), 'card     card active, at most $1.00 a month; $0.12 used this month');
 });
 
+const agent812 = async (args, status) => {
+  const { storageOp } = await mod();
+  const said = [];
+  const whole = { account: STORAGE_ACCOUNT, state: 'active', capMicros: 1000000, usedMicros: 0, paidUntil: null, keptUntil: null, heldBytes: 0, maxBytes: 0, offers: [], needed: true, ...status };
+  await storageOp({
+    ag: { attestorConfig: async () => CFG, agent: { listMyDeployments: async () => [] }, storage: { status: async () => whole, giveCard: async () => whole, accept: async () => whole } },
+    say: (t) => said.push(t), ask: async () => 'y',
+    findRow: async () => ({ sealId: SEAL, agentId: 812n, name: 'x' }),
+    accountServiceFromEnv: () => null,
+  }, ['812', ...args]);
+  return said.join('');
+};
+
+test("an agent's page names the next step as long as no card of its owner's pays", async () => {
+  const next = async (status) => (await agent812([], status)).split('\n').filter((l) => l.startsWith('next '));
+  const offers = [{ id: 'offer-1', sponsorId: 'acc-2', capMicros: 1000000, expiresAt: 0 }];
+  for (const state of ['none', 'other', 'ending', 'unpaid']) {
+    assert.deepEqual(await next({ state }), ['next     give it a card of yours: storage 812 card'], state);
+  }
+  assert.deepEqual(await next({ state: 'unpaid', offers }), ['next     give it a card of yours: storage 812 card; or take an offer: storage 812 accept <offer id>']);
+  assert.deepEqual(await next({ state: 'waiting', offers }), ['next     take an offer: storage 812 accept <offer id>']);
+  assert.deepEqual(await next({ state: 'waiting', offers: null }), []);
+  assert.deepEqual(await next({ state: 'active', offers }), []);
+});
+
+test('a card for an agent on the old storage says when its data moves', async () => {
+  assert.match(await agent812(['card', '1'], { needed: false }), /card given — agent 812 moves its data to 0G Storage at its next start, paid by your 0G account \(at most \$1\.00 a month\)/);
+  assert.match(await agent812(['accept', 'offer-1'], { needed: false }), /card taken — agent 812 is paid by a card of at most \$1\.00 a month; its data moves to 0G Storage at its next start/);
+  for (const needed of [true, null]) {
+    assert.match(await agent812(['card', '1'], { needed }), /card given — agent 812 stores its data on 0G Storage, paid by your 0G account \(at most \$1\.00 a month\)/);
+    assert.match(await agent812(['accept', 'offer-1'], { needed }), /card taken — agent 812 is paid by a card of at most \$1\.00 a month\n/);
+  }
+});
+
 test('one amount and one from=, in either order; anything else is the usage line and sends nothing', async () => {
   const { storageOp } = await mod();
   const gives = [];

@@ -87,6 +87,13 @@ function gbOf(bytes: number | null | undefined): string {
   return `${gb.toFixed(1)} GB`;
 }
 
+function nextStepOf(s: AgentStorageStatus, id: string): string | null {
+  const steps: string[] = [];
+  if (s.state !== 'active' && s.state !== 'waiting') steps.push(`give it a card of yours: storage ${id} card`);
+  if (s.state !== 'active' && s.offers?.length) steps.push(`take an offer: storage ${id} accept <offer id>`);
+  return steps.length ? steps.join('; or ') : null;
+}
+
 function wordsOf(e: unknown, id: string): { text: string; helps: string[] } | null {
   if (e instanceof StorageCardMissingError) {
     const words = storageCardMissingWords(e.state, { id });
@@ -202,6 +209,8 @@ export async function storageOp(io: StorageIo, args: string[]): Promise<void> {
     io.say(`stored   ${gbOf(s.heldBytes)} of ${gbOf(s.maxBytes)}\n`);
     io.say(`until    ${dateOf(s.paidUntil)}${s.keptUntil ? `; kept until ${dateOf(s.keptUntil)}` : ''}\n`);
     io.say(`offers   ${(s.offers ?? []).map((o) => o.id).join(', ') || '(none)'}\n`);
+    const next = nextStepOf(s, id);
+    if (next) io.say(`next     ${next}\n`);
     return;
   }
 
@@ -228,7 +237,8 @@ export async function storageOp(io: StorageIo, args: string[]): Promise<void> {
           if (line) io.say(`${line}\n`);
         },
       });
-      io.say(`card given — agent ${id} stores its data on 0G Storage, paid by your 0G account (at most $${dollarsOf(result.capMicros ?? capMicros)} a month)\n`);
+      const where = result.needed === false ? 'moves its data to 0G Storage at its next start' : 'stores its data on 0G Storage';
+      io.say(`card given — agent ${id} ${where}, paid by your 0G account (at most $${dollarsOf(result.capMicros ?? capMicros)} a month)\n`);
     } catch (e) {
       refuseLine(io, e, id);
     }
@@ -241,7 +251,7 @@ export async function storageOp(io: StorageIo, args: string[]): Promise<void> {
     if (answer !== 'y' && answer !== 'yes') { io.say('nothing taken\n'); return; }
     try {
       const result = await io.ag.storage.accept(sealId, words[2]);
-      io.say(`card taken — agent ${id} is paid by a card of at most $${dollarsOf(result.capMicros)} a month\n`);
+      io.say(`card taken — agent ${id} is paid by a card of at most $${dollarsOf(result.capMicros)} a month${result.needed === false ? '; its data moves to 0G Storage at its next start' : ''}\n`);
     } catch (e) {
       refuseLine(io, e, id);
     }
