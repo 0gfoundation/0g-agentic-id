@@ -60,8 +60,9 @@ import { elapsedText, pickTurnWord, stepTokens, tokensText } from '../turnWords'
 import { configuredInferenceKey, requireConfiguredInferenceKey, resetInferencePlan, applyResetInference, readDeploymentFacts, requiresProviderReset, deployWithInference } from '../inference';
 import { burnAndRunway, ensureAccountPermission, parsePayArg, pickPayFrom, agentUrlOf, accountDaysToValidUntil, accountPriceLine, accountPhasePrice, accountAgentsPriceLine, usdPerHour } from '../payFrom';
 import { storageWarningWords } from '../../StorageWords';
-import { storageOp, askStorageCardAtDeploy, deployCardEnd } from '../storage';
+import { storageOp, askStorageCardAtDeploy, cardBeforeStart, walletPaysSaves } from '../storage';
 import { accountServiceFromEnv } from '../storage';
+import type { AgentStorageStatus } from '../../AgentStorage';
 import { grantCoversAction } from '../../SandboxGrant';
 
 // Tab-completion candidates for the active REPL level (canonical names only —
@@ -812,6 +813,8 @@ export interface AgentCardData {
   name?: string | null;
   /** The agentSeal wallet's balance: the gas of the agent's commits. */
   gasWei?: bigint | null;
+  /** False when a card pays for what the agent saves (storage.ts walletPaysSaves). */
+  walletPaysSaves?: boolean;
   /** The owner's prepaid sandbox balance, what of it can still be spent (less what is owed or queued), and how long that lasts. */
   prepaidWei?: bigint | null;
   availableWei?: bigint | null;
@@ -847,11 +850,12 @@ export function runwayText(min: number): string {
  * error or warning, a wallet too low for its commits (one line with a
  * warning about that wallet). Exported for the tests.
  */
-export function commitAlert(warning: string, topped: boolean): string | null {
+export function commitAlert(warning: string, topped: boolean, card = false): string | null {
   const m = /^agent data not committed to chain(?: \((\d+) attempts\))?: ([\s\S]*)$/.exec(warning.trim());
   if (!m) return null;
   if (topped) return 'changes not saved on chain yet: topped up since — they go on chain at its next try';
   const w = /wallet \S+ has (\S+) OG, about (\S+) OG is needed/.exec(m[2]);
+  if (w && card) return `changes not saved on chain: the agent wallet has ${w[1]} OG, its next commit needs about ${w[2]} OG — /stop, then /start: from then on its card pays`;
   if (w) return `changes not saved on chain: the agent wallet has ${w[1]} OG, its next commit needs about ${w[2]} OG — /topup (it commits again by itself)`;
   return `changes not saved on chain${m[1] ? ` (${m[1]} tries)` : ''}: ${m[2]} — it keeps trying`;
 }
@@ -875,7 +879,8 @@ export function agentCardView(c: { agentId: string; phase: string; failure?: str
   if (!c.operator && !account && d.availableWei != null && d.availableWei < SPENDABLE_MIN_WEI) alerts.push(spentAlert(d.prepaidWei ?? undefined, d.availableWei));
   if (c.stale) alerts.push('attestor unreachable');
   if (!running && c.failure && c.phase !== 'failed') alerts.push(`last error: ${c.failure}`);
-  const low = d.gasWei != null && d.gasWei < LOW_GAS_WEI;
+  const cardPays = d.walletPaysSaves === false;
+  const low = !cardPays && d.gasWei != null && d.gasWei < LOW_GAS_WEI;
   const lowLine = 'agent wallet low — its commits to chain may fail; /topup';
   if (d.warning) {
     // The container's last report can be older than the balance read: a
@@ -884,7 +889,7 @@ export function agentCardView(c: { agentId: string; phase: string; failure?: str
     const topped = !!had && d.gasWei != null && Number(d.gasWei) / 1e18 > Number(had) + 1e-9;
     const aboutWallet = /wallet/i.test(d.warning);
     // The way out first: a long report is cut at the card's edge.
-    alerts.push(commitAlert(d.warning, topped) ?? (topped ? `topped up since; clears at its next commit · ${d.warning}` : low && aboutWallet ? `agent wallet ${cardOg(d.gasWei!)} — /topup · ${d.warning}` : d.warning));
+    alerts.push(commitAlert(d.warning, topped, cardPays) ?? (topped ? `topped up since; clears at its next commit · ${d.warning}` : low && aboutWallet ? `agent wallet ${cardOg(d.gasWei!)} — /topup · ${d.warning}` : d.warning));
     if (low && !aboutWallet) alerts.push(lowLine);
   } else if (low) {
     alerts.push(lowLine);
@@ -2192,7 +2197,28 @@ async function operatorRuns(s: Session): Promise<boolean> {
   return true;
 }
 
-async function readCard(s: Session): Promise<void> {
+/**
+ * Whether the agent's own wallet pays for its saves. The row says how its card
+ * stands, not whether its data has moved: that is asked where the answer
+ * matters (a low wallet, /balance), once for each state and phase, and not
+ * again once it has, as the data never goes back. Exported for the tests.
+ */
+export async function noteWhoPaysSaves(s: Pick<Session, 'ag' | 'sealId' | 'phase' | 'card' | 'dataMoved'>, storage: { state: string } | null, always = false): Promise<void> {
+  const card = (s.card ??= {});
+  const at = `${storage?.state} ${s.phase}`;
+  const low = card.gasWei != null && card.gasWei < LOW_GAS_WEI;
+  if (storage && storage.state !== 'active' && (always || low) && !s.dataMoved?.needed && s.dataMoved?.at !== at) {
+    const needed = await Promise.race([
+      s.ag.storage.status(s.sealId).then((r) => r.needed, () => null),
+      new Promise<null>((resolve) => { setTimeout(() => resolve(null), 4_000).unref(); }),
+    ]);
+    if (needed !== null) s.dataMoved = { at, needed };
+  }
+  const known = s.dataMoved?.needed || s.dataMoved?.at === at ? s.dataMoved?.needed : null;
+  card.walletPaysSaves = walletPaysSaves(storage, known);
+}
+
+async function readCard(s: Session, whoPays = false): Promise<void> {
   if (!/^\d+$/.test(s.agentId)) return;
   const [rc, mine] = await Promise.all([
     s.ag.agent.runtimeCosts(BigInt(s.agentId)).catch(() => null),
@@ -2210,6 +2236,7 @@ async function readCard(s: Session): Promise<void> {
     card.hourlyMicros = mine.placement?.hourlyMicros ?? null;
     card.stoppedHourlyMicros = mine.placement?.stoppedHourlyMicros ?? null;
     card.payer = mine.placement?.payer ?? null;
+    await noteWhoPaysSaves(s, mine.storage, whoPays);
   }
 }
 
@@ -2335,6 +2362,8 @@ interface Session {
   stale?: boolean;
   /** The agent's card besides its phase (agentCardView): balances, the container's last warning. */
   card?: AgentCardData;
+  /** Whether the agent's data has moved to the storage a card pays, and with which card and phase that was read. */
+  dataMoved?: { at: string; needed: boolean };
   /** The agent's pixel avatar, for the entry card at the plain prompt. */
   avatar?: string[] | null;
 }
@@ -6631,6 +6660,10 @@ async function deployWizard(ag: AgenticID, attestorUrl: string, ask: (q: string)
   const payFrom: '0g-account' | 'deposit' | null = provision ? await deployPayFrom(ag, ask) : null;
   if (provision && !payFrom) { say('deploy cancelled — nothing was created\n'); return null; }
   const storageCardMicros = provision ? await askStorageCardAtDeploy({ ask, attestorConfig: () => ag.attestorConfig() }) : null;
+  const accountService = storageCardMicros ? accountServiceFromEnv() : null;
+  // The card has to be in force when the container boots. Signing in for it
+  // takes longest and needs no agent: it begins here.
+  const signedIn = storageCardMicros ? ag.storage.signInGiver(accountService ? { accountService } : {}) : undefined;
   const apiKey = provision ? (await pickModelKey(provider, keyPrompt(ask), { optional: mayGoKeyless(provider) })) ?? undefined : undefined;
   if (provision && !(await ensureOwnerReady(ag, ask, payFrom ?? undefined, 'create', 'deploy'))) {
     if (payFrom === '0g-account') return null;
@@ -6642,19 +6675,38 @@ async function deployWizard(ag: AgenticID, attestorUrl: string, ask: (q: string)
     if (deployMax === 'none') { say('deploy cancelled — nothing was created\n'); return null; }
   }
   say(`\ndeploying ${name} (${framework} · ${model})${provision ? ` — paid from the ${payFrom === '0g-account' ? '0G account' : 'sandbox deposit'}` : ' — mint only'}…\n`);
-  const { deployment: dep, agentId } = await deployWithInference(ag, { name, provider, model, provision, apiKey, payFrom: payFrom ?? undefined, ...(typeof deployMax === 'object' ? { maxHourlyMicros: deployMax.limit, sealedImage: deployMax.image } : {}) });
+  let given: Promise<AgentStorageStatus> | undefined;
+  let before: Promise<LifecycleBaseline> | undefined;
+  let asked: LifecycleBaseline | undefined;
+  let minted: string | undefined;
+  const { deployment: dep, agentId } = await deployWithInference(ag, {
+    name, provider, model, provision, apiKey, payFrom: payFrom ?? undefined,
+    ...(typeof deployMax === 'object' ? { maxHourlyMicros: deployMax.limit, sealedImage: deployMax.image } : {}),
+    ...(storageCardMicros ? {
+      giveCard: (sealId: `0x${string}`) => (given = ag.storage.giveCard(sealId, {
+        capMicros: storageCardMicros, signedIn, ...(accountService ? { accountService } : {}),
+      })),
+    } : {}),
+    onMinted: (id, sealId) => {
+      minted = id;
+      say(`minted agentId ${id}\n`);
+      before = lifecycleBaseline(attestorUrl, sealId);
+      before.catch(() => undefined);
+    },
+    beforeStart: async (at) => {
+      if (given && at.card) await cardBeforeStart({ say }, given, { agentId: at.agentId, sealId: at.sealId, capMicros: storageCardMicros, card: at.card });
+      asked = await before;
+    },
+  }).catch((e) => {
+    if (minted) say(`agent ${minted} is minted but its container was not started — try again with: start ${minted}\n`);
+    throw e;
+  });
   if (!provision) {
     say(`minted agentId ${agentId} — offline (no container). Bring it online with: reset ${agentId}\n`);
     return null;
   }
-  if (storageCardMicros) {
-    void deployCardEnd({ say }, ag.storage.giveCard(dep.sealId, {
-      capMicros: storageCardMicros,
-      ...(accountServiceFromEnv() ? { accountService: accountServiceFromEnv()! } : {}),
-    }), { agentId: String(agentId), sealId: dep.sealId, capMicros: storageCardMicros });
-  }
-  say(`minted agentId ${agentId} — waiting for the container (can take minutes; Esc stops waiting, not the deploy)…\n`);
-  const r = await waitRunningInterruptible(irq, attestorUrl, dep.sealId, agentId);
+  say(`${minted ? '' : `minted agentId ${agentId} — `}waiting for the container (can take minutes; Esc stops waiting, not the deploy)…\n`);
+  const r = await waitRunningInterruptible(irq, attestorUrl, dep.sealId, agentId, asked, asked && 'start');
   if (!r) { say(`the deploy goes on — enter it later with: use ${agentId}\n`); return null; } // Esc: only the wait ends
   if (apiKey) await ag.credentials.resyncModelKey(dep.sealId, { agentUrl: r.url }).catch(() => undefined);
   noteDroppedKeys(); // above the entry card, not inside it
@@ -6683,7 +6735,7 @@ export function warningOf(status: { level: string; reason: string | null } | nul
  * the tests.
  */
 export function sessionCardFields(c: {
-  agentId: string; name?: string | null; phase: string; sealId: string; gasWei: bigint | null;
+  agentId: string; name?: string | null; phase: string; sealId: string; gasWei: bigint | null; walletPaysSaves?: boolean;
   warning: string | null; connected: boolean; failure?: string;
   /** When the container reported the warning (ISO time); `now` for the tests. */
   warningAt?: string; now?: number;
@@ -6693,7 +6745,7 @@ export function sessionCardFields(c: {
     `phase    ${c.phase}`,
     `sealId   ${c.sealId.slice(0, 10)}…${c.sealId.slice(-6)}`,
   ];
-  if (c.gasWei != null) fields.push(`gas      ${og(c.gasWei)} (agentSeal — fund with /topup)`);
+  if (c.gasWei != null) fields.push(`gas      ${og(c.gasWei)} (agentSeal — ${c.walletPaysSaves === false ? 'its card pays its saves' : 'fund with /topup'})`);
   if (c.warning) {
     // The container's last report, which can be older than the gas above:
     // when it was made, and, for a wallet that held too little, what it
@@ -6789,6 +6841,7 @@ async function attach(ag: AgenticID, attestorUrl: string, refInput: string, ask:
   };
   s.payFrom = mine ? mine.payFrom ?? null : null;
   s.payer = mine ? mine.placement?.payer ?? null : null;
+  if (mine) await noteWhoPaysSaves(s, mine.storage);
   s.avatar = art;
   const connected = s.phase === 'running' && !!s.url;
   const failure = connected ? undefined : await failureReasonOf(attestorUrl, row.sealId);
@@ -6802,7 +6855,7 @@ async function attach(ag: AgenticID, attestorUrl: string, refInput: string, ask:
 function printEntryCard(s: Session): void {
   const d = s.card ?? {};
   const connected = s.phase === 'running' && !!s.url;
-  const fields = sessionCardFields({ agentId: s.agentId, name: d.name, phase: s.phase, sealId: s.sealId, gasWei: d.gasWei ?? null, warning: d.warning ?? null, connected, failure: s.failure, warningAt: d.warningAt });
+  const fields = sessionCardFields({ agentId: s.agentId, name: d.name, phase: s.phase, sealId: s.sealId, gasWei: d.gasWei ?? null, walletPaysSaves: d.walletPaysSaves, warning: d.warning ?? null, connected, failure: s.failure, warningAt: d.warningAt });
   out('\n');
   // On a terminal the fields wrap at words; beside the avatar while at least
   // 28 columns are left for them.
@@ -7765,13 +7818,15 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         // with the account-level prepaid alongside for context. The provider's
         // effective view (debt/queued fees) rides along when it says less is
         // spendable than the chain shows — same lines as the L1 `balance`.
-        await readCard(s).catch(() => undefined);
+        await readCard(s, true).catch(() => undefined);
         let effErr: string | null = null;
         const [rc, eff] = await Promise.all([
           s.ag.agent.runtimeCosts(BigInt(s.agentId)),
           s.ag.getEffectiveBalance().catch((e: Error) => { effErr = e.message; return null; }),
         ]);
-        out(`agent — its own wallet, pays its commits to chain\n`);
+        out(s.card?.walletPaysSaves === false
+          ? 'agent — its own wallet; from its first start with a card on, its saves need none of it: the card pays the storage, AgentDNA the chain\n'
+          : 'agent — its own wallet, pays its commits to chain\n');
         out(`agentSeal gas   : ${og(rc.sealGasWei)}  (${s.agentSeal ?? '?'})  — /topup [amount OG]\n`);
         const op = await operatorOf(s);
         if (op) {
@@ -7865,7 +7920,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         const unsaved = !!(s.card?.warning && /not committed to chain/.test(s.card.warning));
         if (!(await confirmImpact([
           `reset agent ${s.agentId}: its sandbox is made again from what is on chain`,
-          `- ${unsaved ? 'its latest changes are NOT on chain yet and are lost (/topup first and let it commit)' : 'changes not yet committed on chain are lost'}`,
+          `- ${unsaved ? `its latest changes are NOT on chain yet and are lost (${s.card?.walletPaysSaves === false ? '/stop, then /start first: its card then pays for them' : '/topup first and let it commit'})` : 'changes not yet committed on chain are lost'}`,
           `- ${runningText(await workRunning())}`,
           '- it asks for the model key, and clears this window\'s chat history',
         ]))) { out('not reset\n'); continue; }

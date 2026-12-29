@@ -24,7 +24,7 @@ export interface StorageIo {
   };
   ask: (q: string) => Promise<string>;
   say: (text: string) => void;
-  findRow: (ref: string) => Promise<{ sealId: string; agentId: bigint | null; name: string | null } | null>;
+  findRow: (ref: string) => Promise<{ sealId: string; agentId: bigint | null; name: string | null; phase?: string } | null>;
   wallet?: GiverWallet;
   accountServiceFromEnv?: () => { url: string; signinDomain: string } | null;
   offerStorageCard?: typeof offerStorageCard;
@@ -74,6 +74,23 @@ const STATE_WORDS: Record<string, string> = {
 
 export function stateInWords(state: string): string {
   return STATE_WORDS[state] ?? state;
+}
+
+/**
+ * Whether an agent's own wallet pays for what it saves. It does as long as
+ * the data is on the old storage: `row` says how its card stands, `needed`
+ * (GET /storage/account) that the data has moved. Not read, a card that pays
+ * or did pay stands for that.
+ */
+export function walletPaysSaves(row: { state: string } | null | undefined, needed: boolean | null | undefined): boolean {
+  if (!row) return true;
+  if (row.state === 'active') return false;
+  return typeof needed === 'boolean' ? !needed : row.state === 'none' || row.state === 'waiting';
+}
+
+/** The data of a running agent moves only at its next start: what that means until then. */
+function untilNextStart(phase: string | undefined, id: string): string {
+  return phase === 'running' ? `; until then its saves need OG in its own wallet — stop ${id}, then start ${id} moves it now` : '';
 }
 
 function dateOf(unixSeconds: number | null | undefined): string {
@@ -238,7 +255,7 @@ export async function storageOp(io: StorageIo, args: string[]): Promise<void> {
         },
       });
       const where = result.needed === false ? 'moves its data to 0G Storage at its next start' : 'stores its data on 0G Storage';
-      io.say(`card given — agent ${id} ${where}, paid by your 0G account (at most $${dollarsOf(result.capMicros ?? capMicros)} a month)\n`);
+      io.say(`card given — agent ${id} ${where}, paid by your 0G account (at most $${dollarsOf(result.capMicros ?? capMicros)} a month)${result.needed === false ? untilNextStart(resolved.phase, id) : ''}\n`);
     } catch (e) {
       refuseLine(io, e, id);
     }
@@ -251,7 +268,7 @@ export async function storageOp(io: StorageIo, args: string[]): Promise<void> {
     if (answer !== 'y' && answer !== 'yes') { io.say('nothing taken\n'); return; }
     try {
       const result = await io.ag.storage.accept(sealId, words[2]);
-      io.say(`card taken — agent ${id} is paid by a card of at most $${dollarsOf(result.capMicros)} a month${result.needed === false ? '; its data moves to 0G Storage at its next start' : ''}\n`);
+      io.say(`card taken — agent ${id} is paid by a card of at most $${dollarsOf(result.capMicros)} a month${result.needed === false ? `; its data moves to 0G Storage at its next start${untilNextStart(resolved.phase, id)}` : ''}\n`);
     } catch (e) {
       refuseLine(io, e, id);
     }
@@ -273,26 +290,47 @@ export async function askStorageCardAtDeploy(io: { ask: (q: string) => Promise<s
   }
 }
 
+/** What a run costs that keeps its data without a card. */
+const OWN_WALLET_LINE = 'without a card its saves need OG in its own wallet: /topup';
+
+/** Before the container of a new agent is asked for: how its storage card
+ *  stands (deployWithInference). A card that is late is told when it comes. */
+export async function cardBeforeStart(
+  io: { say: (t: string) => void },
+  outcome: Promise<AgentStorageStatus>,
+  p: { agentId: string; sealId: string; capMicros: number | null; card: 'given' | 'refused' | 'late' },
+): Promise<void> {
+  if (p.card !== 'late') { await deployCardEnd(io, outcome, { ...p, firstRun: true }); return; }
+  io.say(`the storage card is not through after a minute — the agent starts without it; ${OWN_WALLET_LINE}\n`);
+  void deployCardEnd(io, outcome, p);
+}
+
 export async function deployCardEnd(
   io: { say: (t: string) => void },
   outcome: Promise<AgentStorageStatus>,
-  p: { agentId: string; sealId: string; capMicros: number | null },
+  p: { agentId: string; sealId: string; capMicros: number | null; firstRun?: boolean },
 ): Promise<void> {
   try {
     const s = await outcome;
-    io.say(`storage card given${s.needed === false ? ' — the data moves there at the agent\'s next start' : ''} (agent ${p.agentId})\n`);
+    const where = p.firstRun ? ' — its data is on 0G Storage from its first run' : s.needed === false ? ' — the data moves there at the agent\'s next start' : '';
+    io.say(`storage card given${where} (agent ${p.agentId})\n`);
   } catch (e) {
-    const words = wordsOf(e, p.agentId);
-    if (words) {
-      io.say(`no storage card — ${words.text}${words.helps.length ? ` (${words.helps.join(', ')})` : ''}${words.helps.includes('its owner has to help') ? '' : ` — give one later with: storage ${p.agentId} card`}\n`);
-      return;
-    }
-    if (e instanceof AgentStorageError && e.code === 'storage_off') {
-      io.say(`${NO_CARDS_LINE}\n`);
-      return;
-    }
-    io.say(`no storage card — ${(e as Error).message}; give one later with: storage ${p.agentId} card\n`);
+    refusedCard(io, e, p.agentId);
+    if (p.firstRun) io.say(`${OWN_WALLET_LINE}\n`);
   }
+}
+
+function refusedCard(io: { say: (t: string) => void }, e: unknown, id: string): void {
+  const words = wordsOf(e, id);
+  if (words) {
+    io.say(`no storage card — ${words.text}${words.helps.length ? ` (${words.helps.join(', ')})` : ''}${words.helps.includes('its owner has to help') ? '' : ` — give one later with: storage ${id} card`}\n`);
+    return;
+  }
+  if (e instanceof AgentStorageError && e.code === 'storage_off') {
+    io.say(`${NO_CARDS_LINE}\n`);
+    return;
+  }
+  io.say(`no storage card — ${(e as Error).message}; give one later with: storage ${id} card\n`);
 }
 
 export function accountServiceFromEnv(env: NodeJS.ProcessEnv = process.env): { url: string; signinDomain: string } | null {

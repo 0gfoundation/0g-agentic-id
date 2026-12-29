@@ -367,6 +367,71 @@ test('an attestor whose settings cannot be read is not one that takes no card', 
   p.att.server.close(); p.acc.server.close();
 });
 
+test('a giver who signed in ahead of a deploy signs once, and the card takes that sign-in', async () => {
+  const { att, acc, ag, accountService } = await pair({ account: null, state: 'none' });
+  const signed = [];
+  const giver = walletStub(signed);
+  const ahead = await ag.signInGiver({ giver, accountService });
+  assert.deepEqual([ahead.url, ahead.address, ahead.accountId], [accountService.url, GIVER_ADDR, GIVER_ID]);
+  assert.equal(storagePaths(att).length, 0, 'a sign-in needs no agent');
+  const before = acc.seen().length;
+  const result = await ag.giveCard(SEAL, { giver, accountService, signedIn: Promise.resolve(ahead) });
+  assert.equal(result.state, 'active');
+  assert.equal(signed.length, 1, 'signed once');
+  const after = acc.seen().slice(before);
+  assert.deepEqual(after.map((r) => `${r.method} ${r.path}`).sort(),
+    [`GET /v1/accounts/${GIVER_ID}/balance`, `GET /v1/accounts/${GIVER_ID}/sponsorships`, 'POST /v1/sponsorships']);
+  assert.ok(after.every((r) => r.headers.authorization === `Bearer ${ahead.session}`));
+  assert.deepEqual(acc.cards().map((c) => [c.sponsorId, c.beneficiaryId, c.capMicros]), [[GIVER_ID, STORAGE_ACCOUNT, 1000000]]);
+  att.server.close(); acc.server.close();
+});
+
+test('a sign-in ahead that failed, or was for something else, is made again', async () => {
+  const good = { address: GIVER_ADDR, session: 'old', accountId: GIVER_ID };
+  for (const [what, signedIn, from] of [
+    ['failed', () => Promise.reject(new Error('the line was down'))],
+    ['another account service', () => ({ ...good, url: 'https://other-account.example' })],
+    ['another wallet', (url) => ({ ...good, url, address: OWNER.address })],
+    ['another 0G account', (url) => ({ ...good, url, accountId: ORG_ID }), GIVER_ID],
+  ]) {
+    const { att, acc, ag, accountService } = await pair({ state: 'none' });
+    const signed = [];
+    const result = await ag.giveCard(SEAL, { giver: walletStub(signed), accountService, signedIn: signedIn(accountService.url), ...(from ? { from } : {}) });
+    assert.equal(result.state, 'active', what);
+    assert.equal(signed.length, 1, `${what}: signed anew`);
+    assert.ok(!acc.seen().some((r) => r.headers.authorization === 'Bearer old'), what);
+    assert.deepEqual(acc.cards().map((c) => c.sponsorId), [GIVER_ID], what);
+    att.server.close(); acc.server.close();
+  }
+  const spelled = await pair({ state: 'none' });
+  const signed = [];
+  await spelled.ag.giveCard(SEAL, { giver: walletStub(signed), accountService: spelled.accountService, signedIn: { ...good, url: spelled.accountService.url, address: GIVER_ADDR.toLowerCase() } });
+  assert.equal(signed.length, 0, 'an address is the same in any spelling');
+  spelled.att.server.close(); spelled.acc.server.close();
+});
+
+test('a sign-in ahead that fails says nothing before the card is given, and refuses what giveCard refuses', async () => {
+  const p = await pair({ state: 'none' }, { kill: (method, path, n) => path === '/v1/auth/wallet/nonce' && n < 3 });
+  const signedIn = p.ag.signInGiver({ giver: walletStub([]), accountService: p.accountService });
+  for (let i = 0; i < 400 && p.acc.seen().length < 3; i += 1) await new Promise((r) => setTimeout(r, 10));
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal((await p.ag.giveCard(SEAL, { giver: walletStub([]), accountService: p.accountService, signedIn })).state, 'active');
+  await assert.rejects(signedIn, 'whoever awaits it hears why');
+  p.att.server.close(); p.acc.server.close();
+
+  const signed = [];
+  const elsewhere = await pair({}, {}, { configUrl: 'https://other-account.example' });
+  await assert.rejects(elsewhere.ag.signInGiver({ giver: walletStub(signed), accountService: elsewhere.accountService }), /other-account\.example/);
+  const without = await pair({}, {}, { config: false });
+  await assert.rejects(without.ag.signInGiver({ giver: walletStub(signed), accountService: without.accountService }), /does not take cards/);
+  globalThis.window = {};
+  try {
+    await assert.rejects(without.ag.signInGiver({ giver: walletStub(signed), accountService: without.accountService }), /browser/);
+  } finally { delete globalThis.window; }
+  assert.deepEqual([signed.length, elsewhere.acc.seen().length, without.acc.seen().length], [0, 0, 0], 'nothing signed, nothing sent');
+  for (const q of [elsewhere, without]) { q.att.server.close(); q.acc.server.close(); }
+});
+
 test('storage_busy on accept is tried again on a clock, for at most 30 s', async () => {
   const p = await pair({ acceptBusy: 2 }, {}, { timing: { busyRetryMs: 5, busyLimitMs: 500 } });
   const result = await p.ag.giveCard(SEAL, { accountService: p.accountService });

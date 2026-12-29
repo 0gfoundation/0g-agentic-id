@@ -715,6 +715,11 @@ const s = await ag.storage.status('0x<seal id>');           // account, state, c
 const after = await ag.storage.giveCard('0x<seal id>', { capMicros: 1_000_000 });
 ```
 
+A container learns at its boot where the data goes, so a card counts from the
+agent's next start. For a new agent to have its data there from the first run,
+deploy it without `sandbox`, give it the card and then start it; the
+[README](./README.md) has the four calls.
+
 The amount is a ceiling per month (20 GiB per 1 USD at the storage service),
 not a cut-off: once it is used up nothing new is written or read, but what is
 stored already goes on costing beyond it, until 30 days after the card has

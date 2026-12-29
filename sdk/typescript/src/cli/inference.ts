@@ -9,6 +9,22 @@ import {
   type DeploymentFacts,
 } from '../AttestorClient';
 
+/** How the storage card of a new agent stood when its container was asked for. */
+export type CardAtStart = 'given' | 'refused' | 'late';
+
+/** A start waits this long for the storage card, from the accepted deploy on. */
+const CARD_WAIT_MS = 60_000;
+
+async function cardWithin(card: Promise<unknown>, ms: number): Promise<CardAtStart> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<CardAtStart>((resolve) => { timer = setTimeout(() => resolve('late'), Math.max(0, ms)); });
+  try {
+    return await Promise.race([card.then((): CardAtStart => 'given', (): CardAtStart => 'refused'), late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** Deploy using the current registry's routing requirements. Called after
  * the wizard's prompts/preflight so an edited compute route is rechecked. */
 export async function deployWithInference(ag: AgenticID, params: {
@@ -17,10 +33,21 @@ export async function deployWithInference(ag: AgenticID, params: {
   payFrom?: '0g-account' | 'deposit';
   maxHourlyMicros?: number;
   sealedImage?: string;
+  /** Gives the new agent its storage card; called as soon as the deploy is
+   *  accepted. A container learns at its boot where the agent's data goes, so
+   *  it is asked for only once the agent is minted and the card is in force.
+   *  A card that is refused, or takes longer than a minute, holds nothing up:
+   *  that first run keeps the data without a card. */
+  giveCard?: (sealId: Hash) => Promise<unknown>;
+  cardWaitMs?: number;
+  /** When the container is asked for on its own: called at the mint, and
+   *  right before that start. */
+  onMinted?: (agentId: string, sealId: Hash) => void;
+  beforeStart?: (at: { agentId: string; sealId: Hash; card: CardAtStart | null }) => void | Promise<void>;
 }) {
   const definition = (await ag.agent.refreshProviders()).find((p) => p.id === params.provider);
   if (!definition) throw new CliError('INFERENCE_PROVIDER_UNSUPPORTED', `unknown provider: ${params.provider}`);
-  const mintFirst = requiresMintFirst(definition);
+  const mintFirst = requiresMintFirst(definition) || (params.provision && !!params.giveCard);
   await ag.agent.assertProviderSupported(params.provider);
   const deployment = await ag.agent.deploy({
     name: params.name,
@@ -28,7 +55,12 @@ export async function deployWithInference(ag: AgenticID, params: {
     inference: { provider: params.provider, model: params.model },
     ...(params.provision && !mintFirst ? { sandbox: { apiKey: params.apiKey, ...(params.payFrom ? { payFrom: params.payFrom } : {}), ...(params.maxHourlyMicros !== undefined ? { maxHourlyMicros: params.maxHourlyMicros } : {}), ...(params.sealedImage ? { sealedImage: params.sealedImage } : {}) } } : {}),
   });
-  const mint = await ag.agent.waitForMint(deployment.sealId, { timeoutMs: 180000, before: deployment.stagesBefore });
+  const card = params.provision ? params.giveCard?.(deployment.sealId) : undefined;
+  const cardUntil = Date.now() + (params.cardWaitMs ?? CARD_WAIT_MS);
+  card?.catch(() => undefined);
+  const mint = await ag.agent.waitForMint(deployment.sealId, { timeoutMs: 180000, before: deployment.stagesBefore, ...(mintFirst ? { pollIntervalMs: 1_000 } : {}) });
+  const agentId = String((mint as { agentId?: unknown }).agentId ?? mint);
+  if (mintFirst && params.provision) params.onMinted?.(agentId, deployment.sealId);
   // deploy stored the key in the set as it created the agent (a mint-first
   // start stores it itself); an older attestor takes it now.
   const apiKey = params.apiKey;
@@ -41,12 +73,17 @@ export async function deployWithInference(ag: AgenticID, params: {
   if (mintFirst || !params.provision) {
     await ag.agent.setSettings(deployment.sealId, { provider: params.provider, model: params.model }, { baseVersion: 0 });
   }
-  if (mintFirst && params.provision) await ag.agent.start(deployment.sealId, {
-    provider: params.provider, apiKey: params.apiKey, secretEnv: 'sealed',
-    ...(params.payFrom ? { payFrom: params.payFrom } : {}),
-    ...(params.maxHourlyMicros !== undefined ? { maxHourlyMicros: params.maxHourlyMicros } : {}),
-  });
-  return { deployment, agentId: String((mint as { agentId?: unknown }).agentId ?? mint) };
+  if (mintFirst && params.provision) {
+    const cardStands = card ? await cardWithin(card, cardUntil - Date.now()) : null;
+    await params.beforeStart?.({ agentId, sealId: deployment.sealId, card: cardStands });
+    await ag.agent.start(deployment.sealId, {
+      provider: params.provider, apiKey: params.apiKey, secretEnv: 'sealed',
+      ...(params.payFrom ? { payFrom: params.payFrom } : {}),
+      ...(params.maxHourlyMicros !== undefined ? { maxHourlyMicros: params.maxHourlyMicros } : {}),
+      ...(params.sealedImage ? { sealedImage: params.sealedImage } : {}),
+    });
+  }
+  return { deployment, agentId };
 }
 
 export function configuredInferenceKey(provider: string, env: NodeJS.ProcessEnv = process.env): string | null {

@@ -643,6 +643,19 @@ const { offerId } = await offerStorageCard({
 const now = await ag.storage.accept('0x<seal id>', offerId);
 ```
 
+A container learns at its boot where the agent's data goes. A running agent
+that gets a card moves its data at its next start; until then its own wallet
+pays for what it saves. A new agent has its data there from the first run when
+it is minted without `sandbox`, given the card, and only then started:
+
+```ts
+const signedIn = ag.storage.signInGiver(); // needs no agent: the card is there sooner
+const dep = await ag.agent.deploy({ name, description, inference });
+await ag.storage.giveCard(dep.sealId, { capMicros: 1_000_000, signedIn });
+await ag.agent.waitForMint(dep.sealId, { before: dep.stagesBefore });
+await ag.agent.start(dep.sealId, { payFrom: '0g-account' });
+```
+
 Each row of `listMyDeployments()` also carries `storage: { state, capMicros,
 endsAt } | null` — null while the attestor takes no cards. A sign-in at the
 account service opens the whole 0G account of the wallet that signs it, so

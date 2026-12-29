@@ -326,8 +326,11 @@ export class AgentStorage {
     }
   }
 
-  async giveCard(sealId: `0x${string}`, opts: GiveCardOpts = {}): Promise<AgentStorageStatus> {
-    const deadline = { at: Date.now() + this.wholeLimitMs };
+  /** The wallet that gives the card and the account service it signs in at;
+   *  refuses whatever would sign for nothing. */
+  private async giverOf(opts: Pick<GiveCardOpts, 'giver' | 'accountService'>): Promise<{
+    cfg: { card_micros?: number | null }; service: StorageAccountService; wallet: GiverWallet;
+  }> {
     if (inBrowser()) {
       throw new Error('the account service takes a sign-in only for its own console; giveCard runs in Node, not in a browser');
     }
@@ -348,19 +351,41 @@ export class AgentStorage {
           `but this call would sign in at ${service.url}; nothing was signed`,
       );
     }
+    if (opts.giver) return { cfg, service, wallet: opts.giver };
+    const own = this.ctx as { walletClient?: { signMessage(a: { message: string }): Promise<string> }; account?: { address: string } };
+    if (!own.walletClient || !own.account) {
+      throw new Error('giveCard needs the owner wallet (or a named giver) to sign in at the account service');
+    }
+    const account = own.account;
+    const walletClient = own.walletClient;
+    return { cfg, service, wallet: { account, signMessage: (a) => walletClient.signMessage(a) } };
+  }
+
+  private async signInAt(service: StorageAccountService, wallet: GiverWallet, from: string | undefined, deadline: { at: number }): Promise<GiverSignIn> {
+    const svc = new AccountService(service.url, { wallet: withDeadline(wallet, deadline) });
+    const session = await svc.signIn(service.signinDomain, this.ctx.chain?.id ?? 16602, deadline);
+    const payer = await giverAccountsOf(svc, session, from, deadline);
+    return { url: service.url, address: wallet.account.address, session, accountId: payer.id };
+  }
+
+  /** Signs the giver in at the 0G account service ahead of a giveCard, for a
+   *  card that has to be there soon after a deploy: a sign-in needs no agent.
+   *  Hand the promise to giveCard as `signedIn`; what failed here, or does not
+   *  fit there, is done again, so it may fail unseen until then. */
+  signInGiver(opts: Pick<GiveCardOpts, 'giver' | 'from' | 'accountService'> = {}): Promise<GiverSignIn> {
+    const signing = this.giverOf(opts)
+      .then(({ service, wallet }) => this.signInAt(service, wallet, opts.from, { at: Date.now() + this.wholeLimitMs }));
+    signing.catch(() => undefined);
+    return signing;
+  }
+
+  async giveCard(sealId: `0x${string}`, opts: GiveCardOpts = {}): Promise<AgentStorageStatus> {
+    const deadline = { at: Date.now() + this.wholeLimitMs };
+    const signedIn = Promise.resolve(opts.signedIn).catch(() => undefined);
+    const { cfg, service, wallet } = await this.giverOf(opts);
     const cap = opts.capMicros ?? cfg.card_micros ?? 1_000_000;
     if (!Number.isSafeInteger(cap) || cap <= 0) {
       throw new Error(`capMicros must be a whole number above 0, got ${String(opts.capMicros)}`);
-    }
-    let wallet: GiverWallet | undefined = opts.giver;
-    if (!wallet) {
-      const own = this.ctx as { walletClient?: { signMessage(a: { message: string }): Promise<string> }; account?: { address: string } };
-      if (!own.walletClient || !own.account) {
-        throw new Error('giveCard needs the owner wallet (or a named giver) to sign in at the account service');
-      }
-      const account = own.account;
-      const walletClient = own.walletClient;
-      wallet = { account, signMessage: (a) => walletClient.signMessage(a) };
     }
     const step = opts.onStep;
     step?.('read');
@@ -370,13 +395,15 @@ export class AgentStorage {
       if (!s.account) throw new Error('the attestor answered no storage account');
     }
     step?.('signin');
-    const svc = new AccountService(service.url, { wallet: withDeadline(wallet, deadline) });
-    const session = await svc.signIn(service.signinDomain, this.ctx.chain?.id ?? 16602, deadline);
-    const payer = await giverAccountsOf(svc, session, opts.from, deadline);
+    const ahead = await signedIn;
+    const fits = ahead && ahead.url === service.url && ahead.address.toLowerCase() === wallet.account.address.toLowerCase()
+      && (opts.from === undefined || opts.from === ahead.accountId);
+    const { session, accountId: payer } = fits ? ahead : await this.signInAt(service, wallet, opts.from, deadline);
+    const svc = new AccountService(service.url, { wallet });
     const beneficiary = s.account;
     const [cards, balances] = await Promise.all([
-      svc.sponsorships(session, payer.id, deadline),
-      svc.balance(session, payer.id, deadline),
+      svc.sponsorships(session, payer, deadline),
+      svc.balance(session, payer, deadline),
     ]);
     const mineLive = cards.find((c) => c.status === 'active' && forStorage(c, beneficiary));
     if (s.state === 'active' && mineLive) {
@@ -424,7 +451,18 @@ export interface GiveCardOpts {
   from?: string;
   giver?: GiverWallet;
   accountService?: GiverAccountServiceOpts;
+  /** A sign-in that is on its way already (signInGiver). */
+  signedIn?: GiverSignIn | Promise<GiverSignIn>;
   onStep?: (step: 'read' | 'signin' | 'change' | 'offer' | 'accept', detail?: { fromMicros: number; toMicros: number }) => void;
+}
+
+/** A giver signed in at the 0G account service (signInGiver): kept in memory,
+ *  for the next giveCard. */
+export interface GiverSignIn {
+  readonly url: string;
+  readonly address: string;
+  readonly session: string;
+  readonly accountId: string;
 }
 
 export interface OfferStorageCardOpts {
@@ -511,7 +549,7 @@ async function openOfferOf(svc: AccountService, session: string, payer: string, 
 async function offerTheCard(
   svc: AccountService,
   session: string,
-  payer: AccountRow,
+  payer: string,
   beneficiary: string,
   capMicros: number,
   deadline?: { at: number },
@@ -519,20 +557,20 @@ async function offerTheCard(
 ): Promise<string> {
   const open = cards
     ? cards.find((c) => c.status === 'offered' && forStorage(c, beneficiary))
-    : await openOfferOf(svc, session, payer.id, beneficiary, deadline);
+    : await openOfferOf(svc, session, payer, beneficiary, deadline);
   if (open) {
     if (open.capMicros === capMicros) return open.id;
     await svc.withdraw(session, open.id, deadline);
   }
   try {
-    return (await svc.offer(session, { sponsorId: payer.id, beneficiaryId: beneficiary, capMicros }, deadline)).id;
+    return (await svc.offer(session, { sponsorId: payer, beneficiaryId: beneficiary, capMicros }, deadline)).id;
   } catch (e) {
     if ((e as { status?: number; code?: string }).status !== 409 || (e as { code?: string }).code !== 'offer_pending') throw e;
-    const again = await openOfferOf(svc, session, payer.id, beneficiary, deadline);
+    const again = await openOfferOf(svc, session, payer, beneficiary, deadline);
     if (!again || !forStorage(again, beneficiary)) throw e;
     if (again.capMicros === capMicros) return again.id;
     await svc.withdraw(session, again.id, deadline);
-    return (await svc.offer(session, { sponsorId: payer.id, beneficiaryId: beneficiary, capMicros }, deadline)).id;
+    return (await svc.offer(session, { sponsorId: payer, beneficiaryId: beneficiary, capMicros }, deadline)).id;
   }
 }
 
@@ -555,5 +593,5 @@ export async function offerStorageCard(p: OfferStorageCardOpts): Promise<{ offer
   const svc = new AccountService(service.url, { wallet: withDeadline(walletForGiver(p.giver), deadline) });
   const session = await svc.signIn(service.signinDomain, p.chainId, deadline);
   const payer = await giverAccountsOf(svc, session, p.from, deadline);
-  return { offerId: await offerTheCard(svc, session, payer, p.account, p.capMicros, deadline) };
+  return { offerId: await offerTheCard(svc, session, payer.id, p.account, p.capMicros, deadline) };
 }

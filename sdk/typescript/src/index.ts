@@ -35,7 +35,7 @@ export {
   STORAGE_AUTH_DOMAIN, STORAGE_STATES, storageAuthMessage, storageOfRow, agentStorageOf,
   offerStorageCard,
 } from './AgentStorage';
-export type { GiveCardOpts, OfferStorageCardOpts, GiverWallet, StorageAccountService } from './AgentStorage';
+export type { GiveCardOpts, GiverSignIn, OfferStorageCardOpts, GiverWallet, StorageAccountService } from './AgentStorage';
 export { storageReasonWords, storageCardMissingWords, storageWarningWords } from './StorageWords';
 export type { StorageWords } from './StorageWords';
 export type { AgentStorageStatus, StorageConfig, StorageOffer, CardState, StorageRowOfDeployment } from './AgentStorage';

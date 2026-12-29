@@ -264,6 +264,190 @@ test('the deploy end line: given (and the data moves at the next start), or why 
   assert.match(missing.said.join('\n'), /storage 812 card/);
 });
 
+const deployOf = async (over = {}) => {
+  const { deployWithInference } = await import('../dist/cli/inference.js');
+  const { listInferenceProviders } = await import('../dist/Providers.js');
+  const provider = structuredClone(listInferenceProviders()[0]);
+  const calls = [];
+  const ag = {
+    agent: {
+      refreshProviders: async () => [provider],
+      assertProviderSupported: async () => {},
+      deploy: async (p) => { calls.push(p.sandbox ? 'deploy with a container' : 'deploy'); return { sealId: SEAL }; },
+      waitForMint: async () => { await over.mint; calls.push('minted'); return 812n; },
+      setSettings: async (seal, doc) => { calls.push(`settings ${doc.model}`); if (over.noSettings) throw over.noSettings; },
+      start: async (seal, o) => { calls.push('start'); calls.started = o; if (over.noStart) throw over.noStart; },
+    },
+    credentials: { setModelKey: async () => { calls.push('key'); return { version: 1 }; } },
+  };
+  const run = (params) => deployWithInference(ag, {
+    name: 't', provider: provider.id, model: 'm', provision: true, apiKey: 'sk-1',
+    onMinted: (id) => { calls.push(`agent ${id}`); },
+    beforeStart: (at) => { calls.push(`before the start: ${at.agentId} ${at.sealId === SEAL} ${at.card}`); },
+    ...params,
+  });
+  return { calls, run };
+};
+const settled = async () => { for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
+
+test('a new agent with a card: its container is asked for once it is minted and the card is in force', async () => {
+  let given; const slowCard = new Promise((resolve) => { given = resolve; });
+  const one = await deployOf();
+  const run = one.run({ giveCard: (seal) => { one.calls.push(`card for ${seal === SEAL}`); return slowCard; } });
+  await settled();
+  assert.deepEqual(one.calls, ['deploy', 'card for true', 'minted', 'agent 812', 'settings m'], 'the card is on its way: nothing starts');
+  given({});
+  assert.equal((await run).agentId, '812');
+  assert.deepEqual(one.calls.slice(5), ['before the start: 812 true given', 'start']);
+
+  let minted; const slowMint = new Promise((resolve) => { minted = resolve; });
+  const two = await deployOf({ mint: slowMint });
+  const second = two.run({ giveCard: async () => { two.calls.push('card'); } });
+  await settled();
+  assert.deepEqual(two.calls, ['deploy', 'card'], 'the card does not wait for the mint, the container does');
+  minted();
+  await second;
+  assert.deepEqual(two.calls.slice(2), ['minted', 'agent 812', 'settings m', 'before the start: 812 true given', 'start']);
+});
+
+test('a card that is refused or takes too long holds no new agent up', async () => {
+  const refused = await deployOf();
+  await refused.run({ giveCard: async () => { throw new Error('no money'); } });
+  assert.deepEqual(refused.calls.slice(-2), ['before the start: 812 true refused', 'start']);
+
+  const late = await deployOf();
+  await late.run({ giveCard: () => new Promise(() => {}), cardWaitMs: 30 });
+  assert.deepEqual(late.calls.slice(-2), ['before the start: 812 true late', 'start']);
+});
+
+test('the minute that a card has counts from the accepted deploy, not from the mint', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  let minted; const slowMint = new Promise((resolve) => { minted = resolve; });
+  const one = await deployOf({ mint: slowMint });
+  const run = one.run({ giveCard: () => new Promise(() => {}) });
+  await settled();
+  t.mock.timers.tick(45_000);
+  minted();
+  await settled();
+  t.mock.timers.tick(14_900);
+  await settled();
+  assert.ok(!one.calls.includes('start'), 'the card still has its time');
+  t.mock.timers.tick(200);
+  await run;
+  assert.deepEqual(one.calls.slice(-2), ['before the start: 812 true late', 'start']);
+});
+
+test('the start of a new agent with a card is the one that was agreed to', async () => {
+  const one = await deployOf();
+  await one.run({ giveCard: async () => {}, payFrom: '0g-account', maxHourlyMicros: 90, sealedImage: 'runtime@sha256:1' });
+  assert.deepEqual({ ...one.calls.started, provider: undefined }, {
+    provider: undefined, apiKey: 'sk-1', secretEnv: 'sealed', payFrom: '0g-account', maxHourlyMicros: 90, sealedImage: 'runtime@sha256:1',
+  });
+  const failing = await deployOf({ noStart: new Error('no provider has room') });
+  await assert.rejects(failing.run({ giveCard: async () => {} }), /no provider has room/);
+  assert.ok(failing.calls.includes('agent 812'), 'the owner has heard the agent id by then');
+  const unsaid = await deployOf({ noSettings: new Error('the attestor is away') });
+  await assert.rejects(unsaid.run({ giveCard: async () => {} }), /the attestor is away/);
+  assert.ok(unsaid.calls.includes('agent 812'), 'also when its settings are not taken');
+});
+
+test('without a card the container comes with the deploy, and a mint-only deploy gives none', async () => {
+  const plain = await deployOf();
+  await plain.run({});
+  assert.deepEqual(plain.calls, ['deploy with a container', 'minted', 'key']);
+  const only = await deployOf();
+  await only.run({ provision: false, giveCard: async () => { only.calls.push('card'); } });
+  assert.deepEqual(only.calls, ['deploy', 'minted', 'settings m']);
+});
+
+test('before the first start: how the card stands, and what a run without it costs', async () => {
+  const { cardBeforeStart } = await mod();
+  const { StorageCardRefusedError } = await import('../dist/index.js');
+  const active = { account: STORAGE_ACCOUNT, state: 'active', needed: false, capMicros: 1_000_000 };
+  const told = async (outcome, card) => {
+    const said = [];
+    await cardBeforeStart({ say: (t) => said.push(t) }, outcome, { agentId: '812', sealId: SEAL, capMicros: 1_000_000, card });
+    return said;
+  };
+  assert.deepEqual(await told(Promise.resolve(active), 'given'), ['storage card given — its data is on 0G Storage from its first run (agent 812)\n']);
+  const refused = await told(Promise.reject(new StorageCardRefusedError('sponsor_unfunded', null, 'nothing spendable')), 'refused');
+  assert.match(refused[0], /^no storage card — .*storage 812 card\n$/);
+  assert.deepEqual(refused.slice(1), ['without a card its saves need OG in its own wallet: /topup\n']);
+
+  let comes; const late = await told(new Promise((resolve) => { comes = resolve; }), 'late');
+  assert.deepEqual(late, ['the storage card is not through after a minute — the agent starts without it; without a card its saves need OG in its own wallet: /topup\n']);
+  comes(active);
+  await settled();
+  assert.deepEqual(late.slice(1), ["storage card given — the data moves there at the agent's next start (agent 812)\n"]);
+});
+
+test("the agent's own wallet pays its saves until a card does", async () => {
+  const { walletPaysSaves } = await mod();
+  assert.equal(walletPaysSaves(null, null), true, 'no storage account');
+  for (const needed of [true, false, null]) assert.equal(walletPaysSaves({ state: 'active' }, needed), false, 'a card is in force');
+  for (const state of ['none', 'waiting', 'other', 'ending', 'unpaid']) {
+    assert.equal(walletPaysSaves({ state }, true), false, `${state}: the data has moved, and it does not go back`);
+    assert.equal(walletPaysSaves({ state }, false), true, `${state}: it never moved`);
+  }
+  assert.deepEqual(['none', 'waiting', 'other', 'ending', 'unpaid'].map((state) => walletPaysSaves({ state }, null)), [true, true, false, false, false]);
+});
+
+test('whether the data has moved is asked only where it matters, and once', async () => {
+  const { noteWhoPaysSaves } = await import('../dist/cli/commands/interactive.js');
+  const OG = 10n ** 18n;
+  const session = (gasWei, answers) => {
+    const s = { sealId: SEAL, phase: 'running', card: { gasWei }, reads: 0 };
+    s.ag = { storage: { status: async () => { s.reads += 1; const needed = answers.shift(); if (needed === undefined) throw new Error('away'); return { needed }; } } };
+    return s;
+  };
+  const active = session(0n, []);
+  await noteWhoPaysSaves(active, { state: 'active' }, true);
+  assert.deepEqual([active.reads, active.card.walletPaysSaves], [0, false], 'a card in force says enough');
+  const none = session(0n, []);
+  await noteWhoPaysSaves(none, null, true);
+  assert.deepEqual([none.reads, none.card.walletPaysSaves], [0, true], 'nor is an agent without a storage account asked about');
+  const rich = session(OG, [true]);
+  await noteWhoPaysSaves(rich, { state: 'none' });
+  assert.deepEqual([rich.reads, rich.card.walletPaysSaves], [0, true], 'a full wallet warns of nothing');
+  await noteWhoPaysSaves(rich, { state: 'none' }, true);
+  assert.deepEqual([rich.reads, rich.card.walletPaysSaves], [1, false], '/balance wants to know');
+
+  const poor = session(0n, [false, true]);
+  await noteWhoPaysSaves(poor, { state: 'none' });
+  await noteWhoPaysSaves(poor, { state: 'none' });
+  assert.deepEqual([poor.reads, poor.card.walletPaysSaves], [1, true], 'the same state and phase: not asked again');
+  poor.phase = 'stopped';
+  await noteWhoPaysSaves(poor, { state: 'none' });
+  assert.deepEqual([poor.reads, poor.card.walletPaysSaves], [2, false]);
+  poor.phase = 'running';
+  await noteWhoPaysSaves(poor, { state: 'ending' });
+  assert.deepEqual([poor.reads, poor.card.walletPaysSaves], [2, false], 'once moved, never asked again');
+
+  const away = session(0n, []);
+  await noteWhoPaysSaves(away, { state: 'unpaid' });
+  assert.deepEqual([away.reads, away.card.walletPaysSaves], [1, false], 'no answer: by how the card stands');
+  const before = session(0n, [false]);
+  await noteWhoPaysSaves(before, { state: 'ending' });
+  assert.equal(before.card.walletPaysSaves, true);
+  before.phase = 'stopped';
+  await noteWhoPaysSaves(before, { state: 'ending' });
+  assert.deepEqual([before.reads, before.card.walletPaysSaves], [2, false], 'an answer for another phase does not count');
+});
+
+test('an agent whose card pays is not sent to its own wallet', async () => {
+  const { agentCardView, commitAlert, sessionCardFields } = await import('../dist/cli/commands/interactive.js');
+  const alerts = (card) => agentCardView({ agentId: '812', phase: 'running', card: { gasWei: 0n, ...card } }).alerts;
+  assert.deepEqual(alerts({}), ['agent wallet low — its commits to chain may fail; /topup']);
+  assert.deepEqual(alerts({ walletPaysSaves: false }), []);
+  assert.deepEqual(alerts({ walletPaysSaves: false, warning: 'disk almost full' }), ['disk almost full']);
+  const warn = "agent data not committed to chain: the agent's wallet 0x19d1 has 0 OG, about 0.76 OG is needed for its next transaction";
+  assert.equal(commitAlert(warn, false, true), 'changes not saved on chain: the agent wallet has 0 OG, its next commit needs about 0.76 OG — /stop, then /start: from then on its card pays');
+  assert.deepEqual(alerts({ walletPaysSaves: false, warning: warn }), [commitAlert(warn, false, true)], 'a run that began before the card');
+  const gas = (walletPaysSaves) => sessionCardFields({ agentId: '812', sealId: SEAL, phase: 'running', connected: true, gasWei: 0n, warning: null, walletPaysSaves }).find((l) => l.startsWith('gas'));
+  assert.equal(gas(false), 'gas      0.000000 OG (agentSeal — its card pays its saves)');
+  assert.equal(gas(undefined), 'gas      0.000000 OG (agentSeal — fund with /topup)');
+});
+
 test('a refused start reads the words table: explainError of the storage refusals', async () => {
   const { explainError } = await import('../dist/cli/plain.js');
   const { StorageCardMissingError, StorageRefusedError } = await import('../dist/index.js');
@@ -390,14 +574,14 @@ test('the card line begins with the state in words, the amounts only when known'
   assert.equal(await cardLine('active', 1000000, 120000), 'card     card active, at most $1.00 a month; $0.12 used this month');
 });
 
-const agent812 = async (args, status) => {
+const agent812 = async (args, status, phase) => {
   const { storageOp } = await mod();
   const said = [];
   const whole = { account: STORAGE_ACCOUNT, state: 'active', capMicros: 1000000, usedMicros: 0, paidUntil: null, keptUntil: null, heldBytes: 0, maxBytes: 0, offers: [], needed: true, ...status };
   await storageOp({
     ag: { attestorConfig: async () => CFG, agent: { listMyDeployments: async () => [] }, storage: { status: async () => whole, giveCard: async () => whole, accept: async () => whole } },
     say: (t) => said.push(t), ask: async () => 'y',
-    findRow: async () => ({ sealId: SEAL, agentId: 812n, name: 'x' }),
+    findRow: async () => ({ sealId: SEAL, agentId: 812n, name: 'x', phase }),
     accountServiceFromEnv: () => null,
   }, ['812', ...args]);
   return said.join('');
@@ -421,6 +605,15 @@ test('a card for an agent on the old storage says when its data moves', async ()
   for (const needed of [true, null]) {
     assert.match(await agent812(['card', '1'], { needed }), /card given — agent 812 stores its data on 0G Storage, paid by your 0G account \(at most \$1\.00 a month\)/);
     assert.match(await agent812(['accept', 'offer-1'], { needed }), /card taken — agent 812 is paid by a card of at most \$1\.00 a month\n/);
+  }
+});
+
+test('a running agent on the old storage: what holds until its next start', async () => {
+  const until = /; until then its saves need OG in its own wallet — stop 812, then start 812 moves it now\n$/;
+  for (const words of [['card', '1'], ['accept', 'offer-1']]) {
+    assert.match(await agent812(words, { needed: false }, 'running'), until);
+    assert.doesNotMatch(await agent812(words, { needed: false }, 'stopped'), /until then/);
+    assert.doesNotMatch(await agent812(words, { needed: true }, 'running'), /until then/);
   }
 });
 
