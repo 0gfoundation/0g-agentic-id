@@ -67,6 +67,7 @@ async function world({ balance = 5_000_000, minted = () => true, refused = null 
       const answers = {
         'GET /config': () => ({
           chain_id: 31337, chain_rpc: `${base}/rpc`, frameworks: [{ name: '0g-harness' }], sandbox_provider_addr: `0x${'77'.repeat(20)}`,
+          sandbox_broker: { app_id: 'broker', url: base, signer: `0x${'55'.repeat(20)}` }, sandbox_grantee: `0x${'88'.repeat(20)}`,
           attestor_app_id: 'app-attestor', kms_app_id: 'app-kms', sandbox_app_id: 'app-sandbox', sandbox_endpoint: base,
           storage: { chain_id: 31337, card_micros: 1_000_000, confirm_url: null, account_url: base },
         }),
@@ -79,6 +80,7 @@ async function world({ balance = 5_000_000, minted = () => true, refused = null 
         'POST /storage/account/accept': () => { card = 'active'; return storage(); },
         'POST /settings': () => ({ version: 1 }),
         'POST /start': () => { started = true; return { ok: true, seal_id: SEAL }; },
+        'POST /sandbox-account': () => ({ account_id: GIVER, serve: true, reason: '', sponsored: false, balance_micros: 5000000, left_micros: 5000000, resets_at: null, running_hourly_micros: 0, spent: { today_micros: 0, month_micros: 0 } }),
         'POST /v1/auth/wallet/nonce': () => ({ nonce: 'n1' }),
         'POST /v1/auth/wallet/verify': () => ({ session: 's1' }),
         'GET /v1/accounts': () => ({ accounts: [{ id: GIVER, kind: 'personal', name: '', status: 'active', role: 'owner' }] }),
@@ -111,7 +113,7 @@ const shell = (w, input, env = {}) => new Promise((resolve, reject) => {
   child.on('close', (code) => { clearTimeout(t); resolve({ code, out, err }); });
 });
 
-const LINES = 'deploy\n\n\n\n\n1\n\nquit\nquit\n';
+const LINES = 'deploy\n\n\n\n\n2\n1\n\nquit\nquit\n';
 
 test('a deploy with a card: signed in first, the card in force, then the container', async () => {
   const w = await world({ minted: (at) => at.includes('POST /storage/account/accept') });
@@ -163,7 +165,7 @@ test('a deploy whose card is refused: the container comes all the same, and the 
 test('a deploy without a card asks for the container at once and signs in nowhere', async () => {
   const w = await world();
   try {
-    const r = await shell(w, 'deploy\n\n\n\n\n\n\nquit\nquit\n');
+    const r = await shell(w, 'deploy\n\n\n\n\n2\n\nquit\nquit\n');
     const at = w.asked.map((x) => x.at);
     const deploy = w.asked.find((x) => x.at === 'POST /deploy');
     assert.ok(deploy, `${r.out}\n${r.err}\n${at.join('\n')}`);

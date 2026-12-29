@@ -6682,7 +6682,10 @@ interface PayWay {
 }
 
 async function deployPayFrom(ag: AgenticID, ask: (q: string) => Promise<string>, ctx: CommandContext): Promise<PayWay> {
-  if (!(await brokerOf(ag))) return { payFrom: 'deposit', hasAccount: false };
+  if (!(await brokerOf(ag))) {
+    const read = await ag.sandboxAccount().catch(() => null);
+    return { payFrom: 'deposit', hasAccount: read !== null };
+  }
   const reads = await readWhoPays({
     sandboxOffer: () => ag.sandboxOffer(),
     sandboxAccount: () => ag.sandboxAccount(),
@@ -6702,8 +6705,10 @@ async function deployPayFrom(ag: AgenticID, ask: (q: string) => Promise<string>,
     return { payFrom: 'deposit', hasAccount: reads.account !== null && reads.account !== 'unreadable' };
   };
   for (let round = 0; round < 2; round++) {
-    const answer = (await ask(whoPaysQuestion(reads, enter))).trim();
-    if (/^1$/.test(answer) || /account/i.test(answer)) {
+    const raw = await ask(whoPaysQuestion(reads, enter));
+    const answer = raw.trim();
+    const wantsAccount = /^1$/.test(answer) || /account/i.test(answer) || (!answer && enter === '0g-account');
+    if (wantsAccount) {
       const io = await accountWayIoOf(ag, ctx, ask);
       if (!io) { say('an owner key is needed for that — run `login`\n'); return { payFrom: null, hasAccount: false }; }
       const behind = await accountBehind({
@@ -6716,13 +6721,13 @@ async function deployPayFrom(ag: AgenticID, ask: (q: string) => Promise<string>,
       saveConfig({ payFrom: '0g-account' });
       return { payFrom: '0g-account', hasAccount: true, behind };
     }
-    if (/^2$/.test(answer) || /deposit/i.test(answer)) return depositChosen();
-    if (!answer) {
-      if (enter === 'deposit') return depositChosen();
-      say('\n');
-      continue;
+    if (/^2$/.test(answer) || /deposit/i.test(answer) || (!answer && enter === 'deposit')) return depositChosen();
+    if (!answer && round > 0) {
+      say('deploy cancelled — nothing was created\n');
+      return { payFrom: null, hasAccount: reads.account !== null && reads.account !== 'unreadable' };
     }
-    throw new Error(`answer 1 (0G account) or 2 (sandbox deposit), not '${answer}'`);
+    if (answer) throw new Error(`answer 1 (0G account) or 2 (sandbox deposit), not '${answer}'`);
+    continue;
   }
   return { payFrom: null, hasAccount: reads.account !== null && reads.account !== 'unreadable' };
 }
