@@ -218,6 +218,13 @@ test('the home card: the alerts name the agents nobody pays for, the most urgent
   assert.deepEqual(five.slice(0, 3).map((l) => /^agent (\d+)/.exec(l)?.[1]), ['637', '638', '639']);
   assert.equal(five[3], 'and 2 more: storage');
 
+  const three = view([
+    agent(641, 'unpaid', END + 50 * 3600),
+    agent(639, 'unpaid', END + 40 * 3600),
+    agent(638, 'unpaid', END + 30 * 3600),
+  ]);
+  assert.equal(three.length, 3, 'exactly at the limit: named, and no count line');
+
   assert.deepEqual(view([agent(642, 'none', null), agent(643, 'waiting', null)]), [], 'the listing does not say whether their data has moved: `storage` and the agent\'s own card do');
 
   const paid = view([agent(636, 'active', END), agent(637, null, null)]);
