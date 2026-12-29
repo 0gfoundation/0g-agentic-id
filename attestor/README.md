@@ -258,6 +258,11 @@ transactions is pending (`cast nonce <wallet>` and `cast nonce <wallet> --block 
 are the same). This one does not know the calls of the former image: one that hangs holds
 up every commit for about 20 minutes and is then given up.
 
+Going back to a release without the table `first_data`: first wait until the storage has
+everything, `SELECT count(*) FROM first_data WHERE stored_at IS NULL` is 0. The former
+image neither brings that data to the storage nor serves it, and an agent whose data is not
+in the storage does not start.
+
 Upgrading from a release that encrypted job payloads: drain the queue first.
 Stop the api and indexer services so no new jobs arrive (the indexer resumes
 from its checkpoint, so no event is lost) and leave the worker running. That

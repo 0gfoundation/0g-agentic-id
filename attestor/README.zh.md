@@ -190,6 +190,10 @@ nonce = <最前面那笔>` 放弃它：一分钟内会有一笔贵四分之一�
 `cast nonce <钱包> --block pending` 相同）。新版本不认识旧镜像发出的调用：其中一笔停住时，所有提交
 要等 20 分钟左右，然后那笔被放弃。
 
+退回没有 `first_data` 表的版本之前，先等存储收齐：`SELECT count(*) FROM first_data WHERE
+stored_at IS NULL` 为 0。旧镜像既不会把这些数据送进存储，也不会提供它们；数据不在存储里的
+agent 启动不了。
+
 从加密 job payload 的旧版本升级时，先排空队列：停掉 api 和 indexer 服务，
 不再进新 job（indexer 从 checkpoint 继续，不会漏事件），worker 保持运行。
 旧版 worker 开始一个 job 时打 `claimed job`，只在失败时再打一行
