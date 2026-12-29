@@ -243,6 +243,20 @@ func (c *Client) OwnerOf(ctx context.Context, agentID *big.Int) (common.Address,
 	if err != nil {
 		return common.Address{}, err
 	}
+	for try := 1; ; try++ {
+		owner, err := c.ownerNow(ctx, agentID, data)
+		if !errors.Is(err, ErrBehind) || try == readTries {
+			return owner, err
+		}
+		select {
+		case <-ctx.Done():
+			return owner, err
+		case <-time.After(ReadPause):
+		}
+	}
+}
+
+func (c *Client) ownerNow(ctx context.Context, agentID *big.Int, data []byte) (common.Address, error) {
 	floor := c.floor.Load()
 	behind := func(block uint64) error {
 		return fmt.Errorf("%w: at block %d, and the agent was read at block %d", ErrBehind, block, floor)

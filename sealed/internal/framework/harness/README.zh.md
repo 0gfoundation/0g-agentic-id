@@ -103,7 +103,7 @@ sealed 自己也用任务路由,做克隆的 upstream 合并(`tasks.go`,`framewo
 | `webSearch` | `{"service":"0g-router"}` | `{"service", "credential"?, "model"?}`。`service`：`0g-router`（router 的结果列表）、`openai`（一次带 `web_search` 工具的 Responses 调用）或 `anthropic`（一次带 `web_search_20250305` 服务端工具的 Messages 调用），后两者先返回模型写的回答，再返回它引用的来源；`off` 去掉 `web_search`。模型的 provider 就是该服务、且没指定 `credential` 时用模型 key 付费，否则用指定的 owner 凭据，该凭据必须允许该服务的 host 和 key 所在的请求头。`model` 是执行 `openai`/`anthropic` 搜索的模型；默认：主模型在该 provider 上时用主模型。provider 注册表的 `webSearch` 字段写明每个 provider 的 key 能付哪个服务（`0g-agentdna providers`）。没有 `web_search` 时（`off`，或配置付不了所选服务），sealed 把原因作为 `SEAL_HARNESS_WEB_SEARCH_OFF` 传给 harness（最多 300 个字符；`off` 时为 "your owner turned it off (settings: webSearch.service = off)"），harness 告诉 agent 哪个工具关了、为什么；`webTools` 关闭时它说的是那个开关。 |
 | `subagentModels` | 无 | 子 agent 可以指定的其他模型，最多 8 个 `{"provider", "model", "credential"?}`，付费规则同 `webSearch`；主模型始终可用。需要打开 `subagents`。格式不对时整个列表作废。 |
 | `subagentDefault` | 主模型 | `{"provider", "model"}`：调用没指定模型时子 agent 用它；必须是主模型或 `subagentModels` 中的一个，否则忽略。 |
-| `memoryInlineBytes` | `8192` | 两个记忆角色的正文合计不超过这个字节数时，每条记忆整条放进系统提示，不做回忆；超过时放索引并回忆（256 到 65536）。渲染为 `SEAL_HARNESS_MEMORY_INLINE_BYTES`。 |
+| `memoryInlineBytes` | `32768` | 两个记忆角色的正文合计不超过这个字节数时，每条记忆整条放进系统提示，不做回忆；超过时放索引并回忆（256 到 65536）。渲染为 `SEAL_HARNESS_MEMORY_INLINE_BYTES`。 |
 
 这里填错,不会让 agent 起不来。`RenderSettings` 每次 spawn 前都会运行,要是在这里报错,agent 就开不了机,而不是"这次推送被拒"。所以解析不了或超出范围的值,一律退回出厂默认值,在日志里说明,其他开关照常生效(`settings.go`)。
 

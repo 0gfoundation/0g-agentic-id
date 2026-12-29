@@ -258,6 +258,10 @@ func runMainPipeline(cfg *config.Bootstrap, adapter manager.Adapter, agent *stat
 	if len(prov.FirstData) > 0 {
 		dataplane.Kept(prov.FirstData, firstDataFrom(cfg.AttestorURL))
 	}
+	if _, own := ownRecord(cfg.Attestation.SealID, prov.Owner); !own {
+		dataplane.ReadEarly()
+		defer dataplane.DropEarly()
+	}
 
 	logger.Logf("")
 	logger.Logf("--- Bootstrap from AgenticID %s (rpc %s, fallback indexer %s) ---",
@@ -629,6 +633,7 @@ func startAgent(
 	restoring, enough := trialEnds(cfg.Trial, processStarted)
 	defer enough()
 	known, own, err := restoreRoles(restoring, adapter, idata, agent, res, sealID)
+	dataplane.DropEarly()
 	if err != nil {
 		return err
 	}

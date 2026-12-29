@@ -155,6 +155,9 @@ func Download(ctx context.Context, root string, at Location) ([]byte, error) {
 	if v2 == nil {
 		return nil, fmt.Errorf("%s is on 0G Storage v2, and the attestor gave this boot no storage key", root)
 	}
+	if body, ok := takeEarly(ctx, hash); ok {
+		return body, nil
+	}
 	return downloadV2(ctx, *v2, v2.keys(), hash, at.attempts(), backoff)
 }
 

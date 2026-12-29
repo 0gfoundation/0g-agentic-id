@@ -1236,6 +1236,7 @@ type modelWorld struct {
 	moved   bool
 	late    []modelTx
 	erased  bool
+	early   bool
 
 	changed bool
 }
@@ -1287,6 +1288,7 @@ func anyModelWorld(t *testing.T, seed int64) *modelWorld {
 			t.Fatal(err)
 		}
 	}
+	w.early = seed%2 == 0
 	return w
 }
 
@@ -1559,7 +1561,21 @@ func (w *modelWorld) storage(relayer string) *dataplane.V2 {
 	if w.clone {
 		v2.Read = []dataplane.StorageKey{w.keys["source"]}
 	}
+	if w.early {
+		v2.Files = append(w.rel.named(), dataplane.NamedFile{Hash: [32]byte{1}, Size: 1})
+	}
 	return v2
+}
+
+func (f *modelRelayer) named() (files []dataplane.NamedFile) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, account := range f.files {
+		for hash, content := range account {
+			files = append(files, dataplane.NamedFile{Hash: hash, Size: int64(len(content))})
+		}
+	}
+	return files
 }
 
 func (w *modelWorld) boot(crash int, after bool) {
@@ -1603,6 +1619,10 @@ func (w *modelWorld) boot(crash int, after bool) {
 	var err error
 	disk := w.disk
 	ended := w.run(gate, func() {
+		if rec, known := loadSynced(); !known || rec.SealID != w.sealID {
+			dataplane.ReadEarly()
+			defer dataplane.DropEarly()
+		}
 		var res *chainBootstrapResult
 		if res, err = chainBootstrap(p.srv[0].URL, modelContract, w.sealID, w.seal, w.kem, "http://indexer", max(block, lastSeenBlock(w.sealID)), nil); err != nil {
 			return

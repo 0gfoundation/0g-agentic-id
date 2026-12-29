@@ -20,14 +20,12 @@ import (
 	"seal-verify/internal/uploader"
 )
 
-const (
-	readsThatMayFail = 60
-	viewStaysFresh   = 10 * time.Second
-)
+const readsThatMayFail = 60
 
 var (
-	mintLook   = 500 * time.Millisecond
-	openWithin = 90 * time.Second
+	mintLook       = 500 * time.Millisecond
+	openWithin     = 90 * time.Second
+	viewStaysFresh = 10 * time.Second
 )
 
 type later[T any] struct {
@@ -233,15 +231,22 @@ func (b bootLists) Versions(ctx context.Context, kind [32]byte) ([][32]byte, err
 type bootWants struct {
 	notBefore uint64
 	owner     string
-	askedFrom time.Time
+	answered  time.Time
 }
 
 func wantsOf(prov provision.Result, sealID string) bootWants {
-	want := bootWants{notBefore: max(prov.CommitBlock, lastSeenBlock(sealID)), owner: prov.Owner}
-	if want.owner == "" {
-		want.askedFrom = time.Now()
+	return bootWants{
+		notBefore: max(prov.CommitBlock, lastSeenBlock(sealID)),
+		owner:     prov.Owner,
+		answered:  time.Now(),
 	}
-	return want
+}
+
+func (w bootWants) takes(v chain.View) bool {
+	if !v.At.Before(w.answered) {
+		return true
+	}
+	return w.owner != "" && time.Since(v.At) < viewStaysFresh
 }
 
 func (o opened) missing(v chain.View, owner string) string {
@@ -275,7 +280,7 @@ func (o opened) current(ctx context.Context, want bootWants) (chain.View, error)
 			if time.Since(behind) > floorTimeout {
 				return view, fmt.Errorf("%w: %s", chain.ErrBehind, missing)
 			}
-		case time.Since(view.At) < viewStaysFresh && !view.At.Before(want.askedFrom):
+		case want.takes(view):
 			return view, nil
 		default:
 			pause = 0

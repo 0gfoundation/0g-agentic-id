@@ -41,6 +41,38 @@ func TestReadAhead_ANewContainerReadsAllRolesAtOnce(t *testing.T) {
 	}
 }
 
+func TestReadEarly_ANewContainerReadsNoFileTwice(t *testing.T) {
+	inAHurry(t)
+	const n = 48
+	w := worldOfManyFiles(t, n)
+	w.early = true
+	w.rel.delay = 10 * time.Millisecond
+	files := len(w.rel.named())
+	if w.boot(0, false); w.proc == nil {
+		t.Fatal("it did not start")
+	}
+	if got := len(w.memories()); got != n {
+		t.Fatalf("%d files of %d", got, n)
+	}
+	for i, name := range w.memories() {
+		if got, _ := os.ReadFile(w.disk.path("memory/", name)); string(got) != fmt.Sprintf("memory number %d", i) {
+			t.Fatalf("%s holds %q", name, got)
+		}
+	}
+	if w.rel.most <= filesAtOnceV2 {
+		t.Fatalf("%d requests at once at most", w.rel.most)
+	}
+	if most := 2*files + 10; w.rel.requests > most {
+		t.Fatalf("%d requests for %d files", w.rel.requests, files)
+	}
+	w.rel.requests = 0
+	w.settled = true
+	w.startAgain(t)
+	if w.rel.requests != 0 {
+		t.Fatalf("%d requests although the container has everything", w.rel.requests)
+	}
+}
+
 func TestReadAhead_WhatCameOfItIsHandedOutOnce(t *testing.T) {
 	a := testReadAhead(t, 10)
 	away := errors.New("away")

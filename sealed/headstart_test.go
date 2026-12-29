@@ -150,9 +150,11 @@ func (n *bootNode) serve(t *testing.T) string {
 
 func quickly(t *testing.T) {
 	t.Helper()
-	pause, look, floor, within := chain.ReadPause, mintLook, floorTimeout, openWithin
+	pause, look, floor, within, fresh := chain.ReadPause, mintLook, floorTimeout, openWithin, viewStaysFresh
 	chain.ReadPause, mintLook = time.Millisecond, time.Millisecond
-	t.Cleanup(func() { chain.ReadPause, mintLook, floorTimeout, openWithin = pause, look, floor, within })
+	t.Cleanup(func() {
+		chain.ReadPause, mintLook, floorTimeout, openWithin, viewStaysFresh = pause, look, floor, within, fresh
+	})
 }
 
 func openFor(t *testing.T, url string) *opening {
@@ -219,16 +221,21 @@ func TestBootstrap_WaitsForTheOwnerItWasStartedFor(t *testing.T) {
 
 func TestBootstrap_ReadsAgainWhatGotOldWhileItWaited(t *testing.T) {
 	quickly(t)
-	n := &bootNode{block: 100, grows: 1}
-	from := openFor(t, n.serve(t))
-	first, err := from.wait(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	from.got.view.At = time.Now().Add(-viewStaysFresh)
-	res, err := bootstrapFrom(from, make([]byte, 32), nil, "http://indexer", bootWants{}, nil)
-	if err != nil || res.view.Block <= first.view.Block {
-		t.Fatalf("block %d after %d: %v", res.view.Block, first.view.Block, err)
+	for _, isOld := range []bool{true, false} {
+		n := &bootNode{block: 100, grows: 1, soldAt: 1 << 40}
+		from := openFor(t, n.serve(t))
+		first, err := from.wait(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if isOld {
+			from.got.view.At = time.Now().Add(-viewStaysFresh)
+		}
+		want := wantsOf(provision.Result{Owner: seller.Hex()}, aSealID)
+		res, err := bootstrapFrom(from, make([]byte, 32), nil, "http://indexer", want, nil)
+		if err != nil || (res.view.Block > first.view.Block) != isOld {
+			t.Fatalf("old %v: block %d after %d: %v", isOld, res.view.Block, first.view.Block, err)
+		}
 	}
 }
 
@@ -260,6 +267,41 @@ func TestBootstrap_AnOutageThatEndsBeforeTheKeyComesCostsNothing(t *testing.T) {
 	}
 	if res, err := bootstrapFrom(from, make([]byte, 32), nil, "http://indexer", bootWants{}, nil); err != nil || res.agentID.Int64() != 42 {
 		t.Fatalf("%v, %v", res, err)
+	}
+}
+
+func TestBootstrap_TakesTheAnswerOfASlowNode(t *testing.T) {
+	quickly(t)
+	viewStaysFresh = 20 * time.Millisecond
+	for _, owner := range []string{common.BigToAddress(big.NewInt(100)).Hex(), ""} {
+		n := &bootNode{block: 100, hangs: 30 * time.Millisecond}
+		from := openFor(t, n.serve(t))
+		if _, err := from.wait(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(viewStaysFresh)
+		n.mu.Lock()
+		n.asked = 0
+		n.mu.Unlock()
+		res, err := bootstrapFrom(from, make([]byte, 32), nil, "http://indexer", wantsOf(provision.Result{Owner: owner}, aSealID), nil)
+		if err != nil || res.agentID.Int64() != 42 || n.asked != 2 {
+			t.Fatalf("%v; the chain was asked %d times", err, n.asked)
+		}
+	}
+}
+
+func TestOwnerOf_AsksAgainWhileTheNodeIsBehind(t *testing.T) {
+	quickly(t)
+	n := &bootNode{block: 150, soldAt: 140}
+	res, err := bootstrapFrom(openFor(t, n.serve(t)), make([]byte, 32), nil, "http://indexer", bootWants{owner: buyer.Hex()}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.mu.Lock()
+	n.block, n.grows, n.asked = 147, 1, 0
+	n.mu.Unlock()
+	if owner, err := res.client.OwnerOf(context.Background(), res.agentID); err != nil || owner != buyer || n.asked != 3 {
+		t.Fatalf("%s, %v after %d questions", owner, err, n.asked)
 	}
 }
 

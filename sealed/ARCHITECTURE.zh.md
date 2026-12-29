@@ -123,7 +123,10 @@ Phase 4  status report    通知 attestor /status 整条流水线成功（level=
 `tryBlockAndAggregate`）；不支持它的节点或链，改为逐个询问。
 
 **数据一起读**（`readahead.go`）：这个磁盘上还没有的文件按需要的先后提前取，0G Storage v2
-同时 16 个，v1 同时 8 个，最多 32 MB 在等。写入和哈希核对照旧逐个进行。新 agent 和它的克隆，
+同时 16 个，v1 同时 8 个，最多 32 MB 在等。写入和哈希核对照旧逐个进行。新容器在
+`encrypted_storage` 里会被告知 agent 最新版本由哪些文件组成（`files`），一拿到钥匙就开始取，
+最多同时 32 个，这时链还在读（`internal/dataplane/early.go`）；这样取不到的，照其余文件的办法读。
+这份清单不决定任何事：有哪些文件，以链上为准。新 agent 和它的克隆，
 第一份数据在存储还没有它的时候由 attestor 提供（回答里的 `first_data`，`firstdata.go`）；
 它的根哈希必须与链上写的一致。attestor 给不出来就去存储读，两边轮流问，直到有一边给出来。
 
@@ -513,8 +516,8 @@ pushManifest(role, plaintext, dataKey, oldChainEntry):
 
 agent 写哪种存储由 `/provision` 决定，每次启动都给一遍。答复里有 `encrypted_storage`
 就用 v2，内容是 `{"version": 1, "relayer", "chain_id", "payouts", "write": {"account",
-"key", "max_bytes", "held_bytes"}, "read": [{"account", "key"}]}`，用容器密钥加密；没有
-就用 v1。sealed 不再问别处，自己也没有开关。钥匙是 attestor 为这个 agent 和它的存储账户
+"key", "max_bytes", "held_bytes"}, "read": [{"account", "key"}], "files": [{"hash", "size"}]}`
+（`files` 只给新容器），用容器密钥加密；没有就用 v1。sealed 不再问别处，自己也没有开关。钥匙是 attestor 为这个 agent 和它的存储账户
 生成的：`write` 能上传和读，`read` 里的只能读，都不能公开文件、不能删除。agentSeal 不为
 存储账户签任何东西，签名 socket 会拒绝（`internal/proxy/signrules.go`）。
 
