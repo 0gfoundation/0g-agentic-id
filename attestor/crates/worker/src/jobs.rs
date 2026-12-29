@@ -564,7 +564,7 @@ pub async fn recover_created_runtimes(ctx: &Ctx) -> anyhow::Result<usize> {
                     .filter(|old| !old.is_empty() && *old != result.sandbox_id)
                 {
                     ctx.deployments
-                        .enqueue_operator_teardown(result.seal_id, old)
+                        .enqueue_teardown_of_a_stopping(result.seal_id, old)
                         .await?;
                 }
                 if let Some(deployment) = ctx.deployments.get(result.seal_id).await? {
@@ -3046,30 +3046,31 @@ async fn handle_sandbox_recreate(
         return Err(e.context("persist new sandbox ID"));
     }
     let replaced = old_sandbox_id.filter(|o| !o.is_empty() && *o != resp.id);
-    let (card, ()) = tokio::join!(
+    let (card, is_queued) = tokio::join!(
         point_the_card_at(ctx, seal_id, &resp.id),
         async {
-            if let Some(old) = replaced {
-                let_the_replaced_go(ctx, seal_id, old).await;
+            match replaced {
+                Some(old) => let_the_replaced_go(ctx, seal_id, old).await,
+                None => true,
             }
         },
     );
     card?;
 
-    acknowledge_created_runtime(ctx, seal_id, generation, &resp.id).await;
+    if is_queued {
+        acknowledge_created_runtime(ctx, seal_id, generation, &resp.id).await;
+    }
     Ok(())
 }
 
-async fn let_the_replaced_go(ctx: &Ctx, seal_id: SealId, old: String) {
+async fn let_the_replaced_go(ctx: &Ctx, seal_id: SealId, old: String) -> bool {
     if let Err(e) = ctx
         .deployments
-        .enqueue_operator_teardown(seal_id, &old)
+        .enqueue_teardown_of_a_stopping(seal_id, &old)
         .await
     {
-        tracing::error!(?seal_id, old_sandbox_id = %old, error = %e, "the replaced sandbox could not be queued for deletion");
-    }
-    if let Err(e) = ctx.deployments.teardown_was_told_to_stop(seal_id, &old).await {
-        tracing::error!(?seal_id, old_sandbox_id = %old, error = %e, "the replaced sandbox is deleted without waiting for its last save");
+        tracing::error!(?seal_id, old_sandbox_id = %old, error = %e, "the replaced sandbox could not be queued for deletion; the recovery of creates does it");
+        return false;
     }
     match is_still_stopping(ctx, seal_id, &old).await {
         Ok(false) => reap_teardowns_of(ctx, seal_id, Some(&old)).await,
@@ -3077,6 +3078,7 @@ async fn let_the_replaced_go(ctx: &Ctx, seal_id: SealId, old: String) {
             tokio::spawn(delete_once_stopped(ctx.clone(), seal_id, old));
         }
     }
+    true
 }
 
 async fn point_the_card_at(ctx: &Ctx, seal_id: SealId, sandbox_id: &str) -> anyhow::Result<()> {
@@ -10848,6 +10850,32 @@ pub(crate) mod tests {
 
         let t = reset_while_the_database_is_away_for(1_000).await;
         assert_eq!(deletes_after(&t, 90).await, 0, "that is left to the reaper");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_old_sandbox_that_could_not_be_queued_is_queued_by_the_recovery() {
+        let t = make_test_ctx();
+        seed_deployment(
+            &t.deployments,
+            dummy_seal(),
+            Vec::new(),
+            StageStatus::Confirmed { at: Utc::now() },
+            StageStatus::Confirmed { at: Utc::now() },
+            Some(U256::from(33u64)),
+            Some("sb-old".into()),
+        );
+        t.sandbox.stops_slowly.store(true, Ordering::SeqCst);
+        t.deployments.teardowns_cannot_be_queued.store(true, Ordering::SeqCst);
+        handle_sandbox_recreate(&t.ctx, dummy_seal(), dummy_envelope("create"))
+            .await
+            .unwrap();
+        assert_eq!(deletes_after(&t, 30).await, 0, "nobody knows whether it has saved");
+        t.deployments.teardowns_cannot_be_queued.store(false, Ordering::SeqCst);
+        assert_eq!(recover_created_runtimes(&t.ctx).await.unwrap(), 1);
+        assert_eq!(reap_operator_teardowns(&t.ctx).await.unwrap(), 0, "it gets its time to save");
+        t.sandbox.stopped.lock().unwrap().insert("sb-old".into());
+        assert_eq!(reap_operator_teardowns(&t.ctx).await.unwrap(), 1);
+        assert_eq!(recover_created_runtimes(&t.ctx).await.unwrap(), 0);
     }
 
     #[tokio::test(start_paused = true)]

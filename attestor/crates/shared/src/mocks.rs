@@ -2258,6 +2258,7 @@ pub struct InMemoryDeploymentRepo {
     pub awaited_from_owner: Mutex<HashMap<SealId, crate::AwaitedFromOwner>>,
     pub on_bind: Mutex<Option<Box<dyn Fn(SealId) + Send + Sync>>>,
     pub teardown_looks_fail_first: AtomicU64,
+    pub teardowns_cannot_be_queued: AtomicBool,
 }
 
 impl InMemoryDeploymentRepo {
@@ -2573,6 +2574,7 @@ impl InMemoryDeploymentRepo {
             awaited_from_owner: Mutex::new(HashMap::new()),
             on_bind: Mutex::new(None),
             teardown_looks_fail_first: AtomicU64::new(0),
+            teardowns_cannot_be_queued: AtomicBool::new(false),
         }
     }
 
@@ -2990,6 +2992,15 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
             .unwrap()
             .insert((seal, sandbox.to_owned()));
         Ok(())
+    }
+
+    async fn enqueue_teardown_of_a_stopping(&self, seal: SealId, sandbox: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.teardowns_cannot_be_queued.load(Ordering::SeqCst),
+            "the database is away for a moment"
+        );
+        self.enqueue_operator_teardown(seal, sandbox).await?;
+        self.teardown_was_told_to_stop(seal, sandbox).await
     }
 
     async fn prepare_operator_boot(

@@ -411,7 +411,10 @@ where
     T: Transport + Clone + Send + Sync + 'static,
     P: Provider<T> + Clone + Send + Sync + 'static,
 {
-    async fn entries_and_block(&self, agent_id: AgentId) -> Option<(Vec<IntelligentData>, u64)> {
+    async fn entries_and_block(
+        &self,
+        agent_id: AgentId,
+    ) -> anyhow::Result<Option<(Vec<IntelligentData>, u64)>> {
         let c = AgenticID::new(self.contract_addr, self.provider.clone());
         let question = IMulticall3::Question {
             target: self.contract_addr,
@@ -420,15 +423,22 @@ where
         let told = IMulticall3::new(MULTICALL3, self.provider.clone())
             .tryBlockAndAggregate(false, vec![question])
             .call()
-            .await
-            .ok()?;
-        let answer = told.returnData.first().filter(|answer| answer.success)?;
+            .await;
+        let told = match told {
+            Ok(told) => told,
+            Err(alloy::contract::Error::TransportError(away)) if away.as_error_resp().is_none() => {
+                return Err(away.into())
+            }
+            Err(_) => return Ok(None),
+        };
+        let Some(answer) = told.returnData.first().filter(|answer| answer.success) else {
+            return Ok(None);
+        };
         let raw = c
             .intelligentDatasOf(agent_id)
             .decode_output(answer.returnData.clone(), true)
-            .ok()?
-            ._0;
-        Some((entries_of(raw), told.blockNumber.try_into().ok()?))
+            .map(|raw| entries_of(raw._0));
+        Ok(raw.ok().zip(told.blockNumber.try_into().ok()))
     }
 
     fn call_of(&self, update: &Update) -> TransactionRequest {
@@ -1171,7 +1181,7 @@ where
             );
             Ok(())
         };
-        if let Some((entries, head)) = self.entries_and_block(agent_id).await {
+        if let Some((entries, head)) = self.entries_and_block(agent_id).await? {
             in_time(head)?;
             return Ok((entries, head));
         }
@@ -1486,7 +1496,11 @@ mod tests {
     }
 
     fn chain_at(url: reqwest::Url) -> Arc<impl ChainClient> {
-        let transport = rpc_http_transport(url, std::time::Duration::from_secs(5)).unwrap();
+        chain_within(url, std::time::Duration::from_secs(5))
+    }
+
+    fn chain_within(url: reqwest::Url, limit: std::time::Duration) -> Arc<impl ChainClient> {
+        let transport = rpc_http_transport(url, limit).unwrap();
         let provider = alloy::providers::RootProvider::<_, Ethereum>::new(
             alloy::rpc::client::RpcClient::new(transport, true),
         );
@@ -1575,6 +1589,26 @@ mod tests {
         server.await.unwrap();
         assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert_eq!(requests.lock().unwrap()[0]["params"][0]["to"], serde_json::json!(MULTICALL3));
+    }
+
+    #[tokio::test]
+    async fn a_silent_node_is_not_asked_for_the_entries_a_second_time() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap()).parse().unwrap();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        let server = tokio::spawn(async move {
+            let mut open = Vec::new();
+            loop {
+                open.push(listener.accept().await.unwrap());
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let chain = chain_within(url, std::time::Duration::from_millis(300));
+        chain.entries_since(U256::from(7), 70).await.unwrap_err();
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        server.abort();
     }
 
     #[tokio::test]

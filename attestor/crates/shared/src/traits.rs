@@ -656,6 +656,14 @@ pub trait DeploymentRepo: Send + Sync {
         anyhow::bail!("operator teardown storage is not implemented")
     }
 
+    async fn enqueue_teardown_of_a_stopping(
+        &self,
+        _seal_id: SealId,
+        _sandbox_id: &str,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("operator teardown storage is not implemented")
+    }
+
     async fn prepare_operator_boot(
         &self,
         _seal_id: SealId,

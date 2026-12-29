@@ -785,6 +785,19 @@ impl DeploymentRepo for PostgresDeploymentRepo {
         Ok(())
     }
 
+    async fn enqueue_teardown_of_a_stopping(&self, seal: SealId, sandbox: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(!sandbox.is_empty(), "operator teardown ID must be nonempty");
+        let mut tx = deployment_tx(&self.pool).await?;
+        sqlx::query("SELECT seal_id FROM deployments WHERE seal_id=$1 FOR UPDATE")
+            .bind(seal.as_slice())
+            .fetch_one(&mut *tx)
+            .await?;
+        sqlx::query("INSERT INTO operator_teardowns(seal_id,sandbox_id,told_at) VALUES($1,$2,now()) ON CONFLICT(seal_id,sandbox_id) DO UPDATE SET stop_first=FALSE,told_at=COALESCE(operator_teardowns.told_at,now())")
+            .bind(seal.as_slice()).bind(sandbox).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     async fn prepare_operator_boot(
         &self,
         seal: SealId,
@@ -3634,6 +3647,13 @@ mod settings_retry_tests {
         assert!(!told("old").await);
         repo.teardown_was_told_to_stop(seal, "old").await.unwrap();
         assert!(!told("old").await, "telling it again gives it no more time");
+        repo.enqueue_teardown_of_a_stopping(seal, "old").await.unwrap();
+        assert!(!told("old").await, "nor does queueing it again");
+        repo.enqueue_teardown_of_a_stopping(seal, "third").await.unwrap();
+        assert!(told("third").await, "one statement queues it and says that it stops");
+        repo.enqueue_teardown_of_a_stopping(seal, "other").await.unwrap();
+        assert!(told("other").await);
+        repo.complete_operator_teardown(seal, "third").await.unwrap();
         repo.complete_operator_teardown(seal, "old").await.unwrap();
         repo.complete_operator_teardown(seal, "other").await.unwrap();
     }

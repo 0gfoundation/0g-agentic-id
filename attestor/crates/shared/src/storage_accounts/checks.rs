@@ -826,6 +826,21 @@ impl AccountStorage {
     }
 }
 
+async fn while_it_goes_on<T>(
+    wanted: impl std::future::Future<Output = T>,
+    other: impl std::future::Future,
+) -> T {
+    let other = async {
+        other.await;
+        std::future::pending::<()>().await
+    };
+    tokio::select! {
+        biased;
+        got = wanted => got,
+        () = other => unreachable!(),
+    }
+}
+
 struct Begun<'a> {
     at: tokio::time::Instant,
     row: StorageRow,
@@ -1103,11 +1118,7 @@ impl AccountStorage {
                 self.look_after_inner(agent, false, Some(owner), Some(until)),
             )
         };
-        let (files, (looked, cards)) = tokio::select! {
-            biased;
-            read = read => read,
-            _ = async { standing.clone().await; std::future::pending::<()>().await } => unreachable!(),
-        };
+        let (files, (looked, cards)) = while_it_goes_on(read, standing.clone()).await;
         let Some(files) = files else {
             return Err(StorageError::Unavailable(NO_LIST.into()));
         };
@@ -1220,12 +1231,14 @@ impl AccountStorage {
             .map(|other| self.guest_for(agent, owner, other, account_sizes(files, other)))
             .collect();
         let left = until.saturating_duration_since(tokio::time::Instant::now());
-        let guests: Vec<settle::Guest> = match tokio::time::timeout(
-            left,
-            futures::future::join_all(guest_futures),
-        )
-        .await
-        {
+        let standing = begun
+            .filter(|begun| begun.row.pays_and_opens() == row.pays_and_opens())
+            .map(|begun| begun.standing);
+        let made = while_it_goes_on(
+            tokio::time::timeout(left, futures::future::join_all(guest_futures)),
+            futures::future::OptionFuture::from(standing.clone()),
+        );
+        let guests: Vec<settle::Guest> = match made.await {
             Ok(guests) => guests
                 .into_iter()
                 .collect::<Result<_, _>>()
@@ -1239,13 +1252,12 @@ impl AccountStorage {
         let Some(secret) = secret else {
             return Err(StorageError::Unavailable(KEYS_NOT_READY.into()));
         };
-        let begun = begun.filter(|begun| begun.row.pays_and_opens() == row.pays_and_opens());
         let own_standing = async {
-            let told = match begun {
-                Some(begun) => begun.standing.await,
+            let first_word = match standing {
+                Some(standing) => standing.await,
                 None => None,
             };
-            match told {
+            match first_word {
                 Some(FirstWord { told: Some(told), took }) => {
                     let as_if_asked_now = tokio::time::Instant::now() - took;
                     self.until_served(&secret, told, as_if_asked_now).await
