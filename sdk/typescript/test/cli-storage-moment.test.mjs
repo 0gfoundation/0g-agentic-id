@@ -53,9 +53,12 @@ test('storage <id>: until and kept-until are moments (in under two days the time
 test('storage <id>: a paid-until or kept-until that is none prints —', async () => {
   const { storageOp } = await import('../dist/cli/storage.js');
   const said = [];
-  const status = { account: '01a2ad12-bbd6-75f7-bba9-ed32da3b4745', state: 'active', capMicros: null, usedMicros: 0, paidUntil: null, keptUntil: null, offers: [], needed: true };
-  await storageOp(ioOf(status, said), ['812']);
-  assert.equal(said.find((l) => l.startsWith('until ')), 'until    —\n');
+  for (const none of [null, 0]) {
+    const status = { account: '01a2ad12-bbd6-75f7-bba9-ed32da3b4745', state: 'active', capMicros: null, usedMicros: 0, paidUntil: none, keptUntil: none, offers: [], needed: true };
+    said.length = 0;
+    await storageOp(ioOf(status, said), ['812']);
+    assert.equal(said.find((l) => l.startsWith('until ')), 'until    —\n', `${none}`);
+  }
 });
 
 test('the storage list: the ends column is a moment too, and — when it is none', async () => {

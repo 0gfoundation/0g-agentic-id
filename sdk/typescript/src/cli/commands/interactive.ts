@@ -2193,7 +2193,7 @@ async function showConversation(s: Session, prefetched?: ReturnType<typeof readC
 }
 
 /** The agent's card read again: its balances and the container's last warning (each left as it was when its read fails). */
-async function operatorOf(s: Session): Promise<string | null> {
+async function operatorOf(s: Pick<Session, 'ag' | 'sealId' | 'operator'>): Promise<string | null> {
   if (s.operator !== undefined) return s.operator;
   try {
     const st = await s.ag.agent.getOperator(s.sealId);
@@ -2229,7 +2229,8 @@ export async function noteWhoPaysSaves(s: Pick<Session, 'ag' | 'sealId' | 'phase
   card.walletPaysSaves = walletPaysSaves(storage, known);
 }
 
-async function readCard(s: Session, whoPays = false): Promise<void> {
+/** Exported for the tests. */
+export async function readCard(s: Pick<Session, 'ag' | 'agentId' | 'sealId' | 'phase' | 'card' | 'dataMoved' | 'operator' | 'payFrom' | 'payer'>, whoPays = false): Promise<void> {
   if (!/^\d+$/.test(s.agentId)) return;
   const [rc, mine] = await Promise.all([
     s.ag.agent.runtimeCosts(BigInt(s.agentId)).catch(() => null),

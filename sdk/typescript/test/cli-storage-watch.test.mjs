@@ -172,6 +172,27 @@ test('the entry card: the warning of the storage is the first line that warns', 
   assert.equal(fields[storageAt], 'warning  ⚠ nobody pays for its storage: its data is kept until 2026-12-29 20:01 (in 9 hours), then deleted — storage 893 card');
 });
 
+test('the entry card learns from the listing how its card stands, and asks where the data is', async () => {
+  const { readCard } = await import('../dist/cli/commands/interactive.js');
+  const sealId = `0x${'7d'.repeat(32)}`;
+  for (const needed of [true, false]) {
+    const storage = { state: 'none', endsAt: null };
+    const s = {
+      agentId: ID, sealId, phase: 'running',
+      ag: {
+        agent: {
+          runtimeCosts: async () => { throw new Error('no answer'); },
+          listMyDeployments: async () => [{ sealId, storage, containerStatus: null, placement: null, lastRefused: null }],
+          getOperator: async () => ({ owner: '0x01', operator: null }),
+        },
+        storage: { status: async () => ({ needed }) },
+      },
+    };
+    await readCard(s);
+    assert.equal(s.card.storage, storage);
+    assert.equal(s.card.walletPaysSaves, !needed, `needed ${needed}`);
+  }
+});
 test('the entry card: every state that wants a card is said; a card that pays keeps the card of today', async () => {
   const { sessionCardFields } = await import('../dist/cli/commands/interactive.js');
   const base = { agentId: ID, name: NAME, phase: 'running', sealId: `0x${'7d'.repeat(32)}`, gasWei: 1n, walletPaysSaves: false, warning: null, connected: true, now: NOW };
