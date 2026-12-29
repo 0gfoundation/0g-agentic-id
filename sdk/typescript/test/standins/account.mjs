@@ -133,7 +133,7 @@ export function accountStandIn(p = {}) {
           const t = world.topups[topupPath[1]];
           if (!t) return json(res, 404, { error: { code: 'not_found', message: 'no such top-up' } });
           t.asked++;
-          if (p.paidAfter !== undefined) t.paid = t.asked >= p.paidAfter;
+          t.paid = t.asked >= (p.paidAfter ?? 1);
           return json(res, 200, { ...t, status: t.paid ? 'paid' : 'pending', paid_at: t.paid ? 2 : null });
         }
       }
