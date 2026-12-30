@@ -1792,11 +1792,23 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
             // and this keeps a job that slipped past it (or a reset that
             // failed after it was queued) from starting a container that can
             // only go offline.
-            let boot = ctx.deployments.boot_authorization(seal_id).await?;
-            let is_resumable = boot
-                .as_ref()
-                .is_some_and(|b| sandbox_id.is_some() && b.holds_current_ticket(sandbox_id.as_deref()));
-            if is_resumable && !deployment.as_ref().is_some_and(is_complete) {
+            let holds_the_ticket = |boot: &Option<attestor_shared::auth::status::BootAuthorization>| {
+                boot.as_ref()
+                    .is_some_and(|b| sandbox_id.is_some() && b.holds_current_ticket(sandbox_id.as_deref()))
+            };
+            let mut boot = ctx.deployments.boot_authorization(seal_id).await?;
+            let may_still_stop = match deployment.as_ref().map(|d| &d.container_stage) {
+                Some(StageStatus::Stopped { at, .. }) => {
+                    Utc::now() - *at < chrono::Duration::seconds(LAST_SAVE_WITHIN_SECS)
+                }
+                Some(StageStatus::Confirmed { .. }) => true,
+                _ => false,
+            };
+            if may_still_stop && holds_the_ticket(&boot) {
+                wait_for_its_stop(ctx, seal_id, sandbox_id.as_deref().unwrap_or_default()).await;
+                boot = ctx.deployments.boot_authorization(seal_id).await?;
+            }
+            if holds_the_ticket(&boot) && !deployment.as_ref().is_some_and(is_complete) {
                 let is_owner = presented.is_none() && principal.actor == principal.owner;
                 let finished = if is_owner {
                     try_complete_identity(ctx, seal_id, Vec::new()).await.map(|_| ())
@@ -1881,16 +1893,6 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
             ctx.events
                 .publish(WsEvent::ContainerStarting { seal_id })
                 .await?;
-            let may_still_stop = match deployment.as_ref().map(|d| &d.container_stage) {
-                Some(StageStatus::Stopped { at, .. }) => {
-                    Utc::now() - *at < chrono::Duration::seconds(LAST_SAVE_WITHIN_SECS)
-                }
-                Some(StageStatus::Confirmed { .. }) => true,
-                _ => false,
-            };
-            if let (true, Some(sandbox)) = (may_still_stop, sandbox_id.as_deref()) {
-                wait_for_its_stop(ctx, seal_id, sandbox).await;
-            }
             let started = match &presented {
                 Some(_) => {
                     ctx.sandbox
@@ -8970,7 +8972,7 @@ pub(crate) mod tests {
     }
 
     async fn start_while(t: &TestCtx, seal: SealId, stops_after: Option<u64>) -> std::time::Duration {
-        let sandbox = t.sandbox.clone();
+        let (sandbox, deployments) = (t.sandbox.clone(), t.deployments.clone());
         let stops = tokio::spawn(async move {
             let Some(secs) = stops_after else { return };
             tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
@@ -8978,6 +8980,11 @@ pub(crate) mod tests {
                 sandbox.start_calls.load(Ordering::SeqCst),
                 0,
                 "it was asked to start before it had stopped"
+            );
+            let waiting = deployments.get(seal).await.unwrap().unwrap();
+            assert!(
+                !matches!(waiting.container_stage, StageStatus::Submitted { .. }),
+                "the row says that it starts, and nothing was asked yet: a start that ends here could not be repeated"
             );
             *sandbox.sandbox_state.lock().unwrap() = Some("stopped".into());
             *sandbox.sandbox_desired_state.lock().unwrap() = Some("stopped".into());
@@ -9033,6 +9040,29 @@ pub(crate) mod tests {
         set_provider_state(&t, Some("stopping"), Some("stopped"));
         let took = start_while(&t, seal, Some(2)).await.as_millis();
         assert!((2000..2500).contains(&took), "{took} ms");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_start_whose_boot_ends_while_it_waits_is_not_sent() {
+        let t = make_test_ctx();
+        let seal = dummy_seal();
+        seed_stopped_deployment(&t, seal, 24, "sb-stopping").await;
+        set_provider_state(&t, Some("stopping"), Some("stopped"));
+        let (sandbox, deployments) = (t.sandbox.clone(), t.deployments.clone());
+        let ends = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            deployments
+                .prepare_status_boot(seal, Some([2u8; 32]), dummy_envelope("start").wallet_address)
+                .await
+                .unwrap()
+                .expect("a newer boot");
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            *sandbox.sandbox_state.lock().unwrap() = Some("stopped".into());
+        });
+        let refused = run_start(&t, seal).await.unwrap_err().to_string();
+        ends.await.unwrap();
+        assert_eq!(refused, NOT_RESUMABLE);
+        assert_eq!(t.sandbox.start_calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test(start_paused = true)]

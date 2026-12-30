@@ -107,7 +107,7 @@ The start states are `starting`, `restoring`, `creating`, `pulling_snapshot`, `p
 - **A Submitted row past its deadline without a sandbox** means that its worker stopped during the create. While a created sandbox is still waiting to be recorded, the deadline moves 5 minutes ahead. Otherwise the row becomes Failed "no sandbox was created for it" and its boot ends, so a sandbox that turns up later is deleted.
 - **A created sandbox that is recorded after the deadline ended its row** is kept: the row becomes Submitted again with a deadline 5 minutes ahead.
 - **A start of an existing sandbox** (resume, or start after a stop) arms `provision_timeout_reason = resume_not_started` with its deadline. A new deploy arms it empty. Every write of a deadline sets both values.
-- **A start waits for the stop before it.** The provider refuses to start a sandbox that is still stopping. When the row was stopped less than 20 seconds ago, or still says that the agent runs, the start looks at the sandbox first: while it is stopping, every 250 ms, for 12 seconds at the most, and then the start is sent. A sandbox that is not stopping, that is missing or that cannot be read waits for nothing.
+- **A start waits for the stop before it.** The provider refuses to start a sandbox that is still stopping. When the row was stopped less than 20 seconds ago, or still says that the agent runs, the start looks at the sandbox first: while it is stopping, every 250 ms, for 12 seconds at the most. Only then does the boot get checked, the row become Submitted and the start go out, so a boot that ended meanwhile is refused, and an attestor that stops during the wait leaves a row that can be started again. A sandbox that is not stopping, that is missing or that cannot be read is not waited for. The start itself has 60 seconds for its answer.
 - **A stopped row whose container reports later** is accepted only through an owner start. A Submitted row accepts a container that reports, as today.
 - **A row whose container cannot report** (no `container_pubkey`, a boot from before tickets) is not judged by the heartbeat sweep. The deadline and the owner's stop apply to it as to any row.
 - **The re-read leaves a short window** between the re-read and the stop call. A heartbeat that lands in it still has its sandbox stopped. The write after the stop then misses, and the next pass sees Down and records Stopped "stopped by the provider".
@@ -347,8 +347,10 @@ agent 算作睡着，所有者看到的是启动。只有 provider 以 400 拒�
   期的每次写入都同时写入这两个值。
 - **启动会等它前面的停止。** 沙箱还在停的时候，provider 拒绝启动它。该行是
   不到 20 秒前停止的，或仍写着 agent 在运行，启动就先看一眼沙箱：还在停就每
-  250 ms 看一次，最多 12 秒，然后发出启动。沙箱没有在停、不存在或读不到时，
-  不等。
+  250 ms 看一次，最多 12 秒。之后才核对启动资格、把该行改为 Submitted 并发出
+  启动：所以等待期间作废的资格会被拒绝，attestor 若在等待中停掉，该行仍可
+  再次启动。沙箱没有在停、不存在或读不到时不等。启动请求本身最多等 60 秒
+  的回答。
 - **已停止行之后才上报的容器**只有通过所有者的启动才会被接受。Submitted
   的行像现在一样接受上报的容器。
 - **无法上报的容器所在的行**（没有 `container_pubkey`，启动票据出现之前的

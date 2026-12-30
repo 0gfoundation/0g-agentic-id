@@ -399,6 +399,15 @@ fn apply_public_ports(obj: &mut serde_json::Map<String, serde_json::Value>, port
     );
 }
 
+const START_ANSWERS_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn answered_in_time(verb: &str, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    match verb {
+        "start" => request.timeout(START_ANSWERS_WITHIN),
+        _ => request,
+    }
+}
+
 /// One operation keeps the provider, URL, pins and signed envelope from one
 /// snapshot. Response bodies are consumed here too, before returning a result.
 ///
@@ -406,7 +415,7 @@ fn apply_public_ports(obj: &mut serde_json::Map<String, serde_json::Value>, port
 /// cancels it, and a caller can repeat it. A non-idempotent one
 /// (`RetryPolicy::Strict`: create, owner-signed start/stop) is bounded only
 /// in when an attempt may start. An attempt already sent runs to its own
-/// request timeout (create 120 s, otherwise the client's 30 s): the provider
+/// request timeout (create 120 s, start 60 s, otherwise the client's 30 s): the provider
 /// completes a create or start it received even when the caller goes away,
 /// so cutting the request off at the lease would leave that effect behind
 /// with no record of it (for a create, a sandbox nothing tracks that bills
@@ -820,9 +829,7 @@ impl HttpSandbox {
             _ => "sandbox lifecycle as app",
         };
         let res = send_text_in_snapshot(&connection, op, RetryPolicy::Strict, || {
-            connection
-                .http
-                .post(&url)
+            answered_in_time(verb, connection.http.post(&url))
                 .header("Content-Length", "0")
                 .header("X-Wallet-Address", &addr_hex)
                 .header("X-Signed-Message", &signed_b64)
@@ -1313,9 +1320,7 @@ impl HttpSandbox {
             _ => "sandbox lifecycle",
         };
         let res = send_text_in_snapshot(&connection, op, RetryPolicy::Strict, || {
-            connection
-                .http
-                .post(&url)
+            answered_in_time(verb, connection.http.post(&url))
                 .header("Content-Length", "0")
                 .header("X-Wallet-Address", &addr_hex)
                 .header("X-Signed-Message", &envelope.signed_message_b64)
@@ -1663,6 +1668,63 @@ mod tests {
         let refusal = error.downcast_ref::<SandboxError>().expect("SandboxError");
         assert_eq!(refusal.status, Some(503));
         assert_eq!(requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_start_is_given_the_time_the_provider_may_take_for_it() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut request = vec![0u8; 8192];
+                    let _ = socket.read(&mut request).await.unwrap();
+                    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                        .await;
+                });
+            }
+        });
+        let mut sandbox = HttpSandbox::new(
+            format!("http://{address}"),
+            "http://attestor.test",
+            Vec::new(),
+            Vec::new(),
+            Some(AdminSigner::from_priv([0x77; 32]).unwrap()),
+            Some(format!("{:#x}", Address::repeat_byte(0x33))),
+        );
+        sandbox.http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_millis(200))
+            .build()
+            .unwrap();
+        let signed = |action: &str| {
+            let canonical = CanonicalSignedMessage {
+                agentic_id: None,
+                action: action.into(),
+                body_sha256: None,
+                expires_at: 9_999_999_999,
+                nonce: "0123456789abcdef0123456789abcdef".into(),
+                payload: serde_json::json!({}),
+                provider: Some(format!("{:#x}", Address::repeat_byte(0x33))),
+                resource_id: "sb-1".into(),
+            };
+            SandboxEnvelope {
+                wallet_address: Address::repeat_byte(7),
+                signed_message_b64: base64::engine::general_purpose::STANDARD
+                    .encode(serde_json::to_vec(&canonical).unwrap()),
+                wallet_signature: Bytes::from(vec![0u8; 65]),
+            }
+        };
+        let seal = SealId::repeat_byte(0xaa);
+        sandbox.start(seal, &signed("start")).await.expect("the owner's start");
+        sandbox.start_as_app(seal, "sb-1").await.expect("the attestor's start");
+        assert!(sandbox.stop(seal, &signed("stop")).await.is_err());
+        assert!(sandbox.stop_as_app(seal, "sb-1").await.is_err());
+        server.abort();
     }
 
     #[test]
