@@ -1174,9 +1174,9 @@ async fn provider_view(ctx: &Ctx, seal_id: SealId, sandbox_id: Option<&str>) -> 
     }
 }
 
-const NO_ROOM_TO_CREATE: &str = "the sandbox provider has no room for another sandbox right now — stop one of your running agents, or try again later";
-const NO_ROOM_TO_START: &str = "the sandbox provider has no room to start this sandbox right now, and its files are kept — stop one of your running agents, or start it again later";
-const PROVIDER_DISK_FULL: &str = "the sandbox provider's disk is nearly full and it takes no new sandboxes right now — try again later, or choose another provider";
+const NO_ROOM_TO_CREATE: &str = "the sandbox provider has no room for another sandbox right now — stopping one of your running agents can make room, or try again later";
+const NO_ROOM_TO_START: &str = "the sandbox provider has no room to start this sandbox right now, and its files are kept — stopping one of your running agents can make room, or start it again later";
+const PROVIDER_DISK_FULL: &str = "the sandbox provider's disk is nearly full and it takes no new sandboxes right now — try again later";
 
 /// What a create's failure tells its owner, and whether trying again is
 /// all it takes: the broker's words for a broker's refusal, the deposit
@@ -1309,8 +1309,9 @@ fn was_stopped_since(error: &anyhow::Error) -> bool {
 }
 
 /// Whether a reset's create certainly made nothing: the broker answered
-/// below 500 or refused in its own words with 503, or the request never
-/// left. A 503 without such a word may come from a gateway on the way.
+/// below 500 or refused in its own words with 503, the deposit provider said
+/// that it has no room or a full disk, or the request never left. A 503
+/// without such a word may come from a gateway on the way.
 fn nothing_was_created(error: &anyhow::Error) -> bool {
     use attestor_shared::broker::{BrokerError, NeverLeft};
     if error.downcast_ref::<NeverLeft>().is_some() {
@@ -1326,7 +1327,7 @@ fn nothing_was_created(error: &anyhow::Error) -> bool {
     }
     error
         .downcast_ref::<SandboxError>()
-        .is_some_and(|unsent| unsent.status.is_none())
+        .is_some_and(|refusal| refusal.status.is_none() || refusal.has_no_room() || refusal.has_a_full_disk())
 }
 
 /// §6: a reset that nobody took gives the old sandbox its boot back — when
@@ -2916,7 +2917,8 @@ async fn handle_sandbox_recreate(
             if nothing_was_created(&e) {
                 let why = match e.downcast_ref::<SandboxError>() {
                     Some(unsent) if unsent.status.is_none() => unsent.message.clone(),
-                    _ => row_words(&e),
+                    Some(_) => create_failure_reason(&e, "bring back online", "sandbox recreate").1,
+                    None => row_words(&e),
                 };
                 if let Some(refused) = give_back_the_boot(
                     ctx,
@@ -5779,11 +5781,11 @@ pub(crate) mod tests {
     async fn an_owner_reads_that_the_provider_has_no_room() {
         let no_room = (
             r#"{"error":"this provider has no room for another sandbox right now"}"#,
-            "has no room for another sandbox right now — stop one of your running agents",
+            "has no room for another sandbox right now — stopping one of your running agents can make room, or try again later",
         );
         let full_disk = (
             r#"{"error":"this provider's disk is nearly full and it is not taking new sandboxes; try again later or use another provider"}"#,
-            "disk is nearly full and it takes no new sandboxes right now — try again later, or choose another provider",
+            "disk is nearly full and it takes no new sandboxes right now — try again later",
         );
         for (recreate, (refusal, told)) in [(false, no_room), (true, no_room), (false, full_disk), (true, full_disk)] {
             let t = make_test_ctx();
@@ -5828,6 +5830,65 @@ pub(crate) mod tests {
                 "recreate {recreate}: {:?}",
                 d.container_stage
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reset_refused_for_want_of_room_leaves_the_old_sandbox_to_start() {
+        let no_room = r#"{"error":"this provider has no room for another sandbox right now"}"#;
+        let full_disk = r#"{"error":"this provider's disk is nearly full and it is not taking new sandboxes; try again later or use another provider"}"#;
+        for (status, refusal, told) in [
+            (503, no_room, Some("reset refused: the sandbox provider has no room for another sandbox right now")),
+            (503, full_disk, Some("reset refused: the sandbox provider's disk is nearly full")),
+            (503, "upstream connect error", None),
+            (502, no_room, None),
+            (402, r#"{"error":"insufficient balance"}"#, None),
+        ] {
+            let case = format!("{status} {refusal}");
+            let t = make_test_ctx();
+            let seal = dummy_seal();
+            let done = || StageStatus::Confirmed { at: Utc::now() };
+            seed_deployment(&t.deployments, seal, Vec::new(), done(), done(), Some(U256::from(974u64)), Some("sb-old".into()));
+            {
+                let mut rows = t.deployments.by_seal.lock().unwrap();
+                let row = rows.get_mut(&seal).unwrap();
+                row.owner = Address::ZERO;
+                row.container_stage = done();
+            }
+            seed_boot_authorization(&t, seal).await;
+            set_provider_state(&t, Some("started"), None);
+            t.sandbox.create_fails.store(true, Ordering::SeqCst);
+            *t.sandbox.fail_status.lock().unwrap() = Some(status);
+            *t.sandbox.fail_msg.lock().unwrap() = Some(refusal.into());
+
+            let reset = run(
+                &t.ctx,
+                JobPayload::SandboxRecreate { seal_id: seal, sandbox_envelope: dummy_envelope("create") },
+            )
+            .await;
+
+            assert_eq!(t.sandbox.app_stop_calls.load(Ordering::SeqCst), 1, "{case}: it ran and was stopped");
+            set_provider_state(&t, Some("stopped"), None);
+            let d = t.deployments.get(seal).await.unwrap().unwrap();
+            assert_eq!(d.sandbox_id.as_deref(), Some("sb-old"), "{case}");
+            let started = run_start(&t, seal).await;
+            let Some(told) = told else {
+                assert!(matches!(d.container_stage, StageStatus::Failed { .. }), "{case}: {:?}", d.container_stage);
+                started.unwrap_err();
+                assert_eq!(t.sandbox.start_calls.load(Ordering::SeqCst), 0, "{case}: something may have been made");
+                continue;
+            };
+            reset.unwrap_err();
+            assert!(
+                matches!(&d.container_stage, StageStatus::Stopped { reason, .. } if reason.starts_with(told)),
+                "{case}: {:?}",
+                d.container_stage
+            );
+            assert!(d.last_provision_error.is_some_and(|it| it.starts_with(told)), "{case}");
+            started.unwrap();
+            assert_eq!(t.sandbox.start_calls.load(Ordering::SeqCst), 1, "{case}: the old sandbox starts again");
+            let d = t.deployments.get(seal).await.unwrap().unwrap();
+            assert!(matches!(d.container_stage, StageStatus::Submitted { .. }), "{case}: {:?}", d.container_stage);
         }
     }
 
