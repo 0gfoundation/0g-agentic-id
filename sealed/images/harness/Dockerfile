@@ -111,14 +111,16 @@ RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o bootstrap . \
 # carry it: it is exported and published (see the top of this file), and
 # sealed installs it by hash.
 #
-# 0g-harness is installed globally, with the whole DSH plugin tree as its own
-# dependencies, locked exactly, with integrity hashes, by its
+# 0g-harness is unpacked and its whole DSH plugin tree installed in its own
+# directory (npm ci there), locked exactly, with integrity hashes, by its
 # npm-shrinkwrap.json; it resolves its @deepseek-ai/* imports from its own
-# node_modules. HARNESS_REF names one exact build: the source archive of one
-# repository commit, over https — npm installs it as a package archive, with
-# no git and no install-time scripts of its own (a git URL to GitHub makes npm
-# reach for ssh, which the image does not have) — or a published version
-# (@0gfoundation/0g-harness@<version>).
+# node_modules. Installed there and not as a dependency (npm install -g),
+# because npm applies a package's `overrides` only where it is the root: as a
+# dependency the tree got other versions than the repository's tests run on,
+# and one copy of a library per DSH package. HARNESS_REF names one exact build:
+# the source archive of one repository commit, over https (a git URL to GitHub
+# makes npm reach for ssh, which the image does not have), or a published
+# version (@0gfoundation/0g-harness@<version>).
 #
 # The build then checks the one thing the package must agree on with the
 # sealed binary: its 0g-harness version is the last entry whitelist.go records
@@ -148,8 +150,11 @@ RUN curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-l
  && rm /tmp/node.tar.xz
 COPY internal/framework/harness/whitelist.go /tmp/harness-whitelist.go
 COPY images/harness/smoke.mjs /tmp/smoke.mjs
-RUN npm install -g --no-fund --no-audit "${HARNESS_REF}" \
- && H=/usr/local/lib/node_modules/@0gfoundation/0g-harness \
+RUN H=/usr/local/lib/node_modules/@0gfoundation/0g-harness \
+ && mkdir -p "$H" /tmp/pack \
+ && (cd /tmp/pack && npm pack --silent "${HARNESS_REF}" && tar -xzf ./*.tgz -C "$H" --strip-components=1 --no-same-owner) \
+ && (cd "$H" && npm ci --omit=dev --no-fund --no-audit) \
+ && rm -rf /tmp/pack "$H/node_modules/.package-lock.json" \
  && test -f "$H/bin/0g-harness.mjs" \
  && GOT="$(node -p "require('$H/package.json').version")" \
  && WANT="$(sed -n '/supportedVersions = \[\]string{/,/^}/p' /tmp/harness-whitelist.go | grep -oE '"[^"]+"' | tail -1 | tr -d '"')" \
