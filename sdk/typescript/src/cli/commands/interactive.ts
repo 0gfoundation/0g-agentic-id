@@ -3401,6 +3401,13 @@ function wayGiven(arg: string | undefined): PayWay | null {
  */
 class WaitCancelled extends Error { constructor() { super('wait cancelled'); } }
 
+const ARCHIVED_AFTER_MS = 60 * 60_000;
+const FETCHED_BACK_FIRST = 'it has been stopped for over an hour: its files are fetched back first, which can take up to a minute';
+
+function isArchived(before: LifecycleBaseline | undefined): boolean {
+  return before?.state === 'stopped' && before.at !== undefined && Date.now() - before.at > ARCHIVED_AFTER_MS;
+}
+
 export async function pollRunning(
   attestorUrl: string,
   sealId: `0x${string}`,
@@ -3417,6 +3424,7 @@ export async function pollRunning(
   const knock = knocker();
   let lastPhase = 'contacting attestor';
   let lastShown = '';
+  if (request === 'start' && isArchived(baseline)) out(`  ${FETCHED_BACK_FIRST}\n`);
   // Whether the request has visibly started: a fresh `submitted` stage, a new
   // sandbox, or a stage written after the baseline other than the old
   // container's own running reports.
@@ -6960,7 +6968,7 @@ async function deployWizard(ag: AgenticID, attestorUrl: string, ask: (q: string)
     say(`minted agentId ${agentId} — offline (no container). Bring it online with: reset ${agentId}\n`);
     return null;
   }
-  say(`${minted ? '' : `minted agentId ${agentId} — `}waiting for the container (usually about 10 seconds; Esc stops waiting, not the deploy)…\n`);
+  say(`${minted ? '' : `minted agentId ${agentId} — `}waiting for the container (usually 10 to 40 seconds; Esc stops waiting, not the deploy)…\n`);
   const reads = entryReads(ag, attestorUrl, dep.sealId, agentId);
   const r = await waitRunningInterruptible(irq, attestorUrl, dep.sealId, agentId, asked, asked && 'start');
   if (!r) { say(`the deploy goes on — enter it later with: use ${agentId}\n`); return null; } // Esc: only the wait ends
@@ -7032,19 +7040,23 @@ export function sessionCardFields(c: {
   return fields;
 }
 
+type RuntimeCosts = Awaited<ReturnType<AgenticID['agent']['runtimeCosts']>>;
+
 interface EntryReads {
   art: Promise<string[] | null>;
-  costs: Promise<Awaited<ReturnType<AgenticID['agent']['runtimeCosts']>> | null>;
-  balance: Promise<bigint | null>;
+  costs: Promise<RuntimeCosts | null>;
 }
 
 interface FreshAgent { sealId: `0x${string}`; url: string; reads: EntryReads }
 
+async function costsOf(ag: AgenticID, agentId: string): Promise<RuntimeCosts | null> {
+  return /^\d+$/.test(agentId) ? ag.agent.runtimeCosts(BigInt(agentId)).catch(() => null) : null;
+}
+
 function entryReads(ag: AgenticID, attestorUrl: string, sealId: string, agentId: string): EntryReads {
   return {
     art: process.stdout.isTTY && !process.env.NO_COLOR ? fetchAvatarLines(attestorUrl, sealId) : Promise.resolve(null),
-    costs: /^\d+$/.test(agentId) ? ag.agent.runtimeCosts(BigInt(agentId)).catch(() => null) : Promise.resolve(null),
-    balance: availableBalance(ag),
+    costs: costsOf(ag, agentId),
   };
 }
 
@@ -7104,11 +7116,13 @@ async function attach(ag: AgenticID, attestorUrl: string, refInput: string, ask:
   // The agent's card: its own pixel avatar (the attestor renders it from the
   // sealId — the exact image its AgentCard carries), its balances and the
   // container's last report. Each read degrades to absence on failure.
-  const reads = joined && fresh ? fresh.reads : entryReads(ag, attestorUrl, row.sealId, agentId);
+  const reads = joined && fresh
+    ? { ...fresh.reads, costs: fresh.reads.costs.then((costs) => costs ?? costsOf(ag, agentId)) }
+    : entryReads(ag, attestorUrl, row.sealId, agentId);
   const [art, rc, balance, failure] = await Promise.all([
     reads.art,
     reads.costs,
-    reads.balance,
+    availableBalance(ag),
     url
       ? (joined && connecting ? connecting : connectSession(s, url)).then(() => { s.conversation = conversationAhead(s); return undefined; })
       : failureReasonOf(attestorUrl, row.sealId),
@@ -8191,6 +8205,13 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
       }
       if (line === '/start') {
         if (s.phase === 'running') { out('already running\n'); continue; }
+        if (s.phase === 'deploying') {
+          out('it is starting already — waiting for it…\n');
+          const up = await waitRunningInterruptible(irq, s.attestorUrl, s.sealId, s.agentId);
+          if (!up) continue;
+          await connectSession(s, up.url);
+          out('running — type to chat\n'); continue;
+        }
         if (s.phase !== 'stopped' || !s.sandboxId) { out(`agent is ${s.phase} — a plain start cannot revive it; use /reset\n`); continue; }
         const asked = await askAhead(s.ag, 'start', s);
         if (await operatorRuns(s)) continue;

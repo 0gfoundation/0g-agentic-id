@@ -22,7 +22,7 @@ const word = (hex) => `0x${hex.replace(/^0x/, '').toLowerCase().padStart(64, '0'
  *  which they were asked. The mint is through once `minted(asked)` says so. A
  *  start is refused at once ('route'), or taken and refused after ('worker'). */
 async function world({ balance = 5_000_000, minted = () => true, refused = null, holds = false, listAfter = 0, startsAfter = 0 } = {}) {
-  const asked = [];
+  const asked = []; const sealReads = [];
   let card = 'none'; let started = false; let account = null; let held = false; let deployedAt = 0;
   const server = createServer((req, res) => {
     const chunks = [];
@@ -45,6 +45,7 @@ async function world({ balance = 5_000_000, minted = () => true, refused = null,
             if (r.method === 'eth_getCode') return '0x';
             if (r.method !== 'eth_call') return word('0');
             const to = (sig) => (r.params?.[0]?.data ?? '').startsWith(toFunctionSelector(sig));
+            if (to('getAgentSeal(uint256)')) sealReads.push(entry.when);
             if (to('isAcknowledged(address,string)')) return word('1');
             if (to('getAgentIdBySealId(bytes32)')) return word(mint ? '2b' : '0');
             if (to('ownerOf(uint256)')) return word(ME);
@@ -96,7 +97,7 @@ async function world({ balance = 5_000_000, minted = () => true, refused = null,
     });
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  return { url: `http://127.0.0.1:${server.address().port}`, asked, close: () => { server.closeAllConnections?.(); server.close(); } };
+  return { url: `http://127.0.0.1:${server.address().port}`, asked, sealReads, close: () => { server.closeAllConnections?.(); server.close(); } };
 }
 
 const shell = (w, input, env = {}) => new Promise((resolve, reject) => {
@@ -169,8 +170,10 @@ test('the chat of a new agent opens while its row is still read; what needs no c
     const list = after.find((x) => x.at === 'GET /deployments'), hello = after.find((x) => x.at === 'GET /agent/hello');
     assert.ok(list && hello && hello.when - list.when < 400, told);
     assert.equal(before.filter((x) => x === 'GET /agent/hello').length, 1, told);
-    assert.ok(before.lastIndexOf('GET /api/balance') > before.indexOf('POST /deploy'), told);
-    assert.ok(!after.slice(0, after.indexOf(hello) + 2).some((x) => x.at === 'GET /api/balance'), told);
+    const deployed = w.asked.find((x) => x.at === 'POST /deploy').when;
+    assert.ok(w.sealReads.some((when) => when > deployed && when < w.asked[up].when), told);
+    assert.ok(!before.slice(before.indexOf('POST /deploy')).includes('GET /api/balance'), `the sandbox is not charged yet\n${told}`);
+    assert.ok(after.some((x) => x.at === 'GET /api/balance'), told);
   } finally { w.close(); }
 });
 

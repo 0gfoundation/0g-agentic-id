@@ -34,9 +34,9 @@ async function proofHeader(body) {
   return `${signature}.${Buffer.from(JSON.stringify(env)).toString('base64url')}`;
 }
 
-async function world({ phase = 'running', owner = ME, startsAfter = 2_300, signs = true } = {}) {
+async function world({ phase = 'running', owner = ME, startsAfter = 2_300, upAfter, signs = true } = {}) {
   const asked = [];
-  let startedAt = 0; let sealReads = 0;
+  let startedAt = 0; let sealReads = 0; let firstRead = 0;
   const server = createServer((req, res) => {
     const chunks = [];
     req.on('data', (c) => chunks.push(c));
@@ -62,7 +62,8 @@ async function world({ phase = 'running', owner = ME, startsAfter = 2_300, signs
         return json(200, Array.isArray(body) ? body.map(one) : one(body));
       }
       asked.push({ at: `${req.method} ${url.pathname}${url.searchParams.has('owner') ? '?owner' : ''}`, when: Date.now() });
-      const isUp = phase === 'running' || (startedAt > 0 && Date.now() - startedAt >= startsAfter);
+      if (url.pathname === `/deployment/${SEAL}`) firstRead ||= Date.now();
+      const isUp = phase === 'running' || (startedAt > 0 && Date.now() - startedAt >= startsAfter) || (upAfter !== undefined && firstRead > 0 && Date.now() - firstRead >= upAfter);
       const row = {
         seal_id: SEAL, agent_id: '42', owner, framework: '0g-harness', phase: isUp ? 'running' : phase, sandbox_id: 'sb-1', sandbox_way: 'deposit',
         agent_card: { name: 'once', url: `${base}/hello` }, created_at: '2026-12-29T00:00:00Z', agent_seal_addr: agentSeal.address,
@@ -151,6 +152,17 @@ test('a start is looked at every second, by its own record', async () => {
     assert.ok(gaps.every((ms) => ms > 850 && ms < 1_600), `${gaps} ms between the looks`);
     const knocks = w.asked.filter((x) => x.at === 'GET /hello').map((x) => x.when - start);
     assert.ok(knocks.length === 1 && knocks[0] < 2_300, `the way to it is opened once, while it starts: ${knocks} ms`);
+  } finally { w.close(); }
+});
+
+test('a /start of an agent that is starting already waits for it and asks for nothing', async () => {
+  const w = await world({ phase: 'deploying', upAfter: 3_000 });
+  try {
+    const r = await shell(w, 'use 42\n/start\n/quit\nquit\n');
+    assert.match(r.out, /it is starting already — waiting for it…[\s\S]*running — type to chat/, r.out);
+    assert.doesNotMatch(r.out, /use \/reset/, r.out);
+    assert.equal(w.count('POST /start') + w.count('POST /reset'), 0, w.asked.map((x) => x.at).join('\n'));
+    assert.ok(w.count('POST /_seal/claim') >= 1, 'the session is connected to it');
   } finally { w.close(); }
 });
 
