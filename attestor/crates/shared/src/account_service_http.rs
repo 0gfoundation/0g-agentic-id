@@ -75,7 +75,7 @@ impl HttpAccountService {
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(limits.connect)
-            .http2_keep_alive_interval(Duration::from_secs(15))
+            .http2_keep_alive_interval(Duration::from_secs(5))
             .http2_keep_alive_timeout(Duration::from_secs(5))
             .http2_keep_alive_while_idle(true)
             .build()?;

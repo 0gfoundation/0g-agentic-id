@@ -374,7 +374,7 @@ impl<K: std::hash::Hash + Eq, V: Clone> RecentAnswers<K, V> {
 /// so the claims of the boots within a minute share one read.
 const TRUST_REGISTRY_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// One chain answer, kept for `ttl` after it was read. A read that failed is
+/// One chain answer, kept for `ttl` after it was asked for. A read that failed is
 /// never kept, so the next caller asks the chain again.
 struct AnswerCache<V> {
     ttl: std::time::Duration,
@@ -399,8 +399,11 @@ impl<V: Clone> AnswerCache<V> {
         }
     }
 
-    fn put(&self, now: std::time::Instant, answer: V) {
-        *self.slot.lock().unwrap() = Some((now, answer));
+    fn put(&self, asked: std::time::Instant, answer: V) {
+        let mut slot = self.slot.lock().unwrap();
+        if slot.as_ref().is_none_or(|(at, _)| *at <= asked) {
+            *slot = Some((asked, answer));
+        }
     }
 }
 
@@ -493,20 +496,20 @@ where
     }
 
     async fn ask_for_the_trust_registry(&self) -> anyhow::Result<Address> {
+        let asked = std::time::Instant::now();
         let c = AgenticID::new(self.contract_addr, self.provider.clone());
         let answer = c.trustRegistry().call().await?._0;
-        self.trust_registry_answer
-            .put(std::time::Instant::now(), answer);
+        self.trust_registry_answer.put(asked, answer);
         Ok(answer)
     }
 
     async fn ask_whether_attestors_may_update(&self) -> anyhow::Result<bool> {
+        let asked = std::time::Instant::now();
         let c = AgenticID::new(self.contract_addr, self.provider.clone());
         let (version, trusted) = (c.VERSION(), c.isTrustedAttestor(self.wallet.address()));
         let (version, trusted) = tokio::join!(version.call(), trusted.call());
         let answer = agentic_id_lets_attestors_update(&version?._0) && trusted?._0;
-        self.may_update_answer
-            .put(std::time::Instant::now(), answer);
+        self.may_update_answer.put(asked, answer);
         Ok(answer)
     }
 
@@ -1885,6 +1888,20 @@ mod tests {
         assert_eq!(chain.trust_registry().await.unwrap(), registry);
         assert_eq!(served.load(SeqCst), 3, "errors are not kept; the answer is");
         server.await.unwrap();
+    }
+
+    #[test]
+    fn an_answer_asked_for_earlier_does_not_replace_a_newer_one() {
+        let kept = AnswerCache::new(TRUST_REGISTRY_TTL);
+        let renewed = std::time::Instant::now();
+        let claimed = renewed + std::time::Duration::from_secs(10);
+        kept.put(claimed, false);
+        kept.put(renewed, true);
+        assert_eq!(kept.get(claimed), Some(false), "the slow renewal knew less");
+        let again = claimed + std::time::Duration::from_secs(30);
+        kept.put(again, true);
+        assert_eq!(kept.get(again), Some(true));
+        assert_eq!(kept.get(again + TRUST_REGISTRY_TTL), None);
     }
 
     #[tokio::test]
