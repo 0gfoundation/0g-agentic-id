@@ -1192,9 +1192,11 @@ func startAgent(
 		sealedProxy.SetCompact(compactor.CompactSession)
 	}
 
+	opened := time.Now()
 	if !prepared(adapter, reportStatus) {
-		logger.Logf("--- iData seed phase 2: waiting %s for %s to settle ---", settleDelay, adapter.Name())
-		time.Sleep(settleDelay)
+		left := max(0, settleDelay-time.Since(opened)).Round(10 * time.Millisecond)
+		logger.Logf("--- iData seed phase 2: waiting %s for %s to settle ---", left, adapter.Name())
+		time.Sleep(left)
 		if err := seedCurrentSnapshots(ctx, idata, agent); err != nil {
 			return fmt.Errorf("re-seed after settle: %w", err)
 		}

@@ -16,9 +16,13 @@ import (
 func answering(t *testing.T, h http.HandlerFunc) {
 	t.Helper()
 	srv := httptest.NewServer(h)
-	was := readyURL
-	readyURL = srv.URL + "/readyz"
-	t.Cleanup(func() { readyURL = was; srv.Close() })
+	ready, former, within, pause := readyURL, formerURL, formerWithin, formerPause
+	readyURL, formerURL = srv.URL+"/readyz", srv.URL+"/v1/sessions"
+	formerWithin, formerPause = 400*time.Millisecond, 10*time.Millisecond
+	t.Cleanup(func() {
+		readyURL, formerURL, formerWithin, formerPause = ready, former, within, pause
+		srv.Close()
+	})
 }
 
 func TestPrepared_WaitsUntilTheHarnessSaysSo(t *testing.T) {
@@ -42,6 +46,49 @@ func TestPrepared_KnowsAHarnessWithoutTheSignal(t *testing.T) {
 		if err := New().Prepared(context.Background()); !errors.Is(err, framework.ErrNoReadySignal) {
 			t.Fatalf("%d: %v", status, err)
 		}
+	}
+}
+
+func TestPrepared_AsksAFormerHarnessForWhatItAnswersOnceItTakesMessages(t *testing.T) {
+	var asked atomic.Int32
+	answering(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/sessions" || r.Header.Get("Authorization") != "Bearer its-token" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if asked.Add(1) == 1 {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		time.Sleep(60 * time.Millisecond)
+	})
+	a := New()
+	a.bridgeToken = "its-token"
+	began := time.Now()
+	if err := a.Prepared(context.Background()); err != nil || asked.Load() != 2 || time.Since(began) < 60*time.Millisecond {
+		t.Fatalf("%v after %d questions and %s", err, asked.Load(), time.Since(began))
+	}
+}
+
+func TestPrepared_WaitsForAFormerHarnessNoLongerThanBefore(t *testing.T) {
+	over := make(chan struct{})
+	answering(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/readyz" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		select {
+		case <-over:
+		case <-r.Context().Done():
+		}
+	})
+	defer close(over)
+	began := time.Now()
+	if err := New().Prepared(context.Background()); !errors.Is(err, framework.ErrNoReadySignal) {
+		t.Fatal(err)
+	}
+	if took := time.Since(began); took < 400*time.Millisecond || took > 2*time.Second {
+		t.Fatalf("it took %s", took)
 	}
 }
 

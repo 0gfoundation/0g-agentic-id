@@ -595,14 +595,20 @@ const (
 	readySoon     = 10 * time.Second
 )
 
-var readyURL = fmt.Sprintf("http://127.0.0.1:%d/readyz", bridgePort)
+var (
+	readyURL  = fmt.Sprintf("http://127.0.0.1:%d/readyz", bridgePort)
+	formerURL = fmt.Sprintf("http://127.0.0.1:%d/v1/sessions", bridgePort)
+
+	formerWithin = 5 * time.Second
+	formerPause  = time.Second
+)
 
 func (a *Adapter) Prepared(ctx context.Context) error {
 	client := &http.Client{Timeout: 3 * time.Second}
 	said := errors.New("no answer yet")
 	began, look := time.Now(), readyLook
 	for {
-		status, err := readyStatus(ctx, client)
+		status, err := statusOf(ctx, client, readyURL, "")
 		switch {
 		case err != nil:
 			said = err
@@ -611,7 +617,7 @@ func (a *Adapter) Prepared(ctx context.Context) error {
 		case status == http.StatusServiceUnavailable:
 			said = errors.New("still starting")
 		default:
-			return framework.ErrNoReadySignal
+			return a.formerPrepared(ctx)
 		}
 		if time.Since(began) > readySoon {
 			look = readyLongLook
@@ -624,10 +630,35 @@ func (a *Adapter) Prepared(ctx context.Context) error {
 	}
 }
 
-func readyStatus(ctx context.Context, client *http.Client) (int, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, readyURL, nil)
+func (a *Adapter) formerPrepared(ctx context.Context) error {
+	a.mu.RLock()
+	token := a.bridgeToken
+	a.mu.RUnlock()
+	ctx, cancel := context.WithTimeout(ctx, formerWithin)
+	defer cancel()
+	for {
+		status, err := statusOf(ctx, http.DefaultClient, formerURL, token)
+		switch {
+		case err == nil && status == http.StatusOK:
+			return nil
+		case err == nil && status < http.StatusInternalServerError:
+			return framework.ErrNoReadySignal
+		}
+		select {
+		case <-ctx.Done():
+			return framework.ErrNoReadySignal
+		case <-time.After(formerPause):
+		}
+	}
+}
+
+func statusOf(ctx context.Context, client *http.Client, url, token string) (int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return 0, err
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	resp, err := client.Do(req)
 	if err != nil {

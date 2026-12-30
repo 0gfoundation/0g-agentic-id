@@ -134,8 +134,9 @@ attestor 在容器起来之前就已经开始读这些文件，用一个流交�
 它的根哈希必须与链上写的一致。attestor 给不出来就去存储读，两边轮流问，直到有一边给出来。
 
 **harness 自己说什么时候能接消息。** 在那之前不上报"运行中"。一分钟后它还没说，就带着警告
-上报"运行中"，并继续询问。没有 `/readyz` 的 harness 包改为等 5 秒，之后再读一遍它的各个
-role。试运行的 sealed 在上报 5 秒之后才告诉加载器自己起来了。
+上报"运行中"，并继续询问。没有 `/readyz` 的 harness 包，改问它的会话列表
+（`GET /v1/sessions`），它能接消息了才会回答；5 秒内没有答上来，照样上报"运行中"，并再读
+一遍它的各个 role。试运行的 sealed 在上报 5 秒之后才告诉加载器自己起来了。
 
 **绑定在退役框架上的 agent**（LEGACY(framework-migration)）。Phase C 先读 agent 的
 `framework` role 里的名字（`legacy_migration.go`）。没有这个 role、是 `0g-harness`

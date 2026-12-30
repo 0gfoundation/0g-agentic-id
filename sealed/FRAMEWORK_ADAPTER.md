@@ -713,8 +713,9 @@ steady state:
 `Prepared` (`framework.Preparer`) is asked until it returns nil; the agent is
 reported as running only then. `ErrNoReadySignal` says that this version of the
 framework has no such signal. Then, and for an adapter without `Prepared`,
-`settleDelay` in `main.go` (5 seconds) stands in for it, and the roles are read once
-more after it, so that `/hello` shows what the framework wrote at its start.
+`settleDelay` in `main.go` (5 seconds from the first question) stands in for it, and
+the roles are read once more after it, so that `/hello` shows what the framework
+wrote at its start.
 
 ## 7. `RuntimeContext`: what sealed hands your `Start`
 

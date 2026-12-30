@@ -607,7 +607,7 @@ harness 自己的(`BearerTranslator`)。Start 还没准备好凭据时返回错�
 
 `Prepared`(`framework.Preparer`)会一直问到它返回 nil;到那时才上报"运行中"。
 `ErrNoReadySignal` 表示这个版本的框架没有这种信号。这时,以及 adapter 没有
-`Prepared` 时,由 `main.go` 的 `settleDelay`(5 秒)代替,之后再读一遍各个 role,
+`Prepared` 时,由 `main.go` 的 `settleDelay`(从第一次询问起 5 秒)代替,之后再读一遍各个 role,
 让 `/hello` 显示框架启动时写下的内容。
 
 ## 7. `RuntimeContext`:sealed 交给你 `Start` 的东西

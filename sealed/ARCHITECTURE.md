@@ -175,8 +175,10 @@ storage is read, and the two are asked in turn until one of them has it.
 **The harness says when it takes messages.** Until then the agent is not reported
 as running. When it has not said so after a minute, the agent is reported as
 running with a warning, and sealed goes on asking. A harness package without
-`/readyz` gets 5 seconds instead, and its roles are read once more after them. A
-sealed on trial tells the loader 5 seconds after its report that it has come up.
+`/readyz` is asked for its sessions instead (`GET /v1/sessions`), which it answers
+once it takes messages. When that answer has not come within 5 seconds, the agent is
+reported as running all the same, and its roles are read once more. A sealed on
+trial tells the loader 5 seconds after its report that it has come up.
 
 **An agent bound to a retired framework** (LEGACY(framework-migration)).
 Phase C first reads the name in the agent's `framework` role
