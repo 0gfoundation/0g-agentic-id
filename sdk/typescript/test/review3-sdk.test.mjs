@@ -78,6 +78,17 @@ test('getEffectiveBalance declines under a login: the owner wallet must read it'
   }
 });
 
+test('sandboxAccount declines under a login: a wallet asks about its own 0G account', async () => {
+  const s = await attestorWith([], { chain_id: CHAIN_ID, sandbox_broker: { app_id: 'broker', url: 'https://broker.test', signer: `0x${'3c'.repeat(20)}` } });
+  try {
+    const ag = agAt(s.port, { delegation: await loginDelegation([...SESSION_PRESET]) });
+    await assert.rejects(ag.sandboxAccount(), (e) => e.name === 'OwnerWalletRequiredError' && e.code === 'owner_wallet_required' && /its own 0G account/.test(e.message));
+    assert.equal(s.seen.some((c) => c.url.includes('/sandbox-account')), false, 'nobody was asked');
+  } finally {
+    await s.close();
+  }
+});
+
 test('retry under a login says the owner wallet is required, not a missing permission', async () => {
   const s = await attestorWith();
   try {

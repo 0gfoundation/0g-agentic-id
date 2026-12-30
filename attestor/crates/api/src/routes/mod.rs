@@ -34,6 +34,7 @@ mod provision;
 pub(crate) mod releases;
 mod reset;
 mod retry;
+mod sandbox_account;
 mod sandbox_grant;
 mod settings;
 mod start;
@@ -135,6 +136,7 @@ pub fn router(state: AppState) -> Router {
                 .post(sandbox_grant::grant)
                 .delete(sandbox_grant::revoke),
         )
+        .route("/sandbox-account", post(sandbox_account::handle))
         .route("/config", get(config::handle))
         .route("/sandbox-offer", get(offers::handle))
         .route("/releases", get(releases::handle))

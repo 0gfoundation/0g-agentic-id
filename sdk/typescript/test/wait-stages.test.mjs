@@ -89,6 +89,42 @@ test('waitForRunning ignores a container stage written before the wait and retur
   }
 });
 
+test('a sandbox that is refused while the mint is on its way does not hide the new agent', async () => {
+  const detail = stageDocFactory([
+    { phase: 'deploying', mint_stage: { state: 'not_started' }, storage_stage: { state: 'confirmed', at: T1 }, container_stage: { state: 'not_started' } },
+    { phase: 'failed', mint_stage: { state: 'submitted', at: T1 }, storage_stage: { state: 'confirmed', at: T1 }, container_stage: { state: 'failed', at: T2, reason: 'insufficient balance' } },
+  ]);
+  const minted = { value: false };
+  const s = await fakeAttestor({ detail, deployments: stageDocFactory([[]]), minted: () => minted.value });
+  try {
+    const before = {};
+    const p = s.agent.waitForMint(SEAL_ID, { before, pollIntervalMs: 5, timeoutMs: 5_000 });
+    setTimeout(() => { minted.value = true; }, 60);
+    assert.equal(await p, 42n);
+    await assert.rejects(
+      s.agent.waitForRunning(SEAL_ID, { before, pollIntervalMs: 5, timeoutMs: 5_000 }),
+      /failed — insufficient balance/,
+    );
+  } finally {
+    s.server.close();
+  }
+});
+
+test('a mint that never lands tells of the sandbox that was refused too', async () => {
+  const detail = stageDocFactory([
+    { phase: 'failed', mint_stage: { state: 'submitted', at: T1 }, storage_stage: { state: 'confirmed', at: T1 }, container_stage: { state: 'failed', at: T2, reason: 'insufficient balance' } },
+  ]);
+  const s = await fakeAttestor({ detail, deployments: stageDocFactory([[]]), minted: () => false });
+  try {
+    await assert.rejects(
+      s.agent.waitForMint(SEAL_ID, { before: {}, pollIntervalMs: 5, timeoutMs: 60 }),
+      /not minted within 60ms; its sandbox was refused: insufficient balance/,
+    );
+  } finally {
+    s.server.close();
+  }
+});
+
 test('a stage freshly failed while waiting still fails the wait', async () => {
   const detail = stageDocFactory([
     { phase: 'failed', mint_stage: { state: 'not_started' }, storage_stage: { state: 'confirmed', at: OLD }, container_stage: { state: 'not_started' } },

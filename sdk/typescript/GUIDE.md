@@ -487,7 +487,7 @@ Acknowledging the sandbox provider's version (a deposit payer's one-time signatu
 
 > **Two different balances — don't confuse them:**
 > - **`ag.deposit()` → the prepaid sandbox balance** (SandboxServing). The agent's **runtime / serving cost**, **pay-as-you-go**: the sandbox provider bills it per-minute while the container runs. Per depositor, not per-agent; `getBalance()` reads it; deploy preflights it (≥ 0.1 OG).
-> - **A 0G account (the account way)** — when the attestor's `/config` names a `sandbox_broker`, a sandbox can instead be paid by a key of your 0G account: the broker places it, the grant you sign (`sandboxGrant.allow({ payFrom: '0g-account', actions, validUntil })`, always ending, ≤ 366 days) names what the attestor may do. The SDK reads and shows no figure of that account — rows say the way (`payFrom`), and what the attestor says about it reaches you as `AccountRefusedError`. Nothing on this way ever tells you to deposit.
+> - **A 0G account (the account way)** — when the attestor's `/config` names a `sandbox_broker`, a sandbox can instead be paid from the 0G account behind your wallet: the broker places it, the grant you sign (`sandboxGrant.allow({ payFrom: '0g-account', actions, validUntil })`, always ending, ≤ 366 days) names what the attestor may do. `ag.sandboxAccount()` says which account that is and what it has left (`null`: none stands behind this wallet); rows say the way (`payFrom`), and a refusal reaches you as `AccountRefusedError`. Nothing on this way ever tells you to deposit.
 > - **`ag.agent.topUpAgentSeal(agentSeal, …)` → the agentSeal's own gas** — the agent's **operating budget**. The agentSeal is the agent's TEE-held wallet; it pays gas for **everything the agent does on chain as itself**: uploading its evolving state/memory to 0G storage, *and* — when the agent runs this SDK under its own agentSeal ([agents as owners](#agents-as-owners-nested-agents)) — its own actions like deploying sub-agents, transfers, and feedback. It's the agent's activity budget, not just "evolution gas". Funds a specific agent's `agentSeal` address.
 >
 > In short: **deposit = keep it running (compute); topUpAgentSeal = the agent's own on-chain activity budget (evolution + anything it does as itself).** `runtimeCosts(agentId)` reports both (`prepaidBalanceWei` vs `sealGasWei`).
@@ -706,14 +706,20 @@ await ag.agent.runtimeCosts(agentId);    // = estimateCosts + that agent's evolu
 On an attestor whose `GET /config` names a `storage` block, an agent's data
 can sit on 0G Storage, paid by a **card**: a sponsorship of product `storage`
 to the agent's own storage account, given by any 0G account. The attestor
-makes the account, the paying wallet signs in at the 0G account service and
-offers, the attestor accepts in the agent's name; from then on every start
-needs a live card that the present owner brought.
+makes the account, whoever pays offers it a card at the 0G account service,
+the attestor accepts in the agent's name; from then on every start needs a
+live card that the present owner brought.
 
 ```ts
-const s = await ag.storage.status('0x<seal id>');           // account, state, cap, offers…
-const after = await ag.storage.giveCard('0x<seal id>', { capMicros: 1_000_000 });
+let s = await ag.storage.status('0x<seal id>');            // account, state, cap, offers…
+if (!s.account) s = await ag.storage.open('0x<seal id>');  // s.account: what a card is offered to
+s = await ag.storage.accept('0x<seal id>', offerId);       // once somebody has offered it one
 ```
+
+The SDK does not sign in at the account service: paying is between an
+application and its users' 0G accounts. The CLI does it for you with
+`storage <id> card <dollars>`; the [README](./README.md) names the call for an
+application of your own.
 
 A container learns at its boot where the data goes, so a card counts from the
 agent's next start. For a new agent to have its data there from the first run,
@@ -726,12 +732,9 @@ stored already goes on costing beyond it, until 30 days after the card has
 ended. When the giver ends the card, what is stored stays on the giver's bill for 30 days more and is then kept for another 30 days that nobody pays for; when the giver's money runs out, only those last 30 days remain. After that it may be erased. `listMyDeployments()` rows carry
 `storage: { state, capMicros, endsAt } | null` for the CLI to list.
 
-To pay for somebody else's agent, the giver offers and the owner accepts:
-
-```ts
-const { offerId } = await offerStorageCard({ account, capMicros: 1_000_000, giver: wallet, chainId: 16602 });
-await ag.storage.accept('0x<seal id>', offerId);
-```
+To pay for somebody else's agent, the giver offers (in the CLI
+`storage offer <storage account id> <dollars>`) and the owner accepts
+(`storage <id> accept <offer id>`, or `ag.storage.accept`).
 
 AgentDNA pays for nobody itself. An **application** that wants its users' data
 to outlive their cards pays with a card of its own: the owner signs it an
@@ -742,7 +745,8 @@ application's key reads, offers and accepts without the owner being there:
 ```ts
 const s = await app.storage.status('0x<seal id>');          // `app` signs with the authorized key
 if (s.state !== 'active') {
-  await app.storage.giveCard('0x<seal id>', { giver: applicationWallet, capMicros: 1_000_000 });
+  const { account } = s.account ? s : await app.storage.open('0x<seal id>');
+  await app.storage.accept('0x<seal id>', await offerCard(account!));  // offerCard: from the application's 0G account
 }
 ```
 
@@ -761,18 +765,13 @@ for the source as well: a refusal says so (`StorageRefusedError` with `whose`
 other than `own`; `no_funds` and `sponsor_ending` until a new card, `sponsor_cap`
 until `resetsAt`).
 
-A sign-in at the account service opens the whole 0G account of the wallet
-that signs it, so the SDK signs one only for a service it knows (chain
-16602's) or one you set in the config (`accountService: { url, signinDomain }`);
-the one the attestor's `/config` names is compared against it and never
-trusted. The wallet signs `AgenticID.Storage.v1:<seal id>:<unix>:<read|open|
+The wallet signs `AgenticID.Storage.v1:<seal id>:<unix>:<read|open|
 accept-<offer id>>` for the attestor's routes; refusals are
 `StorageCardMissingError`, `StorageRefusedError` (`reason`, `resetsAt`,
 `whose`) and `StorageCardRefusedError`, whose message is the attestor's
-sentence and whose reason the words table (`storageReasonWords`) maps to one
-line. In the browser, `giveCard` and `offerStorageCard` refuse before
-anything is signed — the account service takes a sign-in only for its own
-console's page.
+sentence. A sign-in at the account service opens the whole 0G account of the
+wallet that signs it: an application signs one only for a service it knows
+itself, never for one that only an attestor's `/config` names.
 
 ## Interacting with a running agent (no console needed)
 

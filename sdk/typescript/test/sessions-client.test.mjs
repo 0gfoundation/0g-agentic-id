@@ -33,7 +33,7 @@ test('sessions: list, create, one, prompt, cancel hit their routes', async () =>
       return res.end(JSON.stringify(row));
     });
   });
-  await new Promise((r) => srv.listen(0, r));
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
   try {
     const c = makeAgentClient({ base: `http://127.0.0.1:${srv.address().port}`, services: [], routes: HARNESS, token: 't' });
     const list = await c.sessions();
@@ -77,7 +77,7 @@ test('sessionMessages: a page of the conversation, cleaned for the terminal with
       { seq: 11, role: 'system', text: 'not a message' },
     ] }));
   });
-  await new Promise((r) => srv.listen(0, r));
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
   try {
     const c = makeAgentClient({ base: `http://127.0.0.1:${srv.address().port}`, services: [], routes: HARNESS, token: 't' });
     const page = await c.sessionMessages('owner-chat', { limit: 6, before: 40, maxChars: 100 });

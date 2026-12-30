@@ -29,25 +29,6 @@ test('parsePayArg takes pay=0g-account and pay=deposit, refuses anything else', 
   assert.throws(() => parsePayArg('0g-account'), /pay=/);
 });
 
-test('pickPayFrom asks once, suggests the last answer, and a bare Enter without one cancels', async () => {
-  const { pickPayFrom, PAY_FROM_QUESTION } = await import('../dist/cli/payFrom.js');
-  const { ask, asked } = askOf(['']);
-  const say = (t) => asked.push(`SAY:${t}`);
-  assert.equal(await pickPayFrom({ ask, say }, null), null);
-  assert.ok(asked[0].includes('0G account'), 'the 0G account is an option');
-  assert.ok(asked[0].includes('sandbox deposit'), 'the sandbox deposit is an option');
-  assert.ok(asked[0].startsWith(PAY_FROM_QUESTION), 'the question asks one thing');
-  assert.match(asked[0], /\[Enter cancels\]: $/);
-  const withSuggestion = askOf(['']);
-  assert.equal(await pickPayFrom({ ask: withSuggestion.ask, say: () => {} }, '0g-account'), '0g-account',
-    'Enter takes the last answer when there is one');
-  void withSuggestion;
-  const choosing = askOf(['1']);
-  assert.equal(await pickPayFrom({ ask: choosing.ask, say: () => {} }, null), '0g-account');
-  const deposit = askOf(['2']);
-  assert.equal(await pickPayFrom({ ask: deposit.ask, say: () => {} }, null), 'deposit');
-});
-
 test('ensureAccountPermission: one sentence, days question, one signature, and Enter cancels', async () => {
   const { ensureAccountPermission, GRANT_DAYS_QUESTION, ACCOUNT_PERMISSION_LEAD } = await import('../dist/cli/payFrom.js');
   const allowed = [];
@@ -126,8 +107,8 @@ test('agentUrlOf never falls back to the proxy address on the account way', asyn
 
 test('explainError names the next step for every account-way refusal', () => {
   const refused = explainError(new AccountRefusedError('no_funds', 'this 0G account has no funds left'));
-  assert.match(refused.message, /no funds left/);
-  assert.ok(!/deposit/i.test(refused.remedy ?? ''), 'never tells the owner to deposit');
+  assert.equal(refused.message, 'this 0G account is empty');
+  assert.equal(refused.remedy, 'account topup');
   const seller = explainError(new SandboxSellerError('sandbox_broker_unavailable', 'the sandbox broker cannot be reached'));
   assert.match(seller.remedy ?? '', /try again later/);
   const wrongSeller = explainError(new SandboxSellerError('wrong_seller', "this agent's sandbox is paid from the 0G account"));

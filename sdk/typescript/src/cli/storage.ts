@@ -4,30 +4,31 @@ import {
   StorageRefusedError,
   AgentStorageError,
   type AgentStorageStatus,
-  offerStorageCard,
-  type GiverWallet,
 } from '../AgentStorage';
-import { storageCardMissingWords, storageReasonWords } from '../StorageWords';
+import { giveCard, offerStorageCard, type AccountServiceAt, type CardAgent, type CardStep } from './account/cards';
+import type { AccountServiceWallet } from './account/service';
+import { MAY_OPEN, OPENED, saysYes } from './account/setup';
 import { CliError } from './errors';
+import { momentWords } from './moment';
+import { storageCardMissingWords, storageReasonWords, storageWatchWords } from './storageWords';
 
 const NO_CARDS_LINE = 'this attestor does not take cards for storage';
 
 export interface StorageIo {
-  ag: {
-    attestorConfig(): Promise<{ storage?: { card_micros?: number; chain_id?: number; account_url?: string } } | null>;
+  ag: CardAgent & {
     agent: { listMyDeployments(): Promise<Array<{ agentId: bigint | null; sealId: string; name: string | null; phase: string; storage: { state: string; capMicros: number | null; endsAt: number | null } | null }>> };
-    storage: {
-      status(sealId: string): Promise<AgentStorageStatus>;
-      giveCard(sealId: string, opts?: Record<string, unknown>): Promise<AgentStorageStatus>;
-      accept(sealId: string, offerId: string): Promise<AgentStorageStatus>;
-    };
   };
   ask: (q: string) => Promise<string>;
   say: (text: string) => void;
   findRow: (ref: string) => Promise<{ sealId: string; agentId: bigint | null; name: string | null; phase?: string } | null>;
-  wallet?: GiverWallet;
-  accountServiceFromEnv?: () => { url: string; signinDomain: string } | null;
+  /** The wallet whose 0G account pays for the cards it gives. */
+  wallet?: AccountServiceWallet;
+  /** Whether it has an account that it signs in to (signsInToAccount). */
+  signsIn: () => Promise<'yes' | 'unsure' | null>;
+  accountServiceFromEnv?: () => AccountServiceAt | null;
+  giveCard?: typeof giveCard;
   offerStorageCard?: typeof offerStorageCard;
+  now?: () => number;
 }
 
 export function parseCardDollars(input: string): number {
@@ -88,13 +89,30 @@ export function walletPaysSaves(row: { state: string } | null | undefined, neede
   return typeof needed === 'boolean' ? !needed : row.state === 'none' || row.state === 'waiting';
 }
 
+/**
+ * Whether an agent's data is on the new storage already (GET /storage/account,
+ * `needed`), which its row in the listing does not say. Null when no answer
+ * came in time.
+ */
+export async function dataMovedOf(ag: { storage: { status(sealId: string): Promise<{ needed: boolean | null }> } }, sealId: string, limitMs = 4_000): Promise<boolean | null> {
+  return Promise.race([
+    ag.storage.status(sealId).then((r) => r.needed, () => null),
+    new Promise<null>((resolve) => { setTimeout(() => resolve(null), limitMs).unref(); }),
+  ]);
+}
+
+/** Without a card or with an offer nobody took, only where the data is tells who pays: the agent's own wallet, or nobody. */
+export function whereDecides(state: string): boolean {
+  return state === 'none' || state === 'waiting';
+}
+
 /** The data of a running agent moves only at its next start: what that means until then. */
 function untilNextStart(phase: string | undefined, id: string): string {
   return phase === 'running' ? `; until then its saves need OG in its own wallet — stop ${id}, then start ${id} moves it now` : '';
 }
 
-function dateOf(unixSeconds: number | null | undefined): string {
-  return unixSeconds == null || unixSeconds === 0 ? '—' : new Date(unixSeconds * 1000).toISOString().slice(0, 10);
+function momentOf(unixSeconds: number | null | undefined, nowMs: number): string {
+  return unixSeconds == null || unixSeconds === 0 ? '—' : momentWords(unixSeconds, nowMs);
 }
 
 function gbOf(bytes: number | null | undefined): string {
@@ -143,10 +161,24 @@ function refuseLine(io: StorageIo, e: unknown, id: string): void {
 const STEP_WORDS: Record<string, string> = {
   read: 'reading the storage account…',
   signin: 'signing in at the 0G account service…',
+  opened: OPENED,
   change: 'changing the amount…',
   offer: 'making the offer…',
   accept: 'taking the card…',
 };
+
+function sayStep(io: StorageIo, step: CardStep): void {
+  const line = STEP_WORDS[step];
+  if (line) io.say(`${line}\n`);
+}
+
+/** Before a card: the account that pays is there, or the question says that signing in may open one. */
+async function mayGive(io: StorageIo, question: (note: string) => string, declined: string): Promise<boolean> {
+  const signsIn = await io.signsIn();
+  if (signsIn !== null && saysYes(await io.ask(question(signsIn === 'yes' ? '' : ` (${MAY_OPEN})`)))) return true;
+  io.say(`${declined}\n`);
+  return false;
+}
 
 async function storageConfigOf(io: StorageIo): Promise<{ card_micros?: number; chain_id?: number } | null> {
   return (await io.ag.attestorConfig())?.storage ?? null;
@@ -172,8 +204,15 @@ export async function storageOp(io: StorageIo, args: string[]): Promise<void> {
       return;
     }
     if (!withCards.length) { io.say('none of your agents keep data on 0G Storage\n'); return; }
+    const moved = new Map<string, boolean | null>();
+    const open = withCards.filter((r) => whereDecides(r.storage!.state));
+    await Promise.all(Array.from({ length: 4 }, async () => {
+      for (let r = open.shift(); r; r = open.shift()) moved.set(r.sealId, await dataMovedOf(io.ag, r.sealId));
+    }));
     for (const r of withCards) {
-      io.say(`${r.agentId != null ? String(r.agentId) : r.sealId.slice(0, 10)}  ${r.name ?? '(no name)'}  ${stateInWords(r.storage!.state)}  $${dollarsOf(r.storage!.capMicros)} a month  ends ${dateOf(r.storage!.endsAt)}\n`);
+      const ref = r.agentId != null ? String(r.agentId) : r.sealId.slice(0, 10);
+      const watch = storageWatchWords({ id: ref, state: r.storage!.state, endsAt: r.storage!.endsAt, needed: moved.get(r.sealId), now: io.now?.() });
+      io.say(`${ref}  ${r.name ?? '(no name)'}  ${stateInWords(r.storage!.state)}${watch ? ` — ${watch}` : ''}  $${dollarsOf(r.storage!.capMicros)} a month  ends ${momentOf(r.storage!.endsAt, io.now?.() ?? Date.now())}\n`);
     }
     return;
   }
@@ -186,15 +225,12 @@ export async function storageOp(io: StorageIo, args: string[]): Promise<void> {
     if (!parsed) { io.say('usage: storage offer <storage account id> [dollars] [from=<0G account id>]\n'); return; }
     if (!io.wallet) { io.say('a wallet is needed to offer a card — run `login` first\n'); return; }
     const capMicros = parsed.capMicros ?? cfg.card_micros ?? 1_000_000;
-    const chainId = cfg.chain_id;
-    if (chainId === undefined) { io.say('this attestor does not name its chain\n'); return; }
-    const question = `your 0G account offers the storage account ${account} a card of at most $${dollarsOf(capMicros)} a month — sign in and offer it? [y/N]: `;
-    const answer = (await io.ask(question)).trim().toLowerCase();
-    if (answer !== 'y' && answer !== 'yes') { io.say('no offer made\n'); return; }
+    if (!(await mayGive(io, (note) => `your 0G account offers the storage account ${account} a card of at most $${dollarsOf(capMicros)} a month${note} — sign in and offer it? [y/N]: `, 'no offer made'))) return;
     const service = io.accountServiceFromEnv?.() ?? undefined;
     try {
-      const { offerId } = await (io.offerStorageCard ?? offerStorageCard)({
-        account, capMicros, giver: io.wallet, ...(parsed.from !== undefined ? { from: parsed.from } : {}), chainId, ...(service ? { accountService: service } : {}),
+      const { offerId } = await (io.offerStorageCard ?? offerStorageCard)(io.ag, {
+        account, capMicros, onStep: (step) => sayStep(io, step),
+        giver: { wallet: io.wallet, ...(parsed.from !== undefined ? { from: parsed.from } : {}), ...(service ? { service } : {}) },
       });
       io.say(`offer ${offerId} — the agent's owner takes it with: storage <their agent id> accept ${offerId}\n`);
     } catch (e) {
@@ -207,7 +243,7 @@ export async function storageOp(io: StorageIo, args: string[]): Promise<void> {
   const resolved = await io.findRow(row);
   if (!resolved) { io.say(`no agent ${row} — \`list\` shows your agents\n`); return; }
   const id = resolved.agentId != null ? String(resolved.agentId) : row;
-  const sealId = resolved.sealId;
+  const sealId = resolved.sealId as `0x${string}`;
 
   if (words.length === 1) {
     let s: AgentStorageStatus;
@@ -224,7 +260,8 @@ export async function storageOp(io: StorageIo, args: string[]): Promise<void> {
     if (s.capMicros != null) card += `, at most $${dollarsOf(s.capMicros)} a month; $${dollarsOf(s.usedMicros)} used this month`;
     io.say(`card     ${card}\n`);
     io.say(`stored   ${gbOf(s.heldBytes)} of ${gbOf(s.maxBytes)}\n`);
-    io.say(`until    ${dateOf(s.paidUntil)}${s.keptUntil ? `; kept until ${dateOf(s.keptUntil)}` : ''}\n`);
+    const nowMs = io.now?.() ?? Date.now();
+    io.say(`until    ${momentOf(s.paidUntil, nowMs)}${s.keptUntil ? `; kept until ${momentOf(s.keptUntil, nowMs)}` : ''}\n`);
     io.say(`offers   ${(s.offers ?? []).map((o) => o.id).join(', ') || '(none)'}\n`);
     const next = nextStepOf(s, id);
     if (next) io.say(`next     ${next}\n`);
@@ -232,26 +269,40 @@ export async function storageOp(io: StorageIo, args: string[]): Promise<void> {
   }
 
   const sub = words[1];
+  if (sub === 'open') {
+    if (words.length > 2) { io.say(`usage: storage ${id} open\n`); return; }
+    let s: AgentStorageStatus;
+    try {
+      s = await io.ag.storage.open(sealId);
+    } catch (e) {
+      refuseLine(io, e, id);
+      return;
+    }
+    if (json) { io.say(`${JSON.stringify(s)}\n`); return; }
+    if (!s.account) { io.say(`the attestor opened no storage account for this agent — try again in a minute\n`); return; }
+    io.say(`storage  ${s.account}\n`);
+    io.say(`send whoever pays: storage offer ${s.account} <dollars>\n`);
+    return;
+  }
+
   if (sub === 'card') {
     const parsed = parseCardArgs(words.slice(2));
     if (!parsed) { io.say(`usage: storage ${id} card [dollars] [from=<0G account id>]\n`); return; }
+    if (!io.wallet) { io.say('a wallet is needed to give a card — run `login` first\n'); return; }
     const capMicros = parsed.capMicros ?? cfg.card_micros ?? 1_000_000;
     const fromArg = parsed.from;
-    const question = `your 0G account pays at most $${dollarsOf(capMicros)} a month for the storage of agent ${id} — sign in and give it the card? [y/N]: `;
-    const answer = (await io.ask(question)).trim().toLowerCase();
-    if (answer !== 'y' && answer !== 'yes') { io.say('no card given\n'); return; }
+    if (!(await mayGive(io, (note) => `your 0G account pays at most $${dollarsOf(capMicros)} a month for the storage of agent ${id}${note} — sign in and give it the card? [y/N]: `, 'no card given'))) return;
     try {
-      const result = await io.ag.storage.giveCard(sealId, {
+      const service = io.accountServiceFromEnv?.() ?? undefined;
+      const giver = { wallet: io.wallet, ...(fromArg !== undefined ? { from: fromArg } : {}), ...(service ? { service } : {}) };
+      const result = await (io.giveCard ?? giveCard)(io.ag, sealId, giver, {
         capMicros,
-        ...(fromArg !== undefined ? { from: fromArg } : {}),
-        ...(io.accountServiceFromEnv?.() ? { accountService: io.accountServiceFromEnv()! } : {}),
-        onStep: (step: string, detail?: { fromMicros: number; toMicros: number }) => {
+        onStep: (step, detail) => {
           if (step === 'change' && detail) {
             io.say(`changes the amount from $${dollarsOf(detail.fromMicros)} to $${dollarsOf(detail.toMicros)}\n`);
             return;
           }
-          const line = STEP_WORDS[step];
-          if (line) io.say(`${line}\n`);
+          sayStep(io, step);
         },
       });
       const where = result.needed === false ? 'moves its data to 0G Storage at its next start' : 'stores its data on 0G Storage';
@@ -264,8 +315,7 @@ export async function storageOp(io: StorageIo, args: string[]): Promise<void> {
 
   if (sub === 'accept') {
     if (!words[2] || words.length > 3) { io.say(`usage: storage ${id} accept <offer id>\n`); return; }
-    const answer = (await io.ask(`take the card offered to this agent (offer ${words[2]})? [y/N]: `)).trim().toLowerCase();
-    if (answer !== 'y' && answer !== 'yes') { io.say('nothing taken\n'); return; }
+    if (!saysYes(await io.ask(`take the card offered to this agent (offer ${words[2]})? [y/N]: `))) { io.say('nothing taken\n'); return; }
     try {
       const result = await io.ag.storage.accept(sealId, words[2]);
       io.say(`card taken — agent ${id} is paid by a card of at most $${dollarsOf(result.capMicros)} a month${result.needed === false ? `; its data moves to 0G Storage at its next start${untilNextStart(resolved.phase, id)}` : ''}\n`);
@@ -275,14 +325,16 @@ export async function storageOp(io: StorageIo, args: string[]): Promise<void> {
     return;
   }
 
-  io.say(`usage: storage [id] [card [dollars] [from=<0G account id>] | accept <offer id>] | offer <storage account id> [dollars] [from=<0G account id>]\n`);
+  io.say(`usage: storage [id] [open | card [dollars] [from=<0G account id>] | accept <offer id>] | offer <storage account id> [dollars] [from=<0G account id>]\n`);
 }
 
-export async function askStorageCardAtDeploy(io: { ask: (q: string) => Promise<string>; attestorConfig(): Promise<{ storage?: unknown } | null> }): Promise<number | null> {
+/** `mayOpen`: nobody can tell whether the wallet has an account that it signs in to. */
+export async function askStorageCardAtDeploy(io: { ask: (q: string) => Promise<string>; attestorConfig(): Promise<{ storage?: unknown } | null>; mayOpen?: boolean }): Promise<number | null> {
   const cfg = await io.attestorConfig().catch(() => null);
   if (!cfg?.storage) return null;
+  const note = io.mayOpen ? `${MAY_OPEN[0].toUpperCase()}${MAY_OPEN.slice(1)}. ` : '';
   for (;;) {
-    const answer = (await io.ask('keep its data on 0G Storage, paid by a card from your 0G account? It then needs no OG of its own to save. A monthly limit in dollars, or Enter for no: ')).trim();
+    const answer = (await io.ask(`keep its data on 0G Storage, paid by a card from your 0G account? It then needs no OG of its own to save. ${note}A monthly limit in dollars, or Enter for no (its own wallet then pays each upload in OG): `)).trim();
     if (!answer) return null;
     try {
       return parseCardDollars(answer);
@@ -301,7 +353,7 @@ export async function cardBeforeStart(
   p: { agentId: string; sealId: string; capMicros: number | null; card: 'given' | 'refused' | 'late' },
 ): Promise<void> {
   if (p.card !== 'late') { await deployCardEnd(io, outcome, { ...p, firstRun: true }); return; }
-  io.say(`the storage card is not through after a minute — the agent starts without it; ${OWN_WALLET_LINE}\n`);
+  io.say(`the storage card is not through yet — the agent starts without it; ${OWN_WALLET_LINE}\n`);
   void deployCardEnd(io, outcome, p);
 }
 
@@ -333,7 +385,7 @@ function refusedCard(io: { say: (t: string) => void }, e: unknown, id: string): 
   io.say(`no storage card — ${(e as Error).message}; give one later with: storage ${id} card\n`);
 }
 
-export function accountServiceFromEnv(env: NodeJS.ProcessEnv = process.env): { url: string; signinDomain: string } | null {
+export function accountServiceFromEnv(env: NodeJS.ProcessEnv = process.env): AccountServiceAt | null {
   const url = env.AGENTDNA_ACCOUNT_URL?.trim();
   const domain = env.AGENTDNA_ACCOUNT_DOMAIN?.trim();
   if (!url && !domain) return null;

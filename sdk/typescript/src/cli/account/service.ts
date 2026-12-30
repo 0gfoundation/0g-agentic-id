@@ -1,7 +1,7 @@
 import { getAddress } from 'viem';
 
-import { randomBytes } from './secretEnv';
-
+import { randomBytes } from '../../secretEnv';
+import { cleanCell } from '../commands/cells';
 
 export class AccountServiceError extends Error {
   constructor(readonly status: number, readonly code: string, message: string) {
@@ -89,6 +89,8 @@ function sponsorshipOf(row: unknown): Sponsorship {
 export interface AccountServiceOpts {
   wallet: AccountServiceWallet;
   now?: () => number;
+  /** How long a sign-in or a binding may take in all, the wallet's own time not counted. */
+  signInLimitMs?: number;
 }
 
 export class AccountService {
@@ -152,6 +154,7 @@ export class AccountService {
         throw badAnswer(res.status, 'more than 1 MiB');
       }
       if (res.ok) {
+        if (!text) return {};
         try {
           return JSON.parse(text);
         } catch {
@@ -182,8 +185,9 @@ export class AccountService {
     }
     const row = (parsed ?? {}) as { error?: { code?: unknown; message?: unknown } };
     const code = row.error && typeof row.error.code === 'string' ? row.error.code : 'bad_answer';
-    const message = row.error && typeof row.error.message === 'string' ? row.error.message : `the account service refused with HTTP ${status}`;
-    return new AccountServiceError(status, code, message);
+    // Its words are printed: one line, without what a terminal would obey.
+    const message = row.error && typeof row.error.message === 'string' ? cleanCell(row.error.message).trim().slice(0, 300) : '';
+    return new AccountServiceError(status, code, message || `the account service refused with HTTP ${status}`);
   }
 
   private rowsOf<T>(answer: unknown, key: string, map: (row: unknown) => T): T[] {
@@ -192,7 +196,16 @@ export class AccountService {
     return (rows[key] as unknown[]).map(map);
   }
 
-  async signIn(domain: string, chainId: number, deadline?: { at: number }): Promise<string> {
+  /** Sends a sign-in text that the wallet has signed; when no answer comes,
+   *  once more with a new one. It has its own limit when the caller has none. */
+  private async withWallet(
+    path: string,
+    body: Record<string, unknown>,
+    session: string | null,
+    domain: string,
+    chainId: number,
+    deadline: { at: number } = { at: Date.now() + (this.opts.signInLimitMs ?? 30_000) },
+  ): Promise<unknown> {
     for (let attempt = 0; attempt < 2; attempt++) {
       const nonceAnswer = await this.call('/v1/auth/wallet/nonce', 'POST', undefined, null, false, false, deadline) as { nonce?: unknown };
       if (typeof nonceAnswer.nonce !== 'string' || !nonceAnswer.nonce) throw badAnswer(200, 'no nonce');
@@ -200,17 +213,71 @@ export class AccountService {
         domain, address: this.opts.wallet.account.address, nonce: nonceAnswer.nonce,
         issuedAt: issuedAtOf(this.opts.now ?? (() => Date.now())), chainId,
       });
+      const askedAt = Date.now();
       const signature = await this.opts.wallet.signMessage({ message });
+      deadline.at += Date.now() - askedAt;
       try {
-        const verified = await this.call('/v1/auth/wallet/verify', 'POST', { message, signature }, null, false, true, deadline) as { session?: unknown };
-        if (typeof verified.session !== 'string' || !verified.session) throw badAnswer(200, 'no session');
-        return verified.session;
+        return await this.call(path, 'POST', { ...body, message, signature }, session, false, true, deadline);
       } catch (e) {
         if (attempt === 0 && e instanceof AccountServiceError && e.status === 0 && e.code === 'no_answer') continue;
         throw e;
       }
     }
     throw new AccountServiceError(0, 'no_answer', 'the 0G account service did not answer');
+  }
+
+  /** The first sign-in with a wallet opens an account for it: `created` says that this was one. */
+  async signIn(domain: string, chainId: number, deadline?: { at: number }): Promise<{ session: string; created: boolean }> {
+    const verified = await this.withWallet('/v1/auth/wallet/verify', {}, null, domain, chainId, deadline) as { session?: unknown; created?: unknown };
+    if (typeof verified.session !== 'string' || !verified.session) throw badAnswer(200, 'no session');
+    return { session: verified.session, created: verified.created === true };
+  }
+
+  /** Makes the wallet a login of the user that is signed in. */
+  async bindWallet(session: string, domain: string, chainId: number): Promise<void> {
+    await this.withWallet('/v1/me/logins', { kind: 'wallet' }, session, domain, chainId);
+  }
+
+  async emailStart(address: string): Promise<void> {
+    await this.call('/v1/auth/email/start', 'POST', { address }, null, false, true);
+  }
+
+  async emailVerify(address: string, code: string): Promise<{ session: string; created: boolean }> {
+    const answer = await this.call('/v1/auth/email/verify', 'POST', { address, code }, null, false, true) as { session?: unknown; created?: unknown };
+    if (typeof answer.session !== 'string' || !answer.session) throw badAnswer(200, 'no session');
+    if (typeof answer.created !== 'boolean') throw badAnswer(200, 'no created');
+    return { session: answer.session, created: answer.created };
+  }
+
+  async emailBindStart(session: string, address: string): Promise<void> {
+    await this.call('/v1/me/logins/email/start', 'POST', { address }, session, false, true);
+  }
+
+  async emailBind(session: string, address: string, code: string): Promise<void> {
+    await this.call('/v1/me/logins', 'POST', { kind: 'email', address, code }, session, false, true);
+  }
+
+  /** A payment by card: Stripe's page for it. */
+  async topUp(session: string, accountId: string, amountMicros: number): Promise<{ id: string; url: string }> {
+    const answer = await this.call(`/v1/accounts/${encodeURIComponent(accountId)}/topups`, 'POST', { amount_micros: amountMicros }, session, true) as { id?: unknown; url?: unknown };
+    if (typeof answer.id !== 'string' || !answer.id) throw badAnswer(200, 'no top-up id');
+    if (typeof answer.url !== 'string' || !answer.url) throw badAnswer(200, 'no checkout url');
+    let checkout: URL;
+    try {
+      checkout = new URL(answer.url);
+    } catch {
+      throw badAnswer(200, 'a checkout url that is not one');
+    }
+    if (checkout.protocol !== 'https:' || checkout.hostname !== 'checkout.stripe.com') {
+      throw badAnswer(200, `a checkout url that is not Stripe's (${checkout.protocol}//${checkout.hostname})`);
+    }
+    return { id: answer.id, url: checkout.href };
+  }
+
+  async topUpPaid(session: string, accountId: string, topUpId: string, deadline?: { at: number }): Promise<boolean> {
+    const answer = await this.call(`/v1/accounts/${encodeURIComponent(accountId)}/topups/${encodeURIComponent(topUpId)}`, 'GET', undefined, session, false, false, deadline) as { paid?: unknown };
+    if (typeof answer.paid !== 'boolean') throw badAnswer(200, 'nothing about the payment');
+    return answer.paid;
   }
 
   async accounts(session: string, deadline?: { at: number }): Promise<AccountRow[]> {

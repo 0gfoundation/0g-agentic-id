@@ -91,6 +91,14 @@ export function opener(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Pl
 type Open = (cmd: string, args: string[]) => void;
 const spawnOpen: Open = (cmd, args) => { spawn(cmd, args, { stdio: 'ignore', detached: true }).on('error', () => {}).unref(); };
 
+/** Opens a web page in the browser that this person always uses. False: nobody can see one here. */
+export function openPage(url: string, how = opener(), open = spawnOpen): boolean {
+  // `start` is a shell's, and a shell would run what follows an `&`.
+  if (!how || !url.startsWith('https://') || (how[0] === 'cmd' && /[&|<>^"]/.test(url))) return false;
+  open(how[0], [...how[1], url]);
+  return true;
+}
+
 // What the browser service (sealed/images/harness/browser: owner.mjs,
 // tools.mjs, auto.mjs, relay.mjs) writes into its tools' results, read here:
 //   a hand-off starting: its notice (owner.mjs noticeFor), a head line ("The

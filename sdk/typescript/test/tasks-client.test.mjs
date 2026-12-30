@@ -66,7 +66,7 @@ test('tasks: create, id taken, list, get, input, cancel, archive and the feed hi
       return json(200, task());
     });
   });
-  await new Promise((r) => srv.listen(0, r));
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
   try {
     const c = makeAgentClient({ base: `http://127.0.0.1:${srv.address().port}`, services: [], routes: HARNESS, token: 't' });
     const made = await c.createTask({ prompt: 'do it', metadata: { k: 'v' } });
@@ -119,7 +119,7 @@ test('tasks: images go with a task and its input as data URLs, only to an agent 
       return json(404, { error: { message: 'no' } });
     });
   });
-  await new Promise((r) => srv.listen(0, r));
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
   try {
     const c = makeAgentClient({ base: `http://127.0.0.1:${srv.address().port}`, services: [], routes: HARNESS, token: 't' });
     const images = [{ mediaType: 'image/png', data: 'iVBORw0KGgo=', name: 'shot.png' }];

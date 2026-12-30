@@ -15,12 +15,14 @@ Without a broker in the settings only the deposit way exists. Which way a sandbo
 `GET /config` shows `sandbox_broker: {app_id, url, signer}`. `signer` is `null` while the broker cannot be authenticated; the deposit way works meanwhile.
 
 ## What an owner needs
-- **A 0G account** with the wallet as one of its keys.
+- **A 0G account** that the wallet signs in to. This attestor opens none and binds none: that is for the application on top of it. `POST /sandbox-account` tells the wallet which account stands behind it and how it stands (below).
 - **A permission at the broker**: one signature that lets this attestor create, start, stop and delete sandboxes for the wallet until a date (`/sandbox-grant` with `way=account`). It can be taken back at any time; running sandboxes go on, and stopping and deleting always works.
 
 The wallet that signed the create is the *payer*. Only the payer starts the sandbox again. Whoever may stop the agent may stop its sandbox.
 
 **A highest price, signed with the create.** Every provider sets its own and may change it at any time, so the payer signs the most the sandbox may cost: `max_hourly_micros`, a whole number in millionths of a US dollar per hour. A create without it is refused before anything is sent. What an agent costs now is shown by `GET /sandbox-offer?snapshot=<name>`: the lowest hourly price among the providers a create could go to, the stopped price of the same one, and how many there are; without `snapshot` it answers this attestor's own. The api checks the listed providers itself, at its start and once a minute, so the first question after a restart does not have to wait for them. How much a running sandbox costs is in its owner's deployment view, in `placement.hourly_micros` and `placement.stopped_hourly_micros` — the price that its create locked for good, `null` when it is not known.
+
+**Which account stands behind a wallet.** `POST /sandbox-account` takes `{"sandbox_envelope": …}`, the wallet's own signed question to the broker: `action` `GET:/v1/account`, `body_sha256` of nothing, `provider` the `signer` of `/config`. The answer is the broker's, status and body: the account, whether the broker orders for it now (`serve`, `reason`), what is left, what runs. 403 `{"error":"unknown_key"}`: this wallet has no 0G account. An application asks this before it asks the wallet to pay that way.
 
 ## Tables
 | Table | Holds | When its rows are lost |
@@ -96,12 +98,14 @@ What the broker refuses later, while the worker is at it, stands in the agent's 
 `GET /config` 里有 `sandbox_broker: {app_id, url, signer}`。broker 暂时认证不了时 `signer` 是 `null`，押金方式照常工作。
 
 ## 主人需要什么
-- **一个 0G 账户**，并且钱包是账户的一把钥匙。
+- **一个 0G 账户**，并且用这个钱包能登录它。认证器不开户、不绑定，这些由上层应用来做。`POST /sandbox-account` 告诉钱包它背后是哪个账户、账户现在怎么样（见下文）。
 - **在 broker 上的一次授权**：签一次名，允许本认证器在某个日期之前替这个钱包创建、启动、停止和删除沙盒（`/sandbox-grant`，`way=account`）。授权随时可以撤回；撤回后正在运行的继续运行，停止和删除始终可用。
 
 签创建请求的钱包是*付款人*。只有付款人能再次启动这个沙盒；凡是有权停止智能体的人，都能停止它的沙盒。
 
 **签一个最高价。** 每家 provider 自己定价，随时可能改，所以付款人要把沙盒最多花多少钱签在请求里：`max_hourly_micros`，整数，单位是百万分之一美元每小时。缺了它，请求在发出之前就被拒绝。智能体现在多少钱，看 `GET /sandbox-offer?snapshot=<名字>`：给出能接单的 provider 里最低的每小时价格、同一家的停用价格、一共有几家；不带 `snapshot` 时看本认证器自己的那一个快照。api 启动时和之后每分钟都会自己把清单上的 provider 查一遍，所以重启后第一个来问价的人不用等。正在运行的沙盒多少钱，在主人的部署详情里：`placement.hourly_micros` 和 `placement.stopped_hourly_micros`，是创建时锁定的价格，查不到时是 `null`。
+
+**钱包背后是哪个账户。** `POST /sandbox-account` 收 `{"sandbox_envelope": …}`，也就是钱包自己签给 broker 的一个问题：`action` 是 `GET:/v1/account`，`body_sha256` 是空内容的哈希，`provider` 是 `/config` 里的 `signer`。回答就是 broker 的回答，状态码和内容都照原样转回：是哪个账户、broker 现在肯不肯替它下单（`serve`、`reason`）、还剩多少、正在运行的有哪些。403 `{"error":"unknown_key"}` 表示这个钱包没有 0G 账户。应用先问这个，再让钱包选这种付款方式。
 
 ## 数据表
 | 表 | 存什么 | 行丢了会怎样 |

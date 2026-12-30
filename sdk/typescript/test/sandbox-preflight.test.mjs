@@ -218,3 +218,44 @@ test('an account-way stop needs no grant, as before', async () => {
     assert.equal(e, null, 'the stop went through with no grant at all');
   });
 });
+
+test('a deploy asks its questions at the same time, and names the first one that is answered no', async () => {
+  await withServer({ broker: false }, async (s) => {
+    let unacked = false;
+    const ag = agAt(s.port, { acked: () => !unacked });
+    let atOnce = 0;
+    let most = 0;
+    const slowly = async (answer) => {
+      atOnce += 1;
+      most = Math.max(most, atOnce);
+      await new Promise((r) => setTimeout(r, 40));
+      atOnce -= 1;
+      return answer();
+    };
+    const chain = ag['ctx'].publicClient;
+    ag['ctx'].publicClient = {
+      readContract: (q) => slowly(() => chain.readContract(q)),
+      getCode: () => slowly(() => undefined),
+    };
+    let left = 10n ** 18n;
+    ag.agent['attestor'].getEffectiveBalance = () => slowly(() => ({ availableWei: left }));
+    const deploy = () => ag.agent.deploy({ name: 'a', description: 'd', inference: { provider: '0g-compute', model: 'glm-5.3' }, sandbox: {} });
+    await deploy();
+    assert.ok(most >= 3, `${most} at once`);
+    const registry = () => s.seen.filter((r) => r.url.startsWith('/inference/providers') || r.url === '/config').length;
+    const before = registry();
+    await deploy();
+    assert.equal(registry(), before, 'what was read a moment ago stands');
+    [unacked, left] = [true, 0n];
+    await assert.rejects(deploy(), /not acknowledged/);
+    let balances = 0;
+    const read = ag.agent['attestor'].getEffectiveBalance;
+    ag.agent['attestor'].getEffectiveBalance = () => { balances += 1; return read(); };
+    ag['ctx'].account = { ...ag['ctx'].account, type: 'json-rpc' };
+    await assert.rejects(deploy(), /not acknowledged/);
+    assert.equal(balances, 0, 'a person is not asked to sign for a deploy that is refused anyway');
+    unacked = false;
+    await assert.rejects(deploy(), /sandbox balance/);
+    assert.equal(balances, 1);
+  });
+});

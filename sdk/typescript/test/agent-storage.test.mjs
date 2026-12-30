@@ -440,3 +440,100 @@ test('a 200 whose body has no state word is an error, and card_refused may carry
   assert.equal(card.storage, null);
   b.server.close();
 });
+
+const busyAttestor = (busy, onAccept = () => {}) => {
+  let hits = 0;
+  return mockAttestor({ 'POST /storage/account/accept': (json) => {
+    hits += 1;
+    onAccept(hits);
+    return hits <= busy ? json(409, { error: { code: 'storage_busy', message: 'one at a time' } }) : json(200, FULL_ANSWER);
+  } });
+};
+const impatient = async (port, timing, signMessage) => {
+  const { AgentStorage } = await loadOnce();
+  return new AgentStorage({ attestorUrl: `http://127.0.0.1:${port}`, account: ACCOUNT, walletClient: { signMessage }, chain: { id: 16602 } }, timing);
+};
+const acceptsOf = (a) => a.seen().filter((r) => r.path === '/storage/account/accept').map((r) => r.headers['x-auth-message']);
+
+test('a busy attestor is asked again with the one signature, for as long as the limit says', async (t) => {
+  const real = Date.now;
+  let ahead = 0;
+  Date.now = () => real() + ahead;
+  t.after(() => { Date.now = real; });
+  const signed = [];
+  const sign = ({ message }) => { signed.push(message); return ACCOUNT.signMessage({ message }); };
+  const a = await busyAttestor(3);
+  assert.equal((await (await impatient(a.port, { busyRetryMs: 5, busyLimitMs: 60_000 }, sign)).accept(SEAL, 'off-1')).state, 'active');
+  assert.equal(signed.length, 1, `signed once (${JSON.stringify(signed)})`);
+  assert.deepEqual(acceptsOf(a), Array(4).fill(signed[0]), 'three busy answers, then the good one');
+  a.server.close();
+
+  // Every answer takes 20 s of the clock: the limit, and a deadline, are passed at the third one.
+  for (const limited of ['by its limit', 'by a deadline']) {
+    const b = await busyAttestor(100_000, () => { ahead += 20_000; });
+    const timing = { busyRetryMs: 5, busyLimitMs: limited === 'by its limit' ? 30_000 : 3_600_000 };
+    const opts = limited === 'by a deadline' ? { deadline: { at: Date.now() + 50_000 } } : {};
+    const err = await (await impatient(b.port, timing, sign)).accept(SEAL, 'off-1', opts).then(() => null, (e) => e);
+    assert.equal(err?.code, 'storage_busy', `${limited}: ${err}`);
+    assert.equal(acceptsOf(b).length, 3, limited);
+    b.server.close();
+  }
+});
+
+test('a pause that would last past the deadline is not begun', async () => {
+  const a = await busyAttestor(100_000);
+  const ag = await impatient(a.port, { busyRetryMs: 5_000, busyLimitMs: 3_600_000 }, ({ message }) => ACCOUNT.signMessage({ message }));
+  const began = performance.now();
+  const err = await ag.accept(SEAL, 'off-1', { deadline: { at: Date.now() + 3_000 } }).then(() => null, (e) => e);
+  assert.equal(err?.code, 'storage_busy', String(err));
+  assert.ok(performance.now() - began < 2_500, 'it did not wait');
+  a.server.close();
+});
+
+test('a deadline that passes while a busy attestor is given its pause leaves the word it gave last', async (t) => {
+  const real = Date.now;
+  const timeout = globalThis.setTimeout;
+  let ahead = 0;
+  Date.now = () => real() + ahead;
+  globalThis.setTimeout = (fn, ms, ...rest) => timeout((...a) => { if (ms === 7) ahead += 60_000; fn(...a); }, ms, ...rest);
+  t.after(() => { Date.now = real; globalThis.setTimeout = timeout; });
+  const a = await busyAttestor(100_000);
+  const ag = await impatient(a.port, { busyRetryMs: 7, busyLimitMs: 3_600_000 }, ({ message }) => ACCOUNT.signMessage({ message }));
+  const err = await ag.accept(SEAL, 'off-1', { deadline: { at: Date.now() + 30_000 } }).then(() => null, (e) => e);
+  assert.equal(err?.code, 'storage_busy', String(err));
+  assert.equal(acceptsOf(a).length, 1);
+  a.server.close();
+});
+
+test('a signature that has grown old at the wallet is not sent a second time: the accept is signed anew', async (t) => {
+  const real = Date.now;
+  let ahead = 0;
+  Date.now = () => real() + ahead;
+  t.after(() => { Date.now = real; });
+  const signed = [];
+  const a = await busyAttestor(1);
+  const ag = await impatient(a.port, { busyRetryMs: 5, busyLimitMs: 60_000 }, ({ message }) => {
+    if (!signed.length) ahead += 250_000;
+    signed.push(message);
+    return ACCOUNT.signMessage({ message });
+  });
+  assert.equal((await ag.accept(SEAL, 'off-1')).state, 'active');
+  assert.equal(signed.length, 2, JSON.stringify(signed));
+  assert.deepEqual(acceptsOf(a), signed);
+  const age = Math.floor(Date.now() / 1000) - Number(signed[1].split(':')[2]);
+  assert.ok(age < 60, `the second one is ${age} s old`);
+  a.server.close();
+});
+
+test('a deadline ends the attempts of a call, and grows by what the wallet takes to sign', async () => {
+  const a = await mockAttestor({ 'GET /storage/account': okAnswer });
+  const ag = await impatient(a.port, {}, async ({ message }) => { await new Promise((r) => setTimeout(r, 120)); return ACCOUNT.signMessage({ message }); });
+  const deadline = { at: Date.now() + 60 };
+  const before = deadline.at;
+  assert.equal((await ag.status(SEAL, { deadline })).state, 'active');
+  assert.ok(deadline.at - before >= 110, `${deadline.at - before} ms added`);
+  const over = await (await agAt(a.port)).status(SEAL, { deadline: { at: Date.now() - 1000 } }).then(() => null, (e) => e);
+  assert.match(String(over), /the attestor did not answer in time/);
+  assert.equal(a.seen().length, 1, 'nothing is sent once it is over');
+  a.server.close();
+});

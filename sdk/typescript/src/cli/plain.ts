@@ -12,10 +12,10 @@ import { formatEther, parseEther } from 'viem';
 import { findViemError } from '../viemErrors';
 import { AccountRefusedError, SandboxSellerError } from '../SandboxSeller';
 import { StorageCardMissingError, StorageRefusedError, StorageCardRefusedError } from '../AgentStorage';
-import { storageCardMissingWords, storageReasonWords } from '../StorageWords';
+import { storageCardMissingWords, storageReasonWords } from './storageWords';
 import { SandboxGrantSupersededError } from '../SandboxGrant';
 import { SandboxGrantMissingError } from '../SandboxGrant';
-import { CliError, cmdStep, lifecycleTo, shellStep, shellTo, type ErrorCode } from './errors';
+import { agentRefAtHand, CliError, cmdStep, lifecycleTo, shellStep, shellTo, type ErrorCode } from './errors';
 
 /** An error as the owner reads it. */
 export interface Plain {
@@ -179,20 +179,26 @@ function httpFields(e: unknown): { status: number; what: string; body: string } 
  * plain; a viem error becomes its one sentence; an SDK error carrying an HTTP
  * answer becomes what the server said, in one line.
  */
-export function explainError(e: unknown): Plain {
+export function explainError(e: unknown, o: { now?: number } = {}): Plain {
   if (e instanceof StorageCardMissingError) {
-    const words = storageCardMissingWords(e.state, { id: '<id>' });
-    return { code: 'STORAGE_CARD_MISSING', message: words.lead, remedy: words.helps.join(' · ') };
+    const words = storageCardMissingWords(e.state, { id: agentRefAtHand() });
+    return { code: 'STORAGE_CARD_MISSING', message: words.lead, remedy: words.helps.join(' · ') || undefined };
   }
   if (e instanceof StorageRefusedError) {
-    const words = storageReasonWords(e.reason, { id: '<id>', resetsAt: e.resetsAt, whose: e.whose });
+    const words = storageReasonWords(e.reason, { id: agentRefAtHand(), resetsAt: e.resetsAt, whose: e.whose, now: o.now });
     return { code: 'STORAGE_REFUSED', message: words.lead, remedy: words.helps.join(' · ') || undefined };
   }
   if (e instanceof StorageCardRefusedError) {
-    const words = storageReasonWords(e.reason, { id: '<id>' });
+    const words = storageReasonWords(e.reason, { id: agentRefAtHand() });
     return { code: 'STORAGE_CARD_REFUSED', message: words.lead, remedy: words.helps.join(' · ') || undefined };
   }
   if (e instanceof AccountRefusedError) {
+    if (e.reason === 'unknown_key') {
+      return { code: 'ACCOUNT_REFUSED', message: 'this wallet has no 0G account', remedy: 'run account: it opens one or adds this wallet to yours' };
+    }
+    if (e.reason === 'no_funds') {
+      return { code: 'ACCOUNT_REFUSED', message: 'this 0G account is empty', remedy: 'account topup' };
+    }
     return { code: 'ACCOUNT_REFUSED', message: `${e.message}${e.reason ? ` (reason: ${e.reason})` : ''}`, remedy: 'check the 0G account — its service said what it can and cannot pay for' };
   }
   if (e instanceof SandboxSellerError) {
@@ -257,11 +263,11 @@ export function explainError(e: unknown): Plain {
       remedy: shellTo(`retry 0x${failed[1].slice(2, 12)}`, 'resume it under the same identity'),
     };
   }
-  const late = /^waitForMint: seal (0x[0-9a-fA-F]{64}) not minted within (\d+)ms/.exec(msg);
+  const late = /^waitForMint: seal (0x[0-9a-fA-F]{64}) not minted within (\d+)ms(?:; its sandbox was refused: ([\s\S]+))?/.exec(msg);
   if (late) {
     return {
       code: 'TIMEOUT',
-      message: `agent 0x${late[1].slice(2, 12)} is not minted after ${Math.round(Number(late[2]) / 1000)} s`,
+      message: `agent 0x${late[1].slice(2, 12)} is not minted after ${Math.round(Number(late[2]) / 1000)} s${late[3] ? `, and its sandbox was refused: ${late[3].split('\n')[0].trim()}` : ''}`,
       remedy: `${cmdStep('list')} shows when it is`,
     };
   }

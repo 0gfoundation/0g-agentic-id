@@ -33,7 +33,7 @@ test('the agent card: an agent the 0G account pays for names it, no prepaid, no 
   assert.deepEqual(v.alerts, [], 'no alert about the sandbox balance or the deposit');
   const nothing = agentCardView({ agentId: '636', phase: 'running', card: { gasWei: 0n, prepaidWei: 0n, availableWei: 0n, runwayMin: 0 }, payFrom: '0g-account' });
   assert.equal(nothing.money, 'agent wallet 0 OG · sandbox paid from the 0G account');
-  assert.deepEqual(nothing.alerts, ['agent wallet low — its commits to chain may fail; /topup'], 'only what is about the agent, nothing about a deposit');
+  assert.deepEqual(nothing.alerts, ['agent wallet low — its uploads to 0G Storage may fail; /topup'], 'only what is about the agent, nothing about a deposit');
 });
 
 test('the agent card: an operator that pays comes first, on either purse', () => {

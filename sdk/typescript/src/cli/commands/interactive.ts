@@ -27,6 +27,7 @@ import type { AgentActivityDetail, AgentClient, AgentFile, AgentInboxMessage, Ag
 import type { ServeProof, SignatureRecord, TaskReveal } from '../../types';
 import { taskHashOf, requestUriCandidates } from '../../taskHash';
 import { AGENT_FRAMEWORK } from '../../AttestorClient';
+import { RowWatch } from '../../RowWatch';
 import { buildClient, probeAttestor } from '../sdk';
 import { saveProof, listProofs, removeProof, toServeProof, ticketDisposition, ticketRedeemable, type SavedProof } from '../proofs';
 import { CliError, cancelled, cmdStep, currentSurface, isCancelled, setAgentAtHand, setSurface, shellStep, shellTo } from '../errors';
@@ -44,7 +45,8 @@ import { loadKey, saveKey, normalizeKey, saveApiKey, loadConfig, saveConfig, con
 import { parseAgentRef, refMatchesSeal, type AgentRef } from '../ref';
 import { MAX_SUBAGENT_MODELS, subagentSibling, applyAssignments, fillSubagentModels, assertModelFitsFramework, assertModelPresent, touchesModel, assertSubagentDefaultOffered, assertOthersFitFramework, assertVersionsFitFramework, frameworkNeedsToolModels, isHarnessFramework, renderListedVersions, renderSettings, renderVersionsLine, settingsArgs } from '../settings';
 import { answerPending, cachedCredNames, CRED_KEYS, CRED_PRESETS, credOp, credOwnerOp, ensureModelKey } from '../credentials';
-import { mayGoKeyless, pickModelKey, replKeyPrompt, resetModelKey } from '../modelkey';
+import { keepConnections, placesOf, warmer } from '../warm';
+import { imagesReadTheSet, mayGoKeyless, pickModelKey, replKeyPrompt, resetModelKey } from '../modelkey';
 import { SettingsConflictError, THINKING_LEVELS, type SettingsDoc, type ThinkingLevel } from '../../Settings';
 import { splitHead, tokenize } from '../tokenize';
 import { completePath, describeStaged, findDroppedFiles, prepareAttachments, stageDropped, stageFile, type Staged } from '../attach';
@@ -57,11 +59,18 @@ import { mergeEnded, type MergeStatus } from '../../UpstreamMerge';
 import { listInferenceProviders, type InferenceProvider, changesProvider } from '../../Providers';
 import { MODEL_KEY_PREFIX } from '../../Credentials';
 import { elapsedText, pickTurnWord, stepTokens, tokensText } from '../turnWords';
-import { configuredInferenceKey, requireConfiguredInferenceKey, resetInferencePlan, applyResetInference, readDeploymentFacts, requiresProviderReset, deployWithInference } from '../inference';
-import { burnAndRunway, ensureAccountPermission, parsePayArg, pickPayFrom, agentUrlOf, accountDaysToValidUntil, accountPriceLine, accountPhasePrice, accountAgentsPriceLine, usdPerHour } from '../payFrom';
-import { storageWarningWords } from '../../StorageWords';
-import { storageOp, askStorageCardAtDeploy, cardBeforeStart, walletPaysSaves } from '../storage';
+import { configuredInferenceKey, requireConfiguredInferenceKey, resetInferencePlan, applyResetInference, factsAsked, requiresProviderReset, deployWithInference } from '../inference';
+import { burnAndRunway, canPayNow, ensureAccountPermission, parsePayArg, pickPayFrom, agentUrlOf, accountDaysToValidUntil, accountPriceLine, accountPhasePrice, accountAgentsPriceLine, usdPerHour, dollars, readWhoPays, within, type WhoPaysReads } from '../payFrom';
+import { accountServiceOf, giveCard, signInGiver } from '../account/cards';
+import type { AccountIo } from '../account/io';
+import { accountBehind, OPENED, signsInToAccount } from '../account/setup';
+import { addedMicros, topUp } from '../account/topup';
+import { accountWaySteps } from '../account/wizard';
+import type { AccountServiceWallet } from '../account/service';
+import { storageOp, askStorageCardAtDeploy, cardBeforeStart, dataMovedOf, walletPaysSaves, whereDecides } from '../storage';
 import { accountServiceFromEnv } from '../storage';
+import { storageWarningWords, storageWatchWords } from '../storageWords';
+import { momentWords } from '../moment';
 import type { AgentStorageStatus } from '../../AgentStorage';
 import { grantCoversAction } from '../../SandboxGrant';
 
@@ -822,6 +831,8 @@ export interface AgentCardData {
   /** The container's last warning report, and when it was made. */
   warning?: string | null;
   warningAt?: string;
+  /** How the storage card stands, as the listing row carries it (null: not read). */
+  storage?: { state: string; endsAt: number | null } | null;
   lastRefused?: import('../../AgenticID').LastRefused | null;
   hourlyMicros?: number | null;
   stoppedHourlyMicros?: number | null;
@@ -862,6 +873,16 @@ export function commitAlert(warning: string, topped: boolean, card = false): str
 
 export const shortAddress = (a: string): string => (a.length > 12 ? `${a.slice(0, 6)}…${a.slice(-4)}` : a);
 
+/** The wallet line of an agent's own balance: what it pays on its own. A
+ *  card in force, its saves need none of it; on the old storage its wallet
+ *  pays only the uploads to 0G Storage (since 0.7.0 AgentDNA pays its
+ *  commits to chain). Exported for the tests. */
+export function walletPaysLine(walletPaysSaves: boolean | undefined): string {
+  return walletPaysSaves === false
+    ? 'agent — its own wallet; from its first start with a card on, its saves need none of it: the card pays the storage, AgentDNA the chain\n'
+    : 'agent — its own wallet, pays only the uploads to 0G Storage\n';
+}
+
 export function agentCardView(c: { agentId: string; phase: string; failure?: string; stale?: boolean; card?: AgentCardData; now?: number; operator?: string | null; payFrom?: '0g-account' | 'deposit' | null }): InkCard {
   const d = c.card ?? {};
   const running = c.phase === 'running';
@@ -881,7 +902,7 @@ export function agentCardView(c: { agentId: string; phase: string; failure?: str
   if (!running && c.failure && c.phase !== 'failed') alerts.push(`last error: ${c.failure}`);
   const cardPays = d.walletPaysSaves === false;
   const low = !cardPays && d.gasWei != null && d.gasWei < LOW_GAS_WEI;
-  const lowLine = 'agent wallet low — its commits to chain may fail; /topup';
+  const lowLine = 'agent wallet low — its uploads to 0G Storage may fail; /topup';
   if (d.warning) {
     // The container's last report can be older than the balance read: a
     // wallet topped up since clears it at the agent's next commit.
@@ -1085,6 +1106,16 @@ const rememberAgentIds = (rows: Array<{ agentId?: unknown; sealId?: string }>): 
   if (ids.length) knownAgentIds = [...new Set(ids)];
   for (const r of rows) if (r.sealId && r.agentId !== undefined && r.agentId !== null) knownSeals.set(String(r.agentId), r.sealId);
 };
+type PayWay = '0g-account' | 'deposit';
+interface OwnAgent { agentId: string | undefined; sealId: `0x${string}`; sandboxId: string | null; payFrom: PayWay | null }
+let ownAgents: OwnAgent[] = [];
+const rememberMine = (rows: Awaited<ReturnType<AgenticID['agent']['listMyDeployments']>>): void => {
+  rememberAgentIds(rows);
+  ownAgents = rows.map((r) => ({
+    agentId: r.agentId === undefined || r.agentId === null ? undefined : String(r.agentId),
+    sealId: r.sealId, sandboxId: r.sandboxId ?? null, payFrom: r.payFrom ?? null,
+  }));
+};
 let runningNow: number | null = null;
 function noteRunning(rows: ReadonlyArray<{ phase: string; payFrom?: '0g-account' | 'deposit' | null }>): void {
   runningNow = burnAndRunway(rows as Array<{ phase: string; payFrom: '0g-account' | 'deposit' | null }>, 1n, null).depositRunning;
@@ -1132,13 +1163,15 @@ let chatModelIds: string[] = [];
 let completionProvider = '0g-compute';
 const providerModelIds: Record<string, string[]> = {};
 let knownProviders: InferenceProvider[] = listInferenceProviders();
+/** How long the providers read last do for a list and its questions; what is signed reads them anew. */
+const PROVIDERS_STAND_MS = 60_000;
 function prefetchModelIds(ag: AgenticID): void {
   completionProvider = loadConfig().inferenceProvider ?? '0g-compute';
   chatModelIds = providerModelIds[completionProvider] ?? [];
-  ag.agent.refreshProviders().then((providers) => {
+  ag.agent.refreshProviders({ maxAgeMs: PROVIDERS_STAND_MS }).then((providers) => {
     knownProviders = providers;
     for (const provider of providers) {
-      ag.agent.listModelCaps({ provider: provider.id }).then((caps) => {
+      cachedModelCaps(ag, provider.id).then((caps) => {
         providerModelIds[provider.id] = caps.filter((m) => m.chat).map((m) => m.id);
         if (provider.id === completionProvider) chatModelIds = providerModelIds[provider.id];
       }).catch(() => { /* completion must not block the prompt */ });
@@ -1405,7 +1438,7 @@ import { cellText, cleanCell, cleanStream, listCells, listHeader, listLayout, ow
 import { CONT_PROMPT, LiveTurn, PlainTurn, fitRow, liveKeys, textCols, wrapProse, wrapText, wrapWords, type LiveInput, type LiveState, type TurnView } from '../livePrompt';
 import { INK_PROMPT, pushScreen, MIN_COLS, MIN_ROWS, inkLoadError, loadInk, openInkScreen, type InkCard, type InkScreen, type Key as InkKey } from '../inkView';
 import { ownerRows, replyRows, toolName, toolRows, type ToolCallView } from '../transcript';
-import { fullResults, onBrowserHandoff } from '../handoff';
+import { fullResults, onBrowserHandoff, openPage } from '../handoff';
 import { makeWorkWatch, waitsOnOwner, type WaitingRecord } from '../taskNotices';
 import { OUTBOX_POLL_MS, makeOutboxSync, renderOutboxEvent, supportsHyperlinks, tildePath, type OutboxSync } from '../outboxSync';
 
@@ -1866,14 +1899,19 @@ export function lineQueue(
       stashed = null;
     }
     // What was entered during a turn answers no question asked after it (on
-    // a terminal): it waits for the prompt. What was typed ahead otherwise does.
+    // a terminal): it waits for the prompt. What was typed ahead otherwise
+    // does, but not a bare Enter: nobody has seen yet what it would agree to.
     const next = (): Entry | undefined => {
       // A secret's question takes nothing typed ahead (an Enter pressed while
       // it was not up yet would answer it empty): it stays for the prompt.
       if (fresh) return undefined;
       if (kind !== 'q' || !multiline()) return pending.shift();
-      const at = pending.findIndex((e) => !e.during);
-      return at < 0 ? undefined : pending.splice(at, 1)[0];
+      for (let at = 0; at < pending.length;) {
+        if (pending[at].during) { at += 1; continue; }
+        const [e] = pending.splice(at, 1);
+        if (e.text.trim()) return e;
+      }
+      return undefined;
     };
     for (let buffered = next(); buffered !== undefined; buffered = next()) {
       const refused = accepts({ kind, q }, buffered);
@@ -2179,7 +2217,7 @@ async function showConversation(s: Session, prefetched?: ReturnType<typeof readC
 }
 
 /** The agent's card read again: its balances and the container's last warning (each left as it was when its read fails). */
-async function operatorOf(s: Session): Promise<string | null> {
+async function operatorOf(s: Pick<Session, 'ag' | 'sealId' | 'operator'>): Promise<string | null> {
   if (s.operator !== undefined) return s.operator;
   try {
     const st = await s.ag.agent.getOperator(s.sealId);
@@ -2200,25 +2238,23 @@ async function operatorRuns(s: Session): Promise<boolean> {
 /**
  * Whether the agent's own wallet pays for its saves. The row says how its card
  * stands, not whether its data has moved: that is asked where the answer
- * matters (a low wallet, /balance), once for each state and phase, and not
- * again once it has, as the data never goes back. Exported for the tests.
+ * matters (a low wallet, /balance, no card), once for each state and phase, and
+ * not again once it has, as the data never goes back. Exported for the tests.
  */
 export async function noteWhoPaysSaves(s: Pick<Session, 'ag' | 'sealId' | 'phase' | 'card' | 'dataMoved'>, storage: { state: string } | null, always = false): Promise<void> {
   const card = (s.card ??= {});
   const at = `${storage?.state} ${s.phase}`;
   const low = card.gasWei != null && card.gasWei < LOW_GAS_WEI;
-  if (storage && storage.state !== 'active' && (always || low) && !s.dataMoved?.needed && s.dataMoved?.at !== at) {
-    const needed = await Promise.race([
-      s.ag.storage.status(s.sealId).then((r) => r.needed, () => null),
-      new Promise<null>((resolve) => { setTimeout(() => resolve(null), 4_000).unref(); }),
-    ]);
+  if (storage && storage.state !== 'active' && (always || low || whereDecides(storage.state)) && !s.dataMoved?.needed && s.dataMoved?.at !== at) {
+    const needed = await dataMovedOf(s.ag, s.sealId);
     if (needed !== null) s.dataMoved = { at, needed };
   }
   const known = s.dataMoved?.needed || s.dataMoved?.at === at ? s.dataMoved?.needed : null;
   card.walletPaysSaves = walletPaysSaves(storage, known);
 }
 
-async function readCard(s: Session, whoPays = false): Promise<void> {
+/** Exported for the tests. */
+export async function readCard(s: Pick<Session, 'ag' | 'agentId' | 'sealId' | 'phase' | 'card' | 'dataMoved' | 'operator' | 'payFrom' | 'payer'>, whoPays = false): Promise<void> {
   if (!/^\d+$/.test(s.agentId)) return;
   const [rc, mine] = await Promise.all([
     s.ag.agent.runtimeCosts(BigInt(s.agentId)).catch(() => null),
@@ -2228,7 +2264,7 @@ async function readCard(s: Session, whoPays = false): Promise<void> {
   const card = (s.card ??= {});
   const avail = rc ? await availableBalance(s.ag) : null;
   if (rc) { card.gasWei = rc.sealGasWei; card.prepaidWei = rc.prepaidBalanceWei; card.availableWei = avail; card.runwayMin = accountRunway(rc, undefined, avail); }
-  if (mine !== undefined) { card.warning = mine ? warningOf(mine.containerStatus) : null; card.warningAt = mine?.containerStatus?.at; }
+  if (mine !== undefined) { card.warning = mine ? warningOf(mine.containerStatus, s.agentId) : null; card.warningAt = mine?.containerStatus?.at; card.storage = mine ? mine.storage : null; }
   if (mine !== undefined && mine) { card.lastRefused = mine.lastRefused; }
   if (mine !== undefined && mine) {
     s.payFrom = mine.payFrom ?? null;
@@ -2245,6 +2281,14 @@ function printCardPlain(s: Session): void {
   const v = agentCardView({ agentId: s.agentId, phase: s.phase, failure: s.failure, stale: s.stale, card: s.card, operator: s.operator, payFrom: s.payFrom });
   out(`● ${v.title} · ${v.status} · ${v.money}\n`);
   for (const a of v.alerts) out(`⚠ ${a}\n`);
+}
+
+/** The main conversation, asked for before the session's screen is there to show it. */
+function conversationAhead(s: Session): ReturnType<typeof readConversationKept> | undefined {
+  if (!s.client?.sessionMessages) return undefined;
+  const reading = readConversationKept(s.client, `${s.agentId}:owner-chat`, 'owner-chat');
+  reading.catch(() => undefined);
+  return reading;
 }
 
 /** A session switch: a new screen with that session's conversation (and, at the plain prompt, the agent's card under it). */
@@ -2322,6 +2366,8 @@ interface Session {
   sealId: `0x${string}`;
   agentId: string;
   agentSeal?: `0x${string}`; // for /topup; from deploy//hello, else read from chain on demand
+  /** Asked for as the agent was connected ({@link conversationAhead}): what its screen opens with. */
+  conversation?: ReturnType<typeof readConversationKept>;
   operator?: string | null;
   payFrom?: '0g-account' | 'deposit' | null;
   payer?: `0x${string}` | null;
@@ -3108,7 +3154,13 @@ async function connectSession(s: Session, url: string): Promise<void> {
   // /hello's proof envelope, which a container without VERIFIED_FEEDBACK_ADDR
   // does not emit — and without it the handle would lose owner reauth.
   const agentId = /^\d+$/.test(s.agentId) ? BigInt(s.agentId) : undefined;
-  s.client = await s.ag.agent.client(url, { instanceId: clientInstanceId, agentId });
+  // A /hello signed by the agent's key on chain says at once that the URL is
+  // the agent's; without one the chain's card has to name the URL.
+  const proven = agentId === undefined ? undefined
+    : await s.ag.agent.client(agentId, { instanceId: clientInstanceId, known: { url } }).catch(() => undefined);
+  s.client = proven && new URL(proven.base).origin === new URL(url).origin
+    ? proven : await s.ag.agent.client(url, { instanceId: clientInstanceId, agentId });
+  s.agentSeal ??= s.client.identity?.agentSeal;
   s.phase = 'running';
   // Take the single-driver seat (WeChat: the new login just wins; whoever
   // held it is told on their next message). Best-effort — a pre-seat
@@ -3156,7 +3208,7 @@ function proxyAddrOf(attestorUrl: string): Promise<string | undefined> {
     p = fetch(`${attestorUrl}/config`)
       .then((r) => r.json())
       .then((c) => (c as { sandbox_proxy_addr?: string }).sandbox_proxy_addr)
-      .catch(() => undefined);
+      .catch(() => { proxyAddrCache.delete(attestorUrl); return undefined; });
     proxyAddrCache.set(attestorUrl, p);
   }
   return p;
@@ -3280,23 +3332,59 @@ export async function lifecycleBaseline(attestorUrl: string, sealId: `0x${string
   }
 }
 
+/** A row read longer ago than this, e.g. before a question was answered, is read again. */
+const BASELINE_STANDS_MS = 5_000;
+
+/** The row before a request ({@link lifecycleBaseline}), read while `ready`
+ *  checks whether the request may go out. Null when it may not. */
+export async function baselineWhile(ready: () => Promise<boolean>, attestorUrl: string, sealId: `0x${string}`, asked?: AskedAhead): Promise<LifecycleBaseline | null> {
+  const began = asked?.at ?? Date.now();
+  const early = asked ? asked.row.then((row) => row && baselineOf(row)) : lifecycleBaseline(attestorUrl, sealId).catch(() => null);
+  if (!(await ready())) return null;
+  const row = await early;
+  return row && Date.now() - began < BASELINE_STANDS_MS ? row : lifecycleBaseline(attestorUrl, sealId);
+}
+
 function readLifecycleRow(attestorUrl: string, sealId: `0x${string}`): Promise<LifecycleBaseline | null> {
   return fetch(`${attestorUrl}/deployment/${sealId}`, { signal: AbortSignal.timeout(10_000) })
-    .then(async (res) => {
-      if (!res.ok) return null;
-      const d = (await res.json()) as {
-        sandbox_id?: string; container_stage?: { state?: string; at?: string };
-        last_provision_error?: string | null; last_provision_error_at?: string | null;
-      };
-      const at = Date.parse(d.container_stage?.at ?? '');
-      return {
-        at: Number.isFinite(at) ? at : undefined,
-        state: d.container_stage?.state,
-        sandboxId: d.sandbox_id,
-        refusedAt: typeof d.last_provision_error_at === 'string' ? d.last_provision_error_at : null,
-      };
-    })
+    .then(async (res) => (res.ok ? baselineOf((await res.json()) as Record<string, unknown>) : null))
     .catch(() => null);
+}
+
+function baselineOf(row: Record<string, unknown>): LifecycleBaseline {
+  const d = row as { sandbox_id?: string; container_stage?: { state?: string; at?: string }; last_provision_error_at?: string | null };
+  const at = Date.parse(d.container_stage?.at ?? '');
+  return {
+    at: Number.isFinite(at) ? at : undefined,
+    state: d.container_stage?.state,
+    sandboxId: d.sandbox_id,
+    refusedAt: typeof d.last_provision_error_at === 'string' ? d.last_provision_error_at : null,
+  };
+}
+
+export interface AskedAhead { at: number; row: Promise<Record<string, unknown> | null>; way: PayWay | null }
+
+async function askAhead(
+  ag: AgenticID, op: 'start' | 'reset', agent: { sealId: `0x${string}`; sandboxId?: string | null; payFrom?: PayWay | null }, given: PayWay | null = null,
+): Promise<AskedAhead> {
+  const way = given ?? (agent.sandboxId ? agent.payFrom ?? 'deposit' : (await brokerOf(ag).catch(() => undefined)) === null ? 'deposit' : null);
+  return { ...ag.lookAhead(op, { sealId: agent.sealId, payFrom: way }), way };
+}
+
+function ownAgentNamed(input: string): OwnAgent | undefined {
+  try {
+    return pickRow(parseAgentRef(input), input, ownAgents);
+  } catch {
+    return undefined;
+  }
+}
+
+function wayGiven(arg: string | undefined): PayWay | null {
+  try {
+    return parsePayArg(arg);
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -3321,9 +3409,11 @@ export async function pollRunning(
   signal?: AbortSignal,
   opts: { baseline?: LifecycleBaseline; intervalMs?: number; request?: 'start' | 'reset' } = {},
 ): Promise<{ url: string }> {
-  const { baseline, intervalMs = 4000, request } = opts;
+  const { baseline, intervalMs = 1000, request } = opts;
   const deadline = Date.now() + timeoutMs;
   const t0 = Date.now();
+  const watch = new RowWatch(`${attestorUrl}/deployment/${sealId}`, intervalMs);
+  void proxyAddrOf(attestorUrl);
   let lastPhase = 'contacting attestor';
   let lastShown = '';
   // Whether the request has visibly started: a fresh `submitted` stage, a new
@@ -3354,13 +3444,11 @@ export async function pollRunning(
       }, 1000)
     : null;
   try {
-  // The DETAIL endpoint carries no `url` field (only the listing does), so a
-  // running agent's URL is constructed from its sandbox_id + the sandbox
-  // proxy address the attestor /config advertises.
-  const cfg = (await (await fetch(`${attestorUrl}/config`)).json().catch(() => ({}))) as { sandbox_proxy_addr?: string };
   for (;;) {
-    try {
-      const d = (await (await fetch(`${attestorUrl}/deployment/${sealId}`)).json()) as {
+    const row = await watch.look({ deadline, signal });
+    if (signal?.aborted) throw new WaitCancelled();
+    if (row) {
+      const d = row as {
         phase?: string; url?: string; sandbox_id?: string; sandbox_way?: string;
         agent_card?: { url?: string };
         container_stage?: { state?: string; reason?: string; at?: string };
@@ -3391,17 +3479,18 @@ export async function pollRunning(
           remedy: request === 'reset' ? `run \`reset ${agentId}\` again once the cause is fixed` : `run \`start ${agentId}\` again once the cause is fixed`,
         });
       }
-      const url = agentUrlOf(d, cfg.sandbox_proxy_addr ?? null) ?? undefined;
-      if (progressed && d.phase === 'running' && url) return { url };
+      if (progressed && d.phase === 'running') {
+        // The record names no `url` of its own: its card's or a preview's, else
+        // one made from the sandbox's id and the proxy GET /config names.
+        const url = agentUrlOf(d, null) ?? agentUrlOf(d, await proxyAddrOf(attestorUrl) ?? null);
+        if (url) return { url };
+      }
       const reason = d.container_stage?.state === 'failed' ? d.container_stage?.reason : undefined;
       if (progressed && (d.phase === 'failed' || reason)) {
         throw new CliError('UNKNOWN', `agent ${agentId} did not start: ${reason ?? `phase=${d.phase}`}`, {
           remedy: `run \`reset ${agentId}\` to recreate the container once the cause is fixed`,
         });
       }
-    } catch (e) {
-      if (e instanceof CliError) throw e;
-      // transient fetch error — keep polling until the deadline
     }
     if (Date.now() > deadline) {
       if (!progressed) {
@@ -3413,9 +3502,6 @@ export async function pollRunning(
         remedy: 'check `status` — provisioning can lag; retry the command when the phase moves',
       });
     }
-    if (signal?.aborted) throw new WaitCancelled();
-    await new Promise((r) => setTimeout(r, intervalMs));
-    if (signal?.aborted) throw new WaitCancelled();
   }
   } finally {
     if (ticker) clearInterval(ticker);
@@ -3792,8 +3878,8 @@ async function enterSession(s: Session, ask: (q: string) => Promise<string>, irq
 let switchTo: string | null = null;
 
 /** One of the owner's deployment rows as the manager shows it. */
-function homeAgentOf(r: { agentId: bigint | null; sealId: string; phase: string; name: string | null; containerStatus?: { at?: string } | null }): HomeAgent {
-  return { agentId: r.agentId, sealId: r.sealId, phase: r.phase, name: r.name, reportAt: r.containerStatus?.at ?? null };
+function homeAgentOf(r: { agentId: bigint | null; sealId: string; phase: string; name: string | null; containerStatus?: { at?: string } | null; storage?: { state: string; endsAt: number | null } | null }): HomeAgent {
+  return { agentId: r.agentId, sealId: r.sealId, phase: r.phase, name: r.name, reportAt: r.containerStatus?.at ?? null, storage: r.storage ?? null };
 }
 
 /**
@@ -3969,16 +4055,23 @@ export function subagentPicker(
   });
 }
 
-/** Providers' model catalogs read in this run, for MODEL_CAPS_TTL_MS: the picker opens at once the second time. */
-const modelCapsCache = new Map<string, { at: number; caps: Array<{ id: string; chat: boolean; tools: boolean }> }>();
+type ModelCaps = Array<{ id: string; chat: boolean; tools: boolean }>;
+/** Providers' model catalogs read with a client, for MODEL_CAPS_TTL_MS: the picker opens at once the second time. */
+const modelCapsCache = new WeakMap<AgenticID, Map<string, { at: number; caps: Promise<ModelCaps> }>>();
 const MODEL_CAPS_TTL_MS = 10 * 60_000;
 
 /** A provider's models with their capabilities: from the cache, else read (once more after a failure: the 0G router's catalog can take 9 s of the 10 s allowed). Rejects when both reads fail. */
-function cachedModelCaps(ag: AgenticID, provider: string): Promise<Array<{ id: string; chat: boolean; tools: boolean }>> {
-  const hit = modelCapsCache.get(provider);
-  if (hit && Date.now() - hit.at < MODEL_CAPS_TTL_MS) return Promise.resolve(hit.caps);
-  const read = (): Promise<Array<{ id: string; chat: boolean; tools: boolean }>> => ag.agent.listModelCaps({ provider });
-  return read().catch(() => read()).then((caps) => { modelCapsCache.set(provider, { at: Date.now(), caps }); return caps; });
+function cachedModelCaps(ag: AgenticID, provider: string): Promise<ModelCaps> {
+  let mine = modelCapsCache.get(ag);
+  if (!mine) modelCapsCache.set(ag, mine = new Map());
+  const cache = mine;
+  const hit = cache.get(provider);
+  if (hit && Date.now() - hit.at < MODEL_CAPS_TTL_MS) return hit.caps;
+  const read = (): Promise<ModelCaps> => ag.agent.listModelCaps({ provider, maxAgeMs: PROVIDERS_STAND_MS });
+  const made = { at: Date.now(), caps: read().catch(() => read()) };
+  cache.set(provider, made);
+  made.caps.catch(() => { if (cache.get(provider) === made) cache.delete(provider); });
+  return made.caps;
 }
 
 /** The hosts a provider's key is used on: its preset's (credentials.ts), else its endpoints'. */
@@ -4070,7 +4163,7 @@ async function chooseSubagentModels(ag: AgenticID, sealId: `0x${string}`, doc: S
   let providers: InferenceProvider[];
   let models: Array<string[] | null>;
   try {
-    providers = await ag.agent.refreshProviders().catch(() => knownProviders);
+    providers = await ag.agent.refreshProviders({ maxAgeMs: PROVIDERS_STAND_MS }).catch(() => knownProviders);
     if (!providers.some((p) => p.id === main)) providers = [...providers, { id: main, name: main, formats: [] } as InferenceProvider];
     // The attestor's providers: sealed resolves a subagent's provider through
     // the image's built-in registry, else through the attestor's signed one.
@@ -4258,7 +4351,15 @@ export async function run(ctx: CommandContext): Promise<void> {
   // readline and the line queue have (livePrompt.ts).
   process.stdin.prependListener('keypress', (_s, key) => liveKeys.before(key));
   process.stdin.on('keypress', (_s, key) => liveKeys.after(key));
+  keepConnections();
+  const warmUp = warmer(async () => {
+    const attestorUrl = ctx.env.attestorUrl;
+    if (!attestorUrl) return [];
+    const ag = await cachedClient?.ag;
+    return placesOf(attestorUrl, ag ? await ag.attestorConfig().catch(() => null) : null);
+  });
   process.stdin.on('keypress', (_s, key) => {
+    if (rl.terminal) warmUp();
     if (key?.name === 'escape') onEscape();
   });
   // One route for the keys on a terminal: the listeners above in their
@@ -4308,7 +4409,7 @@ export async function run(ctx: CommandContext): Promise<void> {
 async function myRow(ag: AgenticID, refInput: string): Promise<{ sealId: `0x${string}`; agentId: string; minted: boolean; phase: string; sandboxId?: string; framework?: string | null; payFrom?: '0g-account' | 'deposit' | null; placement?: { hourlyMicros: number | null; stoppedHourlyMicros: number | null } | null }> {
   const ref = parseAgentRef(refInput);
   const rows = await ag.agent.listMyDeployments();
-  rememberAgentIds(rows);
+  rememberMine(rows);
   const row = pickRow(ref, refInput, rows);
   if (!row) {
     // Say WHICH of the two things went wrong: the agent doesn't exist here,
@@ -4329,7 +4430,7 @@ async function myRow(ag: AgenticID, refInput: string): Promise<{ sealId: `0x${st
   return { sealId: row.sealId, agentId: minted ? String(row.agentId) : sealPrefixOf(row.sealId), minted, phase: row.phase ?? 'unknown', sandboxId: (row as { sandboxId?: string | null }).sandboxId ?? undefined, framework: (row as { framework?: string | null }).framework ?? null, payFrom: (row as { payFrom?: '0g-account' | 'deposit' | null }).payFrom ?? null, placement: (row as { placement?: { hourlyMicros: number | null; stoppedHourlyMicros: number | null } | null }).placement ?? null };
 }
 
-async function payWayRowOf(ag: AgenticID, sealId: `0x${string}`): Promise<{ sealId: `0x${string}`; sandboxId: string | null; payFrom: '0g-account' | 'deposit' | null }> {
+async function payWayRowOf(ag: Pick<AgenticID, 'agent'>, sealId: `0x${string}`): Promise<{ sealId: `0x${string}`; sandboxId: string | null; payFrom: '0g-account' | 'deposit' | null }> {
   try {
     return await ag.agent.deployment(sealId);
   } catch (e) {
@@ -4358,7 +4459,7 @@ function sealPrefixOf(sealId: string): string {
 // ── L1: manager REPL ─────────────────────────────────────────────────────────
 
 const L1_HELP =
-  'commands: list [--all] [--running] · use [id] · hello <id> [full] · call <id> · rate <id> · deploy · start/stop/reset <id> [pay=0g-account|deposit] · settings <id> · cred <id> · status <id> · account [allow <days>|revoke] · storage [id] [card [dollars]] · balance · deposit · withdraw · ack · login · whoami · doctor · providers · releases · help [command] · quit';
+  'commands: list [--all] [--running] · use [id] · hello <id> [full] · call <id> · rate <id> · deploy · start/stop/reset <id> [pay=0g-account|deposit] · settings <id> · cred <id> · status <id> · account [topup [dollars]|allow <days>|revoke] · storage [id] [card [dollars]] · balance · deposit · withdraw · ack · login · whoami · doctor · providers · releases · help [command] · quit';
 
 /** A `·`-separated list wrapped to `width` between items, never inside one. */
 export function fitItems(text: string, width: number | undefined): string {
@@ -4439,18 +4540,22 @@ const L1_HELP_FULL = `manager commands
   grant <id> <buyer>      seller: allow <buyer> to fork this agent (standard
                           policy only; a switch — revoke closes it again)
   revoke <id> <buyer>     seller: close the door for <buyer>
-  account [allow <days> | revoke]
-                          what this wallet lets AgentDNA pay for from its
-                          0G account, and until when: allow <days> (1 to
-                          366 days) permits create, start, stop and delete;
-                          revoke ends it — what runs goes on until it is
-                          stopped
-  storage [id] [card [dollars] [from=…]]
+  account [topup [dollars]|allow <days>|revoke]
+                          the 0G account behind this wallet: its money, what
+                          it spends and what AgentDNA may do with it; where
+                          there is none it opens one or adds the wallet to
+                          yours (questions first; Enter opens nothing).
+                          topup adds money by card; allow <days> (1 to 366)
+                          permits create, start, stop and delete; revoke
+                          ends that — what runs goes on until it is stopped
+  storage [id] [open | card [dollars] [from=…]]
                           your agents whose data sits on 0G Storage, paid by
                           a card from a 0G account; storage <id> shows one
-                          agent's card and offers; storage <id> card
-                          [dollars] gives the card or changes its amount
-                          (a question first; Enter gives nothing);
+                          agent's card and offers; storage <id> open makes
+                          its storage account when it has none and prints
+                          the line to send to whoever pays; storage <id>
+                          card [dollars] gives the card or changes its
+                          amount (a question first; Enter gives nothing);
                           storage offer <storage account id> [dollars]
                           [from=…] offers a card for somebody else's agent,
                           storage <id> accept <offer id> takes one
@@ -4490,7 +4595,7 @@ export function managerHelp(width?: number): string {
 const L1_HELP_GROUPS: ReadonlyArray<readonly [string, string]> = [
   ['agents', 'list [--all] [--running] · use [id] · status <id> · deploy · start/stop/reset <id> · retry <id> · settings <id> · cred <id> · clone <id> · transfer <id> <to>'],
   ['others', 'hello <id> · call <id> · rate <id> · authorizer <id> · grant/revoke <id> <buyer>'],
-  ['money', 'account [allow <days> | revoke] · storage [id] [card [dollars]] · balance · deposit · withdraw'],
+  ['money', 'account [topup [dollars]|allow <days>|revoke] · storage [id] [card [dollars]] · balance · deposit · withdraw'],
   ['setup', 'login · whoami · ack · doctor · providers · releases · quit'],
 ];
 
@@ -4550,7 +4655,7 @@ export function sessionHelpShort(width?: number): string {
 const HOME_AGENTS = 8;
 
 /** One of the owner's agents as the manager shows it (the home, the Ctrl-O drawer). */
-export interface HomeAgent { agentId: bigint | string | null; sealId: string; phase: string; name: string | null; /** Its container's last report to the attestor (ISO). */ reportAt?: string | null }
+export interface HomeAgent { agentId: bigint | string | null; sealId: string; phase: string; name: string | null; /** Its container's last report to the attestor (ISO). */ reportAt?: string | null; /** How its storage card stands, as the listing row carries it (null: not read). */ storage?: { state: string; endsAt: number | null } | null }
 
 /** A running agent whose container has not reported for longer than this is shown as quiet: sealed reports every 5 min (its heartbeat), and the attestor calls it stopped only after 15 min and a look at its sandbox. */
 const QUIET_AFTER_MS = 7 * 60_000;
@@ -4607,9 +4712,9 @@ export function homeRows(rows: readonly HomeAgent[] | null, o: { width: number; 
   return out;
 }
 
-export interface WalletCardData { nativeWei?: bigint; prepaidWei?: bigint; availableWei?: bigint; burnPerMinWei?: bigint; runwayMin?: number | null; depositRunning?: number; accountRunning?: number; total?: number }
+export interface WalletCardData { nativeWei?: bigint; prepaidWei?: bigint; availableWei?: bigint; burnPerMinWei?: bigint; runwayMin?: number | null; depositRunning?: number; accountRunning?: number; total?: number; accountMicros?: number | null }
 
-export function walletCardView(o: { host: string; wallet: string | null; ack: string; modelKey: boolean; notices: readonly string[]; data: WalletCardData; stale?: boolean; broker?: boolean }): InkCard {
+export function walletCardView(o: { host: string; wallet: string | null; ack: string; modelKey: boolean; notices: readonly string[]; data: WalletCardData; stale?: boolean; broker?: boolean; agents?: readonly (HomeAgent & { storage?: { state: string; endsAt: number | null } | null })[] | null; now?: number }): InkCard {
   const d = o.data;
   const title = `${o.wallet ? `wallet ${o.wallet.slice(0, 6)}…${o.wallet.slice(-4)}` : 'no wallet'} · ${o.host || 'no attestor'}`;
   let status = 'ready';
@@ -4628,7 +4733,16 @@ export function walletCardView(o: { host: string; wallet: string | null; ack: st
   if (d.prepaidWei !== undefined) {
     money.push(`prepaid ${cardOg(d.prepaidWei)}${d.availableWei !== undefined && d.availableWei < d.prepaidWei ? ` (available ${cardOg(d.availableWei)})` : ''}${runwayMin !== null ? ` ≈ ${runwayText(runwayMin)}` : ''}`);
   }
+  if (d.accountMicros != null) money.push(`0G account ${dollars(d.accountMicros)}`);
   const alerts: string[] = [];
+  const watch = (o.agents ?? []).map((a) => {
+    const id = a.agentId != null ? String(a.agentId) : `0x${a.sealId.slice(2, 12)}`;
+    const words = a.storage ? storageWatchWords({ id, state: a.storage.state, endsAt: a.storage.endsAt, now: o.now }) : null;
+    return words ? { at: a.storage?.endsAt ?? Number.POSITIVE_INFINITY, id, line: `agent ${id}${a.name ? ` · ${a.name}` : ''}: ${words}` } : null;
+  }).filter((w): w is { at: number; id: string; line: string } => w !== null)
+    .sort((x, y) => x.at - y.at || x.id.localeCompare(y.id));
+  for (const w of watch.slice(0, 3)) alerts.push(w.line);
+  if (watch.length > 3) alerts.push(`and ${watch.length - 3} more: storage`);
   if (o.stale) alerts.push('the attestor did not answer — balances as last read');
   if (d.availableWei !== undefined && d.availableWei < SPENDABLE_MIN_WEI
     && (!o.broker || (d.depositRunning ?? 0) > 0)) alerts.push(spentAlert(d.prepaidWei, d.availableWei));
@@ -4676,19 +4790,20 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
       if (!(ctx.env.privateKey ?? loadKey()) || !ctx.env.attestorUrl) return;
       try {
         const ag = await withWallet(ctx);
-        const [rows, est, native, avail, brokered] = await Promise.all([
+        const [rows, est, native, avail, brokered, mine0G] = await Promise.all([
           ag.agent.listMyDeployments(),
           ag.agent.estimateCosts().catch(() => null),
           ag.nativeBalance().catch(() => null),
           availableBalance(ag),
           ag.attestorConfig().then((c) => !!c.sandbox_broker).catch(() => false),
+          accountMoney(ag),
         ]);
-        rememberAgentIds(rows);
+        rememberMine(rows);
         noteRunning(rows);
         mine.rows = rows.map(homeAgentOf);
         const burn = burnAndRunway(rows, est?.costPerMinWei ?? 0n, avail ?? null);
         mine.broker = brokered;
-        mine.data = { nativeWei: native ?? undefined, prepaidWei: est?.prepaidBalanceWei ?? undefined, availableWei: avail ?? undefined, burnPerMinWei: burn.burnPerMin, runwayMin: burn.runway, depositRunning: burn.depositRunning, accountRunning: burn.accountRunning, total: rows.length };
+        mine.data = { nativeWei: native ?? undefined, prepaidWei: est?.prepaidBalanceWei ?? undefined, availableWei: avail ?? undefined, burnPerMinWei: burn.burnPerMin, runwayMin: burn.runway, depositRunning: burn.depositRunning, accountRunning: burn.accountRunning, total: rows.length, ...(mine0G !== undefined ? { accountMicros: mine0G } : {}) };
         mine.stale = false;
       } catch {
         mine.stale = true;
@@ -4703,6 +4818,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
   if (framed) {
     await openManagerInk(agentsEntered > 0 ? 'clear' : 'start', () => { void readMine(); });
     managerInk?.status('connecting…');
+    void readMine();
   } else if (process.stdout.isTTY && !process.env.NO_COLOR) {
     // Pixel splash (the avatar generator's panda) when the terminal can show
     // it; the plain box otherwise (pipes, NO_COLOR, dumb terminals).
@@ -4790,12 +4906,12 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
     scr.context = {
       agent: () => 'manager',
       counts: () => (mine.data.total !== undefined ? `${(mine.data.depositRunning ?? 0) + (mine.data.accountRunning ?? 0)} of ${mine.data.total} running` : ''),
-      card: () => walletCardView({ host: host(), wallet: cardWallet, ack, modelKey: cardModelKey, notices: cardNotices, data: mine.data, stale: mine.stale, broker: mine.broker }),
+      card: () => walletCardView({ host: host(), wallet: cardWallet, ack, modelKey: cardModelKey, notices: cardNotices, data: mine.data, stale: mine.stale, broker: mine.broker, agents: mine.rows }),
       keys: () => 'Tab completes · help · Ctrl-O picks an agent',
       commands: () => L1_WORDS,
     };
     scr.status('reading your agents…');
-    await Promise.race([readMine(), new Promise((r) => setTimeout(r, 8000).unref())]);
+    await Promise.race([mine.rows && Date.now() - mine.readAt < 3000 ? undefined : readMine(), new Promise((r) => setTimeout(r, 8000).unref())]);
     scr.status(null);
     const paint = { width: scr.rowWidth(), colors: !process.env.NO_COLOR };
     const b = (t: string): string => (paint.colors ? `\u001b[1m${t}\u001b[0m` : t);
@@ -4871,7 +4987,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
     // Quote-aware, so a value with a space in it (`settings 286
     // others='{"a": 1}'`) survives the way it does in a real shell.
     const [cmd, ...args] = line ? tokenize(line) : ['whoami'];
-    setAgentAtHand(cmd === 'cred' || cmd === 'settings' ? args[0] ?? null : null);
+    setAgentAtHand(['cred', 'settings', 'start', 'reset', 'retry'].includes(cmd) ? args[0] ?? null : null);
     if (cmd !== 'quit' && cmd !== 'exit') keysBackAtPrompt = keysAside();
     try {
       if (cmd === 'quit' || cmd === 'exit') { await closeManagerInk(); return; }
@@ -4906,20 +5022,18 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         let preferred = loadConfig().inferenceProvider ?? '0g-compute';
         try {
           if (!only) {
+            const knownUrl = 'https://agentdna.0g.ai';
             for (;;) {
-              const url = (await ask(`attestor URL (required) [${ctx.env.attestorUrl ?? 'unset'}]: `)).trim().replace(/\/+$/, '');
-              if (!url) {
-                if (ctx.env.attestorUrl) break;
-                say('  every command needs the attestor URL — type it, e.g. https://agentdna.0g.ai\n');
-                continue;
-              }
-              const problem = await probeAttestor(url);
+              const url = (await ask(`attestor URL (required) [${ctx.env.attestorUrl ?? `unset — Enter takes ${knownUrl}`}]: `)).trim().replace(/\/+$/, '');
+              const typed = url || (ctx.env.attestorUrl ? '' : knownUrl);
+              if (!typed) break;
+              const problem = await probeAttestor(typed);
               if (problem) {
-                say(`  ${cleanCell(url)}: ${problem} — try again${ctx.env.attestorUrl ? ' (Enter keeps the current one)' : ''}\n`);
+                say(`  ${cleanCell(typed)}: ${problem} — try again${ctx.env.attestorUrl ? ' (Enter keeps the current one)' : ''}\n`);
                 continue;
               }
-              saveConfig({ attestorUrl: url });
-              ctx.env.attestorUrl = url;
+              saveConfig({ attestorUrl: typed });
+              ctx.env.attestorUrl = typed;
               ctx.env.attestorUrlSource = 'file';
               saved.push('the attestor URL');
               break;
@@ -4984,6 +5098,23 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         say(`saved to ${configPaths().dir} (credentials chmod 600)\n`);
         say(`  attestor    ${ctx.env.attestorUrl ?? '(unset)'}\n`);
         say(`  owner key   ${ctx.env.privateKey ?? loadKey() ? 'set' : '(none — needed to manage your agents)'}\n`);
+        if (ctx.env.privateKey ?? loadKey()) {
+          try {
+            const ag = await buildClient(ctx.env, { withWallet: true });
+            const key = ctx.env.privateKey ?? loadKey();
+            const walletAddr = await addressOf(key!).catch(() => null);
+            const [native, mine0G, avail, agents] = await Promise.all([
+              ag.nativeBalance().catch(() => null),
+              accountMoney(ag),
+              availableBalance(ag).catch(() => null),
+              ag.agent.listMyDeployments().then((r) => r.length, () => null),
+            ]);
+            if (walletAddr && native !== null) say(`  wallet      ${walletAddr} holds ${og(native)}\n`);
+            if (mine0G !== undefined) say(`  0G account  ${mine0G === null ? 'none yet' : dollars(mine0G)}\n`);
+            if (avail !== null) say(`  deposit     ${og(avail)} prepaid\n`);
+            if (agents !== null) say(`  next        ${agents === 0 ? 'deploy starts your first agent' : 'list shows your agents'}\n`);
+          } catch { /* reads that fail leave their line out */ }
+        }
         for (const row of labelled('providers', 12, providerKeyRows(preferred, knownProviders.map((p) => p.id), (id) => !!configuredInferenceKey(id)))) say(`  ${row}\n`);
         // Re-seed the startup-time caches that were filled from the OLD
         // attestor or wallet: without this, Tab completion keeps offering the
@@ -4993,7 +5124,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         // startup-seeded state stale). Best-effort, completion-only.
         if (ctx.env.privateKey) {
           withWallet(ctx).then((ag) => {
-            ag.agent.listMyDeployments().then(rememberAgentIds).catch(() => { /* completions only */ });
+            ag.agent.listMyDeployments().then(rememberMine).catch(() => { /* completions only */ });
             prefetchModelIds(ag);
           }).catch(() => { /* completions only */ });
         }
@@ -5002,37 +5133,58 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
 
       if (cmd === 'storage') {
         const ag = await withWallet(ctx);
-        const wallet = ctx.env.privateKey
-          ? await import('viem/accounts').then(({ privateKeyToAccount }) => {
-              const account = privateKeyToAccount(ctx.env.privateKey as `0x${string}`);
-              return { account, signMessage: (a: { message: string }) => account.signMessage(a) };
-            })
-          : undefined;
+        const wallet = await payingWallet(ctx.env.privateKey);
         await storageOp({
           ag, ask, say,
           findRow: async (ref) => (await findAgentRow(ag, ref)) ?? null,
           ...(wallet ? { wallet } : {}),
+          signsIn: async () => signsInToAccount(await accountIoOf(ag, ctx, ask, irq)),
           accountServiceFromEnv,
         }, args);
         continue;
       }
 
       if (cmd === 'account') {
-        if (args.length > 2) { say('usage: account [allow <days> | revoke]\n'); continue; }
+        if (args.length > 2) { say('usage: account [topup [dollars]|allow <days>|revoke]\n'); continue; }
         const ag = await withWallet(ctx);
         const attestorUrl = requireAttestorUrl(ctx.env);
         if (!(await brokerOf(ag))) { say('this attestor takes no 0G account\n'); continue; }
         const sub = args[0] ?? '';
-        if (sub === '') {
-          const st = await ag.sandboxGrant.status(undefined, { payFrom: '0g-account' });
-          const g = st.grant;
-          if (!g) { say('this wallet has allowed nothing on its 0G account\n'); }
-          else {
-            const until = new Date(g.valid_until * 1000).toLocaleString();
-            say(`allowed      ${g.actions.join(', ')}\n`);
-            say(`until        ${until}\n`);
-            say(`paying for   this attestor (${st.grantee})\n`);
+        if (sub === '' || sub === 'topup') {
+          let amountMicros: number | undefined;
+          try {
+            if (args[1] !== undefined) amountMicros = addedMicros(args[1]);
+          } catch (e) {
+            say(`"${cleanCell(args[1])}": ${(e as Error).message}\n`); continue;
           }
+          const io = await accountIoOf(ag, ctx, ask, irq);
+          const behind = await accountBehind(io, { ask: true });
+          if (behind.kind === 'none') { say('this wallet has no 0G account\n'); continue; }
+          if (behind.kind === 'unreadable') say('the 0G account behind this wallet could not be read — try again in a minute\n');
+          if (sub === 'topup') {
+            if (behind.kind !== 'account') continue;
+            const added = await topUp(io, {
+              account: behind.account,
+              ...(behind.session !== undefined ? { session: behind.session } : {}),
+              ...(amountMicros !== undefined ? { amountMicros } : {}),
+            });
+            if (added === 'cancelled') say('no money added\n');
+            continue;
+          }
+          if (behind.kind === 'account') {
+            const a = behind.account;
+            say(`0G account   ${a.accountId}\n`);
+            const may = a.leftMicros !== null ? dollars(a.leftMicros) : null;
+            if (a.balanceMicros !== null) say(`money        ${dollars(a.balanceMicros)}${may !== null ? ` (sandboxes may use ${may} of it now)` : ''}\n`);
+            else if (may !== null) say(`money        ${may}\n`);
+            if (a.spentTodayMicros > 0 || a.spentMonthMicros > 0) {
+              say(`spent        ${dollars(a.spentTodayMicros)} today, ${dollars(a.spentMonthMicros)} this month${a.runningHourlyMicros > 0 ? `; now ${usdPerHour(a.runningHourlyMicros)}` : ''}\n`);
+            }
+          }
+          const st = await ag.sandboxGrant.status(undefined, { payFrom: '0g-account' }).catch(() => null);
+          const g = st?.grant ?? null;
+          if (g) say(`permission   ${g.actions.join(', ')} — until ${momentWords(g.valid_until)}\n`);
+          else if (behind.kind === 'account') say(`permission   ${st ? 'nothing — `account allow <days>` grants it' : 'could not be read'}\n`);
           continue;
         }
         if (sub === 'allow') {
@@ -5053,7 +5205,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
           say('revoked — what runs now goes on until it is stopped; nothing new is created\n');
           continue;
         }
-        say('usage: account [allow <days> | revoke]\n');
+        say('usage: account [topup [dollars]|allow <days>|revoke]\n');
         continue;
       }
 
@@ -5068,7 +5220,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
           ag.getBalanceDetail().catch(() => null),
           ag.getEffectiveBalance().catch((e: Error) => { effErr = e.message; return null; }),
         ]);
-        rememberAgentIds(rows);
+        rememberMine(rows);
         // On what can be spent (the available balance) when the provider says it.
         const spendable = eff ? eff.availableWei : est.prepaidBalanceWei;
         const { depositRunning, accountRunning, burnPerMin, runway } = burnAndRunway(rows, est.costPerMinWei, spendable == null ? null : spendable);
@@ -5335,6 +5487,9 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         if (!args[0]) { say(`usage: ${cmd} <agentId|sealId>${cmd === 'reset' ? ' [pay=0g-account|deposit]' : ''}\n`); continue; }
         const ag = await withWallet(ctx);
         const attestorUrl = requireAttestorUrl(ctx.env);
+        const given = wayGiven(args[1]);
+        const known = cmd === 'stop' ? undefined : ownAgentNamed(args[0]);
+        const guess = known && cmd !== 'stop' ? askAhead(ag, cmd, known, given) : undefined;
         const row = await myRowForLifecycle(ag, args[0]);
         // Still deploying (minted or not): the deploy brings it up itself;
         // start/reset would act on a container that is not there yet.
@@ -5361,6 +5516,9 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
             throw e;
           }
         }
+        const guessed = await guess;
+        const wayNow = given ?? (row.sandboxId ? row.payFrom ?? 'deposit' : guessed?.way);
+        const asked = guessed && guessed.way === wayNow && known?.sealId === row.sealId ? guessed : await askAhead(ag, cmd, row, given);
         if (cmd === 'start') {
           if (row.phase === 'running') { say(`agent ${row.agentId} is already running\n`); continue; }
           const pay = args[1] !== undefined ? parsePayArg(args[1]) : null;
@@ -5371,24 +5529,25 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
               continue;
             }
             if (row.phase !== 'stopped') { say(`agent ${row.agentId} is ${row.phase} — a plain start cannot revive it; run: reset ${row.agentId}\n`); continue; }
-            if (!(await ensureOwnerReady(ag, ask, way, 'start', 'start'))) { if (way !== '0g-account') say('start cancelled\n'); continue; }
+            if (way === '0g-account' && !(await accountSteps(ag, ask, ctx, irq))) { say(`start cancelled — ${AS_IT_IS}\n`); continue; }
+            const baseline = await baselineWhile(() => ensureOwnerReady(ag, ask, way, 'start', 'start', ctx), attestorUrl, row.sealId, asked);
+            if (!baseline) { if (way !== '0g-account') say('start cancelled\n'); continue; }
             say(`starting agent ${row.agentId}…\n`);
-            const baseline = await lifecycleBaseline(attestorUrl, row.sealId);
             await ag.agent.start(row.sealId, row.sandboxId);
             const r = await waitRunningInterruptible(irq, attestorUrl, row.sealId, row.agentId, baseline, 'start');
             if (r) out(`running — enter with: use ${row.agentId}\n`);
             continue;
           }
           const way = await resetPayFrom({ ag, ask, given: pay, row: { sandboxId: undefined, payFrom: row.payFrom ?? null } });
-          if (!way) { say('start cancelled — nothing was signed\n'); continue; }
-          if (!(await ensureOwnerReady(ag, ask, way, undefined, 'start'))) { if (way !== '0g-account') say('start cancelled\n'); continue; }
+          if (way === '0g-account' && !(await accountSteps(ag, ask, ctx, irq))) { say(`start cancelled — ${AS_IT_IS}\n`); continue; }
+          const baseline = await baselineWhile(() => ensureOwnerReady(ag, ask, way, undefined, 'start', ctx), attestorUrl, row.sealId, asked);
+          if (!baseline) { if (way !== '0g-account') say('start cancelled\n'); continue; }
           let startMax: { limit: number; image: string } | 'none' | undefined;
           if (way === '0g-account') {
             startMax = await sayAccountPrice(ag, say, row.placement?.hourlyMicros ?? null);
             if (startMax === 'none') { say('start cancelled — nothing was signed\n'); continue; }
           }
           say(`starting agent ${row.agentId}…\n`);
-          const baseline = await lifecycleBaseline(attestorUrl, row.sealId);
           await ag.agent.start(row.sealId, { payFrom: way, ...(typeof startMax === 'object' ? { maxHourlyMicros: startMax.limit, sealedImage: startMax.image } : {}) });
           const r = await waitRunningInterruptible(irq, attestorUrl, row.sealId, row.agentId, baseline, 'start');
           if (r) out(`running — enter with: use ${row.agentId}\n`);
@@ -5397,14 +5556,15 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         // reset — every agent runs on 0g-harness; one on a retired framework
         // is converted at the boot this reset starts.
         // LEGACY(framework-migration): the retired-framework note.
-        say(retiredFrameworkNote(row.framework, await offeredFrameworks(attestorUrl)));
+        say(await retiredNote(row.framework, attestorUrl));
         const way = await resetPayFrom({ ag, ask, given: parsePayArg(args[1]), row });
-        if (!way) { say('reset cancelled — nothing was signed\n'); continue; }
-        const plan = await resetInferencePlan(ag, row.sealId, await readDeploymentFacts(attestorUrl, row.sealId));
+        const plan = await resetInferencePlan(ag, row.sealId, factsAsked(asked, attestorUrl, row.sealId));
         const provider = plan.provider;
-        await ag.agent.assertProviderSupported(provider, { sealId: row.sealId });
-        const key = await resetModelKey(ag.credentials, row.sealId, provider, keyPrompt(ask));
-        if (!(await ensureOwnerReady(ag, ask, way, undefined, 'reset'))) { if (way !== '0g-account') say('reset cancelled\n'); continue; }
+        await ag.agent.assertProviderSupported(provider, { sealId: row.sealId, maxAgeMs: PROVIDERS_STAND_MS });
+        const key = await resetModelKey(ag.credentials, row.sealId, provider, keyPrompt(ask), await imagesReadTheSet(ag));
+        if (way === '0g-account' && !(await accountSteps(ag, ask, ctx, irq))) { say(`reset cancelled — ${AS_IT_IS}\n`); continue; }
+        const baseline = await baselineWhile(() => ensureOwnerReady(ag, ask, way, undefined, 'reset', ctx), attestorUrl, row.sealId, asked);
+        if (!baseline) { if (way !== '0g-account') say('reset cancelled\n'); continue; }
         let resetMax: { limit: number; image: string } | 'none' | undefined;
         if (way === '0g-account') {
           resetMax = await sayAccountPrice(ag, say, row.placement?.hourlyMicros ?? null);
@@ -5413,11 +5573,10 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         await applyResetInference(ag, row.sealId, plan, out);
         say(`resetting agent ${row.agentId}…\n`);
         forgetAgentConversations(String(row.agentId));
-        const baseline = await lifecycleBaseline(attestorUrl, row.sealId);
         await ag.agent.reset(row.sealId, { provider, ...key, payFrom: way, ...(typeof resetMax === 'object' ? { maxHourlyMicros: resetMax.limit, sealedImage: resetMax.image } : {}), onWarn: (w) => say(`⚠ ${w}\n`) });
         const r = await waitRunningInterruptible(irq, attestorUrl, row.sealId, row.agentId, baseline, 'reset');
         if (r) {
-          await ag.credentials.resyncModelKey(row.sealId, { agentUrl: r.url }).catch(() => undefined);
+          void ag.credentials.resyncModelKey(row.sealId, { agentUrl: r.url }).catch(() => undefined);
           out(`running — enter with: use ${row.agentId}\n`);
         }
         continue;
@@ -5443,7 +5602,6 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         const label = row.agentId != null ? String(row.agentId) : sealPrefixOf(row.sealId);
         if (row.phase !== 'failed') { say(`agent ${label} is ${row.phase} — retry only applies to a deploy that failed\n`); continue; }
         const way = await resetPayFrom({ ag, ask, given: parsePayArg(args[1]), row: { sandboxId: row.sandboxId ?? undefined, payFrom: row.payFrom } });
-        if (!way) { say('retry cancelled — nothing was signed\n'); continue; }
         if (way === '0g-account' && !(await ensureAccountPermission({ ag, ask, say }))) { say('retry cancelled — nothing was signed\n'); continue; }
         let retryMax: { limit: number; image: string } | 'none' | undefined;
         if (way === '0g-account') {
@@ -5816,7 +5974,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
  *  rebuilding the SDK (a /config fetch + viem clients) on EVERY command is
  *  what made the REPL feel slow. login/env changes invalidate naturally
  *  because the cache key changes. */
-let cachedClient: { key: string; ag: AgenticID } | null = null;
+let cachedClient: { key: string; ag: Promise<AgenticID> } | null = null;
 /**
  * Show, or merge-and-write, an agent's settings document — the owner's
  * configuration (which model it thinks with, and how hard). Shared by L1
@@ -6004,9 +6162,10 @@ async function settingsOp(
 async function clientFor(ctx: CommandContext, withWalletOpt: boolean): Promise<AgenticID> {
   const cacheKey = `${ctx.env.attestorUrl}|${withWalletOpt ? ctx.env.privateKey ?? '' : ''}`;
   if (cachedClient?.key === cacheKey) return cachedClient.ag;
-  const ag = await buildClient(ctx.env, withWalletOpt ? { withWallet: true } : {});
-  cachedClient = { key: cacheKey, ag };
-  return ag;
+  const made = { key: cacheKey, ag: buildClient(ctx.env, withWalletOpt ? { withWallet: true } : {}) };
+  cachedClient = made;
+  made.ag.catch(() => { if (cachedClient === made) cachedClient = null; });
+  return made.ag;
 }
 
 /** The agent's avatar as terminal art. Source of truth is the CARD's stored
@@ -6516,9 +6675,11 @@ async function sayAccountPrice(ag: AgenticID, sayLine: (t: string) => void, oldH
   return { limit, image: offer.snapshot };
 }
 
-async function ensureOwnerReady(ag: AgenticID, ask: (q: string) => Promise<string>, payFrom?: '0g-account' | 'deposit', action: 'create' | 'start' = 'create', cmd?: 'deploy' | 'start' | 'reset' | 'retry'): Promise<boolean> {
+async function ensureOwnerReady(ag: AgenticID, ask: (q: string) => Promise<string>, payFrom?: '0g-account' | 'deposit', action: 'create' | 'start' = 'create', cmd?: 'deploy' | 'start' | 'reset' | 'retry', ctx?: CommandContext): Promise<boolean> {
   if (payFrom === '0g-account') {
-    if (!(await ensureAccountPermission({ ag, ask, say }, action))) {
+    const unknownKey = ctx ? async (): Promise<boolean> =>
+      (await accountBehind(await accountIoOf(ag, ctx, ask), { ask: true })).kind === 'account' : undefined;
+    if (!(await ensureAccountPermission({ ag, ask, say, ...(unknownKey ? { unknownKey } : {}) }, action))) {
       say(`${cmd ?? 'start'} cancelled — ${cmd === 'deploy' ? 'nothing was created' : 'nothing was signed'}\n`);
       return false;
     }
@@ -6599,11 +6760,99 @@ async function ensureCloneReady(ag: AgenticID, ask: (q: string) => Promise<strin
   return ensureOwnerReady(ag, ask);
 }
 
-async function deployPayFrom(ag: AgenticID, ask: (q: string) => Promise<string>): Promise<'0g-account' | 'deposit' | null> {
-  if (!(await brokerOf(ag))) return 'deposit';
-  const picked = await pickPayFrom({ ask, say }, loadConfig().payFrom ?? null);
-  if (picked) saveConfig({ payFrom: picked });
-  return picked;
+/** The CLI's wallet as the 0G account service knows a wallet: it signs in with it. */
+async function payingWallet(privateKey: string | null | undefined): Promise<AccountServiceWallet | undefined> {
+  if (!privateKey) return undefined;
+  const { privateKeyToAccount } = await import('viem/accounts');
+  const account = privateKeyToAccount(privateKey as `0x${string}`);
+  return { account, signMessage: (a) => account.signMessage(a) };
+}
+
+/** What the wallet's 0G account holds. Null: it has none; undefined: nobody here says. */
+async function accountMoney(ag: AgenticID): Promise<number | null | undefined> {
+  // Without a broker the settings are read once, not again in search of one.
+  const cfg = await ag.attestorConfig().catch(() => null);
+  if (!cfg?.sandbox_broker) return undefined;
+  const account = await within(4000, ag.sandboxAccount(), undefined);
+  return account && (account.balanceMicros ?? account.leftMicros ?? undefined);
+}
+
+/** What the questions about a 0G account need of this command line. Exported for the tests. */
+export async function accountIoOf(ag: AgenticID, ctx: CommandContext, ask: (q: string) => Promise<string>, irq?: Interrupt): Promise<AccountIo> {
+  const wallet = await payingWallet(ctx.env.privateKey);
+  if (!wallet) throw new CliError('WALLET_REQUIRED', 'this needs your owner key, and none is set', { remedy: '`login` sets it' });
+  return {
+    ag,
+    ask,
+    say,
+    wallet,
+    accountService: async () => accountServiceOf(ag, accountServiceFromEnv()),
+    // The address is printed too: no browser is no error.
+    openUrl: (url) => { openPage(url); },
+    ...(irq ? { interruptible: <T>(wait: (signal: AbortSignal) => Promise<T>) => untilEsc(irq, wait) } : {}),
+  };
+}
+
+/** A wait that Esc ends, with the keys and the history set aside. */
+export async function untilEsc<T>(irq: Interrupt, wait: (signal: AbortSignal) => Promise<T>, rl: object | null = activeRl): Promise<T> {
+  const ac = new AbortController();
+  irq.streaming = ac;
+  const restore = historyAside(rl);
+  try {
+    return await duringWait(() => wait(ac.signal));
+  } finally {
+    restore?.(true);
+    irq.streaming = null;
+  }
+}
+
+/** Where a start or a reset ends whose account may have been opened or paid into on the way. */
+const AS_IT_IS = 'the agent stays as it is';
+
+/** Before a start or a reset paid from the 0G account: that there is one, and that it can pay. False: the command ends. */
+async function accountSteps(ag: AgenticID, ask: (q: string) => Promise<string>, ctx: CommandContext, irq: Interrupt): Promise<boolean> {
+  const hourlyMicros = ag.sandboxOffer().then((o) => o.hourlyMicros, () => null);
+  const io = await accountIoOf(ag, ctx, ask, irq);
+  const behind = await accountBehind(io, { ask: true });
+  if (behind.kind !== 'account') return behind.kind === 'unreadable';
+  return (await accountWaySteps(io, behind, hourlyMicros)) !== null;
+}
+
+const whoPaysReads = (ag: AgenticID): Promise<WhoPaysReads> => readWhoPays({
+  sandboxOffer: () => ag.sandboxOffer(),
+  sandboxAccount: () => ag.sandboxAccount(),
+  nativeBalance: () => ag.nativeBalance(),
+  agent: { estimateCosts: () => ag.agent.estimateCosts() },
+  depositBalance: () => availableBalance(ag),
+}, loadConfig().payFrom ?? null);
+
+/** Who pays for a new agent's sandbox, and whether its owner is asked about a card for its storage ('may open': signing in
+ *  for it may open the account). Null: the deploy ends. */
+async function deployPayFrom(ag: AgenticID, ask: (q: string) => Promise<string>, ctx: CommandContext, irq: Interrupt): Promise<{ payFrom: '0g-account' | 'deposit'; askCard: 'no' | 'yes' | 'may open' } | null> {
+  const cardFrom = (account: { keyId?: string | null }): 'yes' | 'may open' => (account.keyId === null ? 'yes' : 'may open');
+  const reads = (await brokerOf(ag)) ? await whoPaysReads(ag) : null;
+  for (let round = 0; round < 2; round++) {
+    const payFrom = reads ? await pickPayFrom({ ask, say }, reads) : 'deposit';
+    if (payFrom === 'deposit' || !reads) {
+      const [walletWei, depositWei] = reads ? [reads.walletWei, reads.depositWei]
+        : await Promise.all([ag.nativeBalance().catch(() => null), availableBalance(ag)]);
+      if (walletWei === 0n && canPayNow('deposit', { account: null, depositWei }) === false) {
+        const a = ctx.env.privateKey ? await addressOf(ctx.env.privateKey) : '';
+        say(`your wallet ${a.slice(0, 6)}…${a.slice(-4)} holds 0 OG: send it some for fees and the deposit, then deploy again\n`);
+        return null;
+      }
+      if (reads) saveConfig({ payFrom });
+      // Without a broker nobody says whether an account stands behind the wallet: the card is asked about.
+      return { payFrom, askCard: !reads ? 'may open' : reads.account === null || reads.account === 'unreadable' ? 'no' : cardFrom(reads.account) };
+    }
+    const io = await accountIoOf(ag, ctx, ask, irq);
+    const behind = await accountBehind(io, { ask: true });
+    if (behind.kind === 'none') continue;
+    if (behind.kind === 'account' && !(await accountWaySteps(io, behind, reads.hourlyMicros))) return null;
+    saveConfig({ payFrom });
+    return { payFrom, askCard: behind.kind === 'account' ? cardFrom(behind.account) : 'no' };
+  }
+  return null;
 }
 
 async function resetPayFrom(o: {
@@ -6611,13 +6860,12 @@ async function resetPayFrom(o: {
   ask: (q: string) => Promise<string>;
   given: '0g-account' | 'deposit' | null;
   row: { sandboxId?: string; payFrom?: '0g-account' | 'deposit' | null };
-}): Promise<'0g-account' | 'deposit' | null> {
-  if (o.given) { saveConfig({ payFrom: o.given }); return o.given; }
-  if (o.row.sandboxId) return o.row.payFrom ?? 'deposit';
-  if (!(await brokerOf(o.ag))) return 'deposit';
-  const picked = await pickPayFrom({ ask: o.ask, say }, loadConfig().payFrom ?? null);
-  if (picked) saveConfig({ payFrom: picked });
-  return picked;
+}): Promise<'0g-account' | 'deposit'> {
+  if (!o.given && o.row.sandboxId) return o.row.payFrom ?? 'deposit';
+  if (!o.given && !(await brokerOf(o.ag))) return 'deposit';
+  const payFrom = o.given ?? await pickPayFrom({ ask: o.ask, say }, await whoPaysReads(o.ag));
+  saveConfig({ payFrom });
+  return payFrom;
 }
 
 // LEGACY(framework-migration): re-exported for the tests.
@@ -6631,11 +6879,11 @@ async function deployWizard(ag: AgenticID, attestorUrl: string, ask: (q: string)
   // also lists image/audio models), and function-calling ones — a chat-only
   // model deploys "successfully" and then fails EVERY turn, with no way to
   // fix it in-CLI (feedback.md F14).
-  knownProviders = await ag.agent.refreshProviders();
+  knownProviders = await ag.agent.refreshProviders({ maxAgeMs: PROVIDERS_STAND_MS });
   const provider = await pickInferenceProvider(ask, loadConfig().inferenceProvider ?? '0g-compute');
   const definition = knownProviders.find((entry) => entry.id === provider)!;
-  await ag.agent.assertProviderSupported(provider);
-  const caps = await ag.agent.listModelCaps({ provider });
+  await ag.agent.assertProviderSupported(provider, { maxAgeMs: PROVIDERS_STAND_MS });
+  const caps = await cachedModelCaps(ag, provider);
   const models = caps.filter((model) => model.chat)
     // LEGACY(framework-migration): the framework test, always true for 0g-harness.
     .filter((model) => !frameworkNeedsToolModels(framework) || model.tools)
@@ -6657,15 +6905,20 @@ async function deployWizard(ag: AgenticID, attestorUrl: string, ask: (q: string)
   // container is actually provisioned, so skip both in mint-only mode.
   const provision = !(await ask('bring it online now (start a container)? [Y/n]: ')).trim().toLowerCase().startsWith('n');
 
-  const payFrom: '0g-account' | 'deposit' | null = provision ? await deployPayFrom(ag, ask) : null;
-  if (provision && !payFrom) { say('deploy cancelled — nothing was created\n'); return null; }
-  const storageCardMicros = provision ? await askStorageCardAtDeploy({ ask, attestorConfig: () => ag.attestorConfig() }) : null;
-  const accountService = storageCardMicros ? accountServiceFromEnv() : null;
+  const way = provision ? await deployPayFrom(ag, ask, ctx, irq) : null;
+  if (provision && !way) { say('deploy cancelled — nothing was created\n'); return null; }
+  const payFrom = way?.payFrom ?? null;
+  const storageCardMicros = way && way.askCard !== 'no'
+    ? await askStorageCardAtDeploy({ ask, attestorConfig: () => ag.attestorConfig(), mayOpen: way.askCard === 'may open' }) : null;
+  const payer = storageCardMicros ? await payingWallet(ctx.env.privateKey) : undefined;
+  const accountService = payer ? accountServiceFromEnv() : null;
+  const giver = payer ? { wallet: payer, ...(accountService ? { service: accountService } : {}) } : undefined;
   // The card has to be in force when the container boots. Signing in for it
-  // takes longest and needs no agent: it begins here.
-  const signedIn = storageCardMicros ? ag.storage.signInGiver(accountService ? { accountService } : {}) : undefined;
+  // takes longest and needs no agent: it begins here, unless it may open an
+  // account, which nobody wants from a deploy that ends before the mint.
+  const signedIn = giver && way?.askCard === 'yes' ? signInGiver(ag, giver) : undefined;
   const apiKey = provision ? (await pickModelKey(provider, keyPrompt(ask), { optional: mayGoKeyless(provider) })) ?? undefined : undefined;
-  if (provision && !(await ensureOwnerReady(ag, ask, payFrom ?? undefined, 'create', 'deploy'))) {
+  if (provision && !(await ensureOwnerReady(ag, ask, payFrom ?? undefined, 'create', 'deploy', ctx))) {
     if (payFrom === '0g-account') return null;
     throw new CliError('WALLET_REQUIRED', 'deploy cancelled — prepaid balance too low', { remedy: 'run `deposit`, then `deploy` again' });
   }
@@ -6682,9 +6935,9 @@ async function deployWizard(ag: AgenticID, attestorUrl: string, ask: (q: string)
   const { deployment: dep, agentId } = await deployWithInference(ag, {
     name, provider, model, provision, apiKey, payFrom: payFrom ?? undefined,
     ...(typeof deployMax === 'object' ? { maxHourlyMicros: deployMax.limit, sealedImage: deployMax.image } : {}),
-    ...(storageCardMicros ? {
-      giveCard: (sealId: `0x${string}`) => (given = ag.storage.giveCard(sealId, {
-        capMicros: storageCardMicros, signedIn, ...(accountService ? { accountService } : {}),
+    ...(storageCardMicros && giver ? {
+      giveCard: (sealId: `0x${string}`) => (given = giveCard(ag, sealId, giver, {
+        capMicros: storageCardMicros, signedIn, onStep: (step) => { if (step === 'opened') say(`${OPENED}\n`); },
       })),
     } : {}),
     onMinted: (id, sealId) => {
@@ -6708,7 +6961,7 @@ async function deployWizard(ag: AgenticID, attestorUrl: string, ask: (q: string)
   say(`${minted ? '' : `minted agentId ${agentId} — `}waiting for the container (can take minutes; Esc stops waiting, not the deploy)…\n`);
   const r = await waitRunningInterruptible(irq, attestorUrl, dep.sealId, agentId, asked, asked && 'start');
   if (!r) { say(`the deploy goes on — enter it later with: use ${agentId}\n`); return null; } // Esc: only the wait ends
-  if (apiKey) await ag.credentials.resyncModelKey(dep.sealId, { agentUrl: r.url }).catch(() => undefined);
+  if (apiKey) void ag.credentials.resyncModelKey(dep.sealId, { agentUrl: r.url }).catch(() => undefined);
   noteDroppedKeys(); // above the entry card, not inside it
   // Enter through attach so a fresh deploy gets the same entry card
   // (avatar / gas / status) as `use`; only the wizard knows the framework.
@@ -6720,10 +6973,10 @@ async function deployWizard(ag: AgenticID, attestorUrl: string, ask: (q: string)
 
 /** The reason of a container's last `warning` report, cleaned for one line;
  *  null for any other report or none. */
-export function warningOf(status: { level: string; reason: string | null } | null | undefined): string | null {
+export function warningOf(status: { level: string; reason: string | null } | null | undefined, id: string | null = null): string | null {
   if (!status || status.level !== 'warning' || !status.reason) return null;
   const line = status.reason.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim();
-  const refused = storageWarningWords(line, { id: '<id>' });
+  const refused = storageWarningWords(line, { id });
   const shown = refused ? refused.lead : line;
   return shown.length > 200 ? `${shown.slice(0, 199)}…` : shown;
 }
@@ -6739,6 +6992,8 @@ export function sessionCardFields(c: {
   warning: string | null; connected: boolean; failure?: string;
   /** When the container reported the warning (ISO time); `now` for the tests. */
   warningAt?: string; now?: number;
+  /** How the agent's storage card stands, as the listing row carries it (null: not read). */
+  storage?: { state: string; endsAt: number | null } | null;
 }): string[] {
   const fields = [
     `agent ${c.agentId}${c.name ? ` · ${c.name}` : ''}`,
@@ -6746,6 +7001,10 @@ export function sessionCardFields(c: {
     `sealId   ${c.sealId.slice(0, 10)}…${c.sealId.slice(-6)}`,
   ];
   if (c.gasWei != null) fields.push(`gas      ${og(c.gasWei)} (agentSeal — ${c.walletPaysSaves === false ? 'its card pays its saves' : 'fund with /topup'})`);
+  if (c.storage) {
+    const watch = storageWatchWords({ id: c.agentId, state: c.storage.state, endsAt: c.storage.endsAt, needed: c.walletPaysSaves === false, now: c.now });
+    if (watch) fields.push(`warning  ⚠ ${watch}`);
+  }
   if (c.warning) {
     // The container's last report, which can be older than the gas above:
     // when it was made, and, for a wallet that held too little, what it
@@ -6772,9 +7031,12 @@ export function sessionCardFields(c: {
 
 async function attach(ag: AgenticID, attestorUrl: string, refInput: string, ask: (q: string) => Promise<string>): Promise<Session> {
   const ref = parseAgentRef(refInput);
-  const rows = await ag.agent.listDeployments();
-  const row = pickRow(ref, refInput, rows as { agentId?: unknown; sealId?: string }[]) as
-    { sealId: `0x${string}`; agentId?: unknown; phase?: string; url?: string; name?: string | null; framework?: string | null } | undefined;
+  // Your own agents first: their rows say all there is, the container's last
+  // report too. The public listing is read for an agent that is none of them,
+  // or when yours could not be read (undefined).
+  const own = await ag.agent.listMyDeployments().then((rs) => { noteRunning(rs); return rs; }).catch(() => undefined);
+  const mine = own && pickRow(ref, refInput, own);
+  const row = mine ?? pickRow(ref, refInput, await ag.agent.listDeployments());
   if (!row) {
     throw new CliError('AGENT_NOT_FOUND', `agent ${cleanCell(refInput)} does not exist on this attestor`, {
       remedy: listRemedy(),
@@ -6793,6 +7055,14 @@ async function attach(ag: AgenticID, attestorUrl: string, refInput: string, ask:
     });
   }
   const agentId = String(row.agentId);
+  // The session is the owner's cockpit — a foreign agent's public surface is
+  // L1 `hello <id>`. Undetermined ownership (listing fetch failed) enters
+  // anyway; the attestor's auth still guards every owner action.
+  if (own && !mine) {
+    throw new CliError('AGENT_NOT_FOUND', `agent ${agentId} is not yours`, {
+      remedy: shellTo(`hello ${agentId}`, 'see its public surface'),
+    });
+  }
 
   // `use` selects the agent in ANY phase — lifecycle stays explicit inside
   // the session (/start, /reset). Only a running agent gets a connection.
@@ -6806,45 +7076,35 @@ async function attach(ag: AgenticID, attestorUrl: string, refInput: string, ask:
     // fall back to the old ask-once flow.
     framework: row.framework ?? undefined,
   };
-  if (row.phase === 'running' && row.url) await connectSession(s, row.url);
   // The agent's card: its own pixel avatar (the attestor renders it from the
   // sealId — the exact image its AgentCard carries), its balances and the
   // container's last report. Each read degrades to absence on failure.
   const wantArt = !!process.stdout.isTTY && !process.env.NO_COLOR;
-  const [art, rc, mine] = await Promise.all([
+  const [art, rc, balance, failure] = await Promise.all([
     wantArt ? fetchAvatarLines(attestorUrl, row.sealId) : Promise.resolve(null),
     /^\d+$/.test(agentId) ? ag.agent.runtimeCosts(BigInt(agentId)).catch(() => null) : Promise.resolve(null),
-    // Ownership up front, so owner-only commands can refuse plainly instead
-    // of failing phase checks or bouncing off the attestor's auth later. The
-    // owner's row also carries the container's last status report.
-    ag.agent.listMyDeployments().then((rs) => { noteRunning(rs); return rs.find((r) => r.sealId === row.sealId) ?? false; }).catch(() => undefined),
+    availableBalance(ag),
+    row.phase === 'running' && row.url
+      ? connectSession(s, row.url).then(() => { s.conversation = conversationAhead(s); return undefined; })
+      : failureReasonOf(attestorUrl, row.sealId),
   ]);
-  // The session is the owner's cockpit — a foreign agent's public surface is
-  // L1 `hello <id>`. Undetermined ownership (listing fetch failed) enters
-  // anyway; the attestor's auth still guards every owner action.
-  if (mine === false) {
-    throw new CliError('AGENT_NOT_FOUND', `agent ${agentId} is not yours`, {
-      remedy: shellTo(`hello ${agentId}`, 'see its public surface'),
-    });
-  }
   // A running agent can still report a warning, e.g. its data not reaching
   // chain because the agentSeal wallet cannot pay: the card says so.
-  const avail = rc ? await availableBalance(s.ag) : null;
+  const avail = rc ? balance : null;
   s.card = {
     name: row.name,
     gasWei: rc ? rc.sealGasWei : null,
     prepaidWei: rc ? rc.prepaidBalanceWei : null,
     availableWei: avail,
     runwayMin: rc ? accountRunway(rc, undefined, avail) : null,
-    warning: mine ? warningOf(mine.containerStatus) : null,
+    warning: mine ? warningOf(mine.containerStatus, agentId) : null,
+    storage: mine ? mine.storage : null,
     warningAt: mine ? mine.containerStatus?.at : undefined,
   };
   s.payFrom = mine ? mine.payFrom ?? null : null;
   s.payer = mine ? mine.placement?.payer ?? null : null;
   if (mine) await noteWhoPaysSaves(s, mine.storage);
   s.avatar = art;
-  const connected = s.phase === 'running' && !!s.url;
-  const failure = connected ? undefined : await failureReasonOf(attestorUrl, row.sealId);
   if (failure) s.failure = failure;
   setSurface('shell'); // a direct `0g-agentdna <agent>` is in the shell from here
   return s;
@@ -6855,7 +7115,7 @@ async function attach(ag: AgenticID, attestorUrl: string, refInput: string, ask:
 function printEntryCard(s: Session): void {
   const d = s.card ?? {};
   const connected = s.phase === 'running' && !!s.url;
-  const fields = sessionCardFields({ agentId: s.agentId, name: d.name, phase: s.phase, sealId: s.sealId, gasWei: d.gasWei ?? null, walletPaysSaves: d.walletPaysSaves, warning: d.warning ?? null, connected, failure: s.failure, warningAt: d.warningAt });
+  const fields = sessionCardFields({ agentId: s.agentId, name: d.name, phase: s.phase, sealId: s.sealId, gasWei: d.gasWei ?? null, walletPaysSaves: d.walletPaysSaves, warning: d.warning ?? null, connected, failure: s.failure, warningAt: d.warningAt, storage: d.storage ?? null });
   out('\n');
   // On a terminal the fields wrap at words; beside the avatar while at least
   // 28 columns are left for them.
@@ -6919,6 +7179,11 @@ export function retiredFrameworkNote(framework: string | null | undefined, offer
   if (!framework || framework === AGENT_FRAMEWORK || framework === 'dsh' || offered.includes(framework)) return '';
   return `this agent runs on ${framework}, which is retired: the reset moves it to ${AGENT_FRAMEWORK}, ` +
     'keeping its persona, memory, skills and files (other files are kept in its skills as legacy-' + framework + ')\n';
+}
+
+/** LEGACY(framework-migration): that line, the attestor asked only about a retired framework. */
+async function retiredNote(framework: string | null | undefined, attestorUrl: string): Promise<string> {
+  return retiredFrameworkNote(framework) && retiredFrameworkNote(framework, await offeredFrameworks(attestorUrl));
 }
 
 // ── L2: session REPL ─────────────────────────────────────────────────────────
@@ -7521,7 +7786,8 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
   }
   // The conversation so far, whole; at the plain prompt the agent's card
   // follows it (no view pins it there).
-  await showConversation(s);
+  await showConversation(s, s.conversation);
+  s.conversation = undefined;
   if (!activeInk) {
     printEntryCard(s);
     out(`${sessionHeader(s)}\n`);
@@ -7769,7 +8035,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         if (!ref) {
           let rows: HomeAgent[] | null = null;
           let failed = false;
-          const reading = s.ag.agent.listMyDeployments().then((r) => { rememberAgentIds(r); rows = r.map(homeAgentOf); activeInk?.refresh(); }, () => { failed = true; activeInk?.refresh(); });
+          const reading = s.ag.agent.listMyDeployments().then((r) => { rememberMine(r); rows = r.map(homeAgentOf); activeInk?.refresh(); }, () => { failed = true; activeInk?.refresh(); });
           if (!activeInk) {
             await reading;
             for (const r of homeRows(rows, { ...plainPaint(), max: HOME_AGENTS })) term(`${r}\n`);
@@ -7824,9 +8090,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
           s.ag.agent.runtimeCosts(BigInt(s.agentId)),
           s.ag.getEffectiveBalance().catch((e: Error) => { effErr = e.message; return null; }),
         ]);
-        out(s.card?.walletPaysSaves === false
-          ? 'agent — its own wallet; from its first start with a card on, its saves need none of it: the card pays the storage, AgentDNA the chain\n'
-          : 'agent — its own wallet, pays its commits to chain\n');
+        out(walletPaysLine(s.card?.walletPaysSaves));
         out(`agentSeal gas   : ${og(rc.sealGasWei)}  (${s.agentSeal ?? '?'})  — /topup [amount OG]\n`);
         const op = await operatorOf(s);
         if (op) {
@@ -7899,12 +8163,15 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
       if (line === '/start') {
         if (s.phase === 'running') { out('already running\n'); continue; }
         if (s.phase !== 'stopped' || !s.sandboxId) { out(`agent is ${s.phase} — a plain start cannot revive it; use /reset\n`); continue; }
+        const asked = await askAhead(s.ag, 'start', s);
         if (await operatorRuns(s)) continue;
         const info = await payWayRowOf(s.ag, s.sealId);
         if (!info.payFrom) { out("the agent's /deployment row does not say how its sandbox is paid for; try again\n"); continue; }
-        if (!(await ensureOwnerReady(s.ag, ask, info.payFrom, 'start', 'start'))) { if (info.payFrom !== '0g-account') out('start cancelled\n'); continue; }
+        if (info.payFrom === '0g-account' && !(await accountSteps(s.ag, ask, ctx, irq))) { out(`start cancelled — ${AS_IT_IS}\n`); continue; }
+        const way = info.payFrom;
+        const baseline = await baselineWhile(() => ensureOwnerReady(s.ag, ask, way, 'start', 'start', ctx), s.attestorUrl, s.sealId, asked);
+        if (!baseline) { if (way !== '0g-account') out('start cancelled\n'); continue; }
         out('starting…\n');
-        const baseline = await lifecycleBaseline(s.attestorUrl, s.sealId);
         await s.ag.agent.start(s.sealId, s.sandboxId);
         const r = await waitRunningInterruptible(irq, s.attestorUrl, s.sealId, s.agentId, baseline, 'start');
         if (!r) continue;
@@ -7915,23 +8182,25 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         // Every agent runs on 0g-harness; one on a retired framework is
         // converted at the boot this reset starts.
         // LEGACY(framework-migration): the retired-framework note.
-        out(retiredFrameworkNote(s.framework, await offeredFrameworks(s.attestorUrl)));
+        out(await retiredNote(s.framework, s.attestorUrl));
         if (await operatorRuns(s)) continue;
         const unsaved = !!(s.card?.warning && /not committed to chain/.test(s.card.warning));
         if (!(await confirmImpact([
           `reset agent ${s.agentId}: its sandbox is made again from what is on chain`,
           `- ${unsaved ? `its latest changes are NOT on chain yet and are lost (${s.card?.walletPaysSaves === false ? '/stop, then /start first: its card then pays for them' : '/topup first and let it commit'})` : 'changes not yet committed on chain are lost'}`,
           `- ${runningText(await workRunning())}`,
-          '- it asks for the model key, and clears this window\'s chat history',
+          '- it may ask for the model key, and clears this window\'s chat history',
         ]))) { out('not reset\n'); continue; }
         forgetAgentConversations(String(s.agentId));
-        const plan = await resetInferencePlan(s.ag, s.sealId, await readDeploymentFacts(s.attestorUrl, s.sealId));
+        const asked = await askAhead(s.ag, 'reset', s);
+        const plan = await resetInferencePlan(s.ag, s.sealId, factsAsked(asked, s.attestorUrl, s.sealId));
         const provider = plan.provider;
-        await s.ag.agent.assertProviderSupported(provider, { sealId: s.sealId });
-        const key = await resetModelKey(s.ag.credentials, s.sealId, provider, keyPrompt(ask));
+        await s.ag.agent.assertProviderSupported(provider, { sealId: s.sealId, maxAgeMs: PROVIDERS_STAND_MS });
+        const key = await resetModelKey(s.ag.credentials, s.sealId, provider, keyPrompt(ask), await imagesReadTheSet(s.ag));
         const way = await resetPayFrom({ ag: s.ag, ask, given: null, row: { sandboxId: s.sandboxId ?? undefined, payFrom: (await payWayRowOf(s.ag, s.sealId)).payFrom } });
-        if (!way) { out('reset cancelled — nothing was signed\n'); continue; }
-        if (!(await ensureOwnerReady(s.ag, ask, way, undefined, 'reset'))) { if (way !== '0g-account') out('reset cancelled\n'); continue; }
+        if (way === '0g-account' && !(await accountSteps(s.ag, ask, ctx, irq))) { out(`reset cancelled — ${AS_IT_IS}\n`); continue; }
+        const baseline = await baselineWhile(() => ensureOwnerReady(s.ag, ask, way, undefined, 'reset', ctx), s.attestorUrl, s.sealId, asked);
+        if (!baseline) { if (way !== '0g-account') out('reset cancelled\n'); continue; }
         let sessionResetMax: { limit: number; image: string } | 'none' | undefined;
         if (way === '0g-account') {
           sessionResetMax = await sayAccountPrice(s.ag, out, s.card?.hourlyMicros ?? null);
@@ -7939,12 +8208,11 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         }
         await applyResetInference(s.ag, s.sealId, plan, out);
         out('resetting…\n');
-        const baseline = await lifecycleBaseline(s.attestorUrl, s.sealId);
         await s.ag.agent.reset(s.sealId, { provider, ...key, payFrom: way, ...(typeof sessionResetMax === 'object' ? { maxHourlyMicros: sessionResetMax.limit, sealedImage: sessionResetMax.image } : {}), onWarn: (w) => out(`⚠ ${w}\n`) });
         s.framework = AGENT_FRAMEWORK;
         const r = await waitRunningInterruptible(irq, s.attestorUrl, s.sealId, s.agentId, baseline, 'reset');
         if (!r) continue;
-        await s.ag.credentials.resyncModelKey(s.sealId, { agentUrl: r.url }).catch(() => undefined);
+        void s.ag.credentials.resyncModelKey(s.sealId, { agentUrl: r.url }).catch(() => undefined);
         await connectSession(s, r.url);
         messages.length = 0; out('back up — type to chat\n'); continue;
       }

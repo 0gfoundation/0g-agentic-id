@@ -84,7 +84,7 @@ async fn discovered_provider(state: &AppState) -> ApiResult<Option<alloy::primit
         .unwrap_or(state.cfg.sandbox_provider_addr))
 }
 
-fn canonical_of(envelope: &SandboxEnvelope) -> ApiResult<attestor_shared::sandbox::CanonicalSignedMessage> {
+pub(super) fn canonical_of(envelope: &SandboxEnvelope) -> ApiResult<attestor_shared::sandbox::CanonicalSignedMessage> {
     let msg_bytes = base64::engine::general_purpose::STANDARD
         .decode(envelope.signed_message_b64.as_bytes())
         .map_err(|e| ApiError::bad_request(format!("envelope base64: {e}")))?;
@@ -131,7 +131,7 @@ fn refuse_legacy_action(action: &str) -> ApiResult<()> {
     Ok(())
 }
 
-fn body_hash_matches(
+pub(super) fn body_hash_matches(
     canonical: &attestor_shared::sandbox::CanonicalSignedMessage,
     body: &str,
 ) -> ApiResult<()> {

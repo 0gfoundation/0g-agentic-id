@@ -108,7 +108,8 @@ function attestor({ configOk = () => true, configDelayMs = 0, rowOk = () => true
   })));
 }
 
-const posts = (log) => log.filter((r) => r.method === 'POST' && r.path !== '/rpc').map((r) => r.path);
+// Asking for the account's money is a POST too, and changes nothing.
+const posts = (log) => log.filter((r) => r.method === 'POST' && r.path !== '/rpc' && r.path !== '/sandbox-account').map((r) => r.path);
 const signedTx = (log) => log.filter((r) => r.path === '/rpc' && Array.isArray(r.body) && r.body.some((c) => c.method === 'eth_sendRawTransaction')).length;
 
 test('account: an attestor whose /config cannot be read is an error, never "takes no 0G account"; nothing signed, nothing POSTed', async () => {
@@ -123,13 +124,33 @@ test('account: an attestor whose /config cannot be read is an error, never "take
   } finally { att.close(); }
 });
 
-test('deploy: a broker that cannot be read is never silently "the deposit" — the way is asked, nothing is signed or POSTed before the answer', async () => {
-  const att = await attestor({ configOk: (n) => n <= 11 });
+test('deploy: a broker that cannot be read is never silently "the deposit": the way is asked, and nothing is signed or POSTed', async () => {
+  let down = false;
+  const att = await attestor({ configOk: () => !down });
   try {
-    const r = await run(att, 'deploy\n\n\n\n\n\nquit\n');
-    assert.match(r.stdout, /pay for the sandbox from: 1\) 0G account {2}2\) sandbox deposit/, 'the way is asked, never assumed');
-    assert.doesNotMatch(r.stdout, /paid from the sandbox deposit|prepaid sandbox balance|deposit how much/, r.stdout);
-    assert.equal(posts(att.log).length, 0, `no lifecycle POST was sent: ${JSON.stringify(posts(att.log))}`);
+    const stdout = await new Promise((resolve, reject) => {
+      const home = mkdtempSync(join(tmpdir(), 'pay-way-down-'));
+      const child = spawn(process.execPath, ['--import', MODEL_LIST, MAIN], {
+        env: { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(home, '.config'), NO_COLOR: '1', AGENTIC_ATTESTOR_URL: att.url, AGENTIC_PRIVATE_KEY: KEY },
+      });
+      let said = '';
+      child.stdout.on('data', (d) => {
+        said += d;
+        if (down || !said.includes('bring it online now')) return;
+        down = true;
+        child.stdin.end('\n\n\n\nquit\n');
+      });
+      child.stderr.on('data', () => {});
+      child.stdin.on('error', () => {});
+      child.on('error', reject);
+      const t = setTimeout(() => child.kill('SIGKILL'), 20000);
+      child.on('close', () => { clearTimeout(t); resolve(said); });
+      child.stdin.write('deploy\n\n\n\n');
+    });
+    assert.match(stdout, /who pays for its sandbox\?\n {2}1\) 0G account .* yours: could not be read\n/, stdout);
+    assert.match(stdout, /error: GET \/config: .*\n {2}→ try again in a minute/, stdout);
+    assert.doesNotMatch(stdout, /paid from the sandbox deposit|prepaid sandbox balance|deposit how much/, stdout);
+    assert.deepEqual(posts(att.log), []);
     assert.equal(signedTx(att.log), 0, 'no transaction was signed');
   } finally { att.close(); }
 });
@@ -186,16 +207,16 @@ test('/start: a row that cannot be read stops the start with the sentence; nothi
   } finally { att.close(); }
 });
 
-test('/reset: a row that cannot be read for its pay way stops the reset with the sentence; nothing signed, nothing POSTed', async () => {
+test('/reset: a row that cannot be read stops the reset; nothing signed, nothing POSTed', async () => {
   const att = await attestor({
-    rowOk: (n) => n <= 3,
+    rowOk: (n) => n <= 1,
     publicRows: [{ seal_id: SEAL, agent_id: 42, phase: 'stopped', framework: '0g-harness', owner: ME, agent_card: { name: 'st', url: 'https://8080-sb-1.proxy.example/hello' }, created_at: '2026-11-18T00:00:00Z' }],
     ownerRows: [{ seal_id: SEAL, agent_id: 42, phase: 'stopped', sandbox_id: 'sb-1', sandbox_way: 'account', placement: { payer: ME, preview_urls: { '8080': 'https://8080-sb-1.proxy.example' } }, framework: '0g-harness', owner: ME, agent_card: { name: 'st', url: 'https://8080-sb-1.proxy.example/hello' }, created_at: '2026-11-18T00:00:00Z' }],
     detail: { sandbox_id: 'sb-1', sandbox_way: 'account' },
   });
   try {
     const r = await run(att, 'use 42\n/reset\ny\n\n\n\n\nquit\n');
-    assert.match(r.stdout, UNREADABLE, r.stdout);
+    assert.match(r.stdout, /cannot read \/deployment\/0x42[^\n]*HTTP 503/, r.stdout);
     assert.equal(posts(att.log).length, 0, `no lifecycle POST was sent: ${JSON.stringify(posts(att.log))}`);
     assert.equal(signedTx(att.log), 0, 'no transaction was signed');
   } finally { att.close(); }

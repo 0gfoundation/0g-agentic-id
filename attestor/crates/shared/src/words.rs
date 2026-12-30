@@ -233,7 +233,7 @@ mod tests {
             "the limit set for this wallet is reached",
             "this member's limit is reached",
             "this wallet has not allowed AgentDNA to order sandboxes from its 0G account, or that permission has ended; allow it again, then bring the agent back online",
-            "this wallet is not a key of a 0G account; add it to the account, then bring the agent back online",
+            "this wallet has no 0G account; open one with it or bind it to yours, then bring the agent back online",
             "this wallet may not use sandboxes in its 0G account: the key has expired, is suspended or lacks the product",
             "the wallet that pays for this sandbox belongs to another 0G account now; reset the agent to run it on that one",
             "its payment has to be sorted out in the 0G account",

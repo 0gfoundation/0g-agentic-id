@@ -60,7 +60,7 @@ async function mockAgent(handle) {
       handle(req, body, res, { seen, every, entry });
     });
   });
-  await new Promise((r) => srv.listen(0, r));
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
   const stop = () => {
     for (const t of timers) clearInterval(t);
     srv.closeAllConnections?.();

@@ -4,7 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { standbyLinkOf, onBrowserHandoff, opener, makeHandoffs, noticeAtEnd, browserTool, SEALED_BROWSER_TOOLS } from '../dist/cli/handoff.js';
+import { standbyLinkOf, onBrowserHandoff, opener, openPage, makeHandoffs, noticeAtEnd, browserTool, SEALED_BROWSER_TOOLS } from '../dist/cli/handoff.js';
 import { activityDetail } from '../dist/AgentClient.js';
 
 const AGENT = 'https://8080-1abaa51b.sandbox-dev.example.io';
@@ -56,6 +56,21 @@ test('the page is opened only where someone can see a browser', () => {
   assert.equal(opener({ SSH_CONNECTION: '1 2 3 4' }, 'darwin', true), null);
   assert.equal(opener({ CI: 'true' }, 'darwin', true), null);
   assert.equal(opener({}, 'darwin', false), null);
+});
+
+test('a web page opens in the person\'s own browser, and nothing else is opened', () => {
+  const opened = [];
+  const open = (cmd, args) => opened.push([cmd, ...args]);
+  const start = ['cmd', ['/c', 'start', '""']];
+  const page = 'https://pay.example/c/cs_1?a=1#fid%2Fx';
+  assert.equal(openPage(page, ['open', []], open), true);
+  assert.equal(openPage(`${page}&b=2`, ['xdg-open', []], open), true);
+  assert.equal(openPage(page, start, open), true);
+  assert.deepEqual(opened.splice(0), [['open', page], ['xdg-open', `${page}&b=2`], ['cmd', '/c', 'start', '""', page]]);
+  assert.equal(openPage(page, null, open), false, 'nobody can see a browser here');
+  for (const other of ['http://pay.example/', 'file:///Applications/Calculator.app', '-a Calculator', '/etc/hosts', '']) assert.equal(openPage(other, ['open', []], open), false, other);
+  for (const c of '&|<>^"') assert.equal(openPage(`${page}${c}calc`, start, open), false, `a shell would read ${c}`);
+  assert.deepEqual(opened, []);
 });
 
 // The browser service's own words (sealed/images/harness/browser/src/owner.mjs, tools.mjs).

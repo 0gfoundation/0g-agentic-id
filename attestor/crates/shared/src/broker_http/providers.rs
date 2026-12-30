@@ -1215,6 +1215,12 @@ impl crate::broker::BrokerApi for ListBroker {
     ) -> anyhow::Result<(u16, String)> {
         Err(anyhow::anyhow!("not used"))
     }
+    async fn relay_account(
+        &self,
+        _envelope: &crate::types::SandboxEnvelope,
+    ) -> anyhow::Result<(u16, String)> {
+        Err(anyhow::anyhow!("not used"))
+    }
     async fn offers(&self) -> anyhow::Result<Vec<crate::broker::Offer>> {
         use std::sync::atomic::Ordering;
         self.asked.fetch_add(1, Ordering::SeqCst);

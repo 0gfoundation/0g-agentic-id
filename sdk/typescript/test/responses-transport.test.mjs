@@ -71,7 +71,7 @@ async function mockAgent(plan) {
     res.writeHead(404);
     res.end();
   });
-  await new Promise((r) => srv.listen(0, r));
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
   const stop = () => {
     for (const t of timers) clearInterval(t);
     srv.closeAllConnections?.(); // mute/streaming responses never end on their own

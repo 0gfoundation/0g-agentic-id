@@ -4,7 +4,10 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+process.env.TZ = 'Asia/Shanghai';
 process.env.XDG_CONFIG_HOME ??= mkdtempSync(join(tmpdir(), 'cli-storage-xdg'));
+
+const NOW = Date.UTC(2026, 11, 23, 3, 1, 50);
 
 const mod = () => import('../dist/cli/storage.js').catch((e) => {
   throw new Error(`dist/cli/storage.js is missing — red until S5 lands (${e.message})`);
@@ -19,7 +22,10 @@ const askOf = (replies) => {
   return { asked, ask: async (q) => { asked.push(q); return replies.length ? replies.shift() : ''; } };
 };
 
-function ioOf({ replies = [], said = [], cfg = CFG, status = null, rows = [], wallet } = {}) {
+const WALLET = { account: { address: '0x094b970A09912f2988C3085cb5c3EDcBE7E42Fad' }, signMessage: async () => { throw new Error('signed'); } };
+const ACCOUNT_SERVICE = { url: 'http://account.test', signinDomain: 'galileo-account.0g.ai' };
+
+function ioOf({ replies = [], said = [], cfg = CFG, status = null, rows = [], wallet = WALLET, now = () => NOW, signsIn = 'yes' } = {}) {
   const { ask, asked } = askOf(replies);
   const calls = { giveCard: [], accept: [], offers: [] };
   const ag = {
@@ -27,7 +33,7 @@ function ioOf({ replies = [], said = [], cfg = CFG, status = null, rows = [], wa
     agent: { listMyDeployments: async () => rows },
     storage: {
       status: async () => status,
-      giveCard: async (sealId, opts) => { calls.giveCard.push({ sealId, opts }); return status; },
+      open: async () => status,
       accept: async (sealId, offerId) => { calls.accept.push({ sealId, offerId }); return status; },
     },
   };
@@ -35,8 +41,9 @@ function ioOf({ replies = [], said = [], cfg = CFG, status = null, rows = [], wa
     io: {
       ag, ask, say: (t) => said.push(t),
       findRow: async (ref) => (ref === '812' ? { sealId: SEAL, agentId: 812n, name: 'Li bot', phase: 'running' } : null),
-      wallet,
-      accountServiceFromEnv: () => ({ url: 'http://account.test', signinDomain: 'galileo-account.0g.ai' }),
+      wallet, now, signsIn: async () => signsIn,
+      giveCard: async (client, sealId, giver, opts) => { assert.equal(client, ag); calls.giveCard.push({ sealId, giver, opts }); return status; },
+      accountServiceFromEnv: () => ACCOUNT_SERVICE,
     },
     asked, said, calls,
   };
@@ -111,13 +118,14 @@ test('storage <id> card: says what it will do, asks once, Enter means no, then g
   assert.equal(yes.calls.giveCard.length, 1);
   assert.equal(yes.calls.giveCard[0].sealId, SEAL);
   assert.equal(yes.calls.giveCard[0].opts.capMicros, 1_000_000, 'the amount comes from /config card_micros');
+  assert.deepEqual(yes.calls.giveCard[0].giver, { wallet: WALLET, service: ACCOUNT_SERVICE });
 
   const amount = ioOf({ replies: ['y'], status: active });
   await storageOp(amount.io, ['812', 'card', '2.00']);
   assert.equal(amount.calls.giveCard[0].opts.capMicros, 2_000_000);
   const from = ioOf({ replies: ['y'], status: active });
   await storageOp(from.io, ['812', 'card', '2.00', 'from=01a2ad12-bb94-7d0f-ada6-ff350a67d8e4']);
-  assert.equal(from.calls.giveCard[0].opts.from, '01a2ad12-bb94-7d0f-ada6-ff350a67d8e4');
+  assert.equal(from.calls.giveCard[0].giver.from, '01a2ad12-bb94-7d0f-ada6-ff350a67d8e4');
   void amount;
 
   for (const bad of ['0', '-1', '1.005', 'abc']) {
@@ -128,23 +136,50 @@ test('storage <id> card: says what it will do, asks once, Enter means no, then g
   }
 });
 
+test('a card comes from an account that is there, or the question says that signing in may open one', async () => {
+  const { storageOp } = await mod();
+  const status = { account: STORAGE_ACCOUNT, state: 'none', offers: null, needed: true, capMicros: null };
+  const ways = [
+    [['812', 'card'], 'no card given\n', (note) => `your 0G account pays at most $1.00 a month for the storage of agent 812${note} — sign in and give it the card? [y/N]: `],
+    [['offer', STORAGE_ACCOUNT], 'no offer made\n', (note) => `your 0G account offers the storage account ${STORAGE_ACCOUNT} a card of at most $1.00 a month${note} — sign in and offer it? [y/N]: `],
+  ];
+  for (const [args, declined, question] of ways) {
+    const none = ioOf({ replies: ['y'], status, signsIn: null });
+    none.io.offerStorageCard = async () => assert.fail('offered');
+    await storageOp(none.io, args);
+    assert.deepEqual([none.asked, none.calls.giveCard, none.said], [[], [], [declined]]);
+
+    const unsure = ioOf({ replies: ['n'], status, signsIn: 'unsure' });
+    await storageOp(unsure.io, args);
+    assert.deepEqual([unsure.asked, unsure.said], [[question(' (if this wallet has no 0G account yet, signing in opens one)')], [declined]]);
+
+    const opened = ioOf({ replies: ['y'], status, signsIn: 'unsure' });
+    opened.io.giveCard = async (ag, sealId, giver, opts) => { opts.onStep('opened'); return status; };
+    opened.io.offerStorageCard = async (ag, p) => { p.onStep('opened'); return { offerId: 'off-9' }; };
+    await storageOp(opened.io, args);
+    assert.equal(opened.said[0], 'this wallet had no 0G account: one is open now\n');
+  }
+});
+
+test('an account without money gives no card: what helps is money', async () => {
+  const { storageOp } = await mod();
+  const { StorageCardRefusedError } = await import('../dist/index.js');
+  const t = ioOf({ replies: ['y'], status: { account: STORAGE_ACCOUNT, state: 'none', offers: null, needed: true } });
+  t.io.giveCard = async () => { throw new StorageCardRefusedError('sponsor_unfunded', null, 'nothing spendable'); };
+  await storageOp(t.io, ['812', 'card']);
+  assert.deepEqual(t.said, ['the 0G account that gives this card has no money in it — account topup\n']);
+});
+
 test('storage <id> card: the amount on a live card that changes is said', async () => {
   const { storageOp } = await mod();
   const live = { account: STORAGE_ACCOUNT, state: 'active', capMicros: 1_000_000, offers: null, needed: true, usedMicros: 0, paidUntil: null, keptUntil: null, heldBytes: null, maxBytes: null };
   const change = ioOf({ replies: ['y'], status: live });
-  change.io.ag.storage.giveCard = async (sealId, opts) => {
-    calls: void 0;
+  change.io.giveCard = async (ag, sealId, giver, opts) => {
     opts.onStep?.('change', { fromMicros: 1_000_000, toMicros: 2_000_000 });
     return live;
   };
-  const change2 = ioOf({ replies: ['y'], status: live });
-  change2.io.ag.storage.giveCard = async (sealId, opts) => {
-    opts.onStep?.('change', { fromMicros: 1_000_000, toMicros: 2_000_000 });
-    return live;
-  };
-  await storageOp(change2.io, ['812', 'card', '2.00']);
-  assert.ok(change2.said.some((l) => l.includes('changes the amount from $1.00 to $2.00')), change2.said.join('\n'));
-  void change;
+  await storageOp(change.io, ['812', 'card', '2.00']);
+  assert.ok(change.said.some((l) => l.includes('changes the amount from $1.00 to $2.00')), change.said.join('\n'));
 });
 
 test('storage <id> card: while it waits it says which of the four steps it is at', async () => {
@@ -152,7 +187,7 @@ test('storage <id> card: while it waits it says which of the four steps it is at
   const none = { account: STORAGE_ACCOUNT, state: 'none', offers: null, needed: true, capMicros: null, usedMicros: 0, paidUntil: null, keptUntil: null, heldBytes: null, maxBytes: null };
   const run = ioOf({ replies: ['y'], status: none });
   const steps = [];
-  run.io.ag.storage.giveCard = async (sealId, opts) => {
+  run.io.giveCard = async (ag, sealId, giver, opts) => {
     for (const s of steps) opts.onStep?.(s);
     return none;
   };
@@ -170,7 +205,7 @@ test('storage offer <account> and storage <id> accept: both ask once', async () 
   const signed = [];
   const wallet = { account: { address: '0x094b970A09912f2988C3085cb5c3EDcBE7E42Fad' }, signMessage: async ({ message }) => { signed.push(message); return '0x'; } };
   const offer = ioOf({ replies: ['y'], wallet });
-  offer.io.offerStorageCard = async (p) => { offer.calls.offers.push(p); return { offerId: 'off-9' }; };
+  offer.io.offerStorageCard = async (ag, p) => { offer.calls.offers.push(p); return { offerId: 'off-9' }; };
   await storageOp(offer.io, ['offer', STORAGE_ACCOUNT]);
   assert.equal(offer.asked.length, 1);
   assert.equal(offer.asked[0], `your 0G account offers the storage account ${STORAGE_ACCOUNT} a card of at most $1.00 a month — sign in and offer it? [y/N]: `);
@@ -228,12 +263,16 @@ test('the deploy wizard: the question after pay-from, Enter for no, and the one-
   const cap = await askStorageCardAtDeploy(no.io);
   assert.equal(cap, null, 'Enter for no');
   assert.equal(no.asked.length, 1, 'asked once');
-  assert.equal(no.asked[0], 'keep its data on 0G Storage, paid by a card from your 0G account? It then needs no OG of its own to save. A monthly limit in dollars, or Enter for no: ');
+  assert.equal(no.asked[0], 'keep its data on 0G Storage, paid by a card from your 0G account? It then needs no OG of its own to save. A monthly limit in dollars, or Enter for no (its own wallet then pays each upload in OG): ');
 
   const one = io(['1.00']);
   assert.equal(await askStorageCardAtDeploy(one.io), 1_000_000);
   const bad = io(['abc', '2.00']);
   assert.equal(await askStorageCardAtDeploy(bad.io), 2_000_000, 'a wrong amount is asked again, not taken');
+
+  const mayOpen = io(['']);
+  await askStorageCardAtDeploy({ ...mayOpen.io, mayOpen: true });
+  assert.equal(mayOpen.asked[0], 'keep its data on 0G Storage, paid by a card from your 0G account? It then needs no OG of its own to save. If this wallet has no 0G account yet, signing in opens one. A monthly limit in dollars, or Enter for no (its own wallet then pays each upload in OG): ');
 
   const none = io([], false);
   assert.equal(await askStorageCardAtDeploy(none.io), null, 'no question when /config has no storage');
@@ -270,10 +309,11 @@ const deployOf = async (over = {}) => {
   const provider = structuredClone(listInferenceProviders()[0]);
   const calls = [];
   const ag = {
+    attestorConfig: async () => { if (over.noConfig) throw over.noConfig; return { storage: over.holds ? { deploy_awaits_card: true } : {} }; },
     agent: {
       refreshProviders: async () => [provider],
       assertProviderSupported: async () => {},
-      deploy: async (p) => { calls.push(p.sandbox ? 'deploy with a container' : 'deploy'); return { sealId: SEAL }; },
+      deploy: async (p) => { calls.push(p.sandbox ? `deploy with a container${p.awaitStorageCard ? ' that awaits the card' : ''}` : 'deploy'); return { sealId: SEAL }; },
       waitForMint: async () => { await over.mint; calls.push('minted'); return 812n; },
       setSettings: async (seal, doc) => { calls.push(`settings ${doc.model}`); if (over.noSettings) throw over.noSettings; },
       start: async (seal, o) => { calls.push('start'); calls.started = o; if (over.noStart) throw over.noStart; },
@@ -318,6 +358,21 @@ test('a card that is refused or takes too long holds no new agent up', async () 
   const late = await deployOf();
   await late.run({ giveCard: () => new Promise(() => {}), cardWaitMs: 30 });
   assert.deepEqual(late.calls.slice(-2), ['before the start: 812 true late', 'start']);
+});
+
+test('an attestor that holds the boot for the card gets the container with the deploy', async () => {
+  const one = await deployOf({ holds: true });
+  await one.run({ giveCard: async () => { one.calls.push('card'); } });
+  assert.deepEqual(one.calls, ['deploy with a container that awaits the card', 'card', 'minted', 'key', 'before the start: 812 true given']);
+  const late = await deployOf({ holds: true });
+  await late.run({ giveCard: () => new Promise(() => {}), cardWaitMs: 30 });
+  assert.deepEqual(late.calls.slice(-1), ['before the start: 812 true late'], 'nothing is started a second time');
+  const plain = await deployOf({ holds: true });
+  await plain.run({});
+  assert.equal(plain.calls[0], 'deploy with a container');
+  const unread = await deployOf({ noConfig: new Error('away') });
+  await unread.run({ giveCard: async () => {} });
+  assert.equal(unread.calls[0], 'deploy', 'who does not say so is asked for the container after the card');
 });
 
 test('the minute that a card has counts from the accepted deploy, not from the mint', async (t) => {
@@ -371,11 +426,11 @@ test('before the first start: how the card stands, and what a run without it cos
   };
   assert.deepEqual(await told(Promise.resolve(active), 'given'), ['storage card given — its data is on 0G Storage from its first run (agent 812)\n']);
   const refused = await told(Promise.reject(new StorageCardRefusedError('sponsor_unfunded', null, 'nothing spendable')), 'refused');
-  assert.match(refused[0], /^no storage card — .*storage 812 card\n$/);
+  assert.equal(refused[0], 'no storage card — the 0G account that gives this card has no money in it (account topup) — give one later with: storage 812 card\n');
   assert.deepEqual(refused.slice(1), ['without a card its saves need OG in its own wallet: /topup\n']);
 
   let comes; const late = await told(new Promise((resolve) => { comes = resolve; }), 'late');
-  assert.deepEqual(late, ['the storage card is not through after a minute — the agent starts without it; without a card its saves need OG in its own wallet: /topup\n']);
+  assert.deepEqual(late, ['the storage card is not through yet — the agent starts without it; without a card its saves need OG in its own wallet: /topup\n']);
   comes(active);
   await settled();
   assert.deepEqual(late.slice(1), ["storage card given — the data moves there at the agent's next start (agent 812)\n"]);
@@ -407,10 +462,15 @@ test('whether the data has moved is asked only where it matters, and once', asyn
   await noteWhoPaysSaves(none, null, true);
   assert.deepEqual([none.reads, none.card.walletPaysSaves], [0, true], 'nor is an agent without a storage account asked about');
   const rich = session(OG, [true]);
-  await noteWhoPaysSaves(rich, { state: 'none' });
-  assert.deepEqual([rich.reads, rich.card.walletPaysSaves], [0, true], 'a full wallet warns of nothing');
-  await noteWhoPaysSaves(rich, { state: 'none' }, true);
+  await noteWhoPaysSaves(rich, { state: 'ending' });
+  assert.deepEqual([rich.reads, rich.card.walletPaysSaves], [0, false], 'a full wallet warns of nothing');
+  await noteWhoPaysSaves(rich, { state: 'ending' }, true);
   assert.deepEqual([rich.reads, rich.card.walletPaysSaves], [1, false], '/balance wants to know');
+  for (const state of ['none', 'waiting']) {
+    const bare = session(OG, [true]);
+    await noteWhoPaysSaves(bare, { state });
+    assert.deepEqual([bare.reads, bare.card.walletPaysSaves], [1, false], `${state}: nobody pays for data that has moved, and only this answer tells`);
+  }
 
   const poor = session(0n, [false, true]);
   await noteWhoPaysSaves(poor, { state: 'none' });
@@ -437,7 +497,7 @@ test('whether the data has moved is asked only where it matters, and once', asyn
 test('an agent whose card pays is not sent to its own wallet', async () => {
   const { agentCardView, commitAlert, sessionCardFields } = await import('../dist/cli/commands/interactive.js');
   const alerts = (card) => agentCardView({ agentId: '812', phase: 'running', card: { gasWei: 0n, ...card } }).alerts;
-  assert.deepEqual(alerts({}), ['agent wallet low — its commits to chain may fail; /topup']);
+  assert.deepEqual(alerts({}), ['agent wallet low — its uploads to 0G Storage may fail; /topup']);
   assert.deepEqual(alerts({ walletPaysSaves: false }), []);
   assert.deepEqual(alerts({ walletPaysSaves: false, warning: 'disk almost full' }), ['disk almost full']);
   const warn = "agent data not committed to chain: the agent's wallet 0x19d1 has 0 OG, about 0.76 OG is needed for its next transaction";
@@ -448,16 +508,24 @@ test('an agent whose card pays is not sent to its own wallet', async () => {
   assert.equal(gas(undefined), 'gas      0.000000 OG (agentSeal — fund with /topup)');
 });
 
-test('a refused start reads the words table: explainError of the storage refusals', async () => {
+test('a refused start reads the words table: the agent at hand fills the commands (once it existed as <id>)', async () => {
   const { explainError } = await import('../dist/cli/plain.js');
+  const { setAgentAtHand } = await import('../dist/cli/errors.js');
   const { StorageCardMissingError, StorageRefusedError } = await import('../dist/index.js');
-  const missing = explainError(new StorageCardMissingError('other', 'this agent needs a card from your 0G account'));
-  assert.match(missing.message, /a former owner's card pays for this agent; it needs one of yours to start/);
-  assert.match(missing.remedy ?? '', /storage <id> card/);
-  const refused = explainError(new StorageRefusedError('sponsor_cap', 1798761600, 'own', 'used up'));
-  assert.match(refused.message, /used up what its card allows/);
-  assert.match(refused.remedy ?? '', /storage <id> card <a higher amount>/);
-  assert.match(refused.remedy ?? '', /2027-01-01/);
+  try {
+    setAgentAtHand('812');
+    const missing = explainError(new StorageCardMissingError('other', 'this agent needs a card from your 0G account'));
+    assert.match(missing.message, /a former owner's card pays for this agent; it needs one of yours to start/);
+    assert.match(missing.remedy ?? '', /storage 812 card/);
+    const refused = explainError(new StorageRefusedError('sponsor_cap', 1798761600, 'own', 'used up'), { now: NOW });
+    assert.match(refused.message, /used up what its card allows/);
+    assert.match(refused.remedy ?? '', /storage 812 card <a higher amount>/);
+    assert.match(refused.remedy ?? '', /2027-01-01/);
+  } finally {
+    setAgentAtHand(null);
+  }
+  const noAgent = explainError(new StorageRefusedError('sponsor_cap', 1798761600, 'own', 'used up'), { now: NOW });
+  assert.equal(noAgent.remedy, 'or wait until 2027-01-01', 'no agent at hand: the remedy ends before the command');
 });
 
 test('the container warning reads the words table', async () => {
@@ -497,46 +565,25 @@ test('AGENTDNA_ACCOUNT_URL and AGENTDNA_ACCOUNT_DOMAIN: both or neither', async 
   }
 });
 
-test('storage offer takes its chain from the attestor, and a network with no account service signs nothing', async () => {
+test('storage offer goes to the account service the user set; a network without one signs nothing', async () => {
   const { storageOp } = await mod();
-  const signed = [];
-  const wallet = { account: { address: '0x094b970A09912f2988C3085cb5c3EDcBE7E42Fad' }, signMessage: async ({ message }) => { signed.push(message); return '0x'; } };
+  const wallet = { account: { address: '0x094b970A09912f2988C3085cb5c3EDcBE7E42Fad' }, signMessage: async () => assert.fail('signed') };
+  const offer = async (chain, more) => {
+    const said = [];
+    const ag = { attestorConfig: async () => ({ ...chain, storage: { card_micros: 1000000, confirm_url: null } }) };
+    await storageOp({ ag, wallet, ask: async () => 'y', say: (t) => said.push(t), findRow: async () => null, accountServiceFromEnv: () => null, signsIn: async () => 'yes', ...more(ag) }, ['offer', STORAGE_ACCOUNT, '2.00']);
+    return said.join('');
+  };
+  assert.equal(await offer({ chain_id: 16661 }, () => ({})), 'no 0G account service is known for this network\n');
+  assert.equal(await offer({}, () => ({})), 'the attestor does not name its network; nothing was signed\n');
+  const service = { url: 'https://account.example', signinDomain: 'account.example' };
   const made = [];
-  const cfg16661 = { storage: { chain_id: 16661, card_micros: 1000000, confirm_url: null } };
-  const me = (cfg, service) => ({
-    ag: {
-      attestorConfig: async () => cfg,
-      agent: { listMyDeployments: async () => [] },
-      storage: { status: async () => null, giveCard: async () => null, accept: async () => null },
-    },
-    ask: async (q) => { askedOf.push(q); return 'y'; },
-    say: (t) => saidOf.push(t),
-    findRow: async (ref) => (ref === '812' ? { sealId: SEAL, agentId: 812n, name: 'x' } : null),
-    wallet,
-    offerStorageCard: async (p) => { made.push(p); return { offerId: 'off-1' }; },
-    accountServiceFromEnv: service ? () => service : () => null,
-  });
-  let askedOf = [];
-  let saidOf = [];
-  const noService = me(cfg16661, null);
-  noService.offerStorageCard = undefined;
-  await storageOp(noService, ['offer', STORAGE_ACCOUNT, '2.00']);
-  assert.ok(signed.length === 0, 'nothing signed for a chain with no known service');
-  assert.match(saidOf.join('\n'), /no 0G account service is known for chain 16661/);
-  assert.equal(made.length, 0);
-
-  const withEnv = me({ storage: { chain_id: 16661, card_micros: 1000000, confirm_url: null } }, { url: 'https://account.example', signinDomain: 'account.example' });
-  await storageOp(withEnv, ['offer', STORAGE_ACCOUNT, '2.00']);
-  assert.equal(made.length, 1, 'with the env account service it goes there');
-  assert.equal(made[0].chainId, 16661);
-  assert.deepEqual(made[0].accountService, { url: 'https://account.example', signinDomain: 'account.example' });
-
-  const noChain = me({ storage: { card_micros: 1000000, confirm_url: null } }, null);
-  noChain.offerStorageCard = undefined;
-  saidOf = []; made.length = 0;
-  await storageOp(noChain, ['offer', STORAGE_ACCOUNT]);
-  assert.equal(made.length, 0, 'nothing signed without a chain');
-  assert.match(saidOf.join('\n'), /this attestor does not name its chain/);
+  const said = await offer({ chain_id: 16661 }, (ag) => ({
+    accountServiceFromEnv: () => service,
+    offerStorageCard: async (client, { onStep, ...p }) => { assert.equal(client, ag); made.push(p); return { offerId: 'off-1' }; },
+  }));
+  assert.deepEqual(made, [{ account: STORAGE_ACCOUNT, capMicros: 2_000_000, giver: { wallet, service } }]);
+  assert.match(said, /^offer off-1 — /);
 });
 
 test('an attestor that cannot be read is not an attestor without cards', async () => {
@@ -559,7 +606,7 @@ test('the card line begins with the state in words, the amounts only when known'
     const said = [];
     const status = { account: STORAGE_ACCOUNT, state, capMicros: cap, usedMicros: used, paidUntil: null, keptUntil: null, heldBytes: null, maxBytes: null, offers: [], needed: true };
     const io = {
-      ag: { attestorConfig: async () => CFG, agent: { listMyDeployments: async () => [] }, storage: { status: async () => status, giveCard: async () => status, accept: async () => status } },
+      ag: { attestorConfig: async () => CFG, agent: { listMyDeployments: async () => [] }, storage: { status: async () => status, open: async () => status, accept: async () => status } },
       say: (t) => said.push(t), ask: async () => { throw new Error('asked'); },
       findRow: async () => ({ sealId: SEAL, agentId: 812n, name: 'x' }),
       accountServiceFromEnv: () => null,
@@ -579,9 +626,10 @@ const agent812 = async (args, status, phase) => {
   const said = [];
   const whole = { account: STORAGE_ACCOUNT, state: 'active', capMicros: 1000000, usedMicros: 0, paidUntil: null, keptUntil: null, heldBytes: 0, maxBytes: 0, offers: [], needed: true, ...status };
   await storageOp({
-    ag: { attestorConfig: async () => CFG, agent: { listMyDeployments: async () => [] }, storage: { status: async () => whole, giveCard: async () => whole, accept: async () => whole } },
+    ag: { attestorConfig: async () => CFG, agent: { listMyDeployments: async () => [] }, storage: { status: async () => whole, open: async () => whole, accept: async () => whole } },
     say: (t) => said.push(t), ask: async () => 'y',
     findRow: async () => ({ sealId: SEAL, agentId: 812n, name: 'x', phase }),
+    wallet: WALLET, signsIn: async () => 'yes', giveCard: async () => whole,
     accountServiceFromEnv: () => null,
   }, ['812', ...args]);
   return said.join('');
@@ -622,8 +670,9 @@ test('one amount and one from=, in either order; anything else is the usage line
   const gives = [];
   const active = { account: STORAGE_ACCOUNT, state: 'none', capMicros: null, usedMicros: 0, offers: null, needed: true, heldBytes: null, maxBytes: null, paidUntil: null, keptUntil: null };
   const ioOf = () => ({
-    ag: { attestorConfig: async () => CFG, agent: { listMyDeployments: async () => [] }, storage: { status: async () => active, giveCard: async (sealId, opts) => { gives.push(opts); return active; }, accept: async () => active } },
-    ask: async () => 'y', say: () => {},
+    ag: { attestorConfig: async () => CFG, agent: { listMyDeployments: async () => [] }, storage: { status: async () => active, open: async () => active, accept: async () => active } },
+    ask: async () => 'y', say: () => {}, wallet: WALLET, signsIn: async () => 'yes',
+    giveCard: async (ag, sealId, giver, opts) => { gives.push({ ...giver, ...opts }); return active; },
     findRow: async () => ({ sealId: SEAL, agentId: 812n, name: 'x' }),
     accountServiceFromEnv: () => null,
   });
@@ -637,8 +686,9 @@ test('one amount and one from=, in either order; anything else is the usage line
   assert.equal(gives.length, 2, 'amount before from works');
   const said2 = [];
   const misuse = {
-    ag: { attestorConfig: async () => CFG, agent: { listMyDeployments: async () => [] }, storage: { status: async () => active, giveCard: async () => { throw new Error('gave'); }, accept: async () => active } },
-    ask: async () => 'y', say: (t) => said2.push((t)),
+    ag: { attestorConfig: async () => CFG, agent: { listMyDeployments: async () => [] }, storage: { status: async () => active, open: async () => active, accept: async () => active } },
+    ask: async () => 'y', say: (t) => said2.push((t)), wallet: WALLET,
+    giveCard: async () => { throw new Error('gave'); },
     findRow: async () => ({ sealId: SEAL, agentId: 812n, name: 'x' }),
     accountServiceFromEnv: () => null,
   };
@@ -649,12 +699,22 @@ test('one amount and one from=, in either order; anything else is the usage line
   }
 });
 
+test('a card looks for the wallet that pays before asking anything', async () => {
+  const { storageOp } = await mod();
+  const status = { account: STORAGE_ACCOUNT, state: 'none', offers: null, needed: true };
+  const none = ioOf({ replies: ['y'], status });
+  none.io.wallet = undefined;
+  await storageOp(none.io, ['812', 'card']);
+  assert.deepEqual([none.asked.length, none.calls.giveCard.length], [0, 0]);
+  assert.match(none.said.join('\n'), /a wallet is needed to give a card/);
+});
+
 test('storage offer looks for the wallet before asking anything', async () => {
   const { storageOp } = await mod();
   const askedQ = [];
   const saidQ = [];
   const io = {
-    ag: { attestorConfig: async () => CFG, agent: { listMyDeployments: async () => [] }, storage: { status: async () => null, giveCard: async () => null, accept: async () => null } },
+    ag: { attestorConfig: async () => CFG, agent: { listMyDeployments: async () => [] }, storage: { status: async () => null, open: async () => null, accept: async () => null } },
     ask: async (q) => { askedQ.push(q); throw new Error('asked'); },
     say: (t) => saidQ.push(t),
     findRow: async () => null,

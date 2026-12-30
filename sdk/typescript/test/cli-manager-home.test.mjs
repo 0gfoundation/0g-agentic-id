@@ -68,7 +68,7 @@ test('help: by group, wrapped under each group; one command\'s entry; none for a
   assert.ok(h.split('\n').every((l) => [...l].length <= 80), h);
   assert.match(h, /^ {2}agents {2}list \[--all\] \[--running\] · use \[id\]/m);
   assert.match(managerHelpFor('list', 80), /^ {2}list \[--all\] \[--running\]\n {26}your agents on this attestor[^]*with --running only the running ones/);
-  assert.match(h, /^ {2}money {3}account \[allow <days> \| revoke\] · storage \[id\] \[card \[dollars\]\] ·\n {10}balance · deposit · withdraw$/m);
+  assert.match(h, /^ {2}money {3}account \[topup \[dollars\]\|allow <days>\|revoke\] ·\n {10}storage \[id\] \[card \[dollars\]\] · balance · deposit · withdraw$/m);
   assert.match(h, /help <command>: what one does · help all: every command/);
   assert.match(managerHelpFor('use', 80), /^ {2}use \[agentId\|sealId\] +enter YOUR agent's session/);
   assert.match(managerHelpFor('stop', 80), /stop a running agent/, 'start/stop/reset each its own');

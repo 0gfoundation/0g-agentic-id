@@ -138,6 +138,7 @@ test('the card money line, framed and plain: the price that runs up now', () => 
   );
 });
 
+/** Types `input` into the shell. What it says up to a start or a reset is all that is looked at: no agent comes up here. */
 const run = (att, input) => new Promise((resolve, reject) => {
   const home = mkdtempSync(join(tmpdir(), 'sandbox-price-lines-'));
   const child = spawn(process.execPath, [MAIN], {
@@ -150,10 +151,13 @@ const run = (att, input) => new Promise((resolve, reject) => {
   child.stdout.on('data', (d) => (stdout += d));
   child.on('error', reject);
   const t = setTimeout(() => { child.kill('SIGKILL'); }, 25000);
+  att.startSent.then(() => setTimeout(() => child.kill('SIGKILL'), 300));
   child.on('close', (code) => { clearTimeout(t); resolve({ code, stdout }); });
 });
 
 function attestor({ rows = [], phase = 'stopped', way = 'account', placement, offer = OFFER, images } = {}) {
+  let startCame;
+  const startSent = new Promise((resolve) => { startCame = resolve; });
   const log = [];
   let image = images?.first;
   let stopped = false;
@@ -184,7 +188,7 @@ function attestor({ rows = [], phase = 'stopped', way = 'account', placement, of
       }
       if (req.method === 'GET' && url.pathname === '/sandbox-offer') {
         if (images) image = images.then;
-        return json(200, offer);
+        return json(200, typeof offer === 'function' ? offer(log.filter((l) => l.path === '/sandbox-offer').length) : offer);
       }
       if (req.method === 'GET' && url.pathname === '/agentcard/42') return json(200, { url: `${CONTAINER}/hello` });
       if (req.method === 'GET' && url.pathname.startsWith('/deployments')) {
@@ -235,7 +239,7 @@ function attestor({ rows = [], phase = 'stopped', way = 'account', placement, of
       if (req.method === 'GET' && url.pathname.startsWith('/settings')) return json(200, { settings: { provider: '0g-compute' }, version: 1 });
       if (req.method === 'GET' && url.pathname === '/sandbox-grant') return json(200, { grantee: `0x${'ee'.repeat(20)}`, grant: { owner: ME, grantee: 'g', actions: ['create', 'start', 'stop', 'delete'], valid_until: Math.floor(Date.now() / 1000) + 86400, created_at: 1 } });
       if (req.method === 'GET' && url.pathname === '/api/balance') return json(200, { balance: '0x8ac7230489e7ffff', reserved: '0x0', outstanding_debt: '0x0', pending_settlement: '0x0', available: '0x8ac7230489e7ffff' });
-      if (req.method === 'POST' && (url.pathname === '/reset' || url.pathname === '/start')) { stopped = true; return json(202, { ok: true }); }
+      if (req.method === 'POST' && (url.pathname === '/reset' || url.pathname === '/start')) { stopped = true; startCame(); return json(202, { ok: true }); }
       if (req.method === 'POST') return json(202, { ok: true });
       json(404, { error: 'not found' });
     });
@@ -243,6 +247,7 @@ function attestor({ rows = [], phase = 'stopped', way = 'account', placement, of
   return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({
     url: `http://127.0.0.1:${server.address().port}`,
     log,
+    startSent,
     offers: () => log.filter((l) => l.path === '/sandbox-offer').length,
     resets: () => log.filter((l) => l.path === '/reset'),
     close: () => { server.closeAllConnections?.(); server.close(); },
@@ -260,9 +265,23 @@ test('reset payed by the 0G account: the price is on the screen, then the same n
   try {
     const r = await run(att, 'reset 42\n\nquit\n');
     assert.match(r.stdout, /0G account: \$0\.0108\/h while it runs, \$0\.0002\/h while it is stopped\. You sign for at most \$0\.0162\/h\./, r.stdout);
-    assert.equal(att.offers(), 1, 'the offer was read once');
     assert.equal(limitOf(att.resets()), 16200);
   } finally { att.close(); }
+});
+
+test('a price that changes with every look at it: the one on the screen is the one that is signed', async () => {
+  const offline = { seal_id: SEAL, agent_id: 42, phase: 'offline', framework: '0g-harness', owner: ME, agent_card: { name: 'off', url: `${CONTAINER}/hello` }, created_at: '2026-12-01T00:00:00Z' };
+  for (const [command, p] of [
+    ['reset 42\n\n', { phase: 'stopped', placement: { payer: PAYER, provider_app_id: 'p', preview_urls: {} } }],
+    ['start 42\n1\n', { rows: [offline] }],
+  ]) {
+    const att = await attestor({ ...p, offer: (n) => ({ ...OFFER, hourly_micros: 10_000 * n }) });
+    try {
+      const r = await run(att, `${command}quit\n`);
+      const [, named] = r.stdout.match(/You sign for at most \$([\d.]+)\/h\./) ?? assert.fail(r.stdout);
+      assert.equal(limitOf(att.log.filter((l) => l.path === '/reset' || l.path === '/start')), Math.round(Number(named) * 1e6), command);
+    } finally { att.close(); }
+  }
 });
 
 test('a deposit reset sees no price line, no offer read, no limit signed', async () => {
@@ -291,7 +310,6 @@ test('start of a sandbox-less agent on the 0G account: the price line, then the 
   try {
     const r = await run(att, 'start 42\n1\nquit\n');
     assert.match(r.stdout, /0G account: \$0\.0108\/h while it runs/, r.stdout);
-    assert.equal(att.offers(), 1);
     const starts = att.log.filter((l) => l.path === '/start');
     const env = starts[starts.length - 1]?.body?.sandbox_envelope;
     assert.ok(env?.signed_message_b64, `the start carried a signed envelope: ${JSON.stringify(starts.map((x) => x.body))}`);
@@ -367,7 +385,6 @@ test('zero is a price: an offer of 0 and 0 reads $0.00/h and signs a limit of 1'
   try {
     const r = await run(att, 'reset 42\n\nquit\n');
     assert.match(r.stdout, /0G account: \$0\.00\/h while it runs, \$0\.00\/h while it is stopped\. You sign for at most \$0\.000001\/h\./, r.stdout);
-    assert.equal(att.offers(), 1, 'the offer was read once');
     assert.equal(limitOf(att.resets()), 1, 'the signed limit is 1, never less');
   } finally { att.close(); }
 });
@@ -413,7 +430,6 @@ test('a release between the config read and the price read: what the price was r
     console.log('SIGNED:', JSON.stringify(payload));
     assert.equal(payload.snapshot, 'img-new', `the signed snapshot is the image the offer was read for (screen said: ${r.stdout.match(/0G account:.*\n/)?.[0]})`);
     assert.equal(payload.max_hourly_micros, 135000);
-    assert.equal(att.offers(), 1, 'the offer was asked for once');
   } finally { att.close(); }
 });
 

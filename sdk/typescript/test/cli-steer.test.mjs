@@ -106,7 +106,7 @@ test('steer posts the text; steerState reads one id', async () => {
         : dropped ? { id: 'm-1', state: 'dropped', turn: 'resp_1', text: 'use v2' } : { id: 'm-1', state: 'merged', turn: 'resp_1' }));
     });
   });
-  await new Promise((r) => srv.listen(0, r));
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
   try {
     const c = makeAgentClient({ base: `http://127.0.0.1:${srv.address().port}`, services: [], routes: HARNESS, token: 't' });
     assert.deepEqual(await c.steer('use v2'), { merged: true, id: 'm-1', turn: 'resp_1' });

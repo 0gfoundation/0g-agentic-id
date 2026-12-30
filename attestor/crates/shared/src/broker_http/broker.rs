@@ -218,6 +218,64 @@ impl HttpBroker {
     fn refusal(op: &'static str, status: reqwest::StatusCode, body: &[u8]) -> anyhow::Error {
         BrokerError::parse(op, status.as_u16(), &String::from_utf8_lossy(body)).into()
     }
+
+    /// Sends what a wallet signed as it signed it, once: the broker takes a
+    /// message a single time.
+    async fn relay(
+        &self,
+        op: &'static str,
+        method: &str,
+        path: &str,
+        envelope: &SandboxEnvelope,
+        body: &str,
+    ) -> anyhow::Result<(u16, String)> {
+        self.auth.gate().check()?;
+        let cached = self.auth.authenticated().await?;
+        let url = format!("{}{}", cached.identity.base_url.trim_end_matches('/'), path);
+        let method: reqwest::Method = method
+            .parse()
+            .map_err(|_| anyhow::anyhow!("unsupported method {method:?}"))?;
+        let signature = format!("0x{}", hex::encode(envelope.wallet_signature.as_ref()));
+        let wallet = format!("{:#x}", envelope.wallet_address);
+        let message = envelope.signed_message_b64.clone();
+        let body = body.as_bytes().to_vec();
+        let client = cached.client.clone();
+        let response = send_with_retry(
+            RetryPolicy::Strict,
+            self.limits.other,
+            move |remaining| {
+                let mut request = client
+                    .request(method.clone(), &url)
+                    .timeout(remaining)
+                    .header("X-Wallet-Address", &wallet)
+                    .header("X-Signed-Message", &message)
+                    .header("X-Wallet-Signature", &signature);
+                if !body.is_empty() {
+                    request = request.body(body.clone());
+                } else if method != reqwest::Method::GET {
+                    request = request.header("Content-Length", "0");
+                }
+                Box::pin(async move { request.send().await.map_err(Into::into) })
+                    as futures::future::BoxFuture<'static, anyhow::Result<reqwest::Response>>
+            },
+        )
+        .await;
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => return Err(self.no_answer(op, RetryPolicy::Strict, error, &cached).await),
+        };
+        let status = response.status();
+        let body = self.read_body(response, self.limits.relay_limit).await?;
+        Ok((status.as_u16(), String::from_utf8_lossy(&body).to_string()))
+    }
+}
+
+fn signed_action(envelope: &SandboxEnvelope) -> anyhow::Result<String> {
+    use base64::Engine as _;
+    let message = base64::engine::general_purpose::STANDARD
+        .decode(envelope.signed_message_b64.as_bytes())?;
+    let signed: serde_json::Value = serde_json::from_slice(&message)?;
+    Ok(signed["action"].as_str().unwrap_or_default().to_string())
 }
 
 #[async_trait]
@@ -448,11 +506,7 @@ impl BrokerApi for HttpBroker {
         body: Option<&str>,
         _revoke: bool,
     ) -> anyhow::Result<(u16, String)> {
-        use base64::Engine as _;
-        let msg_bytes = base64::engine::general_purpose::STANDARD
-            .decode(envelope.signed_message_b64.as_bytes())?;
-        let canonical: serde_json::Value = serde_json::from_slice(&msg_bytes)?;
-        let action = canonical["action"].as_str().unwrap_or_default().to_string();
+        let action = signed_action(envelope)?;
         let (method, path) = if action == "POST:/api/grants" {
             ("POST", "/api/grants")
         } else if let Some(address) = action.strip_prefix("DELETE:/api/grants/0x") {
@@ -464,49 +518,18 @@ impl BrokerApi for HttpBroker {
         } else {
             anyhow::bail!("the signed action names no grant route of the broker: {action:?}");
         };
-        self.auth.gate().check()?;
-        let cached = self.auth.authenticated().await?;
-        let url = format!("{}{}", cached.identity.base_url.trim_end_matches('/'), path);
-        let method_parsed: reqwest::Method = method
-            .parse()
-            .map_err(|_| anyhow::anyhow!("unsupported method {method:?}"))?;
-        let signature = format!("0x{}", hex::encode(envelope.wallet_signature.as_ref()));
-        let wallet = format!("{:#x}", envelope.wallet_address);
-        let message = envelope.signed_message_b64.clone();
-        let body_bytes = body.map(str::as_bytes).unwrap_or_default().to_vec();
-        let client = cached.client.clone();
-        let timeout = self.limits.other;
-        let response = send_with_retry(
-            RetryPolicy::Strict,
-            timeout,
-            move |remaining| {
-                let mut request = client
-                    .request(method_parsed.clone(), &url)
-                    .timeout(remaining)
-                    .header("X-Wallet-Address", &wallet)
-                    .header("X-Signed-Message", &message)
-                    .header("X-Wallet-Signature", &signature);
-                if body_bytes.is_empty() {
-                    request = request.header("Content-Length", "0");
-                } else {
-                    request = request.body(body_bytes.clone());
-                }
-                Box::pin(async move { request.send().await.map_err(Into::into) })
-                    as futures::future::BoxFuture<'static, anyhow::Result<reqwest::Response>>
-            },
-        )
-        .await;
-        let response = match response {
-            Ok(response) => response,
-            Err(error) => {
-                return Err(self
-                    .no_answer("relay_grant", RetryPolicy::Strict, error, &cached)
-                    .await);
-            }
-        };
-        let status = response.status();
-        let body = self.read_body(response, self.limits.relay_limit).await?;
-        Ok((status.as_u16(), String::from_utf8_lossy(&body).to_string()))
+        self.relay("relay_grant", method, path, envelope, body.unwrap_or_default())
+            .await
+    }
+
+    async fn relay_account(&self, envelope: &SandboxEnvelope) -> anyhow::Result<(u16, String)> {
+        let action = signed_action(envelope)?;
+        anyhow::ensure!(
+            action == "GET:/v1/account",
+            "the signed action does not ask the broker about an account: {action:?}"
+        );
+        self.relay("relay_account", "GET", "/v1/account", envelope, "")
+            .await
     }
 
     async fn offers(&self) -> anyhow::Result<Vec<Offer>> {
@@ -1199,6 +1222,58 @@ mod broker_call_tests {
                 .unwrap_err();
             assert!(!error.to_string().contains("does not answer"), "{error:#}");
             assert_eq!(server.count(), 0, "nothing was sent");
+            server.stop();
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_account_asks_with_the_wallets_own_headers_and_hands_every_answer_back() {
+        let envelope = owner_envelope("GET:/v1/account");
+        for (status, answered) in [
+            (200, r#"{"account_id":"a","serve":true}"#),
+            (403, r#"{"error":"unknown_key"}"#),
+            (503, r#"{"error":"account_unavailable"}"#),
+        ] {
+            let inner = info_handler(Arc::new(move |_: &Recorded| Reaction::Answer {
+                status,
+                body: answered.as_bytes().to_vec(),
+            }));
+            let (broker, server) = broker_fixture(inner).await;
+            let answer = broker.relay_account(&envelope).await.unwrap();
+            assert_eq!(answer, (status, answered.to_string()));
+            let recorded = &server.requests.lock().unwrap()[1];
+            assert_eq!(
+                (recorded.method.as_str(), recorded.path.as_str(), recorded.body.len()),
+                ("GET", "/v1/account", 0)
+            );
+            assert_eq!(
+                recorded.headers.get("x-wallet-address").unwrap(),
+                &format!("{:#x}", envelope.wallet_address)
+            );
+            assert_eq!(
+                recorded.headers.get("x-signed-message").unwrap(),
+                &envelope.signed_message_b64
+            );
+            assert_eq!(
+                recorded.headers.get("x-wallet-signature").unwrap(),
+                &format!("0x{}", hex::encode(envelope.wallet_signature.as_ref()))
+            );
+            assert!(!recorded.headers.contains_key("x-app-id"));
+            server.stop();
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_account_refuses_any_other_action_before_it_is_sent() {
+        for action in ["POST:/api/grants", "GET:/api/sandbox", "GET:/v1/account?x=1", ""] {
+            let inner = info_handler(Arc::new(|_: &Recorded| answer(200, serde_json::json!({}))));
+            let (broker, server) = broker_fixture(inner).await;
+            let error = broker
+                .relay_account(&owner_envelope(action))
+                .await
+                .unwrap_err();
+            assert!(!error.to_string().contains("does not answer"), "{error:#}");
+            assert_eq!(server.count(), 0, "nothing was sent for {action:?}");
             server.stop();
         }
     }

@@ -4,14 +4,14 @@ import assert from 'node:assert/strict';
 const { managerHelp, managerHelpFor, managerHelpShort, L1_WORDS } = await import('../dist/cli/commands/interactive.js');
 const HELP_LEN = 200;
 
-test('help account finds the entry: what it allows, how long, and what revoke leaves running', () => {
+test('help account finds the entry: what it shows and opens, topup, what it allows and how long, what revoke leaves running', () => {
   const e = managerHelpFor('account', HELP_LEN);
   assert.ok(e, 'account has no entry in the full help');
-  assert.match(e, /account \[allow <days> \| revoke\]/);
-  assert.match(e, /lets AgentDNA pay for from its\s+0G account/);
-  assert.match(e, /1 to\s+366 days/);
-  assert.match(e, /revoke ends it/);
-  assert.match(e, /what runs goes on until it is\s+stopped/);
+  assert.ok(e.includes('account [topup [dollars]|allow <days>|revoke]'), e);
+  const words = e.replace(/\s+/g, ' ');
+  for (const says of ['the 0G account behind this wallet', 'where there is none it opens one', 'topup adds money by card', 'allow <days> (1 to 366) permits create, start, stop and delete', 'revoke ends that — what runs goes on until it is stopped']) {
+    assert.ok(words.includes(says), `${says}\n${e}`);
+  }
 });
 
 test('account stands in the money group, before balance', () => {
@@ -61,5 +61,5 @@ test('the one-shot --help text names account too', async () => {
   let out = '';
   child.stdout.on('data', (d) => (out += d));
   await new Promise((r) => child.on('close', r));
-  assert.match(out, /account \[allow <days> \| revoke\]/);
+  assert.ok(out.includes('account [topup [dollars]|allow <days>|revoke]'), out);
 });

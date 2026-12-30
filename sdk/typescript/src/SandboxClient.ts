@@ -16,6 +16,7 @@ import {
   type WriteContractReturnType,
 } from 'viem';
 import { tappRegistryAbi, sandboxServingAbi } from './abi';
+import { aheadOf } from './Ahead';
 import { depositAckAppIds, requireWallet, type Ctx } from './context';
 
 export interface RequiredAppsRequest {
@@ -79,6 +80,14 @@ export class SandboxClient {
   // ── ack ──────────────────────────────────────────────────────────────────
 
   async ackStatus(user?: Address, opts: { payFrom?: import('./context').SandboxPayFrom } = {}): Promise<{ allAcked: boolean; missing: string[] }> {
+    const who = user ?? this.ctx.account?.address ?? '';
+    return aheadOf(this.ctx).read(`acks:${who.toLowerCase()}:${opts.payFrom ?? 'deposit'}`, async (isEarly) => {
+      if (isEarly && !(await this.attestorConfig())) throw new Error('the attestor did not say which programs this needs');
+      return this.askAckStatus(user, opts);
+    });
+  }
+
+  private async askAckStatus(user?: Address, opts: { payFrom?: import('./context').SandboxPayFrom } = {}): Promise<{ allAcked: boolean; missing: string[] }> {
     const appIds = await this.requiredApps({ payFrom: opts.payFrom });
     if (appIds.length === 0) return { allAcked: true, missing: [] };
     const addr = user ?? this.ctx.account?.address;
@@ -105,6 +114,7 @@ export class SandboxClient {
     const { walletClient, account } = requireWallet(this.ctx);
     const { missing } = await this.ackStatus(account.address, opts);
     if (missing.length === 0) return null;
+    aheadOf(this.ctx).forget();
     return walletClient.writeContract({
       address: this.tappRegistry,
       abi: tappRegistryAbi,
@@ -203,6 +213,7 @@ export class SandboxClient {
     recipient?: Address;
   }): Promise<WriteContractReturnType> {
     const { walletClient, account } = requireWallet(this.ctx);
+    aheadOf(this.ctx).forget();
     return walletClient.writeContract({
       address: this.sandboxServing,
       abi: sandboxServingAbi,
@@ -225,6 +236,7 @@ export class SandboxClient {
    */
   async requestRefund(params: { amountWei: bigint; provider?: Address }): Promise<WriteContractReturnType> {
     const { walletClient, account } = requireWallet(this.ctx);
+    aheadOf(this.ctx).forget();
     return walletClient.writeContract({
       address: this.sandboxServing,
       abi: sandboxServingAbi,
@@ -238,6 +250,7 @@ export class SandboxClient {
   /** Claim the pending refund (reverts before `refundUnlockAt`); pays out to the caller's wallet. */
   async withdrawRefund(provider?: Address): Promise<WriteContractReturnType> {
     const { walletClient, account } = requireWallet(this.ctx);
+    aheadOf(this.ctx).forget();
     return walletClient.writeContract({
       address: this.sandboxServing,
       abi: sandboxServingAbi,

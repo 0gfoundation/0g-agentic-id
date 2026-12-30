@@ -22,6 +22,8 @@ import { cleanCell } from './cells';
 import { emitOk, note, print } from '../envelope';
 import { parseAgentRef } from '../ref';
 import { accountPhasePrice } from '../payFrom';
+import { dataMovedOf, whereDecides } from '../storage';
+import { storageWatchWords } from '../storageWords';
 import type { CommandContext } from '../types';
 
 const ZERO_ADDR = '0x0000000000000000000000000000000000000000';
@@ -162,6 +164,15 @@ export async function run(ctx: CommandContext): Promise<void> {
     refused: row?.lastRefused ? { request: row.lastRefused.request, reason: row.lastRefused.reason } : null,
     price: accountPhasePrice(row?.phase ?? '', row?.placement?.hourlyMicros, row?.placement?.stoppedHourlyMicros, row?.placement?.payer),
   };
+  const storageWatch = row?.storage
+    ? storageWatchWords({
+        id: String(data.agentId ?? `0x${(sealId ?? row.sealId).slice(2, 12)}`),
+        state: row.storage.state,
+        endsAt: row.storage.endsAt,
+        needed: whereDecides(row.storage.state) ? await dataMovedOf(ag, row.sealId) : undefined,
+      })
+    : null;
+
   if (data.phase === 'failed') {
     // retry preserves the minted identity; a redeploy would orphan it.
     data.hint = `${shellTo(`retry ${agentId ?? data.agentId ?? `0x${(sealId ?? '').slice(2, 12)}`}`, 'recover it under the same on-chain identity')} — do not redeploy`;
@@ -181,6 +192,7 @@ export async function run(ctx: CommandContext): Promise<void> {
   if (data.payFrom === '0g-account') print(`paid by:   0G account`);
   print(`name:      ${show(data.name)}`);
   print(`createdAt: ${show(data.createdAt)}`);
+  if (storageWatch) print(`storage:   ⚠ ${storageWatch}`);
   print(`failure:   ${show(data.failureReason)}`);
   if (data.refused) print(`refused:   the last ${data.refused.request} was refused: ${data.refused.reason}`);
   if (data.price) print(`price:     ${data.price}`);

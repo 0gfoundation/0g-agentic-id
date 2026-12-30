@@ -25,6 +25,8 @@ import { modelsForProvider, type InferenceProvider } from './Providers';
  */
 
 import { plainText } from './AgentClient';
+import { aheadOf } from './Ahead';
+import { RowWatch } from './RowWatch';
 import type { Address, Hash, Hex, TransactionReceipt, WriteContractReturnType } from 'viem';
 import { encodeFunctionData } from 'viem';
 import { RECEIPT_WAIT, ZERO_G_TESTNET, ZERO_G_MAINNET } from './constants';
@@ -32,7 +34,7 @@ import { AgenticIDClient, type IntelligentDataResult } from './AgenticIDClient';
 import { ReputationClient } from './ReputationClient';
 import { SandboxClient } from './SandboxClient';
 import { SandboxGrantMissingError, grantCoversAction } from './SandboxGrant';
-import { AttestorClient, deployProvider, type CloneParams, type DeployParams, type DeployCloneResponse } from './AttestorClient';
+import { AttestorClient, deployProvider, PROVIDERS_STAND_MS, type CloneParams, type DeployParams, type DeployCloneResponse, type ProviderRead } from './AttestorClient';
 import { CredentialsApi, CREDENTIAL_SETS_WALLET_MESSAGE, checkModelKeyInput, type SealedModelKey } from './Credentials';
 import { requestKey, requestOnly, storeAfterMint } from './legacy/modelKey';
 import { sha256Hex, type SettingsDoc } from './Settings';
@@ -91,6 +93,23 @@ function assertSealBound(seal: Address, op: string): void {
   if (seal === ZERO) {
     throw new Error(`${op}: non-seal-bound agents are not supported yet (would go through iTransferFrom/iCloneFrom)`);
   }
+}
+
+/** How often a wait looks at the agent's record. */
+const LOOK_MS = 1_000;
+
+const until = (at: number): Promise<void> => new Promise((r) => setTimeout(r, Math.max(0, at - Date.now())));
+
+type DeploymentListRow = Awaited<ReturnType<AgentApi['listDeployments']>>[number];
+
+function stopMarkOf(row: Record<string, unknown> | null): { phase: string | null; lastProvisionError: string | null; lastProvisionErrorAt: string | null } | null {
+  if (!row) return null;
+  const words = (v: unknown): string | null => (typeof v === 'string' ? v : null);
+  return {
+    phase: words(row.phase),
+    lastProvisionError: words(row.last_provision_error),
+    lastProvisionErrorAt: words(row.last_provision_error_at),
+  };
 }
 
 /** waitForMint tuning shared by the deploy/clone `wait` option. */
@@ -243,8 +262,8 @@ export class StagesUnreadableError extends Error {
   }
 }
 
-function freshFailedStage(stages: DeploymentStages, before: DeploymentStages): string | null {
-  for (const name of ['storage', 'mint', 'container'] as const) {
+function freshFailedStage(stages: DeploymentStages, before: DeploymentStages, names: readonly ('storage' | 'mint' | 'container')[] = ['storage', 'mint', 'container']): string | null {
+  for (const name of names) {
     const s = stages[name];
     if (!s || s.state !== 'failed') continue;
     if (s.at !== before[name]?.at) return s.reason ?? null;
@@ -291,10 +310,10 @@ export class AgentApi {
   private readonly ctx: Ctx;
   private readonly credentials: CredentialsApi;
   private readonly agentAuth = new Map<string, { token?: string; mint?: Promise<string> }>();
-  constructor(ctx: Ctx, initialConfig?: import('./context').AttestorPublicConfig, credentials?: CredentialsApi) {
+  constructor(ctx: Ctx, initialConfig?: import('./context').AttestorPublicConfig, credentials?: CredentialsApi, attestor?: AttestorClient) {
     this.ctx = ctx;
     this.id = new AgenticIDClient(ctx);
-    this.attestor = new AttestorClient(ctx, initialConfig);
+    this.attestor = attestor ?? new AttestorClient(ctx, initialConfig);
     this.infra = new SandboxClient(ctx);
     this.credentials = credentials ?? new CredentialsApi(ctx, this.attestor);
   }
@@ -341,7 +360,10 @@ export class AgentApi {
       return { keyInCredentials: required, beforeWrite: async () => { await this.storeModelKey(sealId, provider, key, { onWarn: opts.onWarn, required }); } };
     }
     if (provider === '0g-compute') return { keyInCredentials: false };
-    const cur = await this.credentials.get(sealId).catch(() => undefined);
+    const cur = await this.credentials.get(sealId).catch((e: { httpStatus?: number }) => {
+      if (e.httpStatus === 404) return undefined;
+      throw e;
+    });
     return { keyInCredentials: !!cur?.definitions.some((d) => d.inference?.provider === provider) };
   }
 
@@ -394,6 +416,27 @@ export class AgentApi {
     if (!who) return; // browser-wallet flows preflight in their own UI
     const cfg = (await this.ctx.attestorConfig()) ?? {};
     const withBroker = !!cfg.sandbox_broker;
+    const acked = this.trustRootsAreAcked(who, withBroker, opts);
+    const suffices = () => this.depositSuffices(who, withBroker, opts);
+    const signsUnseen = this.ctx.account?.type === 'local';
+    const said = await Promise.allSettled([
+      acked,
+      signsUnseen ? suffices() : acked.then(suffices),
+      opts.createsSandbox && opts.payFrom === '0g-account' ? this.requireAccountCreateGrant(who) : undefined,
+      this.preflightCanReceiveNfts(who),
+    ]);
+    for (const one of said) if (one.status === 'rejected') throw one.reason;
+  }
+
+  private async readProvidersAhead(params: DeployParams): Promise<void> {
+    try {
+      await this.attestor.providerDefinition(deployProvider(params), { maxAgeMs: PROVIDERS_STAND_MS });
+    } catch {
+      return;
+    }
+  }
+
+  private async trustRootsAreAcked(who: Address, withBroker: boolean, opts: { createsSandbox: boolean; payFrom?: import('./context').SandboxPayFrom; isClone?: boolean }): Promise<void> {
     if (this.ctx.addresses.tappRegistry !== ZERO) {
       try {
         const required = await this.infra.requiredApps({ payFrom: opts.payFrom, createsSandbox: opts.createsSandbox, isClone: opts.isClone, withBroker });
@@ -411,6 +454,9 @@ export class AgentApi {
         // chain read failed — fail open, attestor re-checks at accept
       }
     }
+  }
+
+  private async depositSuffices(who: Address, withBroker: boolean, opts: { createsSandbox: boolean; checksBalance: boolean; payFrom?: import('./context').SandboxPayFrom }): Promise<void> {
     const skipBalance = opts.payFrom === '0g-account' || (withBroker && !opts.createsSandbox);
     if (opts.checksBalance && !skipBalance && this.ctx.addresses.sandboxServing !== ZERO) {
       try {
@@ -438,10 +484,6 @@ export class AgentApi {
         // provider unknown or read failed — fail open (same backstop)
       }
     }
-    if (opts.createsSandbox && opts.payFrom === '0g-account') {
-      await this.requireAccountCreateGrant(who);
-    }
-    await this.preflightCanReceiveNfts(who);
   }
 
   /** The payer's grant at the broker must name `create` and live, or the
@@ -538,7 +580,12 @@ export class AgentApi {
         "deploy: wait:'running' needs a sandbox to provision — a mint-only deploy (no sandbox) has no container to wait on; use wait:'minted'",
       );
     }
-    if (opts?.preflight !== false) await this.preflightOwnerReady({ createsSandbox: !!params.sandbox, checksBalance: !!params.sandbox, payFrom: params.sandbox?.payFrom ?? this.ctx.payFrom });
+    if (opts?.preflight !== false) {
+      await Promise.all([
+        this.preflightOwnerReady({ createsSandbox: !!params.sandbox, checksBalance: !!params.sandbox, payFrom: params.sandbox?.payFrom ?? this.ctx.payFrom }),
+        this.readProvidersAhead(params),
+      ]);
+    }
     // The key goes into the credential set as the agent is created: the
     // attestor takes the deploying owner's set before the mint, and holds
     // the container until it is stored (`awaitCredentials`), so the first
@@ -750,11 +797,12 @@ export class AgentApi {
    */
   listProviders(): InferenceProvider[] { return this.attestor.listProviders(); }
 
-  async refreshProviders(): Promise<InferenceProvider[]> { return (await this.attestor.getProviderRegistry()).providers; }
+  /** The attestor's inference providers, read anew, or as they were accepted at most `maxAgeMs` ago. */
+  async refreshProviders(opts: ProviderRead = {}): Promise<InferenceProvider[]> { return (await this.attestor.getProviderRegistry(opts)).providers; }
 
   getProviderRegistry() { return this.attestor.getProviderRegistry(); }
 
-  assertProviderSupported(provider: string, options: { sealId?: Hash; sealedImage?: string } = {}): Promise<void> {
+  assertProviderSupported(provider: string, options: { sealId?: Hash; sealedImage?: string } & ProviderRead = {}): Promise<void> {
     return this.attestor.assertProviderSupported(provider, options);
   }
 
@@ -762,8 +810,8 @@ export class AgentApi {
     return (await this.listModelCaps(opts)).map((model) => model.id);
   }
 
-  async listModelCaps(opts: { provider?: string } = {}): Promise<Array<{ id: string; chat: boolean; tools: boolean; formats: string[] }>> {
-    return (await modelsForProvider(await this.attestor.providerDefinition(opts.provider ?? '0g-compute'))).map((model) => ({
+  async listModelCaps(opts: { provider?: string } & ProviderRead = {}): Promise<Array<{ id: string; chat: boolean; tools: boolean; formats: string[] }>> {
+    return (await modelsForProvider(await this.attestor.providerDefinition(opts.provider ?? '0g-compute', opts))).map((model) => ({
       id: model.id,
       chat: (model.type ?? 'chatbot') === 'chatbot',
       tools: (model.supported_parameters ?? []).includes('tools'),
@@ -1624,16 +1672,15 @@ export class AgentApi {
   }
 
   async stop(sealId: Hash, sandboxId?: string, opts: { payFrom?: import('./context').SandboxPayFrom; wait?: 'stopped'; timeoutMs?: number; pollIntervalMs?: number; signal?: AbortSignal } = {}): Promise<{ phase: string } | void> {
-    let baseline = opts.wait === 'stopped' ? await this.attestor.stopMarkRow(sealId) : null;
+    const watch = this.attestor.watchRow(sealId, opts.pollIntervalMs ?? LOOK_MS);
+    let baseline = opts.wait === 'stopped' ? stopMarkOf(await watch.look()) : null;
     await this.attestor.lifecycle('stop', { sealId, sandboxId, resolveSandbox: !sandboxId, payFrom: opts.payFrom });
     if (opts.wait !== 'stopped') return;
-    const interval = opts.pollIntervalMs ?? 2_000;
     const deadline = Date.now() + (opts.timeoutMs ?? 90_000);
     for (;;) {
       if (opts.signal?.aborted) throw new StopWaitCancelledError();
-      await new Promise((r) => setTimeout(r, interval));
+      const row = stopMarkOf(await watch.look({ deadline, signal: opts.signal }));
       if (opts.signal?.aborted) throw new StopWaitCancelledError();
-      const row = await this.attestor.stopMarkRow(sealId);
       if (row) {
         if (baseline === null) baseline = row;
         if (row.phase !== null && row.phase !== 'running') return { phase: row.phase };
@@ -1816,14 +1863,26 @@ export class AgentApi {
   }
 
   async deploymentStages(sealId: Hash): Promise<DeploymentStages> {
-    return (await this.readStagesOnce(sealId)) ?? {};
+    return (await this.readRecord(sealId))?.stages ?? {};
   }
 
-  private async readStagesOnce(sealId: Hash): Promise<DeploymentStages | null> {
+  private recordUrl(sealId: Hash): string {
+    return `${this.attestorBase()}/deployment/${sealId}`;
+  }
+
+  private async readRecord(sealId: Hash): Promise<{ stages: DeploymentStages; row: DeploymentListRow } | null> {
     try {
-      const res = await fetch(`${this.attestorBase()}/deployment/${sealId}`);
+      const res = await fetch(this.recordUrl(sealId), { signal: AbortSignal.timeout(10_000) });
       if (!res.ok) return null;
-      const d = (await res.json()) as {
+      return this.recordOf(sealId, (await res.json()) as Record<string, unknown>);
+    } catch {
+      return null;
+    }
+  }
+
+  private recordOf(sealId: Hash, said: Record<string, unknown>): { stages: DeploymentStages; row: DeploymentListRow } | null {
+    try {
+      const d = said as Record<string, unknown> & {
         storage_stage?: DeploymentStageRead;
         mint_stage?: DeploymentStageRead;
         container_stage?: DeploymentStageRead;
@@ -1831,7 +1890,7 @@ export class AgentApi {
         last_provision_error?: string | null;
         last_provision_error_at?: string | null;
       };
-      return {
+      const stages = {
         storage: d.storage_stage,
         mint: d.mint_stage,
         container: d.container_stage,
@@ -1839,6 +1898,7 @@ export class AgentApi {
         lastProvisionError: typeof d.last_provision_error === 'string' ? d.last_provision_error : null,
         lastProvisionErrorAt: typeof d.last_provision_error_at === 'string' ? d.last_provision_error_at : null,
       };
+      return { stages, row: this.normalizeDeploymentRow({ ...d, seal_id: sealId }) };
     } catch {
       return null;
     }
@@ -1846,8 +1906,8 @@ export class AgentApi {
 
   async readStages(sealId: Hash): Promise<DeploymentStages> {
     for (let attempt = 0; ; attempt++) {
-      const stages = await this.readStagesOnce(sealId);
-      if (stages !== null) return stages;
+      const read = await this.readRecord(sealId);
+      if (read !== null) return read.stages;
       if (attempt >= 2) throw new StagesUnreadableError();
       await new Promise((resolve) => setTimeout(resolve, 1_000));
     }
@@ -1864,7 +1924,9 @@ export class AgentApi {
    * wait began counts, and `submitted` / `not_started` are not final, so a
    * retry that turns an old failure into a fresh run keeps polling until the
    * mint lands or the new stage fails. Throws on such a fresh pre-mint
-   * failure, surfacing its owner-scoped reason — or on timeout.
+   * failure, surfacing its owner-scoped reason — or on timeout. A sandbox that
+   * is refused while the mint is on its way does not end the wait: the agent
+   * exists then, and can be started.
    *
    * Without a `before` the wait reads the stages when it starts and counts
    * only later moves; that form is only for a request that has not been sent
@@ -1882,19 +1944,19 @@ export class AgentApi {
     opts: { timeoutMs?: number; pollIntervalMs?: number; before?: DeploymentStages } = {},
   ): Promise<bigint> {
     const timeoutMs = opts.timeoutMs ?? 180_000;
-    const pollIntervalMs = opts.pollIntervalMs ?? 3_000;
+    const pollIntervalMs = opts.pollIntervalMs ?? LOOK_MS;
     const deadline = Date.now() + timeoutMs;
     const before = opts.before ?? await this.readStages(sealId);
     for (;;) {
-      let agentId = 0n;
-      try {
-        agentId = await this.id.getAgentIdBySealId(sealId);
-      } catch {
+      const next = Date.now() + pollIntervalMs;
+      const [agentId, stages] = await Promise.all([
         // transient RPC hiccup — treat as "not ready yet" and keep polling
-      }
+        this.id.getAgentIdBySealId(sealId).catch(() => 0n),
+        this.deploymentStages(sealId),
+      ]);
       if (agentId !== 0n) return agentId;
-      const stages = await this.deploymentStages(sealId);
-      const fresh = freshFailedStage(stages, before);
+      const mintIsOut = ['submitted', 'confirmed'].includes(stages.mint?.state ?? '');
+      const fresh = freshFailedStage(stages, before, mintIsOut ? ['storage', 'mint'] : undefined);
       if (fresh !== null) {
         throw new Error(`waitForMint: seal ${sealId} failed — ${fresh ?? 'unknown'}`);
       }
@@ -1903,9 +1965,10 @@ export class AgentApi {
         throw new RequestRefusedError(refusal.request, refusal.reason);
       }
       if (Date.now() >= deadline) {
-        throw new Error(`waitForMint: seal ${sealId} not minted within ${timeoutMs}ms`);
+        const refused = freshFailedStage(stages, before);
+        throw new Error(`waitForMint: seal ${sealId} not minted within ${timeoutMs}ms${refused ? `; its sandbox was refused: ${refused}` : ''}`);
       }
-      await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+      await until(next);
     }
   }
 
@@ -1913,8 +1976,8 @@ export class AgentApi {
    * Wait for a freshly-deployed/cloned agent's CONTAINER to come up, returning
    * its agentId + reachable base url. {@link deploy}/{@link clone} with
    * `wait: 'minted'` only block on the on-chain mint — the agentId exists but
-   * the container (and its url) is still 1–2 min out; `wait: 'running'`
-   * routes here to also block on provision. Polls {@link listDeployments};
+   * the container (and its url) may still be on its way; `wait: 'running'`
+   * routes here to also block on provision. Polls the agent's own record;
    * a container stage the wait already saw before its first poll cannot fail
    * it (see {@link waitForMint}), `submitted` / `not_started` are not final,
    * and a freshly failed stage throws with its reason. Throws on timeout
@@ -1936,25 +1999,28 @@ export class AgentApi {
     opts: { timeoutMs?: number; pollIntervalMs?: number; before?: DeploymentStages } = {},
   ): Promise<{ agentId: bigint; url: string }> {
     const timeoutMs = opts.timeoutMs ?? 300_000;
-    const pollIntervalMs = opts.pollIntervalMs ?? 5_000;
+    const pollIntervalMs = opts.pollIntervalMs ?? LOOK_MS;
     const deadline = Date.now() + timeoutMs;
     const before = opts.before ?? await this.readStages(sealId);
     const beforeContainer = opts.before?.container;
     let progressed = !opts.before || !beforeContainer || beforeContainer.at === undefined;
+    const watch = new RowWatch(this.recordUrl(sealId), pollIntervalMs);
     for (;;) {
-      let row: Awaited<ReturnType<AgentApi['listDeployments']>>[number] | undefined;
-      try {
-        row = (await this.listDeployments()).find((r) => r.sealId === sealId);
-      } catch {
-        // transient attestor hiccup — treat as "not ready yet" and keep polling
-      }
-      const stages = await this.deploymentStages(sealId);
+      // transient attestor hiccup — treat as "not ready yet" and keep polling
+      const said = await watch.look({ deadline });
+      const read = said && this.recordOf(sealId, said);
+      const stages = read?.stages ?? {};
+      let row = read?.row;
       if (!progressed && stages.container) {
         const fresh = stages.container.at !== undefined
           && beforeContainer?.at !== undefined
           && stages.container.at > beforeContainer.at;
         progressed = (fresh && !(stages.container.state === 'confirmed' && beforeContainer.state === 'confirmed'))
           || (stages.sandboxId !== undefined && opts.before?.sandboxId !== undefined && stages.sandboxId !== opts.before.sandboxId);
+      }
+      // A record of an older attestor may leave out what its listing says.
+      if (progressed && row && (row.phase === 'unknown' || (row.phase === 'running' && !(row.url && row.agentId != null)))) {
+        row = (await this.listDeployments().catch(() => [])).find((r) => r.sealId === sealId);
       }
       if (progressed && row?.phase === 'running' && row.url && row.agentId != null) {
         return { agentId: row.agentId, url: row.url };
@@ -1970,7 +2036,6 @@ export class AgentApi {
       if (Date.now() >= deadline) {
         throw new Error(`waitForRunning: seal ${sealId} not running within ${timeoutMs}ms (phase=${row?.phase ?? '?'})`);
       }
-      await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
     }
   }
 
@@ -2082,12 +2147,12 @@ export class AgenticID {
   readonly storage: import('./AgentStorage').AgentStorage;
 
   constructor(config: AgenticIDConfig, initialConfig?: import('./context').AttestorPublicConfig) {
-    const ctx = buildCtx(config);
+    const ctx = buildCtx(config, initialConfig);
     this.ctx = ctx;
     this.attestor = new AttestorClient(ctx, initialConfig);
     this.storage = new AgentStorage(ctx);
     this.credentials = new CredentialsApi(ctx, this.attestor);
-    this.agent = new AgentApi(ctx, initialConfig, this.credentials);
+    this.agent = new AgentApi(ctx, initialConfig, this.credentials, this.attestor);
     this.reputation = new ReputationApi(ctx);
     this.infra = new SandboxClient(ctx);
     this.admin = new AdminApi(this.attestor);
@@ -2154,6 +2219,7 @@ export class AgenticID {
         : cfgChainId != null
           ? ({ id: cfgChainId, name: `chain-${cfgChainId}`, nativeCurrency: { name: '0G', symbol: '0G', decimals: 18 }, rpcUrls: { default: { http: [cfg.chain_rpc ?? ''] } } } as unknown as import('viem').Chain)
           : undefined);
+    const known = cfg as unknown as import('./context').AttestorPublicConfig;
     const client = new AgenticID({
       ...rest,
       attestorUrl: base,
@@ -2169,8 +2235,8 @@ export class AgenticID {
         sandboxServing: addr(cfg.sandbox_serving_addr),
         ...overrides,
       },
-    }, cfg as unknown as import('./context').AttestorPublicConfig);
-    if (Number(cfg.provider_registry_schema) === 1) await client.agent.refreshProviders();
+    }, known);
+    if (Number(cfg.provider_registry_schema) === 1) await client.attestor.getProviderRegistry({ config: known });
     return client;
   }
 
@@ -2209,8 +2275,40 @@ export class AgenticID {
     return this.attestor.readableAttestorConfig();
   }
 
+  lookAhead(op: 'start' | 'reset', agent: { sealId: Hash; payFrom?: import('./context').SandboxPayFrom | null }): { at: number; row: Promise<Record<string, unknown> | null> } {
+    const { sealId, payFrom } = agent;
+    const at = Date.now();
+    let row: Promise<Record<string, unknown>> | undefined;
+    const record = () => (row = this.attestor.deploymentRecord(sealId));
+    const operator = () => this.attestor.getOperator(sealId);
+    const reads: Array<() => Promise<unknown>> = [record, record, operator, operator];
+    if (op === 'reset') {
+      const credentials = () => this.credentials.get(sealId);
+      reads.push(
+        () => this.attestor.getSettings(sealId),
+        credentials,
+        credentials,
+        () => this.attestor.getProviderRegistry({ maxAgeMs: PROVIDERS_STAND_MS }),
+      );
+    }
+    if (payFrom === 'deposit') reads.push(() => this.getEffectiveBalance(), () => this.ackStatus());
+    if (payFrom === '0g-account') {
+      const grant = async () => this.sandboxGrant.status(undefined, { payFrom });
+      const offer = () => this.sandboxOffer();
+      reads.push(() => this.sandboxAccount(), () => this.ackStatus(undefined, { payFrom }), grant, grant, offer, offer);
+    }
+    aheadOf(this.ctx).begin(reads);
+    return { at, row: (row ?? Promise.reject(new Error('not asked'))).catch(() => null) };
+  }
+
   sandboxOffer(opts: { snapshot?: string } = {}): Promise<import('./SandboxOffer').SandboxOffer> {
     return this.attestor.sandboxOffer(opts);
+  }
+
+  /** Which 0G account stands behind the wallet, and how it stands. Null: the
+   *  wallet has none. The wallet signs the question; nothing is changed. */
+  sandboxAccount(): Promise<import('./SandboxAccount').SandboxAccount | null> {
+    return this.attestor.sandboxAccount();
   }
 
   /** The caller wallet's NATIVE gas balance (wei) — the funds that pay tx
