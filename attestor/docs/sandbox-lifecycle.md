@@ -107,10 +107,11 @@ The start states are `starting`, `restoring`, `creating`, `pulling_snapshot`, `p
 - **A Submitted row past its deadline without a sandbox** means that its worker stopped during the create. While a created sandbox is still waiting to be recorded, the deadline moves 5 minutes ahead. Otherwise the row becomes Failed "no sandbox was created for it" and its boot ends, so a sandbox that turns up later is deleted.
 - **A created sandbox that is recorded after the deadline ended its row** is kept: the row becomes Submitted again with a deadline 5 minutes ahead.
 - **A start of an existing sandbox** (resume, or start after a stop) arms `provision_timeout_reason = resume_not_started` with its deadline. A new deploy arms it empty. Every write of a deadline sets both values.
+- **A start waits for the stop before it.** The provider refuses to start a sandbox that is still stopping. When the row was stopped less than 20 seconds ago, or still says that the agent runs, the start looks at the sandbox first: while it is stopping, every 250 ms, for 12 seconds at the most, and then the start is sent. A sandbox that is not stopping, that is missing or that cannot be read waits for nothing.
 - **A stopped row whose container reports later** is accepted only through an owner start. A Submitted row accepts a container that reports, as today.
 - **A row whose container cannot report** (no `container_pubkey`, a boot from before tickets) is not judged by the heartbeat sweep. The deadline and the owner's stop apply to it as to any row.
 - **The re-read leaves a short window** between the re-read and the stop call. A heartbeat that lands in it still has its sandbox stopped. The write after the stop then misses, and the next pass sees Down and records Stopped "stopped by the provider".
-- **A reset or retry that replaces the sandbox** reads the provider first. It stops the old sandbox only when the view is Running, StartPending, StartStuck or Unknown. If that stop fails, the reset fails with the reason and keeps the row. For Draining, Down, Missing, Crashed and Broken it goes on without a stop call. Onto the account way, the reset looks before it stops: the request must still fit and be unspent, be valid for at least 45 more seconds, and a ready provider must be able to host the agent among those the payer named — otherwise nothing is stopped, no new ticket is minted, and the row keeps its stage and sandbox besides the reason (`reset refused: …` in the row's warning), and a start still works. After the stop, when the create certainly made nothing (a broker refusal below 500; 503 `create_failed`, `account_unavailable` or `registry_unavailable`; or a request that was not sent), and the old sandbox itself held the agent's boot ticket, for the same owner, and is still at its provider, that ticket counts again, whoever of owner and operators had started it: the row becomes Stopped `reset refused: <the refusal>` and an owner start brings the old sandbox back to Submitted. When the outcome is not known (504, another 5xx, no answer), everything stays as before: failed, and only a new reset helps.
+- **A reset or retry that replaces the sandbox** reads the provider first. It stops the old sandbox only when the view is Running, StartPending, StartStuck or Unknown. If that stop fails, the reset fails with the reason and keeps the row. For Draining, Down, Missing, Crashed and Broken it goes on without a stop call. Onto the account way, the reset looks before it stops: the request must still fit and be unspent, be valid for at least 45 more seconds, and a ready provider must be able to host the agent among those the payer named — otherwise nothing is stopped, no new ticket is minted, and the row keeps its stage and sandbox besides the reason (`reset refused: …` in the row's warning), and a start still works. After the stop, when the create certainly made nothing (a broker refusal below 500; 503 `create_failed`, `account_unavailable` or `registry_unavailable`; on the deposit way the provider's 503 that it has no room or that its disk is nearly full; or a request that was not sent), and the old sandbox itself held the agent's boot ticket, for the same owner, and is still at its provider, that ticket counts again, whoever of owner and operators had started it: the row becomes Stopped `reset refused: <the refusal>` and an owner start brings the old sandbox back to Submitted. When the outcome is not known (504, another 5xx, no answer), everything stays as before: failed, and only a new reset helps.
 
 ## The other paths
 - **A container's `error` report.** sealed sends it when the agent cannot run (bootstrap, harness choice, the supervisor out of retries); a failed data commit is a `warning`, never an `error`. The report starts the sweep's stop: stop, then Stopped "the agent reported an error: <detail>", so a plain start can try again with its data. If the stop fails, the row keeps its stage with the detail as its warning, and the next report or sweep pass tries again.
@@ -344,6 +345,10 @@ agent 算作睡着，所有者看到的是启动。只有 provider 以 400 拒�
 - **对已有沙箱的启动**（恢复，或停止后的再启动）连同其截止期设置
   `provision_timeout_reason = resume_not_started`。新部署设置为空。截止
   期的每次写入都同时写入这两个值。
+- **启动会等它前面的停止。** 沙箱还在停的时候，provider 拒绝启动它。该行是
+  不到 20 秒前停止的，或仍写着 agent 在运行，启动就先看一眼沙箱：还在停就每
+  250 ms 看一次，最多 12 秒，然后发出启动。沙箱没有在停、不存在或读不到时，
+  不等。
 - **已停止行之后才上报的容器**只有通过所有者的启动才会被接受。Submitted
   的行像现在一样接受上报的容器。
 - **无法上报的容器所在的行**（没有 `container_pubkey`，启动票据出现之前的
@@ -359,8 +364,8 @@ agent 算作睡着，所有者看到的是启动。只有 provider 以 400 拒�
   能托管该 agent——否则什么也不停止，不铸造新票据，该行除了原因
   （行警告里的 `reset refused: …`）之外保持原阶段与原沙箱，启动仍然有
   效。停止之后，若创建确实什么都没做成（broker 回了 500 以下的拒绝，
-  503 `create_failed`、`account_unavailable`、`registry_unavailable`，
-  或请求根本没发出），而旧沙箱自己持有该 agent 的启动票据、所有者没
+  503 `create_failed`、`account_unavailable`、`registry_unavailable`；押金路径上
+  provider 回 503 说没有位置或磁盘快满；或请求根本没发出），而旧沙箱自己持有该 agent 的启动票据、所有者没
   变、也仍在它的 provider 那里，那么不管当初是所有者还是运营者启动的，
   那张票据都重新算数：行变为
   Stopped `reset refused: <拒绝原因>`，所有者的一次启动把旧沙箱带回
