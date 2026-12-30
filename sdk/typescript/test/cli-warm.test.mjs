@@ -1,9 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { createServer } from 'node:http';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { placesOf, warmer } from '../dist/cli/warm.js';
+import { routeKeys } from '../dist/cli/commands/interactive.js';
 
 const WARM = fileURLToPath(new URL('../dist/cli/warm.js', import.meta.url));
 
@@ -108,4 +110,35 @@ test('a warm-up asks only what everybody may ask and tells nothing about the own
     assert.deepEqual([...new Set(s.asked.filter((a) => a.body).map((a) => JSON.parse(a.body).method))], ['eth_chainId']);
     assert.deepEqual(placesOf(s.url, null).map((p) => p.url), [`${s.url}/health`]);
   } finally { s.close(); }
+});
+
+test('on another network the kept connections are let go and new ones opened', async () => {
+  const s = await server();
+  try {
+    let network = '192.168.1.7', renewed = 0;
+    const warm = warmer(async () => [{ url: `${s.url}/health`, times: 1 }], () => network, () => { renewed += 1; });
+    warm(); warm();
+    await until(() => s.asked.length >= 1);
+    assert.deepEqual([renewed, s.asked.length], [0, 1]);
+    network = '10.0.0.3';
+    warm(); warm();
+    await until(() => s.asked.length >= 2);
+    await new Promise((r) => setTimeout(r, 60));
+    assert.deepEqual([renewed, s.asked.length], [1, 2]);
+  } finally { s.close(); }
+});
+
+test('each key is heard, also while the session view takes them all', () => {
+  const stdin = new EventEmitter();
+  const heard = [];
+  stdin.on('keypress', (k) => heard.push(`shell ${k}`));
+  let each = 0;
+  const keys = routeKeys(stdin, () => { each += 1; });
+  stdin.emit('keypress', 'a', {});
+  keys.use((k) => { heard.push(`view ${k}`); });
+  stdin.emit('keypress', 'b', {});
+  keys.use(null);
+  stdin.emit('keypress', 'c', {});
+  assert.deepEqual(heard, ['shell a', 'view b', 'shell c']);
+  assert.equal(each, 3);
 });

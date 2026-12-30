@@ -1482,7 +1482,7 @@ export class AttestorClient {
       /** Run once every check that can refuse has passed, before the first
        *  write or signature (the model key going into the credential set). */
       beforeWrite?: () => Promise<void>;
-      prepareModelKey?: () => Promise<{ keyInCredentials: boolean; beforeWrite?: () => Promise<void> }>;
+      prepareModelKey?: (create: boolean) => Promise<{ keyInCredentials: boolean; beforeWrite?: () => Promise<void> }>;
       operatorOptions?: Parameters<typeof assertOperatorComputeOptions>[0];
       /** LEGACY(model-key): the key already sealed to this agent (the value
        *  {@link sealApiKey} returned, e.g. on an integrator's server), in place
@@ -1527,10 +1527,10 @@ export class AttestorClient {
       assertOperatorComputeOptions(params);
       assertOperatorComputeOptions(params.operatorOptions ?? {});
     }
-    const keyPlan = operator ? undefined : await params.prepareModelKey?.();
-    const keyInCredentials = keyPlan?.keyInCredentials ?? params.keyInCredentials;
     const sandboxId = params.sandboxId ?? (params.resolveSandbox ? row?.sandbox_id as string | undefined : undefined);
     const create = op === 'reset' || (op === 'start' && !sandboxId);
+    const keyPlan = operator ? undefined : await params.prepareModelKey?.(create);
+    const keyInCredentials = keyPlan?.keyInCredentials ?? params.keyInCredentials;
     if (op === 'stop' && params.sandboxId && row?.sandbox_id && row.sandbox_id !== params.sandboxId) {
       throw new Error("the agent's sandbox has changed since it was read; read the agent again and retry");
     }
