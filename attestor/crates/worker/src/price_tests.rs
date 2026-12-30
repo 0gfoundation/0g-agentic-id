@@ -103,7 +103,7 @@ async fn a_create_the_worker_sends_without_a_price_is_refused_before_it_is_sent(
         assert_eq!(refused.message, PRICE_UNNAMED, "{bad}");
         assert!(w.broker.calls().is_empty(), "{bad}: nothing was sent");
         let (transient, reason) =
-            crate::jobs::create_failure_reason(&error, "deploy again", "sandbox create");
+            crate::jobs::create_failure_reason(&error, "reset the agent to start it", "sandbox create");
         assert!(!transient, "{bad}: the owner signs again, no retry");
         assert!(reason.contains(PRICE_UNNAMED), "{bad}: {reason}");
         assert!(!reason.contains("does not answer"), "{bad}: {reason}");

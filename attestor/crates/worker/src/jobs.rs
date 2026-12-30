@@ -948,13 +948,36 @@ async fn is_still_stopping(ctx: &Ctx, seal: SealId, sandbox: &str) -> anyhow::Re
         return Ok(false);
     }
     Ok(match ctx.sandbox.get_sandbox(sandbox).await {
-        Ok(Some(info)) => !matches!(
-            info.state.as_str(),
-            "stopped" | "archiving" | "archived" | "error" | "build_failed" | "destroying" | "destroyed"
-        ),
+        Ok(Some(info)) => !is_at_rest(&info.state),
         Ok(None) => false,
         Err(_) => true,
     })
+}
+
+fn is_at_rest(state: &str) -> bool {
+    matches!(
+        state,
+        "stopped" | "archiving" | "archived" | "error" | "build_failed" | "destroying" | "destroyed"
+    )
+}
+
+const STOPS_WITHIN: std::time::Duration = std::time::Duration::from_secs(12);
+const STOP_LOOK: std::time::Duration = std::time::Duration::from_millis(250);
+
+async fn wait_for_its_stop(ctx: &Ctx, seal_id: SealId, sandbox: &str) {
+    let began = tokio::time::Instant::now();
+    while let Ok(Some(info)) = ctx.sandbox.get_sandbox(sandbox).await {
+        let is_stopping = info.state == "stopping"
+            || !is_at_rest(&info.state) && info.desired_state.as_deref() == Some("stopped");
+        if !is_stopping {
+            break;
+        }
+        if began.elapsed() >= STOPS_WITHIN {
+            tracing::warn!(?seal_id, %sandbox, "sandbox start: the stop before it has not ended yet; asking all the same");
+            break;
+        }
+        tokio::time::sleep(STOP_LOOK).await;
+    }
 }
 
 const ASKED_FOR: std::time::Duration = std::time::Duration::from_secs(60);
@@ -1180,6 +1203,8 @@ async fn provider_view(ctx: &Ctx, seal_id: SealId, sandbox_id: Option<&str>) -> 
 
 const NO_ROOM_TO_CREATE: &str = "the sandbox provider has no room for another sandbox right now — stopping one of your running agents can make room, or try again later";
 const NO_ROOM_TO_START: &str = "the sandbox provider has no room to start this sandbox right now, and its files are kept — stopping one of your running agents can make room, or start it again later";
+const NOT_MADE_JUST_NOW: &str = "the sandbox provider could not make a sandbox just now — try again in a moment";
+const NOT_STARTED_JUST_NOW: &str = "the sandbox provider could not start the sandbox just now — start the agent again in a moment";
 const PROVIDER_DISK_FULL: &str = "the sandbox provider's disk is nearly full and it takes no new sandboxes right now — try again later";
 
 /// What a create's failure tells its owner, and whether trying again is
@@ -1204,7 +1229,7 @@ pub(crate) fn create_failure_reason(
             "insufficient sandbox balance — run `deposit` (prepaid sandbox balance, NOT /topup which funds agent gas), then {balance_again}"
         )
     } else if transient {
-        "sandbox temporarily unavailable — try bring online again in a moment".to_string()
+        NOT_MADE_JUST_NOW.to_string()
     } else {
         format!("{fail_prefix}: {error}")
     };
@@ -1424,7 +1449,6 @@ fn is_lost(e: &anyhow::Error, view: &ProviderView) -> bool {
 }
 
 fn classify_resume_failure(e: &anyhow::Error, view: &ProviderView) -> ResumeFailure {
-    const UNAVAILABLE: &str = "sandbox temporarily unavailable — resume again in a moment";
     let broker_says_gone = e
         .downcast_ref::<attestor_shared::broker::BrokerError>()
         .is_some_and(|broker| broker.status == 404 && broker.code == "not_found");
@@ -1438,7 +1462,7 @@ fn classify_resume_failure(e: &anyhow::Error, view: &ProviderView) -> ResumeFail
         return ResumeFailure::of(broker.sentence(), broker.is_transient());
     }
     let Some(se) = e.downcast_ref::<SandboxError>() else {
-        return ResumeFailure::of(UNAVAILABLE, true);
+        return ResumeFailure::of(NOT_STARTED_JUST_NOW, true);
     };
     match se.status {
         None => {
@@ -1470,7 +1494,7 @@ fn classify_resume_failure(e: &anyhow::Error, view: &ProviderView) -> ResumeFail
             false,
         ),
         Some(_) if se.has_no_room() => ResumeFailure::of(NO_ROOM_TO_START, true),
-        Some(_) if se.is_transient() => ResumeFailure::of(UNAVAILABLE, true),
+        Some(_) if se.is_transient() => ResumeFailure::of(NOT_STARTED_JUST_NOW, true),
         Some(_) => ResumeFailure::of(
             "could not resume the sandbox — resume again, or reset the agent",
             false,
@@ -1857,6 +1881,16 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
             ctx.events
                 .publish(WsEvent::ContainerStarting { seal_id })
                 .await?;
+            let may_still_stop = match deployment.as_ref().map(|d| &d.container_stage) {
+                Some(StageStatus::Stopped { at, .. }) => {
+                    Utc::now() - *at < chrono::Duration::seconds(LAST_SAVE_WITHIN_SECS)
+                }
+                Some(StageStatus::Confirmed { .. }) => true,
+                _ => false,
+            };
+            if let (true, Some(sandbox)) = (may_still_stop, sandbox_id.as_deref()) {
+                wait_for_its_stop(ctx, seal_id, sandbox).await;
+            }
             let started = match &presented {
                 Some(_) => {
                     ctx.sandbox
@@ -2938,7 +2972,7 @@ async fn handle_sandbox_recreate(
             if nothing_was_created(&e) {
                 let why = match e.downcast_ref::<SandboxError>() {
                     Some(unsent) if unsent.status.is_none() => unsent.message.clone(),
-                    Some(_) => create_failure_reason(&e, "bring back online", "sandbox recreate").1,
+                    Some(_) => create_failure_reason(&e, "reset the agent again", "sandbox recreate").1,
                     None => row_words(&e),
                 };
                 if let Some(refused) = give_back_the_boot(
@@ -2974,7 +3008,7 @@ async fn handle_sandbox_recreate(
             // bail (so we don't hammer create in a retry loop). A FATAL error
             // surfaces as ContainerFailed + bails.
             let (transient, reason) =
-                create_failure_reason(&e, "bring back online", "sandbox recreate");
+                create_failure_reason(&e, "reset the agent again", "sandbox recreate");
             if !ctx
                 .deployments
                 .transition_runtime(
@@ -4153,7 +4187,7 @@ async fn run_container_track(
             // the Offline banner tells the owner what to do: a transient
             // condition (balance gap, lock, rate limit, upstream hiccup) →
             // retry hint; anything else → the raw create error.
-            let (_, reason) = create_failure_reason(&e, "deploy again", "sandbox create");
+            let (_, reason) = create_failure_reason(&e, "reset the agent to start it", "sandbox create");
             tracing::warn!(?seal_id, error = %e, "the first sandbox was not made");
             if !ctx
                 .deployments
@@ -5846,6 +5880,50 @@ pub(crate) mod tests {
             assert_eq!(t.sandbox.start_calls.load(Ordering::SeqCst), 1, "{case}: the old sandbox starts again");
             let d = t.deployments.get(seal).await.unwrap().unwrap();
             assert!(matches!(d.container_stage, StageStatus::Submitted { .. }), "{case}: {:?}", d.container_stage);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_first_create_without_balance_says_how_the_minted_agent_starts() {
+        for (status, message, says) in [
+            (402, "insufficient balance", "then reset the agent to start it"),
+            (502, "bad gateway", "try again in a moment"),
+        ] {
+            let t = make_test_ctx();
+            let seal = dummy_seal();
+            seed_deployment(
+                &t.deployments,
+                seal,
+                Vec::new(),
+                StageStatus::NotStarted,
+                StageStatus::NotStarted,
+                None,
+                None,
+            );
+            t.sandbox.create_fails.store(true, Ordering::SeqCst);
+            *t.sandbox.fail_status.lock().unwrap() = Some(status);
+            *t.sandbox.fail_msg.lock().unwrap() = Some(message.into());
+
+            let _ = handle_deploy(
+                &t.ctx,
+                seal,
+                Address::from([0x66; 20]),
+                default_test_i_data(),
+                "Sage".to_string(),
+                "DeFi helper".to_string(),
+                None,
+                Some(dummy_envelope("create")),
+            )
+            .await;
+
+            let d = t.deployments.get(seal).await.unwrap().unwrap();
+            assert!(d.agent_id.is_some(), "{status}: the agent is there");
+            assert_eq!(d.phase, DeploymentPhase::Offline, "{status}");
+            let StageStatus::Failed { reason, .. } = &d.container_stage else {
+                panic!("{status}: {:?}", d.container_stage);
+            };
+            assert!(reason.contains(says), "{status}: {reason}");
+            assert!(!reason.contains("deploy again"), "{status}: {reason}");
         }
     }
 
@@ -8261,8 +8339,8 @@ pub(crate) mod tests {
     async fn a_start_of_a_crashed_sandbox_refused_for_another_reason_leaves_the_agent_asleep() {
         for (status, message, words) in [
             (402, "insufficient balance", "insufficient sandbox balance"),
-            (400, "State change in progress", "temporarily unavailable"),
-            (503, "upstream", "temporarily unavailable"),
+            (400, "State change in progress", "just now"),
+            (503, "upstream", "just now"),
             (
                 503,
                 r#"{"error":"this provider has no room to start the sandbox right now; its files are kept, try again later"}"#,
@@ -8865,7 +8943,7 @@ pub(crate) mod tests {
     async fn a_start_that_did_nothing_says_why_in_the_row() {
         for (status, message, says) in [
             (402, "insufficient balance", "insufficient sandbox balance"),
-            (409, "conflict", "temporarily unavailable"),
+            (409, "conflict", "just now"),
             (403, "forbidden", "the sandbox provider refused the request"),
         ] {
             let t = make_test_ctx();
@@ -8889,7 +8967,111 @@ pub(crate) mod tests {
         }
     }
 
-    #[tokio::test]
+    async fn start_while(t: &TestCtx, seal: SealId, stops_after: Option<u64>) -> std::time::Duration {
+        let sandbox = t.sandbox.clone();
+        let stops = tokio::spawn(async move {
+            let Some(secs) = stops_after else { return };
+            tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+            assert_eq!(
+                sandbox.start_calls.load(Ordering::SeqCst),
+                0,
+                "it was asked to start before it had stopped"
+            );
+            *sandbox.sandbox_state.lock().unwrap() = Some("stopped".into());
+            *sandbox.sandbox_desired_state.lock().unwrap() = Some("stopped".into());
+        });
+        let began = tokio::time::Instant::now();
+        run_start(t, seal).await.unwrap();
+        let took = began.elapsed();
+        stops.await.unwrap();
+        assert_eq!(t.sandbox.start_calls.load(Ordering::SeqCst), 1);
+        let d = t.deployments.get(seal).await.unwrap().unwrap();
+        assert!(
+            matches!(d.container_stage, StageStatus::Submitted { .. }),
+            "{:?}",
+            d.container_stage
+        );
+        took
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_start_right_after_a_stop_waits_until_the_sandbox_has_stopped() {
+        for (state, desired) in [
+            ("stopping", None),
+            ("stopping", Some("stopped")),
+            ("started", Some("stopped")),
+        ] {
+            let t = make_test_ctx();
+            let seal = dummy_seal();
+            seed_stopped_deployment(&t, seal, 24, "sb-stopping").await;
+            set_provider_state(&t, Some(state), desired);
+            let took = start_while(&t, seal, Some(3)).await.as_millis();
+            assert!((3000..3500).contains(&took), "{state} {desired:?}: {took} ms");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_start_of_a_sandbox_the_provider_is_stopping_waits_too() {
+        let t = make_test_ctx();
+        let seal = dummy_seal();
+        seed_deployment(
+            &t.deployments,
+            seal,
+            Vec::new(),
+            StageStatus::Confirmed { at: Utc::now() },
+            StageStatus::Confirmed { at: Utc::now() },
+            Some(U256::from(25)),
+            Some("sb-stopping".into()),
+        );
+        seed_boot_authorization(&t, seal).await;
+        set_provider_state(&t, Some("stopping"), Some("stopped"));
+        let took = start_while(&t, seal, Some(2)).await.as_millis();
+        assert!((2000..2500).contains(&took), "{took} ms");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_start_does_not_wait_for_ever_for_the_stop_before_it() {
+        let t = make_test_ctx();
+        let seal = dummy_seal();
+        seed_stopped_deployment(&t, seal, 24, "sb-stopping").await;
+        set_provider_state(&t, Some("stopping"), Some("stopped"));
+        let took = start_while(&t, seal, None).await.as_secs();
+        assert_eq!(took, STOPS_WITHIN.as_secs());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_start_of_a_sandbox_at_rest_waits_for_nothing() {
+        for state in [Some("stopped"), Some("archived"), Some("archiving"), Some("error"), None] {
+            let t = make_test_ctx();
+            let seal = dummy_seal();
+            seed_stopped_deployment(&t, seal, 24, "sb-rest").await;
+            set_provider_state(&t, state, Some("stopped"));
+            assert_eq!(start_while(&t, seal, None).await.as_millis(), 0, "{state:?}");
+        }
+        let t = make_test_ctx();
+        let seal = dummy_seal();
+        seed_stopped_deployment(&t, seal, 24, "sb-unknown").await;
+        t.sandbox.get_sandbox_fails.store(true, Ordering::SeqCst);
+        assert_eq!(start_while(&t, seal, None).await.as_millis(), 0);
+
+        let t = make_test_ctx();
+        seed_stopped_deployment(&t, seal, 24, "sb-long-ago").await;
+        t.deployments
+            .set_container_stage(
+                seal,
+                StageStatus::Stopped {
+                    at: Utc::now() - chrono::Duration::hours(1),
+                    reason: "user".into(),
+                },
+            )
+            .await
+            .unwrap();
+        set_provider_state(&t, Some("stopping"), None);
+        assert_eq!(start_while(&t, seal, None).await.as_millis(), 0);
+        assert_eq!(t.sandbox.get_sandbox_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn sandbox_start_refused_while_stop_pending_stays_stopped() {
         let t = make_test_ctx();
         let seal = dummy_seal();
@@ -8913,7 +9095,7 @@ pub(crate) mod tests {
         let reasons = warning_reasons(&t);
         assert_eq!(reasons.len(), 1);
         assert!(
-            reasons[0].contains("temporarily unavailable"),
+            reasons[0].contains("just now"),
             "{}",
             reasons[0]
         );
@@ -9752,7 +9934,7 @@ pub(crate) mod tests {
 
     #[test]
     fn classify_resume_failure_maps_each_cause_to_its_remediation() {
-        let unavailable = "temporarily unavailable";
+        let unavailable = "just now";
         let cases = [
             (Some(402), "provider not acknowledged", "acknowledge", false),
             (Some(402), "Not Acknowledged", "acknowledge", false),
@@ -12970,7 +13152,7 @@ mod sandbox_grant_tests {
             let expected = server.sentence();
             let expected_transient = server.is_transient();
             let (transient, reason) =
-                create_failure_reason(&error, "deploy again", "sandbox create");
+                create_failure_reason(&error, "reset the agent to start it", "sandbox create");
             assert_eq!(reason, expected, "{code} {detail}");
             assert_eq!(transient, expected_transient, "{code} {detail}");
             assert!(!reason.to_lowercase().contains("deposit"), "{reason}");
