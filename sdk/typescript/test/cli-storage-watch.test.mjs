@@ -261,12 +261,14 @@ test('the refusals name the agent at hand instead of <id>; without one the sente
   const { explainError } = await import('../dist/cli/plain.js');
   const { setAgentAtHand } = await import('../dist/cli/errors.js');
   const { StorageCardMissingError, StorageRefusedError, StorageCardRefusedError } = await import('../dist/index.js');
+  const noon = (Math.floor(Date.now() / 86400_000) + 60) * 86400 + 43200;
+  const day = new Date(noon * 1000).toISOString().slice(0, 10);
   try {
     setAgentAtHand(ID);
     const missing = explainError(new StorageCardMissingError('other', 'this agent needs a card'));
     assert.equal(missing.remedy, 'storage 893 card');
-    const cap = explainError(new StorageRefusedError('sponsor_cap', 1798761600, 'own', 'used up'));
-    assert.equal(cap.remedy, 'storage 893 card <a higher amount> · or wait until 2027-01-01');
+    const cap = explainError(new StorageRefusedError('sponsor_cap', noon, 'own', 'used up'));
+    assert.equal(cap.remedy, `storage 893 card <a higher amount> · or wait until ${day}`);
     const full = explainError(new StorageCardRefusedError('full', null, 'no room'));
     assert.equal(full.remedy, 'storage 893 card <a higher amount>');
 
@@ -274,8 +276,8 @@ test('the refusals name the agent at hand instead of <id>; without one the sente
     const alone = explainError(new StorageCardMissingError('other', 'this agent needs a card'));
     assert.equal(alone.remedy, undefined, 'without an agent the sentence ends before the command');
     assert.ok(!JSON.stringify(alone).includes('<id>'), 'no <id> placeholder anywhere');
-    const wait = explainError(new StorageRefusedError('sponsor_cap', 1798761600, 'own', 'used up'));
-    assert.equal(wait.remedy, 'or wait until 2027-01-01');
+    const wait = explainError(new StorageRefusedError('sponsor_cap', noon, 'own', 'used up'));
+    assert.equal(wait.remedy, `or wait until ${day}`);
     const none = explainError(new StorageCardRefusedError('full', null, 'no room'));
     assert.equal(none.remedy, undefined);
   } finally {
