@@ -34,6 +34,7 @@ fn quick_limits() -> Limits {
         signin_wait: Duration::from_secs(60),
         session_fresh: 3600,
         session_error_pause: Duration::from_millis(50),
+        touched_every: Duration::from_millis(20),
     }
 }
 
@@ -3211,6 +3212,23 @@ async fn the_limits_and_the_budget_go_out_together() {
         .unwrap();
     let added = service.inner.add_key(&guest_key()).await.unwrap();
     assert_eq!(added.principal_id, SERVICE_ID);
+}
+
+#[tokio::test]
+async fn the_connections_to_both_services_are_used_again_and_again() {
+    let (accounts, relayer) = (rig(&[]), rig(&[]));
+    let mut set = settings(&accounts.server.url);
+    set.relayer = relayer.server.url.clone();
+    let service = HttpAccountService::new(&set, 16602, OWNER_KEY, NOTICES_KEY)
+        .unwrap()
+        .with_limits(quick_limits())
+        .unwrap();
+    let kept = tokio::time::timeout(Duration::from_millis(600), service.keep_ready()).await;
+    assert!(kept.is_err(), "it goes on for as long as the process does");
+    for (whose, rig) in [("accounts", &accounts), ("relayer", &relayer)] {
+        let asked = count(rig, "GET", "/healthz");
+        assert!(asked >= 3, "{whose}: asked {asked} times");
+    }
 }
 
 #[tokio::test]

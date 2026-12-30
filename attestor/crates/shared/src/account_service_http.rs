@@ -27,6 +27,7 @@ pub struct Limits {
     pub signin_wait: Duration,
     pub session_fresh: i64,
     pub session_error_pause: Duration,
+    pub touched_every: Duration,
 }
 
 impl Default for Limits {
@@ -42,6 +43,7 @@ impl Default for Limits {
             signin_wait: Duration::from_secs(60),
             session_fresh: 3600,
             session_error_pause: Duration::from_secs(60),
+            touched_every: Duration::from_secs(30),
         }
     }
 }
@@ -69,9 +71,13 @@ impl HttpAccountService {
     ) -> anyhow::Result<Self> {
         let limits = Limits::default();
         let client = reqwest::Client::builder()
+            .use_rustls_tls()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(limits.connect)
+            .http2_keep_alive_interval(Duration::from_secs(15))
+            .http2_keep_alive_timeout(Duration::from_secs(5))
+            .http2_keep_alive_while_idle(true)
             .build()?;
         let make = |key: [u8; 32]| session::User::new(key);
         Ok(Self {
@@ -120,6 +126,13 @@ pub async fn from_config(
 
 #[async_trait]
 impl AccountService for HttpAccountService {
+    async fn keep_ready(&self) {
+        loop {
+            self.inner.touch().await;
+            tokio::time::sleep(self.inner.limits.touched_every).await;
+        }
+    }
+
     async fn open(&self, agent: SealId) -> Result<String, crate::account_service::AccountError> {
         self.inner.open(agent).await
     }

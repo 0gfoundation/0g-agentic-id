@@ -100,6 +100,9 @@ pub async fn from_config(
         Err(_) if cfg.storage_accounts.is_none() => None,
         Err(error) => return Err(error),
     };
+    if let Some(service) = service.clone() {
+        tokio::spawn(async move { service.keep_ready().await });
+    }
     build(
         cfg.storage_accounts.clone(),
         cfg.chain_id,

@@ -167,6 +167,8 @@ impl std::error::Error for AccountError {}
 /// [`AccountService::add_key`] within thirty.
 #[async_trait]
 pub trait AccountService: Send + Sync {
+    async fn keep_ready(&self) {}
+
     /// The storage account of an agent: an organisation named after it, with
     /// the notices user in it as billing manager. Asked for again it is the
     /// same one, however much later. Refused with `storage_not_ready` until
