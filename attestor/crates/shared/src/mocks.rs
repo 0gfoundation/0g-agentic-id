@@ -1749,8 +1749,6 @@ pub struct ConfigurableChain {
     pub uris: Mutex<HashMap<AgentId, String>>,
     pub uris_unread: AtomicU64,
     pub owner_of_reverts_first: AtomicUsize,
-    pub owner: Mutex<Address>,
-    pub answers_after: Mutex<std::time::Duration>,
     pub on_receipt: Mutex<Option<OnReceipt>>,
     pub before_register: Mutex<Option<OnReceipt>>,
     pub entries: Mutex<Vec<EntryCall>>,
@@ -1784,8 +1782,6 @@ impl ConfigurableChain {
             uris: Mutex::new(HashMap::new()),
             uris_unread: AtomicU64::new(0),
             owner_of_reverts_first: AtomicUsize::new(0),
-            owner: Mutex::default(),
-            answers_after: Mutex::default(),
             on_receipt: Mutex::new(None),
             before_register: Mutex::new(None),
             entries: Mutex::new(Vec::new()),
@@ -1987,11 +1983,7 @@ impl ChainClient for ConfigurableChain {
             self.owner_of_reverts_first.store(left - 1, Ordering::SeqCst);
             return Err(reverted());
         }
-        let after = *self.answers_after.lock().unwrap();
-        if !after.is_zero() {
-            tokio::time::sleep(after).await;
-        }
-        Ok(*self.owner.lock().unwrap())
+        Ok(Address::ZERO)
     }
 
     async fn is_valid_framework_hash(&self, _hash: ImageHash) -> anyhow::Result<bool> {
