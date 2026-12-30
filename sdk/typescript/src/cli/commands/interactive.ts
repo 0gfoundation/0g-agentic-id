@@ -3410,9 +3410,14 @@ function isArchived(before: LifecycleBaseline | undefined): boolean {
 
 type WaitPlace = { underWay?: boolean; inSession?: boolean };
 
-function whyItStopped(d: { container_stage?: { reason?: string; at?: string }; last_provision_error?: string | null; last_provision_error_at?: string | null }): string {
-  const isOfThisStop = Date.parse(d.last_provision_error_at ?? '') >= Date.parse(d.container_stage?.at ?? '') - 2_000;
-  const said = isOfThisStop && d.last_provision_error ? d.last_provision_error : d.container_stage?.reason ?? '';
+type Ended = { container_stage?: { reason?: string; at?: string }; last_provision_error?: string | null; last_provision_error_at?: string | null };
+
+function isOfItsStop(d: Ended): boolean {
+  return Date.parse(d.last_provision_error_at ?? '') >= Date.parse(d.container_stage?.at ?? '') - 2_000;
+}
+
+function whyItStopped(d: Ended): string {
+  const said = d.last_provision_error && isOfItsStop(d) ? d.last_provision_error : d.container_stage?.reason ?? '';
   return /\s/.test(said) ? said.replace(/^(?:start|reset) refused: /, '') : '';
 }
 
@@ -3426,6 +3431,8 @@ export async function pollRunning(
 ): Promise<{ url: string }> {
   const { baseline, intervalMs = 1000, request, underWay = false, inSession = false } = opts;
   const typed = (verb: 'start' | 'reset'): string => (inSession ? `/${verb}` : `${verb} ${agentId}`);
+  const isAboutThis = (verb: string): boolean => verb === request || (request === 'start' && !baseline?.sandboxId);
+  const isTheOldOne = (sandbox: string | undefined): boolean => request === 'reset' && !!baseline?.sandboxId && sandbox === baseline.sandboxId;
   const deadline = Date.now() + timeoutMs;
   const t0 = Date.now();
   const watch = new RowWatch(`${attestorUrl}/deployment/${sealId}`, intervalMs);
@@ -3481,33 +3488,35 @@ export async function pollRunning(
         const at = Date.parse(d.container_stage?.at ?? '');
         const fresh = Number.isFinite(at) && (baseline.at === undefined || at > baseline.at);
         const state = d.container_stage?.state;
-        progressed = (fresh && !(state === 'confirmed' && baseline.state === 'confirmed'))
+        progressed = (fresh && !(state === 'confirmed' && (baseline.state === 'confirmed' || isTheOldOne(d.sandbox_id))))
           || (d.sandbox_id !== undefined && d.sandbox_id !== baseline.sandboxId);
       }
       lastPhase = progressed ? (d.phase ?? lastPhase) : 'queued';
       if (lastPhase !== lastShown) { clearSpinner(); out(`  … ${lastPhase}\n`); lastShown = lastPhase; }
       const refusedAt = typeof d.last_provision_error_at === 'string' ? d.last_provision_error_at : null;
-      if (request && baseline && typeof d.last_provision_error === 'string'
-        && d.last_provision_error.startsWith(`${request} refused: `)
-        && refusedAt !== null && refusedAt !== baseline.refusedAt) {
-        const reason = d.last_provision_error.slice(`${request} refused: `.length);
+      const refusal = request && baseline && refusedAt !== null && refusedAt !== baseline.refusedAt
+        ? /^(start|reset) refused: ([\s\S]*)$/.exec(d.last_provision_error ?? '')
+        : null;
+      if (request && refusal && isAboutThis(refusal[1]!)) {
         const holds = d.phase === 'running'
           ? 'it still runs in its old sandbox'
           : d.phase === 'stopped'
             ? `it is stopped; ${typed('start')} brings it back`
             : `it is ${d.phase ?? 'as it was'}`;
-        throw new CliError('UNKNOWN', `agent ${agentId} was not ${request === 'reset' ? 'reset' : 'started'}: ${reason} — ${holds}`, {
+        throw new CliError('UNKNOWN', `agent ${agentId} was not ${request === 'reset' ? 'reset' : 'started'}: ${refusal[2]} — ${holds}`, {
           remedy: `run \`${typed(request)}\` again once the cause is fixed`,
         });
       }
-      if (progressed && d.phase === 'running') {
+      if (progressed && d.phase === 'running' && !isTheOldOne(d.sandbox_id)) {
         // The record names no `url` of its own: its card's or a preview's, else
         // one made from the sandbox's id and the proxy GET /config names.
         const url = agentUrlOf(d, null) ?? agentUrlOf(d, await proxyAddrOf(attestorUrl) ?? null);
         if (url) return { url };
       }
       if (progressed && d.phase === 'deploying') wasStarting = true;
-      if (wasStarting && d.phase === 'stopped') {
+      if (wasStarting && d.phase === 'stopped' && refusal && isOfItsStop(d)) {
+        wasStarting = false;
+      } else if (wasStarting && d.phase === 'stopped') {
         const why = whyItStopped(d);
         if (why || hasEnded) {
           throw new CliError('UNKNOWN', `agent ${agentId} did not start: ${why || 'it was stopped before it was up'}`, {

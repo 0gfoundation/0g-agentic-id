@@ -360,6 +360,78 @@ test('pollRunning: a refusal that already sat in the row does not count', async 
   } finally { a.close(); }
 });
 
+test('pollRunning: a first start is refused in the words of a reset, and says so at once', async () => {
+  for (const sandbox of [undefined, null]) {
+    const none = prow('offline', sandbox, { state: 'not_started' });
+    const refused = prow('offline', sandbox, { state: 'not_started' }, {
+      last_provision_error: 'reset refused: nobody offers a sandbox at the price you signed for', last_provision_error_at: at2(30),
+    });
+    const a = await pollAttestor([none, none, refused]);
+    try {
+      const baseline = await lifecycleBaseline(a.url, SEAL2);
+      await assert.rejects(
+        quiet(() => pollRunning(a.url, SEAL2, '42', 4000, undefined, pfast(baseline, 'start'))),
+        (e) => /agent 42 was not started: nobody offers a sandbox at the price you signed for/.test(e.message)
+          && /run `start 42` again/.test(e.remedy ?? ''),
+      );
+    } finally { a.close(); }
+  }
+});
+
+const noRoom = (verb, s) => ({ last_provision_error: `${verb} refused: the sandbox provider has no room`, last_provision_error_at: at2(s) });
+
+test('pollRunning: what the request before this one was refused for does not end the wait', async () => {
+  for (const [request, before, up] of [['reset', 'start', 'sb-new'], ['start', 'reset', 'sb-old']]) {
+    const a = await pollAttestor([
+      prow('stopped', 'sb-old', { state: 'stopped', at: at2(0), reason: 'user_stop' }),
+      prow('deploying', 'sb-old', { state: 'submitted', at: at2(10) }),
+      prow('stopped', 'sb-old', { state: 'stopped', at: at2(12), reason: 'no room' }, noRoom(before, 12)),
+      prow('stopped', 'sb-old', { state: 'stopped', at: at2(12), reason: 'no room' }, noRoom(before, 12)),
+      prow('stopped', 'sb-old', { state: 'stopped', at: at2(12), reason: 'no room' }, noRoom(before, 12)),
+      prow('deploying', up, { state: 'submitted', at: at2(20) }, noRoom(before, 12)),
+      prow('running', up, { state: 'confirmed', at: at2(30) }, noRoom(before, 12)),
+    ]);
+    try {
+      const baseline = await lifecycleBaseline(a.url, SEAL2);
+      const r = await quiet(() => pollRunning(a.url, SEAL2, '42', 4000, undefined, pfast(baseline, request)));
+      assert.match(r.url, new RegExp(up), request);
+    } finally { a.close(); }
+  }
+});
+
+test('pollRunning: after another request was refused, this one still says why it ended itself', async () => {
+  const a = await pollAttestor([
+    prow('stopped', 'sb-old', { state: 'stopped', at: at2(0), reason: 'user_stop' }),
+    prow('deploying', 'sb-old', { state: 'submitted', at: at2(10) }),
+    prow('stopped', 'sb-old', { state: 'stopped', at: at2(12), reason: 'no room' }, noRoom('reset', 12)),
+    prow('deploying', 'sb-old', { state: 'submitted', at: at2(20) }, noRoom('reset', 12)),
+    prow('stopped', 'sb-old', { state: 'stopped', at: at2(30), reason: 'the agent reported an error: its model key is refused' }, noRoom('reset', 12)),
+  ]);
+  try {
+    const baseline = await lifecycleBaseline(a.url, SEAL2);
+    await assert.rejects(
+      quiet(() => pollRunning(a.url, SEAL2, '42', 4000, undefined, pfast(baseline, 'start'))),
+      (e) => /agent 42 did not start: the agent reported an error: its model key is refused/.test(e.message),
+    );
+  } finally { a.close(); }
+});
+
+test('pollRunning: a reset of an agent that is still starting ends with the new sandbox, not when the old one is up', async () => {
+  const a = await pollAttestor([
+    prow('deploying', 'sb-old', { state: 'submitted', at: at2(0) }),
+    prow('running', 'sb-old', { state: 'confirmed', at: at2(2) }),
+    prow('deploying', 'sb-old', { state: 'submitted', at: at2(3) }),
+    prow('running', 'sb-old', { state: 'confirmed', at: at2(4) }),
+    prow('deploying', 'sb-new', { state: 'submitted', at: at2(5) }),
+    prow('running', 'sb-new', { state: 'confirmed', at: at2(20) }),
+  ]);
+  try {
+    const baseline = await lifecycleBaseline(a.url, SEAL2);
+    const r = await quiet(() => pollRunning(a.url, SEAL2, '42', 4000, undefined, pfast(baseline, 'reset')));
+    assert.match(r.url, /sb-new/);
+  } finally { a.close(); }
+});
+
 test('pollRunning without a request keeps a deploy failure as before', async () => {
   const a = await pollAttestor([prow('offline', 'sb-1', { state: 'failed', at: at2(0), reason: 'sandbox error' })]);
   try {

@@ -125,7 +125,7 @@ async function saidBy(run) {
 test('a start of an agent that has slept for over an hour says why it takes longer', async () => {
   const hoursAgo = (h) => Date.now() - h * 3_600_000;
   const says = async (request, stopped, state = 'stopped') => {
-    const a = await attestor([row('running', 'sb-1', { state: 'confirmed', at: new Date().toISOString() })]);
+    const a = await attestor([row('running', request === 'reset' ? 'sb-2' : 'sb-1', { state: 'confirmed', at: new Date().toISOString() })]);
     try {
       return await saidBy(() => pollRunning(a.url, SEAL, '7', 5000, undefined, { baseline: { at: stopped, state, sandboxId: 'sb-1' }, intervalMs: 5, ...(request ? { request } : {}) }));
     } finally {
