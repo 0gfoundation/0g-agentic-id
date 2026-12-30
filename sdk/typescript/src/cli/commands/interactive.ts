@@ -3446,7 +3446,8 @@ export async function pollRunning(
   // container's own running reports.
   let progressed = !baseline;
   let wasStarting = underWay;
-  let hasEnded = false;
+  let endedAt: number | null = null;
+  const itsTurnComesWithin = 30 * intervalMs;
   // Transient progress line between phase changes — a deploy sits minutes in
   // one phase with zero output otherwise. Repainted each second; phase-change
   // lines and the final result overwrite it. TTY only.
@@ -3513,17 +3514,20 @@ export async function pollRunning(
         const url = agentUrlOf(d, null) ?? agentUrlOf(d, await proxyAddrOf(attestorUrl) ?? null);
         if (url) return { url };
       }
-      if (progressed && d.phase === 'deploying') wasStarting = true;
-      if (wasStarting && d.phase === 'stopped' && refusal && isOfItsStop(d)) {
-        wasStarting = false;
-      } else if (wasStarting && d.phase === 'stopped') {
+      if (progressed && d.phase === 'deploying') {
+        wasStarting = true;
+        endedAt = null;
+      }
+      if (wasStarting && d.phase === 'stopped') {
         const why = whyItStopped(d);
-        if (why || hasEnded) {
+        const seenBefore = endedAt;
+        endedAt ??= Date.now();
+        const isAnothers = refusal !== null && isOfItsStop(d);
+        if (isAnothers ? seenBefore !== null && Date.now() - seenBefore > itsTurnComesWithin : why || seenBefore !== null) {
           throw new CliError('UNKNOWN', `agent ${agentId} did not start: ${why || 'it was stopped before it was up'}`, {
             remedy: `run \`${typed('start')}\` again once the cause is fixed`,
           });
         }
-        hasEnded = true;
       }
       const reason = d.container_stage?.state === 'failed' ? d.container_stage?.reason : undefined;
       if (progressed && (d.phase === 'failed' || reason)) {

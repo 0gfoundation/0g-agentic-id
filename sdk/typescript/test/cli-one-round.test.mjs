@@ -36,6 +36,7 @@ async function world({ way = 'deposit', phase = 'stopped', version = '0.7.0', la
   const asked = [];
   const credentials = await storedSet('model.0g-compute');
   let sentAt = 0;
+  let comesUp = 'sb-1';
   const server = createServer((req, res) => {
     const chunks = [];
     const one = { from: Date.now(), at: '' };
@@ -65,7 +66,7 @@ async function world({ way = 'deposit', phase = 'stopped', version = '0.7.0', la
         : { state: sentAt ? 'submitted' : phase === 'running' ? 'confirmed' : 'stopped', at: new Date(sentAt || 1_766_000_000_000).toISOString() };
       const row = {
         seal_id: SEAL, agent_id: '42', owner: owner.address, framework: '0g-harness', phase: isUp ? 'running' : sentAt ? 'deploying' : phase,
-        sandbox_id: 'sb-1', sandbox_way: way === '0g-account' ? 'account' : 'deposit', ...(way === '0g-account' ? { placement: { payer: owner.address, hourly_micros: 36_000 } } : {}),
+        sandbox_id: isUp ? comesUp : 'sb-1', sandbox_way: way === '0g-account' ? 'account' : 'deposit', ...(way === '0g-account' ? { placement: { payer: owner.address, hourly_micros: 36_000 } } : {}),
         agent_card: { name: 'one', url: `${base}/hello` }, created_at: '2026-12-29T00:00:00Z', container_stage: stage,
       };
       const nowSec = Math.floor(Date.now() / 1000);
@@ -86,7 +87,7 @@ async function world({ way = 'deposit', phase = 'stopped', version = '0.7.0', la
         'GET /sandbox-grant': () => ({ grantee: `0x${'ee'.repeat(20)}`, grant: { owner: owner.address, grantee: 'g', actions: ['create', 'start', 'stop', 'delete'], valid_until: nowSec + 86_400, created_at: 1 } }),
         'POST /sandbox-account': () => ({ serve: true, account_id: 'acc', key_id: null, reason: '', sponsored: false, balance_micros: 9_000_000, left_micros: 9_000_000, running_hourly_micros: 0, spent: {} }),
         'POST /start': () => { sentAt = Date.now(); return { ok: true }; },
-        'POST /reset': () => { sentAt = Date.now(); return { ok: true }; },
+        'POST /reset': () => { sentAt = Date.now(); comesUp = 'sb-2'; return { ok: true }; },
       };
       const answer = answers[one.at];
       return answer ? json(200, answer()) : json(404, { error: 'not found' });

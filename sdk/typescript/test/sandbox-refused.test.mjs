@@ -393,10 +393,28 @@ test('pollRunning: what the request before this one was refused for does not end
     ]);
     try {
       const baseline = await lifecycleBaseline(a.url, SEAL2);
-      const r = await quiet(() => pollRunning(a.url, SEAL2, '42', 4000, undefined, pfast(baseline, request)));
+      const r = await quiet(() => pollRunning(a.url, SEAL2, '42', 9000, undefined, { ...pfast(baseline, request), intervalMs: 40 }));
       assert.match(r.url, new RegExp(up), request);
     } finally { a.close(); }
   }
+});
+
+test('pollRunning: when nothing follows the refusal of another request, its reason ends the wait soon', async () => {
+  const a = await pollAttestor([
+    prow('stopped', 'sb-old', { state: 'stopped', at: at2(0), reason: 'user_stop' }),
+    prow('deploying', 'sb-old', { state: 'submitted', at: at2(10) }),
+    prow('stopped', 'sb-old', { state: 'stopped', at: at2(12), reason: 'no room' }, noRoom('reset', 12)),
+  ]);
+  try {
+    const baseline = await lifecycleBaseline(a.url, SEAL2);
+    const began = Date.now();
+    await assert.rejects(
+      quiet(() => pollRunning(a.url, SEAL2, '42', 9000, undefined, pfast(baseline, 'start'))),
+      (e) => /agent 42 did not start: the sandbox provider has no room/.test(e.message),
+    );
+    const took = Date.now() - began;
+    assert.ok(took >= 150 && took < 5000, `${took} ms`);
+  } finally { a.close(); }
 });
 
 test('pollRunning: after another request was refused, this one still says why it ended itself', async () => {
