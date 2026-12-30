@@ -172,8 +172,9 @@ export interface Ctx {
    *  values (component appIds, sandbox provider) default from here so
    *  callers don't hand-copy them per deployment — the hardcoded-default
    *  footgun that made ack() revert "app not found" on non-prod envs.
-   *  `fresh` reads it anew, for everybody who asks once it has come. */
-  attestorConfig: (opts?: { fresh?: boolean }) => Promise<AttestorPublicConfig | null>;
+   *  `fresh` reads it anew, for everybody who asks once it has come. `sure`
+   *  takes the answer of the newest read, and reads anew when that failed. */
+  attestorConfig: (opts?: { fresh?: boolean; sure?: boolean }) => Promise<AttestorPublicConfig | null>;
   /** The next {@link Ctx.attestorConfig} reads it anew. */
   forgetConfig: () => void;
   /** See {@link AgenticIDConfig.payFrom}. */
@@ -197,30 +198,37 @@ const DEFAULT_COMPONENT_APP_IDS = ['0g-attestor', '0g-kms', '0g-sandbox-provider
 export function sharedConfig(url: string | undefined, known?: AttestorPublicConfig): Pick<Ctx, 'attestorConfig' | 'forgetConfig'> {
   const base = url?.replace(/\/$/, '');
   let kept: Promise<AttestorPublicConfig | null> | undefined = known && Promise.resolve(known);
+  let newest = kept;
   let begun = 0;
   let keptFrom = 0;
+  const readAnew = () => {
+    const number = (begun += 1);
+    const read: Promise<AttestorPublicConfig | null> = fetch(`${base}/config`, { signal: AbortSignal.timeout(10_000) })
+      .then((r) => (r.ok ? (r.json() as Promise<AttestorPublicConfig>) : null))
+      .catch(() => null)
+      .then((cfg) => {
+        if (cfg === null) {
+          if (kept === read) kept = undefined;
+        } else if (number > keptFrom) {
+          kept = read;
+          keptFrom = number;
+        }
+        return cfg;
+      });
+    kept ??= read;
+    newest = read;
+    return read;
+  };
   return {
     attestorConfig: (opts) => {
       if (!base) return Promise.resolve(null);
+      if (opts?.sure && newest) return newest.then((cfg) => cfg ?? readAnew());
       if (kept && !opts?.fresh) return kept;
-      const number = (begun += 1);
-      const read: Promise<AttestorPublicConfig | null> = fetch(`${base}/config`, { signal: AbortSignal.timeout(10_000) })
-        .then((r) => (r.ok ? (r.json() as Promise<AttestorPublicConfig>) : null))
-        .catch(() => null)
-        .then((cfg) => {
-          if (cfg === null) {
-            if (kept === read) kept = undefined;
-          } else if (number > keptFrom) {
-            kept = read;
-            keptFrom = number;
-          }
-          return cfg;
-        });
-      kept ??= read;
-      return read;
+      return readAnew();
     },
     forgetConfig: () => {
       kept = undefined;
+      newest = undefined;
       keptFrom = begun;
     },
   };

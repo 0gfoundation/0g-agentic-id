@@ -485,12 +485,12 @@ export class AttestorClient {
   /** The attestor's /config, {} on failure: every consumer already degrades
    *  on missing fields. `fresh` reads it anew: the secret-env decision must
    *  see an operator's flag change on a long-lived client. */
-  private async attestorConfig(opts?: { fresh?: boolean }): Promise<AttestorPublicConfig> {
+  private async attestorConfig(opts?: { fresh?: boolean; sure?: boolean }): Promise<AttestorPublicConfig> {
     this.baseUrl();
     return (await this.config.attestorConfig(opts)) ?? {};
   }
   async readableAttestorConfig(): Promise<AttestorPublicConfig> {
-    const cfg = await this.attestorConfig();
+    const cfg = await this.attestorConfig({ sure: true });
     if (!cfg || Object.keys(cfg).length === 0) throw new Error('GET /config could not be read');
     return cfg;
   }
