@@ -124,8 +124,8 @@ mod leaving_tests {
         String::from_utf8_lossy(&said).into_owned()
     }
 
-    #[tokio::test]
-    async fn a_visitor_who_leaves_is_let_go_without_waiting_for_an_event() {
+    async fn a_visitor(
+    ) -> (tokio::sync::mpsc::Sender<WsEvent>, tokio::net::TcpStream) {
         let (events, rx) = tokio::sync::mpsc::channel(4);
         let state = AppState {
             events: Arc::new(OneListener(Mutex::new(Some(rx)))),
@@ -149,6 +149,26 @@ mod leaving_tests {
         assert!(read_until(&mut client, "\r\n\r\n")
             .await
             .starts_with("HTTP/1.1 101"));
+        (events, client)
+    }
+
+    fn masked(text: usize) -> Vec<u8> {
+        let mut frame = vec![0x81];
+        match text {
+            0..=125 => frame.push(0x80 | text as u8),
+            _ => {
+                frame.push(0x80 | 126);
+                frame.extend_from_slice(&(text as u16).to_be_bytes());
+            }
+        }
+        frame.extend_from_slice(&[0; 4]);
+        frame.resize(frame.len() + text, b'a');
+        frame
+    }
+
+    #[tokio::test]
+    async fn a_visitor_who_leaves_is_let_go_without_waiting_for_an_event() {
+        let (events, mut client) = a_visitor().await;
         events
             .send(WsEvent::ContainerRunning {
                 seal_id: SealId::from([0xaa; 32]),
@@ -157,6 +177,26 @@ mod leaving_tests {
             .unwrap();
         read_until(&mut client, "container_running").await;
         drop(client);
+        tokio::time::timeout(Duration::from_secs(5), events.closed())
+            .await
+            .expect("nobody listens any more");
+    }
+
+    #[tokio::test]
+    async fn a_visitor_may_say_little_and_is_let_go_who_says_much() {
+        let (events, mut client) = a_visitor().await;
+        client.write_all(&masked(MOST_FROM_A_VISITOR)).await.unwrap();
+        events
+            .send(WsEvent::ContainerRunning {
+                seal_id: SealId::from([0xaa; 32]),
+            })
+            .await
+            .unwrap();
+        read_until(&mut client, "container_running").await;
+        client
+            .write_all(&masked(MOST_FROM_A_VISITOR + 1))
+            .await
+            .unwrap();
         tokio::time::timeout(Duration::from_secs(5), events.closed())
             .await
             .expect("nobody listens any more");
