@@ -17,12 +17,14 @@ import {
   type DelegationKind, type DelegationRecord, type ListedDelegation,
 } from './Delegations';
 import { registerDelegation } from './DelegationRecords';
+import { aheadOf, type Ahead } from './Ahead';
 import type { RevokedDelegations } from './AgenticID';
 import type { StoredLogin } from './DelegationLogin';
 import {
   MissingPermissionError, OwnerWalletRequiredError, holderLacks, holderSigns, recordHeaders, requestOwner, requireDelegatedAgent,
   requireDelegatedPermission, requireWallet, requireRequestSigner, sharedConfig, type Ctx, type AttestorPublicConfig, type SandboxPayFrom,
 } from './context';
+import { RowWatch } from './RowWatch';
 import { SandboxSellerError, accountAnswerOf, wayOfDepositOrAccount } from './SandboxSeller';
 import { SANDBOX_ACCOUNT_QUESTION, sandboxAccountOf, type SandboxAccount } from './SandboxAccount';
 import {
@@ -401,13 +403,25 @@ function schemeUnsupported(what: string): SecretEnvRefusedError {
 export interface ProviderRead { maxAgeMs?: number }
 export const PROVIDERS_STAND_MS = 60_000;
 
+export interface EffectiveBalance {
+  balanceWei: bigint;
+  reservedWei: bigint;
+  outstandingDebtWei: bigint;
+  pendingSettlementWei: bigint;
+  availableWei: bigint;
+}
+
+const grantQuestion = (owner: Address, payFrom?: SandboxPayFrom): string => `grant:${getAddress(owner)}:${payFrom ?? 'deposit'}`;
+
 export class AttestorClient {
   /** LEGACY(model-key): in-memory half of the secret-env sticky pin (see secretEnvScheme). */
   private schemeSeen = false;
 
   private readonly config: Pick<Ctx, 'attestorConfig' | 'forgetConfig'>;
+  private readonly ahead: Ahead;
 
   constructor(private readonly ctx: Ctx, initialConfig?: AttestorPublicConfig) {
+    this.ahead = aheadOf(ctx);
     this.config = 'forgetConfig' in ctx ? ctx : sharedConfig((ctx as Ctx).attestorUrl, initialConfig);
     this.remoteRegistrySeen = initialConfig?.provider_registry_schema === 1;
     this.schemeSeen = initialConfig?.secret_env_scheme === SECRET_ENV_SCHEME;
@@ -427,9 +441,11 @@ export class AttestorClient {
    * (observed live: 3.6 OG on chain, 25 OG outstanding debt, available 0).
    * Requires the attestor /config to advertise `sandbox_endpoint`.
    */
-  async getEffectiveBalance(): Promise<{
-    balanceWei: bigint; reservedWei: bigint; outstandingDebtWei: bigint; pendingSettlementWei: bigint; availableWei: bigint;
-  }> {
+  async getEffectiveBalance(): Promise<EffectiveBalance> {
+    return this.ahead.read('balance', () => this.askEffectiveBalance());
+  }
+
+  private async askEffectiveBalance(): Promise<EffectiveBalance> {
     if (holderSigns(this.ctx)) {
       throw new OwnerWalletRequiredError("the effective balance is the owner wallet's: money never delegates");
     }
@@ -531,7 +547,8 @@ export class AttestorClient {
    *  the answer cannot be had (the request then goes on, as today). */
   private async accountGrantOf(who: string): Promise<import('./SandboxGrant').SandboxGrantStatus | null> {
     try {
-      return await sandboxGrantStatusValue(this.baseUrl(), getAddress(who) as Address, '0g-account');
+      const owner = getAddress(who);
+      return await this.ahead.read(grantQuestion(owner, '0g-account'), () => sandboxGrantStatusValue(this.baseUrl(), owner, '0g-account'));
     } catch {
       return null;
     }
@@ -539,14 +556,18 @@ export class AttestorClient {
 
   async sandboxGrantStatus(owner: Address, opts: { payFrom?: SandboxPayFrom } = {}): Promise<SandboxGrantStatus> {
     if (!isAddress(owner)) throw new Error('sandboxGrantStatus: owner must be an address');
-    return readSandboxGrantStatus(this.baseUrl(), owner, opts.payFrom);
+    return this.ahead.read(grantQuestion(owner, opts.payFrom), () => readSandboxGrantStatus(this.baseUrl(), owner, opts.payFrom));
   }
 
   async sandboxOffer(opts: { snapshot?: string } = {}): Promise<SandboxOffer> {
-    return fetchSandboxOffer(this.baseUrl(), { snapshot: opts.snapshot });
+    return this.ahead.read(`offer:${opts.snapshot ?? ''}`, () => fetchSandboxOffer(this.baseUrl(), { snapshot: opts.snapshot }));
   }
 
   async sandboxAccount(): Promise<SandboxAccount | null> {
+    return this.ahead.read('account', () => this.askSandboxAccount());
+  }
+
+  private async askSandboxAccount(): Promise<SandboxAccount | null> {
     if (holderSigns(this.ctx)) throw new OwnerWalletRequiredError('a wallet asks about its own 0G account');
     const { walletClient, account } = requireRequestSigner(this.ctx);
     const message = sandboxCanonical({
@@ -591,6 +612,7 @@ export class AttestorClient {
 
   async allowSandboxGrant(opts: { actions?: ('start' | 'stop' | 'create' | 'delete')[]; validUntil?: number; payFrom?: SandboxPayFrom } = {}): Promise<void> {
     if (holderSigns(this.ctx)) throw new OwnerWalletRequiredError("a sandbox grant is signed by the owner's wallet");
+    this.ahead.forget();
     await sandboxGrantRequest(
       { attestorUrl: this.baseUrl(), walletClient: this.ctx.walletClient, owner: this.ctx.account?.address },
       'grant',
@@ -602,6 +624,7 @@ export class AttestorClient {
 
   async revokeSandboxGrant(opts: { payFrom?: SandboxPayFrom } = {}): Promise<void> {
     if (holderSigns(this.ctx)) throw new OwnerWalletRequiredError("a sandbox grant is signed by the owner's wallet");
+    this.ahead.forget();
     await sandboxGrantRequest({ attestorUrl: this.baseUrl(), walletClient: this.ctx.walletClient, owner: this.ctx.account?.address }, 'revoke', [], 0, opts.payFrom);
   }
 
@@ -727,7 +750,7 @@ export class AttestorClient {
   }
 
   async getOperator(sealId: `0x${string}`): Promise<OperatorState> {
-    return this.fetchOperator(sealId);
+    return this.ahead.read(`operator:${sealId.toLowerCase()}`, () => this.fetchOperator(sealId));
   }
 
   private async fetchOperator(sealId: `0x${string}`, checkpoint = false): Promise<OperatorState> {
@@ -800,6 +823,7 @@ export class AttestorClient {
       checkpoint: operator === null ? null : current.checkpoint,
     });
     const signature = await walletClient.signMessage({ account, message: canonical });
+    this.ahead.forget();
     const res = await fetch(`${this.baseUrl()}/operator`, {
       method: 'PUT', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ seal_id: sealId, signed_message_b64: b64encode(canonical), signature }),
@@ -874,19 +898,12 @@ export class AttestorClient {
     };
   }
 
-  async stopMarkRow(sealId: `0x${string}`): Promise<{ phase: string | null; lastProvisionError: string | null; lastProvisionErrorAt: string | null } | null> {
-    try {
-      const r = await fetch(`${this.baseUrl()}/deployment/${sealId}`, { signal: AbortSignal.timeout(10_000) });
-      if (!r.ok) return null;
-      const d = (await r.json()) as { phase?: string; last_provision_error?: string; last_provision_error_at?: string };
-      return {
-        phase: d.phase ?? null,
-        lastProvisionError: d.last_provision_error ?? null,
-        lastProvisionErrorAt: d.last_provision_error_at ?? null,
-      };
-    } catch {
-      return null;
-    }
+  watchRow(sealId: `0x${string}`, lookMs: number): RowWatch {
+    return new RowWatch(`${this.baseUrl()}/deployment/${sealId}`, lookMs);
+  }
+
+  async deploymentRecord(sealId: `0x${string}`): Promise<Record<string, unknown>> {
+    return this.deploymentRow(sealId, 'read the agent');
   }
 
   /**
@@ -897,19 +914,23 @@ export class AttestorClient {
    */
   private async deploymentRow(sealId: `0x${string}`, purpose: string): Promise<Record<string, unknown>> {
     try {
-      const r = await fetch(`${this.baseUrl()}/deployment/${sealId}`, {
-        signal: AbortSignal.timeout(10_000),
-      });
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      const row = (await r.json()) as unknown;
-      if (!row || typeof row !== 'object') throw new Error('not a JSON object');
-      return row as Record<string, unknown>;
+      return await this.ahead.read(`row:${sealId.toLowerCase()}`, () => this.askDeploymentRow(sealId));
     } catch (e) {
       throw new Error(
         `cannot read /deployment/${sealId} to ${purpose} (${errMsg(e)}); ` +
           'retry',
       );
     }
+  }
+
+  private async askDeploymentRow(sealId: `0x${string}`): Promise<Record<string, unknown>> {
+    const r = await fetch(`${this.baseUrl()}/deployment/${sealId}`, {
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const row = (await r.json()) as unknown;
+    if (!row || typeof row !== 'object') throw new Error('not a JSON object');
+    return row as Record<string, unknown>;
   }
 
   /**
@@ -988,7 +1009,12 @@ export class AttestorClient {
   async getProviderRegistry(opts: ProviderRead & { config?: AttestorPublicConfig } = {}): Promise<ProviderRegistrySnapshot> {
     if (!this.ctx.attestorUrl) return { version: 0, providers: listInferenceProviders() };
     if (opts.maxAgeMs && this.accepted && Date.now() - this.accepted.at < opts.maxAgeMs) return structuredClone(this.accepted.snapshot);
-    const cfg = opts.config ?? await this.attestorConfig({ fresh: true });
+    if (opts.config) return this.askProviderRegistry(opts.config);
+    return structuredClone(await this.ahead.read('providers', () => this.askProviderRegistry()));
+  }
+
+  private async askProviderRegistry(config?: AttestorPublicConfig): Promise<ProviderRegistrySnapshot> {
+    const cfg = config ?? await this.attestorConfig({ fresh: true });
     this.providerRegistry ??= new ProviderRegistryClient(this.ctx.attestorUrl);
     if (Object.keys(cfg).length === 0) throw new SecretEnvRefusedError('config_unreadable', 'cannot read GET /config to resolve inference providers');
     if (cfg.provider_registry_schema !== 1) {
@@ -1038,6 +1064,7 @@ export class AttestorClient {
     const response = await fetch(`${this.baseUrl()}/admin/inference/providers`, { method: 'PUT',
       headers: { 'content-type': 'application/json' }, body: JSON.stringify(update), signal: AbortSignal.timeout(15_000) });
     this.accepted = undefined;
+    this.ahead.forget();
     if (!response.ok) throw new Error(`provider update: HTTP ${response.status} ${await response.text()}`);
     return response.json() as Promise<{ version: number }>;
   }
@@ -1603,6 +1630,7 @@ export class AttestorClient {
     // A no-sandboxId `start` still POSTs /start; the attestor dispatches on the
     // envelope action (create → fresh provision, start → resume).
     const path = op === 'reset' ? '/reset' : `/${op}`;
+    this.ahead.forget();
     const res = await fetch(`${this.baseUrl()}${path}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', ...recordHeaders(this.ctx) },
@@ -1640,6 +1668,10 @@ export class AttestorClient {
    * Requires a wallet.
    */
   async getSettings(sealId: `0x${string}`): Promise<{ settings: SettingsDoc | null; version: number }> {
+    return this.ahead.read(`settings:${sealId.toLowerCase()}`, () => this.askSettings(sealId));
+  }
+
+  private async askSettings(sealId: `0x${string}`): Promise<{ settings: SettingsDoc | null; version: number }> {
     requireDelegatedAgent(this.ctx, sealId, 'getSettings');
     requireDelegatedPermission(this.ctx, 'settings', 'getSettings');
     const { walletClient, account } = requireRequestSigner(this.ctx);
@@ -1736,6 +1768,7 @@ export class AttestorClient {
       await sha256Hex(canonical),
     );
     const signature = await walletClient.signMessage({ account, message });
+    this.ahead.forget();
     const res = await fetch(`${this.baseUrl()}/settings`, {
       method: 'POST',
       headers: {
@@ -1847,6 +1880,7 @@ export class AttestorClient {
       undefined,
       way,
     );
+    this.ahead.forget();
     const res = await fetch(`${this.baseUrl()}/retry`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -2037,6 +2071,7 @@ export class AttestorClient {
   // (reset / timeout — fetch rejects) and 5xx; a 4xx is a client/business
   // rejection where retrying can't help, so it throws immediately.
   private async post(path: string, body: unknown): Promise<DeployCloneResponse> {
+    this.ahead.forget();
     const payload = JSON.stringify(body);
     const ATTEMPTS = 3;
     let lastErr: unknown;

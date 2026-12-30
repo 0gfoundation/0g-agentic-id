@@ -25,6 +25,8 @@ import { modelsForProvider, type InferenceProvider } from './Providers';
  */
 
 import { plainText } from './AgentClient';
+import { aheadOf } from './Ahead';
+import { RowWatch } from './RowWatch';
 import type { Address, Hash, Hex, TransactionReceipt, WriteContractReturnType } from 'viem';
 import { encodeFunctionData } from 'viem';
 import { RECEIPT_WAIT, ZERO_G_TESTNET, ZERO_G_MAINNET } from './constants';
@@ -97,6 +99,18 @@ function assertSealBound(seal: Address, op: string): void {
 const LOOK_MS = 1_000;
 
 const until = (at: number): Promise<void> => new Promise((r) => setTimeout(r, Math.max(0, at - Date.now())));
+
+type DeploymentListRow = Awaited<ReturnType<AgentApi['listDeployments']>>[number];
+
+function stopMarkOf(row: Record<string, unknown> | null): { phase: string | null; lastProvisionError: string | null; lastProvisionErrorAt: string | null } | null {
+  if (!row) return null;
+  const words = (v: unknown): string | null => (typeof v === 'string' ? v : null);
+  return {
+    phase: words(row.phase),
+    lastProvisionError: words(row.last_provision_error),
+    lastProvisionErrorAt: words(row.last_provision_error_at),
+  };
+}
 
 /** waitForMint tuning shared by the deploy/clone `wait` option. */
 type WaitMintOpts = { timeoutMs?: number; pollIntervalMs?: number; preflight?: boolean };
@@ -1655,16 +1669,15 @@ export class AgentApi {
   }
 
   async stop(sealId: Hash, sandboxId?: string, opts: { payFrom?: import('./context').SandboxPayFrom; wait?: 'stopped'; timeoutMs?: number; pollIntervalMs?: number; signal?: AbortSignal } = {}): Promise<{ phase: string } | void> {
-    let baseline = opts.wait === 'stopped' ? await this.attestor.stopMarkRow(sealId) : null;
+    const watch = this.attestor.watchRow(sealId, opts.pollIntervalMs ?? LOOK_MS);
+    let baseline = opts.wait === 'stopped' ? stopMarkOf(await watch.look()) : null;
     await this.attestor.lifecycle('stop', { sealId, sandboxId, resolveSandbox: !sandboxId, payFrom: opts.payFrom });
     if (opts.wait !== 'stopped') return;
-    const interval = opts.pollIntervalMs ?? LOOK_MS;
     const deadline = Date.now() + (opts.timeoutMs ?? 90_000);
     for (;;) {
       if (opts.signal?.aborted) throw new StopWaitCancelledError();
-      await new Promise((r) => setTimeout(r, interval));
+      const row = stopMarkOf(await watch.look({ deadline, signal: opts.signal }));
       if (opts.signal?.aborted) throw new StopWaitCancelledError();
-      const row = await this.attestor.stopMarkRow(sealId);
       if (row) {
         if (baseline === null) baseline = row;
         if (row.phase !== null && row.phase !== 'running') return { phase: row.phase };
@@ -1850,11 +1863,23 @@ export class AgentApi {
     return (await this.readRecord(sealId))?.stages ?? {};
   }
 
-  private async readRecord(sealId: Hash): Promise<{ stages: DeploymentStages; row: Awaited<ReturnType<AgentApi['listDeployments']>>[number] } | null> {
+  private recordUrl(sealId: Hash): string {
+    return `${this.attestorBase()}/deployment/${sealId}`;
+  }
+
+  private async readRecord(sealId: Hash): Promise<{ stages: DeploymentStages; row: DeploymentListRow } | null> {
     try {
-      const res = await fetch(`${this.attestorBase()}/deployment/${sealId}`, { signal: AbortSignal.timeout(10_000) });
+      const res = await fetch(this.recordUrl(sealId), { signal: AbortSignal.timeout(10_000) });
       if (!res.ok) return null;
-      const d = (await res.json()) as Record<string, unknown> & {
+      return this.recordOf(sealId, (await res.json()) as Record<string, unknown>);
+    } catch {
+      return null;
+    }
+  }
+
+  private recordOf(sealId: Hash, said: Record<string, unknown>): { stages: DeploymentStages; row: DeploymentListRow } | null {
+    try {
+      const d = said as Record<string, unknown> & {
         storage_stage?: DeploymentStageRead;
         mint_stage?: DeploymentStageRead;
         container_stage?: DeploymentStageRead;
@@ -1976,10 +2001,11 @@ export class AgentApi {
     const before = opts.before ?? await this.readStages(sealId);
     const beforeContainer = opts.before?.container;
     let progressed = !opts.before || !beforeContainer || beforeContainer.at === undefined;
+    const watch = new RowWatch(this.recordUrl(sealId), pollIntervalMs);
     for (;;) {
-      const next = Date.now() + pollIntervalMs;
       // transient attestor hiccup — treat as "not ready yet" and keep polling
-      const read = await this.readRecord(sealId);
+      const said = await watch.look({ deadline });
+      const read = said && this.recordOf(sealId, said);
       const stages = read?.stages ?? {};
       let row = read?.row;
       if (!progressed && stages.container) {
@@ -2007,7 +2033,6 @@ export class AgentApi {
       if (Date.now() >= deadline) {
         throw new Error(`waitForRunning: seal ${sealId} not running within ${timeoutMs}ms (phase=${row?.phase ?? '?'})`);
       }
-      await until(next);
     }
   }
 
@@ -2245,6 +2270,32 @@ export class AgenticID {
   }
   attestorConfig(): Promise<import('./context').AttestorPublicConfig> {
     return this.attestor.readableAttestorConfig();
+  }
+
+  lookAhead(op: 'start' | 'reset', agent: { sealId: Hash; payFrom?: import('./context').SandboxPayFrom | null }): { at: number; row: Promise<Record<string, unknown> | null> } {
+    const { sealId, payFrom } = agent;
+    const at = Date.now();
+    let row: Promise<Record<string, unknown>> | undefined;
+    const record = () => (row = this.attestor.deploymentRecord(sealId));
+    const operator = () => this.attestor.getOperator(sealId);
+    const reads: Array<() => Promise<unknown>> = [record, record, operator, operator];
+    if (op === 'reset') {
+      const credentials = () => this.credentials.get(sealId);
+      reads.push(
+        () => this.attestor.getSettings(sealId),
+        credentials,
+        credentials,
+        () => this.attestor.getProviderRegistry({ maxAgeMs: PROVIDERS_STAND_MS }),
+      );
+    }
+    if (payFrom === 'deposit') reads.push(() => this.getEffectiveBalance(), () => this.ackStatus());
+    if (payFrom === '0g-account') {
+      const grant = async () => this.sandboxGrant.status(undefined, { payFrom });
+      const offer = () => this.sandboxOffer();
+      reads.push(() => this.sandboxAccount(), () => this.ackStatus(undefined, { payFrom }), grant, grant, offer, offer);
+    }
+    aheadOf(this.ctx).begin(reads);
+    return { at, row: (row ?? Promise.reject(new Error('not asked'))).catch(() => null) };
   }
 
   sandboxOffer(opts: { snapshot?: string } = {}): Promise<import('./SandboxOffer').SandboxOffer> {

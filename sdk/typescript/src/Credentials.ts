@@ -21,6 +21,7 @@
  * including that the signer is the agent's current on-chain owner.
  */
 import { plainText } from './AgentClient';
+import { aheadOf } from './Ahead';
 import { getAddress, hashTypedData, hexToBytes, isAddress, keccak256, recoverAddress, toBytes, type Account, type Address, type Hash, type Hex, type WalletClient } from 'viem';
 import {
   OwnerWalletRequiredError, holderSigns, recordHeaders, requestOwner, requireDelegatedAgent, requireDelegatedPermission, requireRequestSigner,
@@ -610,6 +611,10 @@ export class CredentialsApi {
   async get(sealId: Hash): Promise<{ version: number; ownerEpoch: number; document: CredentialDocument | null; definitions: CredentialDefinition[] }> {
     this.admit('get', sealId);
     const seal = sealId.toLowerCase() as Hash;
+    return aheadOf(this.ctx).read(`credentials:${seal}`, () => this.ask(seal));
+  }
+
+  private async ask(seal: Hash): Promise<{ version: number; ownerEpoch: number; document: CredentialDocument | null; definitions: CredentialDefinition[] }> {
     const message = `AgenticID.Credentials.v1:${seal}:${Math.floor(Date.now() / 1000)}:0`;
     const r = await fetch(`${this.attestorUrl()}/credentials?seal_id=${seal}`, { headers: await this.requestHeaders(message), signal: AbortSignal.timeout(10_000) });
     if (!r.ok) {
@@ -988,6 +993,7 @@ export class CredentialsApi {
     const seal = sealId.toLowerCase() as Hash;
     const body = JSON.stringify({ seal_id: seal, base_version: baseVersion, document: doc });
     const message = `AgenticID.Credentials.v1:${seal}:${Math.floor(Date.now() / 1000)}:${baseVersion}:${await sha256Hex(body)}`;
+    aheadOf(this.ctx).forget();
     const r = await fetch(`${this.attestorUrl()}/credentials`, {
       method: 'POST',
       headers: { ...(await this.requestHeaders(message)), 'content-type': 'application/json' },

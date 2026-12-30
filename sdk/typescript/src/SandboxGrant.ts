@@ -366,8 +366,12 @@ export async function sandboxGrantStatus(
   owner: Address,
   payFrom?: SandboxPayWay,
 ): Promise<SandboxGrantStatus> {
-  if (payFrom === '0g-account') await grantConfig(attestorUrl, payFrom);
-  return sandboxGrantStatusValue(attestorUrl, owner, payFrom);
+  const status = sandboxGrantStatusValue(attestorUrl, owner, payFrom);
+  if (payFrom === '0g-account') {
+    status.catch(() => undefined);
+    await grantConfig(attestorUrl, payFrom);
+  }
+  return status;
 }
 
 export async function sandboxGrantStatusValue(

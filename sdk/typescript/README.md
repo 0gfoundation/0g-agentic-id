@@ -269,6 +269,15 @@ await ag.agent.setSettings(sealId, { ...(settings ?? {}), model: '0gm-1.0-35b-a3
 });                                           // → { version }
 ```
 
+`ag.lookAhead('start' | 'reset', { sealId, payFrom })` asks at once for
+everything such a call reads before it goes out: the agent's public row (also
+returned, as `row`), its operator, for a reset its settings, credential set and
+providers, and with `payFrom` what that way of paying needs. The calls that
+follow within 5 seconds use those answers instead of asking one thing after
+another; a write drops them. What the wallet signs to read is signed then, so
+use it with a key that signs without asking. The CLI does so when you press
+Enter on `start` and `reset`.
+
 `setSettings` writes the WHOLE document (spread the current one to change a field) and is owner-signed: the attestor verifies the signer against the **live on-chain owner**, so a seller cannot keep configuring an agent they sold — and the same signature gates the READ, because the document is the owner's, not public. It is deliberately **not** on chain — configuration is re-suppliable, where the agent's memory is not. The container picks it up on its next boot (`reset` to apply immediately) and reports success, which promotes it to last-known-good; a container that keeps coming back WITHOUT ever confirming is handed that last-known-good document instead, so a document that prevents boot costs a boot rather than the agent. `others` is an opaque JSON section for that framework's own knobs — the platform neither parses nor validates it. On 0g-harness, `versions: { sealed, harness }` pins the layered runtime to versions the trust registry lists (`ag.agent.listedVersions()`); the [guide](./GUIDE.md#agagent--lifecycle--reads) has the rule. `onWarn` is advisory only: an unlisted model is reported against its provider's configured catalog without blocking; native providers without a catalog accept manual model IDs. Non-compute providers require runtime image support and a provider-bound key; see [providers](./PROVIDERS.md).
 
 Every write is a **compare-and-swap** on `baseVersion` — the version you read before editing (0 = "no document yet"). If the stored version has moved on, the write is refused with `SettingsConflictError`, which carries the document that is actually there. Re-read, re-apply, write again; do not loop on it, or the other writer's change is the one that disappears.

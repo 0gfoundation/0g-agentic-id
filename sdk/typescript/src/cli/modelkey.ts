@@ -14,6 +14,7 @@
 import { modelKeyName } from '../Credentials';
 import { saveApiKey } from './config';
 import { CliError } from './errors';
+import { compareSemver, isSemver, precedenceVersion } from './commands/update';
 import { configuredInferenceKey } from './inference';
 import { resetKeyForOlderImages } from './legacy/modelKey';
 
@@ -92,14 +93,26 @@ export async function resetModelKey(
   sealId: `0x${string}`,
   provider: string,
   io: KeyPrompt,
+  imagesReadTheSet = false,
 ): Promise<{ apiKey?: string; keepStoredModelKey: boolean }> {
   const name = modelKeyName(provider);
   const cur = await cred.get(sealId).catch(() => undefined);
   if (cur?.definitions.some((d) => d.name === name)) {
+    if (imagesReadTheSet) {
+      io.out(`the agent uses ${name} from cred (cred <agent> set model changes it)`);
+      return { keepStoredModelKey: true };
+    }
     return resetKeyForOlderImages(provider, name, (io.draft ?? machineDraft).get(provider), io.out, () => pickModelKey(provider, io, { optional: true }));
   }
   const key = await pickModelKey(provider, io, { optional: mayGoKeyless(provider) });
   return { apiKey: key ?? undefined, keepStoredModelKey: false };
+}
+
+export async function imagesReadTheSet(ag: { attestorConfig(): Promise<{ attestor_version?: string }> }): Promise<boolean> {
+  const version = await ag.attestorConfig().then((cfg) => cfg.attestor_version, () => undefined);
+  if (typeof version !== 'string') return false;
+  const release = precedenceVersion(version);
+  return isSemver(release) && compareSemver(release, '0.6.0') >= 0;
 }
 
 function missing(provider: string): CliError {

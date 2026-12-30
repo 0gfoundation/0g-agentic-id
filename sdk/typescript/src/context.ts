@@ -15,6 +15,7 @@ import {
   type WalletClient,
 } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
+import { Ahead } from './Ahead';
 import { ZERO_G_TESTNET, RPC_URL, type ContractAddresses } from './constants';
 import { delegationHeaders, parseDelegationRecord, type DelegationRecord } from './Delegations';
 
@@ -107,6 +108,7 @@ export interface SandboxBrokerConfig {
 
 /** The slice of the attestor's GET /config the SDK auto-configures from. */
 export interface AttestorPublicConfig {
+  attestor_version?: string;
   attestor_app_id?: string;
   kms_app_id?: string;
   sandbox_app_id?: string;
@@ -183,6 +185,7 @@ export interface Ctx {
   };
   /** See {@link AgenticIDConfig.credentialMarks}. */
   credentialMarks?: AgenticIDConfig['credentialMarks'];
+  ahead?: Ahead;
 }
 
 const DEFAULT_COMPONENT_APP_IDS = ['0g-attestor', '0g-kms', '0g-sandbox-provider'];
@@ -255,6 +258,7 @@ export function buildCtx(config: AgenticIDConfig, known?: AttestorPublicConfig):
     payFrom: config.payFrom,
     secretEnvPin: config.secretEnvPin,
     credentialMarks: config.credentialMarks,
+    ahead: new Ahead(),
     publicClient: createPublicClient({ chain, transport: http(rpcUrl) }),
   };
 }

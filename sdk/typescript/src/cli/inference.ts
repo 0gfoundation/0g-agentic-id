@@ -131,6 +131,11 @@ export async function readDeploymentFacts(attestorUrl: string, sealId: Hash): Pr
   return deploymentFactsOf(row);
 }
 
+export async function factsAsked(asked: { row: Promise<Record<string, unknown> | null> }, attestorUrl: string, sealId: Hash): Promise<DeploymentFacts> {
+  const row = await asked.row;
+  return row ? deploymentFactsOf(row) : readDeploymentFacts(attestorUrl, sealId);
+}
+
 /** The provider a reset uses, and the settings document it stores first. */
 export interface ResetInferencePlan {
   provider: string;

@@ -27,6 +27,7 @@ import type { AgentActivityDetail, AgentClient, AgentFile, AgentInboxMessage, Ag
 import type { ServeProof, SignatureRecord, TaskReveal } from '../../types';
 import { taskHashOf, requestUriCandidates } from '../../taskHash';
 import { AGENT_FRAMEWORK } from '../../AttestorClient';
+import { RowWatch } from '../../RowWatch';
 import { buildClient, probeAttestor } from '../sdk';
 import { saveProof, listProofs, removeProof, toServeProof, ticketDisposition, ticketRedeemable, type SavedProof } from '../proofs';
 import { CliError, cancelled, cmdStep, currentSurface, isCancelled, setAgentAtHand, setSurface, shellStep, shellTo } from '../errors';
@@ -44,7 +45,7 @@ import { loadKey, saveKey, normalizeKey, saveApiKey, loadConfig, saveConfig, con
 import { parseAgentRef, refMatchesSeal, type AgentRef } from '../ref';
 import { MAX_SUBAGENT_MODELS, subagentSibling, applyAssignments, fillSubagentModels, assertModelFitsFramework, assertModelPresent, touchesModel, assertSubagentDefaultOffered, assertOthersFitFramework, assertVersionsFitFramework, frameworkNeedsToolModels, isHarnessFramework, renderListedVersions, renderSettings, renderVersionsLine, settingsArgs } from '../settings';
 import { answerPending, cachedCredNames, CRED_KEYS, CRED_PRESETS, credOp, credOwnerOp, ensureModelKey } from '../credentials';
-import { mayGoKeyless, pickModelKey, replKeyPrompt, resetModelKey } from '../modelkey';
+import { imagesReadTheSet, mayGoKeyless, pickModelKey, replKeyPrompt, resetModelKey } from '../modelkey';
 import { SettingsConflictError, THINKING_LEVELS, type SettingsDoc, type ThinkingLevel } from '../../Settings';
 import { splitHead, tokenize } from '../tokenize';
 import { completePath, describeStaged, findDroppedFiles, prepareAttachments, stageDropped, stageFile, type Staged } from '../attach';
@@ -57,7 +58,7 @@ import { mergeEnded, type MergeStatus } from '../../UpstreamMerge';
 import { listInferenceProviders, type InferenceProvider, changesProvider } from '../../Providers';
 import { MODEL_KEY_PREFIX } from '../../Credentials';
 import { elapsedText, pickTurnWord, stepTokens, tokensText } from '../turnWords';
-import { configuredInferenceKey, requireConfiguredInferenceKey, resetInferencePlan, applyResetInference, readDeploymentFacts, requiresProviderReset, deployWithInference } from '../inference';
+import { configuredInferenceKey, requireConfiguredInferenceKey, resetInferencePlan, applyResetInference, factsAsked, requiresProviderReset, deployWithInference } from '../inference';
 import { burnAndRunway, canPayNow, ensureAccountPermission, parsePayArg, pickPayFrom, agentUrlOf, accountDaysToValidUntil, accountPriceLine, accountPhasePrice, accountAgentsPriceLine, usdPerHour, dollars, readWhoPays, within, type WhoPaysReads } from '../payFrom';
 import { accountServiceOf, giveCard, signInGiver } from '../account/cards';
 import type { AccountIo } from '../account/io';
@@ -1103,6 +1104,16 @@ const rememberAgentIds = (rows: Array<{ agentId?: unknown; sealId?: string }>): 
   const ids = rows.map((r) => String(r.agentId ?? '')).filter((x) => x && x !== 'undefined');
   if (ids.length) knownAgentIds = [...new Set(ids)];
   for (const r of rows) if (r.sealId && r.agentId !== undefined && r.agentId !== null) knownSeals.set(String(r.agentId), r.sealId);
+};
+type PayWay = '0g-account' | 'deposit';
+interface OwnAgent { agentId: string | undefined; sealId: `0x${string}`; sandboxId: string | null; payFrom: PayWay | null }
+let ownAgents: OwnAgent[] = [];
+const rememberMine = (rows: Awaited<ReturnType<AgenticID['agent']['listMyDeployments']>>): void => {
+  rememberAgentIds(rows);
+  ownAgents = rows.map((r) => ({
+    agentId: r.agentId === undefined || r.agentId === null ? undefined : String(r.agentId),
+    sealId: r.sealId, sandboxId: r.sandboxId ?? null, payFrom: r.payFrom ?? null,
+  }));
 };
 let runningNow: number | null = null;
 function noteRunning(rows: ReadonlyArray<{ phase: string; payFrom?: '0g-account' | 'deposit' | null }>): void {
@@ -3325,9 +3336,9 @@ const BASELINE_STANDS_MS = 5_000;
 
 /** The row before a request ({@link lifecycleBaseline}), read while `ready`
  *  checks whether the request may go out. Null when it may not. */
-export async function baselineWhile(ready: () => Promise<boolean>, attestorUrl: string, sealId: `0x${string}`): Promise<LifecycleBaseline | null> {
-  const began = Date.now();
-  const early = lifecycleBaseline(attestorUrl, sealId).catch(() => null);
+export async function baselineWhile(ready: () => Promise<boolean>, attestorUrl: string, sealId: `0x${string}`, asked?: AskedAhead): Promise<LifecycleBaseline | null> {
+  const began = asked?.at ?? Date.now();
+  const early = asked ? asked.row.then((row) => row && baselineOf(row)) : lifecycleBaseline(attestorUrl, sealId).catch(() => null);
   if (!(await ready())) return null;
   const row = await early;
   return row && Date.now() - began < BASELINE_STANDS_MS ? row : lifecycleBaseline(attestorUrl, sealId);
@@ -3335,21 +3346,44 @@ export async function baselineWhile(ready: () => Promise<boolean>, attestorUrl: 
 
 function readLifecycleRow(attestorUrl: string, sealId: `0x${string}`): Promise<LifecycleBaseline | null> {
   return fetch(`${attestorUrl}/deployment/${sealId}`, { signal: AbortSignal.timeout(10_000) })
-    .then(async (res) => {
-      if (!res.ok) return null;
-      const d = (await res.json()) as {
-        sandbox_id?: string; container_stage?: { state?: string; at?: string };
-        last_provision_error?: string | null; last_provision_error_at?: string | null;
-      };
-      const at = Date.parse(d.container_stage?.at ?? '');
-      return {
-        at: Number.isFinite(at) ? at : undefined,
-        state: d.container_stage?.state,
-        sandboxId: d.sandbox_id,
-        refusedAt: typeof d.last_provision_error_at === 'string' ? d.last_provision_error_at : null,
-      };
-    })
+    .then(async (res) => (res.ok ? baselineOf((await res.json()) as Record<string, unknown>) : null))
     .catch(() => null);
+}
+
+function baselineOf(row: Record<string, unknown>): LifecycleBaseline {
+  const d = row as { sandbox_id?: string; container_stage?: { state?: string; at?: string }; last_provision_error_at?: string | null };
+  const at = Date.parse(d.container_stage?.at ?? '');
+  return {
+    at: Number.isFinite(at) ? at : undefined,
+    state: d.container_stage?.state,
+    sandboxId: d.sandbox_id,
+    refusedAt: typeof d.last_provision_error_at === 'string' ? d.last_provision_error_at : null,
+  };
+}
+
+export interface AskedAhead { at: number; row: Promise<Record<string, unknown> | null>; way: PayWay | null }
+
+async function askAhead(
+  ag: AgenticID, op: 'start' | 'reset', agent: { sealId: `0x${string}`; sandboxId?: string | null; payFrom?: PayWay | null }, given: PayWay | null = null,
+): Promise<AskedAhead> {
+  const way = given ?? (agent.sandboxId ? agent.payFrom ?? 'deposit' : (await brokerOf(ag).catch(() => undefined)) === null ? 'deposit' : null);
+  return { ...ag.lookAhead(op, { sealId: agent.sealId, payFrom: way }), way };
+}
+
+function ownAgentNamed(input: string): OwnAgent | undefined {
+  try {
+    return pickRow(parseAgentRef(input), input, ownAgents);
+  } catch {
+    return undefined;
+  }
+}
+
+function wayGiven(arg: string | undefined): PayWay | null {
+  try {
+    return parsePayArg(arg);
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -3377,6 +3411,8 @@ export async function pollRunning(
   const { baseline, intervalMs = 1000, request } = opts;
   const deadline = Date.now() + timeoutMs;
   const t0 = Date.now();
+  const watch = new RowWatch(`${attestorUrl}/deployment/${sealId}`, intervalMs);
+  void proxyAddrOf(attestorUrl);
   let lastPhase = 'contacting attestor';
   let lastShown = '';
   // Whether the request has visibly started: a fresh `submitted` stage, a new
@@ -3408,9 +3444,10 @@ export async function pollRunning(
     : null;
   try {
   for (;;) {
-    const next = Date.now() + intervalMs;
-    try {
-      const d = (await (await fetch(`${attestorUrl}/deployment/${sealId}`, { signal: AbortSignal.timeout(10_000) })).json()) as {
+    const row = await watch.look({ deadline, signal });
+    if (signal?.aborted) throw new WaitCancelled();
+    if (row) {
+      const d = row as {
         phase?: string; url?: string; sandbox_id?: string; sandbox_way?: string;
         agent_card?: { url?: string };
         container_stage?: { state?: string; reason?: string; at?: string };
@@ -3453,9 +3490,6 @@ export async function pollRunning(
           remedy: `run \`reset ${agentId}\` to recreate the container once the cause is fixed`,
         });
       }
-    } catch (e) {
-      if (e instanceof CliError) throw e;
-      // transient fetch error — keep polling until the deadline
     }
     if (Date.now() > deadline) {
       if (!progressed) {
@@ -3467,9 +3501,6 @@ export async function pollRunning(
         remedy: 'check `status` — provisioning can lag; retry the command when the phase moves',
       });
     }
-    if (signal?.aborted) throw new WaitCancelled();
-    await new Promise((r) => setTimeout(r, Math.max(0, next - Date.now())));
-    if (signal?.aborted) throw new WaitCancelled();
   }
   } finally {
     if (ticker) clearInterval(ticker);
@@ -4369,7 +4400,7 @@ export async function run(ctx: CommandContext): Promise<void> {
 async function myRow(ag: AgenticID, refInput: string): Promise<{ sealId: `0x${string}`; agentId: string; minted: boolean; phase: string; sandboxId?: string; framework?: string | null; payFrom?: '0g-account' | 'deposit' | null; placement?: { hourlyMicros: number | null; stoppedHourlyMicros: number | null } | null }> {
   const ref = parseAgentRef(refInput);
   const rows = await ag.agent.listMyDeployments();
-  rememberAgentIds(rows);
+  rememberMine(rows);
   const row = pickRow(ref, refInput, rows);
   if (!row) {
     // Say WHICH of the two things went wrong: the agent doesn't exist here,
@@ -4390,7 +4421,7 @@ async function myRow(ag: AgenticID, refInput: string): Promise<{ sealId: `0x${st
   return { sealId: row.sealId, agentId: minted ? String(row.agentId) : sealPrefixOf(row.sealId), minted, phase: row.phase ?? 'unknown', sandboxId: (row as { sandboxId?: string | null }).sandboxId ?? undefined, framework: (row as { framework?: string | null }).framework ?? null, payFrom: (row as { payFrom?: '0g-account' | 'deposit' | null }).payFrom ?? null, placement: (row as { placement?: { hourlyMicros: number | null; stoppedHourlyMicros: number | null } | null }).placement ?? null };
 }
 
-async function payWayRowOf(ag: AgenticID, sealId: `0x${string}`): Promise<{ sealId: `0x${string}`; sandboxId: string | null; payFrom: '0g-account' | 'deposit' | null }> {
+async function payWayRowOf(ag: Pick<AgenticID, 'agent'>, sealId: `0x${string}`): Promise<{ sealId: `0x${string}`; sandboxId: string | null; payFrom: '0g-account' | 'deposit' | null }> {
   try {
     return await ag.agent.deployment(sealId);
   } catch (e) {
@@ -4758,7 +4789,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
           ag.attestorConfig().then((c) => !!c.sandbox_broker).catch(() => false),
           accountMoney(ag),
         ]);
-        rememberAgentIds(rows);
+        rememberMine(rows);
         noteRunning(rows);
         mine.rows = rows.map(homeAgentOf);
         const burn = burnAndRunway(rows, est?.costPerMinWei ?? 0n, avail ?? null);
@@ -5084,7 +5115,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         // startup-seeded state stale). Best-effort, completion-only.
         if (ctx.env.privateKey) {
           withWallet(ctx).then((ag) => {
-            ag.agent.listMyDeployments().then(rememberAgentIds).catch(() => { /* completions only */ });
+            ag.agent.listMyDeployments().then(rememberMine).catch(() => { /* completions only */ });
             prefetchModelIds(ag);
           }).catch(() => { /* completions only */ });
         }
@@ -5180,7 +5211,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
           ag.getBalanceDetail().catch(() => null),
           ag.getEffectiveBalance().catch((e: Error) => { effErr = e.message; return null; }),
         ]);
-        rememberAgentIds(rows);
+        rememberMine(rows);
         // On what can be spent (the available balance) when the provider says it.
         const spendable = eff ? eff.availableWei : est.prepaidBalanceWei;
         const { depositRunning, accountRunning, burnPerMin, runway } = burnAndRunway(rows, est.costPerMinWei, spendable == null ? null : spendable);
@@ -5447,6 +5478,9 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         if (!args[0]) { say(`usage: ${cmd} <agentId|sealId>${cmd === 'reset' ? ' [pay=0g-account|deposit]' : ''}\n`); continue; }
         const ag = await withWallet(ctx);
         const attestorUrl = requireAttestorUrl(ctx.env);
+        const given = wayGiven(args[1]);
+        const known = cmd === 'stop' ? undefined : ownAgentNamed(args[0]);
+        const guess = known && cmd !== 'stop' ? askAhead(ag, cmd, known, given) : undefined;
         const row = await myRowForLifecycle(ag, args[0]);
         // Still deploying (minted or not): the deploy brings it up itself;
         // start/reset would act on a container that is not there yet.
@@ -5473,6 +5507,9 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
             throw e;
           }
         }
+        const guessed = await guess;
+        const wayNow = given ?? (row.sandboxId ? row.payFrom ?? 'deposit' : guessed?.way);
+        const asked = guessed && guessed.way === wayNow && known?.sealId === row.sealId ? guessed : await askAhead(ag, cmd, row, given);
         if (cmd === 'start') {
           if (row.phase === 'running') { say(`agent ${row.agentId} is already running\n`); continue; }
           const pay = args[1] !== undefined ? parsePayArg(args[1]) : null;
@@ -5484,7 +5521,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
             }
             if (row.phase !== 'stopped') { say(`agent ${row.agentId} is ${row.phase} — a plain start cannot revive it; run: reset ${row.agentId}\n`); continue; }
             if (way === '0g-account' && !(await accountSteps(ag, ask, ctx, irq))) { say(`start cancelled — ${AS_IT_IS}\n`); continue; }
-            const baseline = await baselineWhile(() => ensureOwnerReady(ag, ask, way, 'start', 'start', ctx), attestorUrl, row.sealId);
+            const baseline = await baselineWhile(() => ensureOwnerReady(ag, ask, way, 'start', 'start', ctx), attestorUrl, row.sealId, asked);
             if (!baseline) { if (way !== '0g-account') say('start cancelled\n'); continue; }
             say(`starting agent ${row.agentId}…\n`);
             await ag.agent.start(row.sealId, row.sandboxId);
@@ -5494,7 +5531,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
           }
           const way = await resetPayFrom({ ag, ask, given: pay, row: { sandboxId: undefined, payFrom: row.payFrom ?? null } });
           if (way === '0g-account' && !(await accountSteps(ag, ask, ctx, irq))) { say(`start cancelled — ${AS_IT_IS}\n`); continue; }
-          const baseline = await baselineWhile(() => ensureOwnerReady(ag, ask, way, undefined, 'start', ctx), attestorUrl, row.sealId);
+          const baseline = await baselineWhile(() => ensureOwnerReady(ag, ask, way, undefined, 'start', ctx), attestorUrl, row.sealId, asked);
           if (!baseline) { if (way !== '0g-account') say('start cancelled\n'); continue; }
           let startMax: { limit: number; image: string } | 'none' | undefined;
           if (way === '0g-account') {
@@ -5512,12 +5549,12 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         // LEGACY(framework-migration): the retired-framework note.
         say(await retiredNote(row.framework, attestorUrl));
         const way = await resetPayFrom({ ag, ask, given: parsePayArg(args[1]), row });
-        const plan = await resetInferencePlan(ag, row.sealId, readDeploymentFacts(attestorUrl, row.sealId));
+        const plan = await resetInferencePlan(ag, row.sealId, factsAsked(asked, attestorUrl, row.sealId));
         const provider = plan.provider;
         await ag.agent.assertProviderSupported(provider, { sealId: row.sealId, maxAgeMs: PROVIDERS_STAND_MS });
-        const key = await resetModelKey(ag.credentials, row.sealId, provider, keyPrompt(ask));
+        const key = await resetModelKey(ag.credentials, row.sealId, provider, keyPrompt(ask), await imagesReadTheSet(ag));
         if (way === '0g-account' && !(await accountSteps(ag, ask, ctx, irq))) { say(`reset cancelled — ${AS_IT_IS}\n`); continue; }
-        const baseline = await baselineWhile(() => ensureOwnerReady(ag, ask, way, undefined, 'reset', ctx), attestorUrl, row.sealId);
+        const baseline = await baselineWhile(() => ensureOwnerReady(ag, ask, way, undefined, 'reset', ctx), attestorUrl, row.sealId, asked);
         if (!baseline) { if (way !== '0g-account') say('reset cancelled\n'); continue; }
         let resetMax: { limit: number; image: string } | 'none' | undefined;
         if (way === '0g-account') {
@@ -5530,7 +5567,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         await ag.agent.reset(row.sealId, { provider, ...key, payFrom: way, ...(typeof resetMax === 'object' ? { maxHourlyMicros: resetMax.limit, sealedImage: resetMax.image } : {}), onWarn: (w) => say(`⚠ ${w}\n`) });
         const r = await waitRunningInterruptible(irq, attestorUrl, row.sealId, row.agentId, baseline, 'reset');
         if (r) {
-          await ag.credentials.resyncModelKey(row.sealId, { agentUrl: r.url }).catch(() => undefined);
+          void ag.credentials.resyncModelKey(row.sealId, { agentUrl: r.url }).catch(() => undefined);
           out(`running — enter with: use ${row.agentId}\n`);
         }
         continue;
@@ -6915,7 +6952,7 @@ async function deployWizard(ag: AgenticID, attestorUrl: string, ask: (q: string)
   say(`${minted ? '' : `minted agentId ${agentId} — `}waiting for the container (can take minutes; Esc stops waiting, not the deploy)…\n`);
   const r = await waitRunningInterruptible(irq, attestorUrl, dep.sealId, agentId, asked, asked && 'start');
   if (!r) { say(`the deploy goes on — enter it later with: use ${agentId}\n`); return null; } // Esc: only the wait ends
-  if (apiKey) await ag.credentials.resyncModelKey(dep.sealId, { agentUrl: r.url }).catch(() => undefined);
+  if (apiKey) void ag.credentials.resyncModelKey(dep.sealId, { agentUrl: r.url }).catch(() => undefined);
   noteDroppedKeys(); // above the entry card, not inside it
   // Enter through attach so a fresh deploy gets the same entry card
   // (avatar / gas / status) as `use`; only the wizard knows the framework.
@@ -7989,7 +8026,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         if (!ref) {
           let rows: HomeAgent[] | null = null;
           let failed = false;
-          const reading = s.ag.agent.listMyDeployments().then((r) => { rememberAgentIds(r); rows = r.map(homeAgentOf); activeInk?.refresh(); }, () => { failed = true; activeInk?.refresh(); });
+          const reading = s.ag.agent.listMyDeployments().then((r) => { rememberMine(r); rows = r.map(homeAgentOf); activeInk?.refresh(); }, () => { failed = true; activeInk?.refresh(); });
           if (!activeInk) {
             await reading;
             for (const r of homeRows(rows, { ...plainPaint(), max: HOME_AGENTS })) term(`${r}\n`);
@@ -8117,12 +8154,13 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
       if (line === '/start') {
         if (s.phase === 'running') { out('already running\n'); continue; }
         if (s.phase !== 'stopped' || !s.sandboxId) { out(`agent is ${s.phase} — a plain start cannot revive it; use /reset\n`); continue; }
+        const asked = await askAhead(s.ag, 'start', s);
         if (await operatorRuns(s)) continue;
         const info = await payWayRowOf(s.ag, s.sealId);
         if (!info.payFrom) { out("the agent's /deployment row does not say how its sandbox is paid for; try again\n"); continue; }
         if (info.payFrom === '0g-account' && !(await accountSteps(s.ag, ask, ctx, irq))) { out(`start cancelled — ${AS_IT_IS}\n`); continue; }
         const way = info.payFrom;
-        const baseline = await baselineWhile(() => ensureOwnerReady(s.ag, ask, way, 'start', 'start', ctx), s.attestorUrl, s.sealId);
+        const baseline = await baselineWhile(() => ensureOwnerReady(s.ag, ask, way, 'start', 'start', ctx), s.attestorUrl, s.sealId, asked);
         if (!baseline) { if (way !== '0g-account') out('start cancelled\n'); continue; }
         out('starting…\n');
         await s.ag.agent.start(s.sealId, s.sandboxId);
@@ -8145,13 +8183,14 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
           '- it asks for the model key, and clears this window\'s chat history',
         ]))) { out('not reset\n'); continue; }
         forgetAgentConversations(String(s.agentId));
-        const plan = await resetInferencePlan(s.ag, s.sealId, readDeploymentFacts(s.attestorUrl, s.sealId));
+        const asked = await askAhead(s.ag, 'reset', s);
+        const plan = await resetInferencePlan(s.ag, s.sealId, factsAsked(asked, s.attestorUrl, s.sealId));
         const provider = plan.provider;
         await s.ag.agent.assertProviderSupported(provider, { sealId: s.sealId, maxAgeMs: PROVIDERS_STAND_MS });
-        const key = await resetModelKey(s.ag.credentials, s.sealId, provider, keyPrompt(ask));
+        const key = await resetModelKey(s.ag.credentials, s.sealId, provider, keyPrompt(ask), await imagesReadTheSet(s.ag));
         const way = await resetPayFrom({ ag: s.ag, ask, given: null, row: { sandboxId: s.sandboxId ?? undefined, payFrom: (await payWayRowOf(s.ag, s.sealId)).payFrom } });
         if (way === '0g-account' && !(await accountSteps(s.ag, ask, ctx, irq))) { out(`reset cancelled — ${AS_IT_IS}\n`); continue; }
-        const baseline = await baselineWhile(() => ensureOwnerReady(s.ag, ask, way, undefined, 'reset', ctx), s.attestorUrl, s.sealId);
+        const baseline = await baselineWhile(() => ensureOwnerReady(s.ag, ask, way, undefined, 'reset', ctx), s.attestorUrl, s.sealId, asked);
         if (!baseline) { if (way !== '0g-account') out('reset cancelled\n'); continue; }
         let sessionResetMax: { limit: number; image: string } | 'none' | undefined;
         if (way === '0g-account') {
@@ -8164,7 +8203,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         s.framework = AGENT_FRAMEWORK;
         const r = await waitRunningInterruptible(irq, s.attestorUrl, s.sealId, s.agentId, baseline, 'reset');
         if (!r) continue;
-        await s.ag.credentials.resyncModelKey(s.sealId, { agentUrl: r.url }).catch(() => undefined);
+        void s.ag.credentials.resyncModelKey(s.sealId, { agentUrl: r.url }).catch(() => undefined);
         await connectSession(s, r.url);
         messages.length = 0; out('back up — type to chat\n'); continue;
       }
