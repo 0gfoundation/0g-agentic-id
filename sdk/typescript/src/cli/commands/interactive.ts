@@ -3408,15 +3408,24 @@ function isArchived(before: LifecycleBaseline | undefined): boolean {
   return before?.state === 'stopped' && before.at !== undefined && Date.now() - before.at > ARCHIVED_AFTER_MS;
 }
 
+type WaitPlace = { underWay?: boolean; inSession?: boolean };
+
+function whyItStopped(d: { container_stage?: { reason?: string; at?: string }; last_provision_error?: string | null; last_provision_error_at?: string | null }): string {
+  const isOfThisStop = Date.parse(d.last_provision_error_at ?? '') >= Date.parse(d.container_stage?.at ?? '') - 2_000;
+  const said = isOfThisStop && d.last_provision_error ? d.last_provision_error : d.container_stage?.reason ?? '';
+  return /\s/.test(said) ? said.replace(/^(?:start|reset) refused: /, '') : '';
+}
+
 export async function pollRunning(
   attestorUrl: string,
   sealId: `0x${string}`,
   agentId: string,
   timeoutMs = 360000,
   signal?: AbortSignal,
-  opts: { baseline?: LifecycleBaseline; intervalMs?: number; request?: 'start' | 'reset' } = {},
+  opts: { baseline?: LifecycleBaseline; intervalMs?: number; request?: 'start' | 'reset' } & WaitPlace = {},
 ): Promise<{ url: string }> {
-  const { baseline, intervalMs = 1000, request } = opts;
+  const { baseline, intervalMs = 1000, request, underWay = false, inSession = false } = opts;
+  const typed = (verb: 'start' | 'reset'): string => (inSession ? `/${verb}` : `${verb} ${agentId}`);
   const deadline = Date.now() + timeoutMs;
   const t0 = Date.now();
   const watch = new RowWatch(`${attestorUrl}/deployment/${sealId}`, intervalMs);
@@ -3429,6 +3438,8 @@ export async function pollRunning(
   // sandbox, or a stage written after the baseline other than the old
   // container's own running reports.
   let progressed = !baseline;
+  let wasStarting = underWay;
+  let hasEnded = false;
   // Transient progress line between phase changes — a deploy sits minutes in
   // one phase with zero output otherwise. Repainted each second; phase-change
   // lines and the final result overwrite it. TTY only.
@@ -3483,10 +3494,10 @@ export async function pollRunning(
         const holds = d.phase === 'running'
           ? 'it still runs in its old sandbox'
           : d.phase === 'stopped'
-            ? `it is stopped; start ${agentId} brings it back`
+            ? `it is stopped; ${typed('start')} brings it back`
             : `it is ${d.phase ?? 'as it was'}`;
         throw new CliError('UNKNOWN', `agent ${agentId} was not ${request === 'reset' ? 'reset' : 'started'}: ${reason} — ${holds}`, {
-          remedy: request === 'reset' ? `run \`reset ${agentId}\` again once the cause is fixed` : `run \`start ${agentId}\` again once the cause is fixed`,
+          remedy: `run \`${typed(request)}\` again once the cause is fixed`,
         });
       }
       if (progressed && d.phase === 'running') {
@@ -3495,10 +3506,20 @@ export async function pollRunning(
         const url = agentUrlOf(d, null) ?? agentUrlOf(d, await proxyAddrOf(attestorUrl) ?? null);
         if (url) return { url };
       }
+      if (progressed && d.phase === 'deploying') wasStarting = true;
+      if (wasStarting && d.phase === 'stopped') {
+        const why = whyItStopped(d);
+        if (why || hasEnded) {
+          throw new CliError('UNKNOWN', `agent ${agentId} did not start: ${why || 'it was stopped before it was up'}`, {
+            remedy: `run \`${typed('start')}\` again once the cause is fixed`,
+          });
+        }
+        hasEnded = true;
+      }
       const reason = d.container_stage?.state === 'failed' ? d.container_stage?.reason : undefined;
       if (progressed && (d.phase === 'failed' || reason)) {
         throw new CliError('UNKNOWN', `agent ${agentId} did not start: ${reason ?? `phase=${d.phase}`}`, {
-          remedy: `run \`reset ${agentId}\` to recreate the container once the cause is fixed`,
+          remedy: `run \`${typed('reset')}\` to recreate the container once the cause is fixed`,
         });
       }
     }
@@ -3527,12 +3548,12 @@ export async function retryMintRecovery(agent: AgentApi, sealId: `0x${string}`, 
 
 /** pollRunning wired to the Esc/Ctrl-C interrupt: cancelling abandons the
  *  WAIT only — the lifecycle operation keeps going server-side. */
-async function waitRunningInterruptible(irq: Interrupt, attestorUrl: string, sealId: `0x${string}`, agentId: string, baseline?: LifecycleBaseline, request?: 'start' | 'reset'): Promise<{ url: string } | null> {
+async function waitRunningInterruptible(irq: Interrupt, attestorUrl: string, sealId: `0x${string}`, agentId: string, baseline?: LifecycleBaseline, request?: 'start' | 'reset', place: WaitPlace = {}): Promise<{ url: string } | null> {
   const ac = new AbortController();
   irq.streaming = ac;
   const restore = historyAside(activeRl);
   try {
-    return await duringWait(() => pollRunning(attestorUrl, sealId, agentId, 360000, ac.signal, { baseline, ...(request ? { request } : {}) }));
+    return await duringWait(() => pollRunning(attestorUrl, sealId, agentId, 360000, ac.signal, { baseline, ...place, ...(request ? { request } : {}) }));
   } catch (e) {
     if (e instanceof WaitCancelled || ac.signal.aborted) {
       out('\n(wait cancelled — the operation continues server-side; check with `list` or re-enter with `use`)\n');
@@ -8204,10 +8225,11 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         continue;
       }
       if (line === '/start') {
+        if (s.phase === 'deploying') await refreshSession(s, 'never').catch(() => undefined);
         if (s.phase === 'running') { out('already running\n'); continue; }
         if (s.phase === 'deploying') {
           out('it is starting already — waiting for it…\n');
-          const up = await waitRunningInterruptible(irq, s.attestorUrl, s.sealId, s.agentId);
+          const up = await waitRunningInterruptible(irq, s.attestorUrl, s.sealId, s.agentId, undefined, undefined, { underWay: true, inSession: true });
           if (!up) continue;
           await connectSession(s, up.url);
           out('running — type to chat\n'); continue;
@@ -8223,7 +8245,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         if (!baseline) { if (way !== '0g-account') out('start cancelled\n'); continue; }
         out('starting…\n');
         await s.ag.agent.start(s.sealId, s.sandboxId);
-        const r = await waitRunningInterruptible(irq, s.attestorUrl, s.sealId, s.agentId, baseline, 'start');
+        const r = await waitRunningInterruptible(irq, s.attestorUrl, s.sealId, s.agentId, baseline, 'start', { inSession: true });
         if (!r) continue;
         await connectSession(s, r.url);
         out('running — type to chat\n'); continue;
@@ -8260,7 +8282,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         out('resetting…\n');
         await s.ag.agent.reset(s.sealId, { provider, ...key, payFrom: way, ...(typeof sessionResetMax === 'object' ? { maxHourlyMicros: sessionResetMax.limit, sealedImage: sessionResetMax.image } : {}), onWarn: (w) => out(`⚠ ${w}\n`) });
         s.framework = AGENT_FRAMEWORK;
-        const r = await waitRunningInterruptible(irq, s.attestorUrl, s.sealId, s.agentId, baseline, 'reset');
+        const r = await waitRunningInterruptible(irq, s.attestorUrl, s.sealId, s.agentId, baseline, 'reset', { inSession: true });
         if (!r) continue;
         void s.ag.credentials.resyncModelKey(s.sealId, { agentUrl: r.url }).catch(() => undefined);
         await connectSession(s, r.url);
