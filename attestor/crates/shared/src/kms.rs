@@ -147,6 +147,17 @@ pub async fn verify_material_honored(kms: &dyn KmsClient) -> anyhow::Result<()> 
     Ok(())
 }
 
+const ASKED_EVERY: std::time::Duration = std::time::Duration::from_secs(35);
+
+pub async fn keep_ready(kms: std::sync::Arc<dyn KmsClient>) {
+    loop {
+        tokio::time::sleep(ASKED_EVERY).await;
+        if let Err(error) = kms.derive_v2(b"0g-kms-selfcheck:a").await {
+            tracing::warn!(%error, "the KMS did not answer");
+        }
+    }
+}
+
 // ── tapp-server gRPC (GetSecretResource, LOCAL ACCESS ONLY) ────────────
 
 use crate::tapp_grpc;
@@ -380,6 +391,31 @@ mod tests {
     async fn v2_selfcheck_needs_keys_distinct_per_material_and_version() {
         assert!(verify_v2_available(&MockKmsClient::dev()).await.is_ok());
         assert!(verify_v2_available(&MaterialIgnoringKms([5u8; 32])).await.is_err());
+    }
+
+    #[derive(Default)]
+    struct EverySecondFails(std::sync::Mutex<Vec<Vec<u8>>>);
+    #[async_trait]
+    impl KmsClient for EverySecondFails {
+        async fn derive(&self, _material: &[u8]) -> anyhow::Result<[u8; 32]> {
+            anyhow::bail!("a version-1 key was asked for")
+        }
+        async fn derive_v2(&self, material: &[u8]) -> anyhow::Result<[u8; 32]> {
+            let mut asked = self.0.lock().unwrap();
+            asked.push(material.to_vec());
+            anyhow::ensure!(asked.len() % 2 == 0, "down");
+            Ok([1; 32])
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_kms_is_asked_for_the_same_key_over_and_over_whatever_it_answered() {
+        let kms = std::sync::Arc::new(EverySecondFails::default());
+        let an_hour = std::time::Duration::from_secs(3600);
+        assert!(tokio::time::timeout(an_hour, keep_ready(kms.clone())).await.is_err());
+        let asked = kms.0.lock().unwrap();
+        assert_eq!(asked.len(), 102);
+        assert!(asked.iter().all(|m| m == b"0g-kms-selfcheck:a"));
     }
 
     #[tokio::test]

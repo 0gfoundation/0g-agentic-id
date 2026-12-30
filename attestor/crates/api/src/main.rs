@@ -53,6 +53,9 @@ async fn main() -> anyhow::Result<()> {
         cfg.pq_data_keys_enabled,
     )
     .await?;
+    if cfg.pq_keys_enabled {
+        tokio::spawn(attestor_shared::kms::keep_ready(kms.clone()));
+    }
 
     let crypto = Arc::new(RealCrypto::new(
         kms.clone(),
