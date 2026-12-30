@@ -5900,21 +5900,23 @@ pub(crate) mod tests {
                 None,
                 None,
             );
+            t.deployments.by_seal.lock().unwrap().get_mut(&seal).unwrap().owner = Address::ZERO;
             t.sandbox.create_fails.store(true, Ordering::SeqCst);
             *t.sandbox.fail_status.lock().unwrap() = Some(status);
             *t.sandbox.fail_msg.lock().unwrap() = Some(message.into());
 
-            let _ = handle_deploy(
+            handle_deploy(
                 &t.ctx,
                 seal,
-                Address::from([0x66; 20]),
+                Address::ZERO,
                 default_test_i_data(),
                 "Sage".to_string(),
                 "DeFi helper".to_string(),
                 None,
                 Some(dummy_envelope("create")),
             )
-            .await;
+            .await
+            .unwrap();
 
             let d = t.deployments.get(seal).await.unwrap().unwrap();
             assert!(d.agent_id.is_some(), "{status}: the agent is there");
@@ -9024,6 +9026,10 @@ pub(crate) mod tests {
             Some("sb-stopping".into()),
         );
         seed_boot_authorization(&t, seal).await;
+        t.deployments
+            .set_container_stage(seal, StageStatus::Confirmed { at: Utc::now() })
+            .await
+            .unwrap();
         set_provider_state(&t, Some("stopping"), Some("stopped"));
         let took = start_while(&t, seal, Some(2)).await.as_millis();
         assert!((2000..2500).contains(&took), "{took} ms");

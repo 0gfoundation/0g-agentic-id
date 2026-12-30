@@ -200,7 +200,10 @@ async fn a_start_that_a_later_stop_overtook_leaves_the_agent_down() {
         w.row().await.container_stage
     );
     w.assert_told_once(OVERTAKEN).await;
-    assert_eq!(w.calls(), [BrokerCall::Start("sb-old".into())]);
+    assert_eq!(
+        w.calls(),
+        [BrokerCall::Get("sb-old".into()), BrokerCall::Start("sb-old".into())]
+    );
 }
 
 #[tokio::test]
