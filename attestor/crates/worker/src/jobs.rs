@@ -1174,6 +1174,10 @@ async fn provider_view(ctx: &Ctx, seal_id: SealId, sandbox_id: Option<&str>) -> 
     }
 }
 
+const NO_ROOM_TO_CREATE: &str = "the sandbox provider has no room for another sandbox right now — stop one of your running agents, or try again later";
+const NO_ROOM_TO_START: &str = "the sandbox provider has no room to start this sandbox right now, and its files are kept — stop one of your running agents, or start it again later";
+const PROVIDER_DISK_FULL: &str = "the sandbox provider's disk is nearly full and it takes no new sandboxes right now — try again later, or choose another provider";
+
 /// What a create's failure tells its owner, and whether trying again is
 /// all it takes: the broker's words for a broker's refusal, the deposit
 /// provider's own classification for everything else.
@@ -1185,10 +1189,13 @@ pub(crate) fn create_failure_reason(
     if let Some(broker) = error.downcast_ref::<attestor_shared::broker::BrokerError>() {
         return (broker.is_transient(), broker.sentence());
     }
-    let transient = error
-        .downcast_ref::<SandboxError>()
-        .map_or(false, |it| it.is_transient());
-    let reason = if transient && error.to_string().to_lowercase().contains("balance") {
+    let refusal = error.downcast_ref::<SandboxError>();
+    let transient = refusal.is_some_and(SandboxError::is_transient);
+    let reason = if refusal.is_some_and(SandboxError::has_no_room) {
+        NO_ROOM_TO_CREATE.to_string()
+    } else if refusal.is_some_and(SandboxError::has_a_full_disk) {
+        PROVIDER_DISK_FULL.to_string()
+    } else if transient && error.to_string().to_lowercase().contains("balance") {
         format!(
             "insufficient sandbox balance — run `deposit` (prepaid sandbox balance, NOT /topup which funds agent gas), then {balance_again}"
         )
@@ -1457,6 +1464,7 @@ fn classify_resume_failure(e: &anyhow::Error, view: &ProviderView) -> ResumeFail
             "the sandbox provider refused the request — resume again, and reset the agent if it persists",
             false,
         ),
+        Some(_) if se.has_no_room() => ResumeFailure::of(NO_ROOM_TO_START, true),
         Some(_) if se.is_transient() => ResumeFailure::of(UNAVAILABLE, true),
         Some(_) => ResumeFailure::of(
             "could not resume the sandbox — resume again, or reset the agent",
@@ -4191,6 +4199,7 @@ async fn run_container_track(
             // condition (balance gap, lock, rate limit, upstream hiccup) →
             // retry hint; anything else → the raw create error.
             let (_, reason) = create_failure_reason(&e, "deploy again", "sandbox create");
+            tracing::warn!(?seal_id, error = %e, "the first sandbox was not made");
             if !ctx
                 .deployments
                 .transition_runtime(
@@ -5764,6 +5773,62 @@ pub(crate) mod tests {
             Some(""),
             "card url must be empty with no sandbox"
         );
+    }
+
+    #[tokio::test]
+    async fn an_owner_reads_that_the_provider_has_no_room() {
+        let no_room = (
+            r#"{"error":"this provider has no room for another sandbox right now"}"#,
+            "has no room for another sandbox right now — stop one of your running agents",
+        );
+        let full_disk = (
+            r#"{"error":"this provider's disk is nearly full and it is not taking new sandboxes; try again later or use another provider"}"#,
+            "disk is nearly full and it takes no new sandboxes right now — try again later, or choose another provider",
+        );
+        for (recreate, (refusal, told)) in [(false, no_room), (true, no_room), (false, full_disk), (true, full_disk)] {
+            let t = make_test_ctx();
+            let seal = dummy_seal();
+            let stage = || if recreate { StageStatus::Confirmed { at: Utc::now() } } else { StageStatus::NotStarted };
+            seed_deployment(
+                &t.deployments,
+                seal,
+                Vec::new(),
+                stage(),
+                stage(),
+                recreate.then(|| U256::from(974u64)),
+                recreate.then(|| "sb-old".into()),
+            );
+            t.deployments.by_seal.lock().unwrap().get_mut(&seal).unwrap().owner = Address::ZERO;
+            t.sandbox.create_fails.store(true, Ordering::SeqCst);
+            *t.sandbox.fail_status.lock().unwrap() = Some(503);
+            *t.sandbox.fail_msg.lock().unwrap() = Some(refusal.into());
+
+            if recreate {
+                handle_sandbox_recreate(&t.ctx, seal, dummy_envelope("create")).await.unwrap();
+            } else {
+                handle_deploy(
+                    &t.ctx,
+                    seal,
+                    Address::ZERO,
+                    default_test_i_data(),
+                    "Sage".to_string(),
+                    "DeFi helper".to_string(),
+                    None,
+                    Some(dummy_envelope("create")),
+                    false,
+                )
+                .await
+                .unwrap();
+            }
+
+            let d = t.deployments.get(seal).await.unwrap().unwrap();
+            assert_eq!(d.phase, DeploymentPhase::Offline, "recreate {recreate}: {told}");
+            assert!(
+                matches!(d.container_stage, StageStatus::Failed { ref reason, .. } if reason.contains(told)),
+                "recreate {recreate}: {:?}",
+                d.container_stage
+            );
+        }
     }
 
     #[tokio::test]
@@ -8468,6 +8533,11 @@ pub(crate) mod tests {
             (402, "insufficient balance", "insufficient sandbox balance"),
             (400, "State change in progress", "temporarily unavailable"),
             (503, "upstream", "temporarily unavailable"),
+            (
+                503,
+                r#"{"error":"this provider has no room to start the sandbox right now; its files are kept, try again later"}"#,
+                "has no room to start this sandbox right now",
+            ),
             (403, "forbidden", "refused the request"),
         ] {
             let t = make_test_ctx();

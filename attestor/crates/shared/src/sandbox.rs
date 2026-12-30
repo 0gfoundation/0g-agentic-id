@@ -36,6 +36,14 @@ pub struct SandboxError {
 }
 
 impl SandboxError {
+    pub fn has_no_room(&self) -> bool {
+        self.status == Some(503) && self.message.contains("has no room")
+    }
+
+    pub fn has_a_full_disk(&self) -> bool {
+        self.status == Some(503) && self.message.contains("disk is nearly full")
+    }
+
     pub fn new(op: impl Into<String>, status: u16, message: impl Into<String>) -> Self {
         Self {
             op: op.into(),
