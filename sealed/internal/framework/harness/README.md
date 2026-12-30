@@ -41,10 +41,10 @@ adapter runs.
 - **Fixed at build time, run by hash.** One exact build of it (`HARNESS_REF`
   in `../../images/harness/Dockerfile`), with its whole dependency tree
   locked, is built into a package on the image's base and node: a
-  deterministic tar of the installed tree, named by its sha256. Files that
-  nothing loads are left out; the libraries that `package.json` names (viem,
-  zod, x402, MCP) keep every public entry, for the programs an agent
-  publishes. The image carries none. Packages are published on the `artifacts`
+  deterministic tar of the installed tree, named by its sha256. Type
+  declarations, source maps, C and TypeScript sources and other systems'
+  prebuilt modules are left out; every library keeps all of its code, for the
+  programs an agent publishes. The image carries none. Packages are published on the `artifacts`
   release and listed on the trust registry's harness list; sealed downloads
   the one the version rule picks — the owner's pick while listed, else the one
   running, else the newest listed (`../../LAYERS.md` §5) — and unpacks it as

@@ -57,8 +57,7 @@ func TestPrepared_AsksAFormerHarnessForWhatItAnswersOnceItTakesMessages(t *testi
 			return
 		}
 		if asked.Add(1) == 1 {
-			w.WriteHeader(http.StatusInternalServerError)
-			return
+			panic(http.ErrAbortHandler)
 		}
 		time.Sleep(60 * time.Millisecond)
 	})
@@ -67,6 +66,21 @@ func TestPrepared_AsksAFormerHarnessForWhatItAnswersOnceItTakesMessages(t *testi
 	began := time.Now()
 	if err := a.Prepared(context.Background()); err != nil || asked.Load() != 2 || time.Since(began) < 60*time.Millisecond {
 		t.Fatalf("%v after %d questions and %s", err, asked.Load(), time.Since(began))
+	}
+}
+
+func TestPrepared_AsksAFormerHarnessThatFailedOnlyOnce(t *testing.T) {
+	var asked atomic.Int32
+	answering(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/readyz" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		asked.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	if err := New().Prepared(context.Background()); !errors.Is(err, framework.ErrNoReadySignal) || asked.Load() != 1 {
+		t.Fatalf("%v after %d questions", err, asked.Load())
 	}
 }
 

@@ -641,7 +641,7 @@ func (a *Adapter) formerPrepared(ctx context.Context) error {
 		switch {
 		case err == nil && status == http.StatusOK:
 			return nil
-		case err == nil && status < http.StatusInternalServerError:
+		case err == nil:
 			return framework.ErrNoReadySignal
 		}
 		select {

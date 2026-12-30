@@ -16,7 +16,7 @@ LEGACY(framework-migration):`framework` 条目写着已下线框架(openclaw、h
 
 放在 0g-harness(`src/composition.mjs`)里,用代码写死。0g-harness 就是本适配器启动的那个进程。
 
-- **构建时定死,按哈希运行。** 一个确定版本的 harness(`../../images/harness/Dockerfile` 里的 `HARNESS_REF`),连同它锁定的整棵依赖树,在镜像的 base 和 node 上打成一个包:装好的目录树的确定性 tar,以它的 sha256 命名。没有任何代码会加载的文件不进包;`package.json` 点名的库(viem、zod、x402、MCP)保留全部公开入口,供 agent 发布的程序使用。镜像不带包。包发布在 `artifacts` release 上,登记在信任合约的 harness 名单里;sealed 按版本规则选出一个:owner 选的版本(名单里列着时),否则正在跑的,否则最新登记的(`../../LAYERS.zh.md` §5),下载后解到 `/opt/0g-harness/<sha256>/`,属主是 root,agent 只读。所以插件集合,以及里面每一条平台决定,都包含在包哈希里,serve-proof 带着它(`harnessHash`);出新的 harness 版本不需要新镜像。
+- **构建时定死,按哈希运行。** 一个确定版本的 harness(`../../images/harness/Dockerfile` 里的 `HARNESS_REF`),连同它锁定的整棵依赖树,在镜像的 base 和 node 上打成一个包:装好的目录树的确定性 tar,以它的 sha256 命名。类型声明、源码映射、C 和 TypeScript 源码、其他系统的预编译模块不进包;每个库的代码完整保留,供 agent 发布的程序使用。镜像不带包。包发布在 `artifacts` release 上,登记在信任合约的 harness 名单里;sealed 按版本规则选出一个:owner 选的版本(名单里列着时),否则正在跑的,否则最新登记的(`../../LAYERS.zh.md` §5),下载后解到 `/opt/0g-harness/<sha256>/`,属主是 root,agent 只读。所以插件集合,以及里面每一条平台决定,都包含在包哈希里,serve-proof 带着它(`harnessHash`);出新的 harness 版本不需要新镜像。
 - **agent 改不动。** 组合**不是** `cordis.yml`,不是 profile,也不在 `$DSH_HOME` 下的任何 patch 文件里。agent 就算改自己的家目录,也改不动下次启动挂什么。这是 doctrine 第 5 条(agent 不能重写自己的运行时)在结构上的落地。
 - **版本对得上。** 打包时还会检查一件事:装上的 0g-harness 版本,必须等于 `whitelist.go` 里 `supportedVersions` 的最后一项,也就是 agent 文档写的那个版本。harness 自己锁定它所用的 DSH 包(它的 `npm-shrinkwrap.json`)。
 
