@@ -61,6 +61,9 @@ async fn main() -> anyhow::Result<()> {
     let app_priv = identities.app_private_key;
     let attestor_identity = identities.attestor;
     let discovery = identities.sandbox;
+    if let Some(attestor) = &attestor_identity {
+        tokio::spawn(attestor.clone().keep_ready());
+    }
     if let Some(discovery) = &discovery {
         tokio::spawn(discovery.clone().keep_ready());
     }
