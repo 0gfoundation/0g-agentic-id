@@ -127,22 +127,12 @@ RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o bootstrap . \
 # (whitelistMax, the version the agent doc names). A mismatch fails the build,
 # not a boot.
 #
-# Of node_modules it leaves out what nothing reads at run time: type
-# declarations, source maps, sources in C and TypeScript, the prebuilt modules
-# of other systems, and (slim.mjs) every file that neither the harness nor a DSH
-# package can load. slim.mjs follows each import, require and
-# new URL(…, import.meta.url) from the harness's own files and from every
-# @deepseek-ai/* package, which skill plugins may import too. The libraries that
-# package.json names (viem, zod, MCP, x402) keep every public entry, because the
-# programs an agent publishes load them from here (HARNESS_RUNTIME_ROOT). Of such
-# a library's two module forms the ES one stays, and require gets it too;
-# entries.mjs loads each entry both ways. Packages that load native modules by a
-# computed name stay whole, and so do licences. slim.mjs prints what it kept,
-# each load it could not follow and each name that is not there. An agent's disk
-# is packed when it has been stopped for an hour and unpacked at the next start,
-# which takes longer the more files there are. smoke.mjs then starts the harness
-# from what is left, as a user who can change none of it, against no model, until
-# it takes messages.
+# Of node_modules it leaves out what nothing can load at run time: type
+# declarations, source maps, sources in C and TypeScript and the prebuilt modules
+# of other systems. Every library keeps all of its code: the programs an agent
+# publishes load libraries from this package too (HARNESS_RUNTIME_ROOT).
+# smoke.mjs then starts the harness from what is left, as a user who can change
+# none of it, against no model, until it takes messages.
 #
 # The package is the installed directory as a deterministic tar (names
 # sorted, owner 0, mtime 0, hard links stored as files, gzip without a
@@ -160,7 +150,7 @@ RUN curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-l
  && tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 --no-same-owner \
  && rm /tmp/node.tar.xz
 COPY internal/framework/harness/whitelist.go /tmp/harness-whitelist.go
-COPY images/harness/smoke.mjs images/harness/slim.mjs images/harness/entries.mjs /tmp/
+COPY images/harness/smoke.mjs /tmp/
 RUN H=/usr/local/lib/node_modules/@0gfoundation/0g-harness \
  && mkdir -p "$H" /tmp/pack \
  && (cd /tmp/pack && npm pack --silent "${HARNESS_REF}" && tar -xzf ./*.tgz -C "$H" --strip-components=1 --no-same-owner) \
@@ -174,9 +164,7 @@ RUN H=/usr/local/lib/node_modules/@0gfoundation/0g-harness \
  && find "$H/node_modules" -type d \( -path '*/prebuilds/win32*' -o -path '*/prebuilds/darwin*' \) -prune -exec rm -rf {} + \
  && find "$H/node_modules" -type f \( -name '*.map' -o -name '*.ts' -o -name '*.mts' -o -name '*.cts' -o -name '*.tsx' -o -name '*.flow' -o -name '*.pdb' -o -name '*.exe' -o -name '*.cc' -o -name '*.c' -o -name '*.h' \) -delete \
  && find "$H/node_modules" -type d -empty -delete \
- && node --no-warnings --expose-internals --experimental-import-meta-resolve /tmp/slim.mjs "$H" \
  && echo "the package holds $(find "$H" -type f | wc -l) files, $(du -sm "$H" | cut -f1) MB" \
- && node --no-warnings --experimental-import-meta-resolve /tmp/entries.mjs "$H" \
  && install -d -o nobody -g nogroup -m 0700 /tmp/smoke \
  && setpriv --reuid=nobody --regid=nogroup --clear-groups env HOME=/tmp/smoke TMPDIR=/tmp/smoke node /tmp/smoke.mjs "$H" \
  && if [ -n "$(find "$H" ! -type d ! -type f ! -type l)" ]; then echo "the package holds an entry that is not a directory, file or link" >&2; exit 1; fi \
