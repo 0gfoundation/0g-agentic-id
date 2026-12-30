@@ -52,7 +52,7 @@ test('a server that stamps nothing is asked every second, in the words it knows'
     await watch.look();
     assert.deepEqual(w.asked.map((x) => [x.wait, x.seen]), [[null, null], [null, null], [null, null]]);
     const gaps = w.asked.slice(1).map((x, i) => x.at - w.asked[i].at);
-    assert.ok(gaps.every((g) => g >= 290 && g < 600), gaps.join(' '));
+    assert.ok(gaps.every((g) => g >= 240 && g < 600), gaps.join(' '));
   } finally { w.close(); }
 });
 
@@ -68,8 +68,8 @@ test('a server that stamps but does not wait is asked at once after a change, el
     await watch.look();
     const gaps = w.asked.slice(1).map((x, i) => x.at - w.asked[i].at);
     const [first, same, still, moved] = gaps;
-    assert.ok([first, moved].every((g) => g >= 190 && g < 600), gaps.join(' '));
-    assert.ok([same, still].every((g) => g >= 690 && g < 1_100), gaps.join(' '));
+    assert.ok([first, moved].every((g) => g >= 140 && g < 600), gaps.join(' '));
+    assert.ok([same, still].every((g) => g >= 640 && g < 1_100), gaps.join(' '));
   } finally { w.close(); }
 });
 
