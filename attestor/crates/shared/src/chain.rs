@@ -492,11 +492,19 @@ where
             .with_input(call.abi_encode())
     }
 
+    async fn ask_for_the_trust_registry(&self) -> anyhow::Result<Address> {
+        let c = AgenticID::new(self.contract_addr, self.provider.clone());
+        let answer = c.trustRegistry().call().await?._0;
+        self.trust_registry_answer
+            .put(std::time::Instant::now(), answer);
+        Ok(answer)
+    }
+
     async fn ask_whether_attestors_may_update(&self) -> anyhow::Result<bool> {
         let c = AgenticID::new(self.contract_addr, self.provider.clone());
-        let version = c.VERSION().call().await?._0;
-        let answer = agentic_id_lets_attestors_update(&version)
-            && c.isTrustedAttestor(self.wallet.address()).call().await?._0;
+        let (version, trusted) = (c.VERSION(), c.isTrustedAttestor(self.wallet.address()));
+        let (version, trusted) = tokio::join!(version.call(), trusted.call());
+        let answer = agentic_id_lets_attestors_update(&version?._0) && trusted?._0;
         self.may_update_answer
             .put(std::time::Instant::now(), answer);
         Ok(answer)
@@ -1060,14 +1068,17 @@ where
     }
 
     async fn trust_registry(&self) -> anyhow::Result<Address> {
-        if let Some(answer) = self.trust_registry_answer.get(std::time::Instant::now()) {
-            return Ok(answer);
+        match self.trust_registry_answer.get(std::time::Instant::now()) {
+            Some(answer) => Ok(answer),
+            None => self.ask_for_the_trust_registry().await,
         }
-        let c = AgenticID::new(self.contract_addr, self.provider.clone());
-        let answer = c.trustRegistry().call().await?._0;
-        self.trust_registry_answer
-            .put(std::time::Instant::now(), answer);
-        Ok(answer)
+    }
+
+    async fn renew_answers(&self) {
+        let _ = tokio::join!(
+            self.ask_for_the_trust_registry(),
+            self.ask_whether_attestors_may_update(),
+        );
     }
 
     async fn is_listed(&self, registry: Address, kind: B256, hash: B256) -> anyhow::Result<bool> {
@@ -1874,6 +1885,49 @@ mod tests {
         assert_eq!(chain.trust_registry().await.unwrap(), registry);
         assert_eq!(served.load(SeqCst), 3, "errors are not kept; the answer is");
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn answers_renewed_ahead_are_there_when_a_boot_asks() {
+        use crate::broker_http::standin::{Reaction, Standin};
+        use alloy::sol_types::{SolCall, SolValue};
+        let registry = Address::repeat_byte(0x77);
+        let takes = std::time::Duration::from_millis(400);
+        let peer = Standin::start(Arc::new(move |request| {
+            let asked: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            let call = &asked["params"][0];
+            let data = call.get("input").or(call.get("data")).unwrap();
+            let data = hex::decode(data.as_str().unwrap().trim_start_matches("0x")).unwrap();
+            let answer = match <[u8; 4]>::try_from(&data[..4]).unwrap() {
+                AgenticID::VERSIONCall::SELECTOR => ("1.5.0".to_string(),).abi_encode_params(),
+                AgenticID::isTrustedAttestorCall::SELECTOR => true.abi_encode(),
+                AgenticID::trustRegistryCall::SELECTOR => registry.abi_encode(),
+                other => panic!("nobody asks for {other:?}"),
+            };
+            let answer = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": asked["id"],
+                "result": format!("0x{}", hex::encode(answer)),
+            });
+            Reaction::Late {
+                after: takes,
+                body: answer.to_string().into_bytes(),
+            }
+        }))
+        .await;
+        let chain = chain_at(peer.url.parse().unwrap());
+
+        let began = std::time::Instant::now();
+        chain.renew_answers().await;
+        assert!(began.elapsed() < takes * 2, "all at the same time: {:?}", began.elapsed());
+        assert_eq!(peer.requests.lock().unwrap().len(), 3);
+
+        assert_eq!(chain.trust_registry().await.unwrap(), registry);
+        assert!(chain.attestor_may_update().await.unwrap());
+        assert_eq!(peer.requests.lock().unwrap().len(), 3, "both were there");
+
+        chain.renew_answers().await;
+        assert_eq!(peer.requests.lock().unwrap().len(), 6, "asked again although they still stand");
     }
 
     fn continuity_answers(

@@ -160,6 +160,8 @@ pub trait ChainClient: Send + Sync {
         anyhow::bail!("trust registry reads not implemented")
     }
 
+    async fn renew_answers(&self) {}
+
     /// TrustRegistry `isListed(kind, hash)`; `kind` is `crate::chain::trust_kind`.
     async fn is_listed(
         &self,

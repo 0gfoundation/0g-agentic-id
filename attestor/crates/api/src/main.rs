@@ -205,6 +205,17 @@ async fn main() -> anyhow::Result<()> {
         events,
     };
 
+    tokio::spawn({
+        let chain = state.chain.clone();
+        async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
+            loop {
+                tick.tick().await;
+                chain.renew_answers().await;
+            }
+        }
+    });
+
     if state.notify.is_some() {
         // Hourly: remind owners of credentials that expire within a week, and
         // email them about agents a release asks to move (releases.rs).

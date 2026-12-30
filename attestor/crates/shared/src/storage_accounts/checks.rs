@@ -448,7 +448,9 @@ impl AgentStorage for AccountStorage {
         if self.settings.is_none() {
             return self.needs_no_settings(agent).await.map(|()| None);
         }
-        let files = match self.files.current_files(agent).await {
+        let (files, own) =
+            tokio::join!(self.files.current_files(agent), self.row_and_key(agent));
+        let files = match files {
             Ok(files) => files,
             Err(_) => return Err(StorageError::Unavailable(NO_LIST.into())),
         };
@@ -457,8 +459,7 @@ impl AgentStorage for AccountStorage {
                 .settings
                 .as_ref()
                 .ok_or_else(|| StorageError::Unavailable(SWITCHED_OFF.into()))?;
-            let row = self.store.get(agent).await.map_err(records)?;
-            let Some(row) = row else {
+            let Some((row, secret)) = own? else {
                 return Err(StorageError::Unavailable(KEYS_NOT_READY.into()));
             };
             let Some(account) = row.account_id.clone() else {
@@ -467,7 +468,7 @@ impl AgentStorage for AccountStorage {
             if row.key_id.is_none() || row.key_owner != Some(owner) {
                 return Err(StorageError::Unavailable(KEYS_NOT_READY.into()));
             }
-            let secret = match self.own_key_of(&row, &account).await? {
+            let secret = match secret? {
                 Some(secret) => secret,
                 None => return Err(StorageError::Unavailable(KEYS_NOT_READY.into())),
             };
@@ -499,8 +500,7 @@ impl AgentStorage for AccountStorage {
         let Some(settings) = self.settings.as_ref() else {
             return Ok(None);
         };
-        let row = self.store.get(agent).await.map_err(records)?;
-        let Some(row) = row else {
+        let Some((row, secret)) = own? else {
             return Ok(None);
         };
         if row.account_id.is_none() {
@@ -514,7 +514,7 @@ impl AgentStorage for AccountStorage {
             return Ok(None);
         }
         let account = row.account_id.clone().expect("checked");
-        let Some(secret) = self.own_key_of(&row, &account).await? else {
+        let Some(secret) = secret? else {
             return Ok(None);
         };
         let held = self
@@ -873,6 +873,7 @@ struct Begun<'a> {
 }
 
 type EarlyWords = HashMap<String, (B256, FirstWord)>;
+type RowAndKey = (StorageRow, Result<Option<[u8; 32]>, StorageError>);
 
 #[derive(Clone)]
 struct FirstWord {
@@ -947,6 +948,17 @@ impl AccountStorage {
             chain_id: self.chain_id,
             contract: self.contract,
         }
+    }
+
+    async fn row_and_key(&self, agent: SealId) -> Result<Option<RowAndKey>, StorageError> {
+        let Some(row) = self.store.get(agent).await.map_err(records)? else {
+            return Ok(None);
+        };
+        let secret = match &row.account_id {
+            Some(account) => self.own_key_of(&row, account).await,
+            None => Ok(None),
+        };
+        Ok(Some((row, secret)))
     }
 
     /// The key of the row, derived by its number, given out only when its

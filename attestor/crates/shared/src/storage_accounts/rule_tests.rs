@@ -614,6 +614,105 @@ async fn a_source_s_refusal_counts_although_the_list_took_the_time() {
     assert!(began.elapsed() <= Duration::from_secs(10), "{:?}", began.elapsed());
 }
 
+struct SlowKms(MockKmsClient, Duration);
+
+#[async_trait::async_trait]
+impl KmsClient for SlowKms {
+    async fn derive(&self, material: &[u8]) -> anyhow::Result<[u8; 32]> {
+        tokio::time::sleep(self.1).await;
+        self.0.derive(material).await
+    }
+
+    async fn derive_v2(&self, material: &[u8]) -> anyhow::Result<[u8; 32]> {
+        self.0.derive_v2(material).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_boot_gets_its_key_while_its_files_are_listed() {
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::new();
+    let files = MockAgentFiles::new();
+    let agent = SealId::repeat_byte(0x5a);
+    let account =
+        an_agent_in_order(store.clone(), service.clone(), files.clone(), agent, LI).await;
+    files.stores_in(agent, &[&account]);
+    *files.takes.lock().unwrap() = Duration::from_millis(300);
+    let storage = AccountStorage::over(
+        Some(settings()),
+        16602,
+        KEYS.contract,
+        store,
+        Some(service as Arc<dyn AccountService>),
+        Arc::new(SlowKms(MockKmsClient::dev(), Duration::from_millis(250))),
+        files,
+        MockAgentOwners::all(LI),
+    )
+    .with_clock(|| 1_798_190_000);
+    let began = tokio::time::Instant::now();
+    let access = storage.for_boot(agent, LI).await.unwrap().unwrap();
+    assert_eq!(access.write.unwrap().account, account);
+    assert!(began.elapsed() <= Duration::from_millis(350), "{:?}", began.elapsed());
+}
+
+struct SilentOnce {
+    inner: MockKmsClient,
+    about: Vec<u8>,
+    was: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl KmsClient for SilentOnce {
+    async fn derive(&self, material: &[u8]) -> anyhow::Result<[u8; 32]> {
+        if material == self.about && !self.was.swap(true, Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        self.inner.derive(material).await
+    }
+
+    async fn derive_v2(&self, material: &[u8]) -> anyhow::Result<[u8; 32]> {
+        self.inner.derive_v2(material).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_key_the_keymaker_says_nothing_of_holds_a_start_up_for_five_seconds_at_most() {
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::new();
+    let files = MockAgentFiles::new();
+    let (agent, source) = (SealId::repeat_byte(0x4e), SealId::repeat_byte(0x4f));
+    let account =
+        an_agent_in_order(store.clone(), service.clone(), files.clone(), agent, LI).await;
+    let theirs =
+        an_agent_in_order(store.clone(), service.clone(), files.clone(), source, LI).await;
+    files.stores_in(agent, &[&account, &theirs]);
+    world(store.clone(), service.clone(), files.clone())
+        .ready(agent, LI)
+        .await
+        .unwrap();
+    let guest = store.guest(&theirs, agent).await.unwrap().unwrap();
+    let kms = Arc::new(SilentOnce {
+        inner: MockKmsClient::dev(),
+        about: storage_key_material(16602, KEYS.contract, &theirs, agent, LI, guest.key_number),
+        was: Default::default(),
+    });
+    let storage = AccountStorage::over(
+        Some(settings()),
+        16602,
+        KEYS.contract,
+        store,
+        Some(service as Arc<dyn AccountService>),
+        kms.clone(),
+        files,
+        MockAgentOwners::all(LI),
+    )
+    .with_clock(|| 1_798_190_000);
+    let began = tokio::time::Instant::now();
+    storage.ready(agent, LI).await.unwrap();
+    assert!(kms.was.load(Ordering::SeqCst), "nobody asked the keymaker");
+    assert!(began.elapsed() <= Duration::from_millis(5_500), "{:?}", began.elapsed());
+}
+
 #[tokio::test(start_paused = true)]
 async fn all_questions_about_a_key_together_end_after_five_seconds() {
     let service = MockAccountService::new();
