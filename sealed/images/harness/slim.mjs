@@ -1,12 +1,11 @@
-import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, rmSync, rmdirSync } from 'node:fs'
-import { createRequire } from 'node:module'
+import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, rmSync, rmdirSync, writeFileSync } from 'node:fs'
+import { createRequire, isBuiltin } from 'node:module'
 import { dirname, extname, join, relative, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import acorn from 'internal/deps/acorn/acorn/dist/acorn'
 import walker from 'internal/deps/acorn/acorn-walk/dist/walk'
 
 const WHOLE = [/^@deepseek-ai\//, /^@earendil-works\/pi-ai$/, /^@img\//, /^@koromix\//, /^koffi$/, /^node-pty$/, /^sharp$/]
-const ALSO = ['viem/accounts']
 const NEVER_ASKED = new Set(['@earendil-works/pi-ai/dist/api/bedrock-converse-stream.js'])
 const PAPERS = /^(licen[cs]e|copying|notice|authors)/i
 const CODE = new Set(['.js', '.mjs', '.cjs'])
@@ -58,6 +57,7 @@ const literal = (n) => (n && n.type === 'Literal' && typeof n.value === 'string'
 const isOwnUrl = (n) => n && n.type === 'MemberExpression' && n.property.name === 'url' && n.object.type === 'MetaProperty'
 
 const unknown = []
+const missing = new Set()
 function asksFor(file) {
   const asked = []
   const text = readFileSync(file, 'utf8')
@@ -91,6 +91,14 @@ function found(file, how, name) {
   } catch { return null }
 }
 
+function matching(dir, target) {
+  if (target === null) return []
+  if (typeof target !== 'string') return Object.values(target).flatMap((t) => matching(dir, t))
+  const [head, tail] = join(dir, target).split('*')
+  const under = dirname(`${head}x`)
+  return existsSync(under) ? [...filesUnder(under)].filter((f) => f.startsWith(head) && f.endsWith(tail)) : []
+}
+
 const all = [...filesUnder(root)]
 const size = (files) => (files.reduce((sum, f) => sum + lstatSync(f).size, 0) / 1e6).toFixed(1)
 const keep = new Set()
@@ -112,14 +120,30 @@ for (const file of all) {
   const pack = packageOf(file)
   if (!pack || WHOLE.some((w) => w.test(packageDirs.get(pack)))) take(file)
 }
-for (const name of ALSO) {
-  const file = found(join(root, 'package.json'), 'import', name)
-  if (!file) throw new Error(`${name} is not in the package`)
-  take(file)
+const from = join(root, 'package.json')
+const libraries = Object.keys(JSON.parse(readFileSync(from, 'utf8')).dependencies).filter((name) => !WHOLE.some((w) => w.test(name)))
+const oneForm = (target) => (target?.import ? { ...target, require: target.import, default: target.import } : target)
+for (const name of libraries) {
+  const own = join(modules, name, 'package.json')
+  const pack = JSON.parse(readFileSync(own, 'utf8'))
+  if (!pack.exports || typeof pack.exports === 'string') throw new Error(`${name} lists no entries: keep it whole`)
+  pack.exports = Object.fromEntries(Object.entries(pack.exports).map(([entry, target]) => [entry, oneForm(target)]))
+  writeFileSync(own, `${JSON.stringify(pack, null, 2)}\n`)
+}
+for (const name of libraries) {
+  const dir = join(modules, name)
+  for (const [entry, target] of Object.entries(JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')).exports)) {
+    const files = entry.includes('*') ? matching(dir, target) : ['import', 'require'].map((how) => found(from, how, name + entry.slice(1)))
+    files.forEach(take)
+  }
 }
 while (queue.length) {
   const file = queue.pop()
-  for (const [how, name] of asksFor(file)) take(found(file, how, name))
+  for (const [how, name] of asksFor(file)) {
+    const at = found(file, how, name)
+    if (at) take(at)
+    else if (!isBuiltin(name) && !name.startsWith('data:')) missing.add(`${relative(root, file)}: ${name}`)
+  }
 }
 const used = new Set([...keep].map(packageOf).filter(Boolean))
 for (const file of all) {
@@ -130,6 +154,7 @@ for (const file of all) {
 const dropped = all.filter((f) => !keep.has(f))
 console.log(`slim: ${all.length} files, ${size(all)} MB; kept ${keep.size} files, ${size([...keep])} MB, ${used.size} of ${packageDirs.size} packages`)
 for (const line of [...new Set(unknown)].sort()) console.log(`slim: not followed: ${line}`)
+for (const line of [...missing].sort()) console.log(`slim: not there: ${line}`)
 for (const file of dropped) rmSync(file)
 const emptied = (dir) => {
   for (const e of readdirSync(dir, { withFileTypes: true })) if (e.isDirectory()) emptied(join(dir, e.name))
