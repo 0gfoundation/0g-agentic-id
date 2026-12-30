@@ -50,7 +50,8 @@ enum Readings {
 #[derive(Default)]
 struct Held {
     agents: HashMap<SealId, Batch>,
-    takers: HashSet<SealId>,
+    somebody_took: bool,
+    left: HashSet<SealId>,
     bytes: u64,
     begun: u64,
 }
@@ -84,7 +85,7 @@ impl Ahead {
         access: &StorageAccess,
         service: Arc<dyn AccountService>,
     ) -> bool {
-        self.is_a_taker(agent) && self.keep(agent, access, service, true)
+        self.is_likely_to_take(agent) && self.keep(agent, access, service, true)
     }
 
     pub(crate) fn offer(
@@ -93,11 +94,12 @@ impl Ahead {
         access: &StorageAccess,
         service: Arc<dyn AccountService>,
     ) -> bool {
-        self.keep(agent, access, service, self.is_a_taker(agent))
+        self.keep(agent, access, service, self.is_likely_to_take(agent))
     }
 
-    fn is_a_taker(&self, agent: SealId) -> bool {
-        self.held.lock().unwrap().takers.contains(&agent)
+    fn is_likely_to_take(&self, agent: SealId) -> bool {
+        let held = self.held.lock().unwrap();
+        held.somebody_took && !held.left.contains(&agent)
     }
 
     fn keep(
@@ -170,7 +172,8 @@ impl Ahead {
             let readings: FuturesUnordered<Reading> =
                 begun.iter().map(|(_, reading)| reading.clone()).collect();
             let number = batch.number;
-            held.takers.insert(agent);
+            held.somebody_took = true;
+            held.left.remove(&agent);
             (number, readings)
         };
         let kept = self.clone();
@@ -190,14 +193,16 @@ impl Ahead {
         let mut held = self.held.lock().unwrap();
         if held.agents.get(&agent).is_some_and(|b| b.number == number) {
             if held.drop_batch(agent).is_some_and(|batch| !batch.taken) {
-                held.takers.remove(&agent);
+                held.left.insert(agent);
             }
         }
     }
 
     #[cfg(test)]
     pub(crate) fn took_before(&self, agent: SealId) {
-        self.held.lock().unwrap().takers.insert(agent);
+        let mut held = self.held.lock().unwrap();
+        held.somebody_took = true;
+        held.left.remove(&agent);
     }
 
     #[cfg(test)]

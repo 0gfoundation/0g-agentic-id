@@ -156,7 +156,7 @@ async fn a_start_finds_the_agents_files_read() {
     let storage = world(store, service, files);
     let access = storage.for_boot(AGENT, LI).await.unwrap().unwrap();
     assert!(storage.files_ahead(AGENT).is_none(), "nobody asked yet");
-    assert!(!storage.read_ahead(AGENT, &access), "none of its containers took any yet");
+    assert!(!storage.read_ahead(AGENT, &access), "no container took any yet");
     assert!(storage.offer_files(AGENT, &access));
     let got: Vec<FileAhead> = storage.files_ahead(AGENT).unwrap().collect().await;
     assert_eq!(sorted(names_of(&got)), [1, 2]);
@@ -168,7 +168,30 @@ async fn a_start_finds_the_agents_files_read() {
     assert!(storage.files_ahead(AGENT).is_none(), "they are handed over once");
     assert!(storage.files_ahead(OTHER).is_none());
     assert!(storage.read_ahead(AGENT, &access), "the next start's are read at once");
-    assert!(!storage.read_ahead(OTHER, &access));
+    assert!(storage.read_ahead(OTHER, &access), "and those of any other agent");
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_container_that_asks_speaks_for_every_agent_whose_own_did_not_stay_away() {
+    let w = a_world().await;
+    w.keep(&w.own, &[1]);
+    let ahead = Ahead::new(AheadLimits::default());
+    let list = w.names(&w.own, &[1]);
+    let service = || w.service.clone();
+    let third = SealId::repeat_byte(0x77);
+
+    assert!(ahead.offer(OTHER, &list, service()));
+    tokio::time::sleep(AheadLimits::default().keep + Duration::from_secs(1)).await;
+    assert!(!ahead.begin(third, &list, service()), "nobody has asked for any yet");
+
+    assert!(ahead.offer(AGENT, &list, service()));
+    assert_eq!(handed_over(&ahead, AGENT).await.unwrap().len(), 1);
+    assert!(ahead.begin(third, &list, service()));
+    assert!(!ahead.begin(OTHER, &list, service()), "its own container left them");
+
+    assert!(ahead.offer(OTHER, &list, service()));
+    assert_eq!(handed_over(&ahead, OTHER).await.unwrap().len(), 1);
+    assert!(ahead.begin(OTHER, &list, service()));
 }
 
 #[tokio::test(start_paused = true)]

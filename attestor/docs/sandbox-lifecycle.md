@@ -152,7 +152,8 @@ What an owner gives an agent at the deploy (persona, skills) is encrypted and wr
 - **A row goes** a day after the storage has the file, and after 30 days when no agent came of the deploy. A later try of that deploy keeps the data again.
 
 ## Files read ahead
-The files of an agent with a storage account of its own are in 0G Storage v2, and a new container needs all of them. The attestor begins to read them when it accepts a reset, or a start that makes a new sandbox. It keeps them in memory, encrypted to the agent as they are in the storage.
+The files of an agent with a storage account of its own are in 0G Storage v2, and a new container needs all of them. The attestor reads them for the container. It keeps them in memory, encrypted to the agent as they are in the storage.
+- **When it begins:** when it accepts a reset, or a start that makes a new sandbox. In two cases it waits until the container asks: no container has fetched its files since the attestor started, or this agent's last one did not (its sealed version reads the storage itself). Both are kept in memory only.
 - **The container asks for them in one request.** `/provision` says `files_ahead: true`, and `POST /agent/files` hands the files out in the order in which they are ready. Only the container of the current boot gets them: it signs with its agentSeal over the status token of that boot.
 - **It only saves time.** The container checks each file against its hash. A file that is missing or wrong, and every file after a restart of the attestor, it reads from the storage itself.
 - **The limits:** 128 MiB for all agents together, 32 files of one agent at a time, 3 minutes. An agent that does not fit is not read ahead.
@@ -451,8 +452,10 @@ agent 算作睡着，所有者看到的是启动。只有 provider 以 400 拒�
 
 ## 提前读好的文件
 
-有自己存储账户的 agent，文件都在 0G Storage v2 里，新容器需要其中的每一个。认证器一接受重置
-（或会新建沙箱的启动），就开始从存储读这些文件，放在内存里；内容和存储里一样，是加密给这个 agent 的。
+有自己存储账户的 agent，文件都在 0G Storage v2 里，新容器需要其中的每一个。认证器替容器读这些文件，
+放在内存里；内容和存储里一样，是加密给这个 agent 的。
+- **什么时候开始读：** 一接受重置（或会新建沙箱的启动）就开始。两种情况等容器来要才读：认证器启动之后还没有
+  任何容器来取过；或者这个 agent 上一次的容器没有来取（那个版本的 sealed 自己去存储读）。这两样只记在内存里。
 - **容器用一次请求取走。** `/provision` 回答 `files_ahead: true`，`POST /agent/files` 按读好的先后
   交出文件。只有当前这次启动的容器拿得到：它用 agentSeal 对这次启动的状态令牌签名。
 - **它只省时间。** 容器按哈希核对每个文件。缺的、不对的，以及认证器重启之后的全部文件，容器自己去存储读。
