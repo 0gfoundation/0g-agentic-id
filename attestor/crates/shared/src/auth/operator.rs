@@ -251,6 +251,13 @@ pub async fn live_owner(chain: &dyn ChainClient, d: &Deployment) -> anyhow::Resu
     }
 }
 
+pub async fn owner_lately(chain: &dyn ChainClient, d: &Deployment) -> anyhow::Result<Address> {
+    match d.agent_id {
+        Some(agent) => once_known(d, || chain.owner_lately(agent)).await,
+        None => Ok(d.owner),
+    }
+}
+
 pub async fn once_known<T, R>(d: &Deployment, read: impl Fn() -> R) -> anyhow::Result<T>
 where
     R: std::future::Future<Output = anyhow::Result<T>>,

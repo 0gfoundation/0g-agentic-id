@@ -108,6 +108,10 @@ pub trait ChainClient: Send + Sync {
 
     async fn owner_of(&self, agent_id: AgentId) -> anyhow::Result<Address>;
 
+    async fn owner_lately(&self, agent_id: AgentId) -> anyhow::Result<Address> {
+        self.owner_of(agent_id).await
+    }
+
     async fn owner_at(&self, agent_id: AgentId, _block: u64) -> anyhow::Result<Address> {
         self.owner_of(agent_id).await
     }

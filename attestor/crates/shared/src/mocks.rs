@@ -289,6 +289,7 @@ pub struct MockChain {
     pub owner_of_reverts_first: AtomicUsize,
     pub answers_after: Mutex<std::time::Duration>,
     owner_of_calls: AtomicUsize,
+    remembered_owner: Mutex<Option<Address>>,
     block_timestamp_calls: AtomicUsize,
     /// On-chain iData + sealed keys returned by `intelligent_datas_of` /
     /// `sealed_keys_of` (for any agent_id). Seed via `seed_idata` to exercise
@@ -465,6 +466,7 @@ impl MockChain {
             answers_after: Mutex::default(),
             owner_of_fails_first: AtomicUsize::new(0),
             owner_of_calls: AtomicUsize::new(0),
+            remembered_owner: Mutex::new(None),
             block_timestamp_calls: AtomicUsize::new(0),
             idata: Mutex::new(Vec::new()),
             idata_of: Mutex::default(),
@@ -520,6 +522,10 @@ impl MockChain {
     /// Make `owner_of` fail this many times before it answers (test-only).
     pub fn set_owner_of_fails_first(&self, times: usize) {
         self.owner_of_fails_first.store(times, Ordering::SeqCst);
+    }
+
+    pub fn set_remembered_owner(&self, owner: Option<Address>) {
+        *self.remembered_owner.lock().unwrap() = owner;
     }
 
     pub fn owner_of_calls(&self) -> usize {
@@ -645,6 +651,14 @@ impl ChainClient for MockChain {
 
     async fn get_agent_id_by_seal_id(&self, seal_id: SealId) -> anyhow::Result<Option<AgentId>> {
         Ok(self.seal_to_agent.lock().unwrap().get(&seal_id).copied())
+    }
+
+    async fn owner_lately(&self, agent_id: AgentId) -> anyhow::Result<Address> {
+        let remembered = *self.remembered_owner.lock().unwrap();
+        match remembered {
+            Some(owner) => Ok(owner),
+            None => self.owner_of(agent_id).await,
+        }
     }
 
     async fn owner_of(&self, _agent_id: AgentId) -> anyhow::Result<Address> {
@@ -1735,6 +1749,8 @@ pub struct ConfigurableChain {
     pub uris: Mutex<HashMap<AgentId, String>>,
     pub uris_unread: AtomicU64,
     pub owner_of_reverts_first: AtomicUsize,
+    pub owner: Mutex<Address>,
+    pub answers_after: Mutex<std::time::Duration>,
     pub on_receipt: Mutex<Option<OnReceipt>>,
     pub before_register: Mutex<Option<OnReceipt>>,
     pub entries: Mutex<Vec<EntryCall>>,
@@ -1768,6 +1784,8 @@ impl ConfigurableChain {
             uris: Mutex::new(HashMap::new()),
             uris_unread: AtomicU64::new(0),
             owner_of_reverts_first: AtomicUsize::new(0),
+            owner: Mutex::default(),
+            answers_after: Mutex::default(),
             on_receipt: Mutex::new(None),
             before_register: Mutex::new(None),
             entries: Mutex::new(Vec::new()),
@@ -1969,7 +1987,11 @@ impl ChainClient for ConfigurableChain {
             self.owner_of_reverts_first.store(left - 1, Ordering::SeqCst);
             return Err(reverted());
         }
-        Ok(Address::ZERO)
+        let after = *self.answers_after.lock().unwrap();
+        if !after.is_zero() {
+            tokio::time::sleep(after).await;
+        }
+        Ok(*self.owner.lock().unwrap())
     }
 
     async fn is_valid_framework_hash(&self, _hash: ImageHash) -> anyhow::Result<bool> {

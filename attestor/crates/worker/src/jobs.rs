@@ -2780,6 +2780,8 @@ fn read_stub_card(card: &serde_json::Value) -> anyhow::Result<(String, String, O
 /// sandbox runtime). Phase 1 mint + storage are assumed done already
 /// (caller checked is_provisioned-equivalent state); we only redo the
 /// container side of the deploy plus a minimal AgentCard.url refresh.
+const A_VIEW_STANDS: std::time::Duration = std::time::Duration::from_secs(3);
+
 async fn handle_sandbox_recreate(
     ctx: &Ctx,
     seal_id: SealId,
@@ -2787,8 +2789,16 @@ async fn handle_sandbox_recreate(
 ) -> anyhow::Result<()> {
     // Capture the old sandbox_id BEFORE we overwrite — needed for
     // best-effort orphan cleanup at the end of this handler.
-    let permission = create_permission(&load(ctx, seal_id).await?);
-    let principal = authorize_job(ctx, seal_id, &envelope, permission).await?;
+    let row = load(ctx, seal_id).await?;
+    let old_now = row.sandbox_id.as_deref().filter(|s| !s.is_empty());
+    let (principal, seen) = tokio::try_join!(
+        authorize_job(ctx, seal_id, &envelope, create_permission(&row)),
+        async {
+            let Some(old) = old_now else { return Ok(None) };
+            let view = provider_view(ctx, seal_id, Some(old)).await;
+            Ok(Some((view, tokio::time::Instant::now())))
+        }
+    )?;
     // §6: a reset looks before it stops. The old sandbox is looked at or
     // stopped and a new ticket minted only when the request can still buy
     // its call, lasts long enough, and a provider could host the agent.
@@ -2850,7 +2860,10 @@ async fn handle_sandbox_recreate(
     }
 
     if let Some(old) = old_sandbox_id.as_deref().filter(|s| !s.is_empty()) {
-        let view = provider_view(ctx, seal_id, Some(old)).await;
+        let view = match seen {
+            Some((view, at)) if old_now == Some(old) && at.elapsed() < A_VIEW_STANDS => view,
+            _ => provider_view(ctx, seal_id, Some(old)).await,
+        };
         if matches!(
             view,
             ProviderView::Running
@@ -7421,6 +7434,55 @@ pub(crate) mod tests {
             .filter_map(|c| c.sandbox_id.clone())
             .collect();
         assert_eq!(stop_targets, vec!["sb-old".to_string()]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reset_looks_at_the_old_sandbox_while_it_reads_the_owner() {
+        let looks_when_the_owner_takes = |chain_takes| async move {
+            let t = make_test_ctx();
+            let seal = dummy_seal();
+            seed_deployment(
+                &t.deployments,
+                seal,
+                Vec::new(),
+                StageStatus::Confirmed { at: Utc::now() },
+                StageStatus::Confirmed { at: Utc::now() },
+                Some(U256::from(18u64)),
+                Some("sb-old".into()),
+            );
+            *t.chain.answers_after.lock().unwrap() = std::time::Duration::from_millis(chain_takes);
+            handle_sandbox_recreate(&t.ctx, seal, dummy_envelope("create"))
+                .await
+                .expect("recreate succeeds");
+            assert_eq!(t.sandbox.app_stop_calls.load(Ordering::SeqCst), 1);
+            t.sandbox.get_sandbox_calls.load(Ordering::SeqCst)
+        };
+        let fresh = looks_when_the_owner_takes(200).await;
+        let old = looks_when_the_owner_takes(5_000).await;
+        assert_eq!(fresh, 2, "once before the stop, once for its end");
+        assert_eq!(old, fresh + 1, "what was seen five seconds ago is looked at again");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reset_nobody_may_order_waits_for_no_provider() {
+        let t = make_test_ctx();
+        let seal = dummy_seal();
+        seed_deployment(
+            &t.deployments,
+            seal,
+            Vec::new(),
+            StageStatus::Confirmed { at: Utc::now() },
+            StageStatus::Confirmed { at: Utc::now() },
+            Some(U256::from(18u64)),
+            Some("sb-old".into()),
+        );
+        t.sandbox.silent.store(true, Ordering::SeqCst);
+        *t.chain.owner.lock().unwrap() = Address::repeat_byte(0x99);
+        handle_sandbox_recreate(&t.ctx, seal, dummy_envelope("create"))
+            .await
+            .expect_err("the agent belongs to somebody else");
+        assert_eq!(t.sandbox.app_stop_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(t.sandbox.create_calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

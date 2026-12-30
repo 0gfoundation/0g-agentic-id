@@ -331,7 +331,42 @@ where
     /// AgenticID's `trustRegistry()` answer (`TRUST_REGISTRY_TTL`).
     trust_registry_answer: AnswerCache<Address>,
     may_update_answer: AnswerCache<bool>,
+    owners: RecentAnswers<AgentId, Address>,
     _t: PhantomData<T>,
+}
+
+const OWNER_STANDS: std::time::Duration = std::time::Duration::from_secs(5);
+const RECENT_ANSWERS_MAX: usize = 4096;
+
+struct RecentAnswers<K, V> {
+    ttl: std::time::Duration,
+    slots: std::sync::Mutex<std::collections::HashMap<K, (std::time::Instant, V)>>,
+}
+
+impl<K: std::hash::Hash + Eq, V: Clone> RecentAnswers<K, V> {
+    fn new(ttl: std::time::Duration) -> Self {
+        Self {
+            ttl,
+            slots: Default::default(),
+        }
+    }
+
+    fn get(&self, key: &K, now: std::time::Instant) -> Option<V> {
+        let slots = self.slots.lock().unwrap();
+        let (at, answer) = slots.get(key)?;
+        (now.saturating_duration_since(*at) < self.ttl).then(|| answer.clone())
+    }
+
+    fn put(&self, key: K, asked: std::time::Instant, answer: V) {
+        let mut slots = self.slots.lock().unwrap();
+        if slots.len() >= RECENT_ANSWERS_MAX {
+            slots.retain(|_, (at, _)| asked.saturating_duration_since(*at) < self.ttl);
+        }
+        let newer = slots.get(&key).is_none_or(|(at, _)| *at <= asked);
+        if newer && (slots.len() < RECENT_ANSWERS_MAX || slots.contains_key(&key)) {
+            slots.insert(key, (asked, answer));
+        }
+    }
 }
 
 /// How long `trust_registry` keeps the chain's answer. The address is fixed
@@ -480,6 +515,7 @@ where
             wallet,
             trust_registry_answer: AnswerCache::new(TRUST_REGISTRY_TTL),
             may_update_answer: AnswerCache::new(TRUST_REGISTRY_TTL),
+            owners: RecentAnswers::new(OWNER_STANDS),
             _t: PhantomData,
         })
     }
@@ -656,8 +692,18 @@ where
     }
 
     async fn owner_of(&self, agent_id: AgentId) -> anyhow::Result<Address> {
+        let asked = std::time::Instant::now();
         let c = AgenticID::new(self.contract_addr, self.provider.clone());
-        Ok(c.ownerOf(agent_id).call().await?._0)
+        let owner = c.ownerOf(agent_id).call().await?._0;
+        self.owners.put(agent_id, asked, owner);
+        Ok(owner)
+    }
+
+    async fn owner_lately(&self, agent_id: AgentId) -> anyhow::Result<Address> {
+        match self.owners.get(&agent_id, std::time::Instant::now()) {
+            Some(owner) => Ok(owner),
+            None => self.owner_of(agent_id).await,
+        }
     }
 
     async fn block_timestamp(&self, block: u64) -> anyhow::Result<i64> {
@@ -1419,6 +1465,70 @@ mod tests {
         cache.put(read_at, 7);
         assert_eq!(cache.get(read_at + Duration::from_secs(59)), Some(7));
         assert_eq!(cache.get(read_at + Duration::from_secs(60)), None);
+    }
+
+    #[test]
+    fn recent_answers_age_one_by_one_and_an_older_one_never_wins() {
+        use std::time::Duration;
+        let recent = RecentAnswers::new(Duration::from_secs(5));
+        let asked = std::time::Instant::now();
+        assert_eq!(recent.get(&1, asked), None::<u8>);
+        recent.put(1, asked, 7);
+        recent.put(2, asked + Duration::from_secs(3), 8);
+        assert_eq!(recent.get(&1, asked + Duration::from_millis(4999)), Some(7));
+        assert_eq!(recent.get(&1, asked + Duration::from_secs(5)), None);
+        assert_eq!(recent.get(&2, asked + Duration::from_secs(5)), Some(8));
+        recent.put(2, asked + Duration::from_secs(1), 9);
+        assert_eq!(recent.get(&2, asked + Duration::from_secs(5)), Some(8));
+    }
+
+    #[test]
+    fn recent_answers_are_bounded_and_make_room_when_they_have_aged() {
+        use std::time::Duration;
+        let recent = RecentAnswers::new(Duration::from_secs(5));
+        let asked = std::time::Instant::now();
+        for key in 0..RECENT_ANSWERS_MAX {
+            recent.put(key, asked, 1);
+        }
+        recent.put(RECENT_ANSWERS_MAX, asked, 1);
+        assert_eq!(recent.slots.lock().unwrap().len(), RECENT_ANSWERS_MAX);
+        assert_eq!(recent.get(&RECENT_ANSWERS_MAX, asked), None);
+        recent.put(0, asked + Duration::from_secs(1), 2);
+        assert_eq!(recent.get(&0, asked + Duration::from_secs(1)), Some(2));
+        recent.put(RECENT_ANSWERS_MAX, asked + Duration::from_secs(5), 3);
+        assert_eq!(recent.slots.lock().unwrap().len(), 2);
+        assert_eq!(recent.get(&RECENT_ANSWERS_MAX, asked + Duration::from_secs(5)), Some(3));
+    }
+
+    #[tokio::test]
+    async fn an_owner_read_a_moment_ago_is_handed_out_only_to_who_asks_for_it() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let answer = |owner: Address| serde_json::json!({"result": format!("0x{}", hex::encode(owner.into_word()))});
+        let (first, second, other) = (
+            Address::repeat_byte(0x11),
+            Address::repeat_byte(0x22),
+            Address::repeat_byte(0x33),
+        );
+        let (url, served, server) = jsonrpc_peer(vec![
+            answer(first),
+            answer(second),
+            serde_json::json!({"error": {"code": -32000, "message": "header not found"}}),
+            answer(other),
+        ])
+        .await;
+        let chain = chain_at(url);
+        let (agent, another) = (U256::from(7), U256::from(8));
+        assert_eq!(chain.owner_of(agent).await.unwrap(), first);
+        assert_eq!(chain.owner_lately(agent).await.unwrap(), first);
+        assert_eq!(served.load(SeqCst), 1);
+        assert_eq!(chain.owner_of(agent).await.unwrap(), second);
+        assert_eq!(chain.owner_lately(agent).await.unwrap(), second);
+        assert_eq!(served.load(SeqCst), 2);
+        assert!(chain.owner_lately(another).await.is_err());
+        assert_eq!(chain.owner_lately(another).await.unwrap(), other);
+        assert_eq!(chain.owner_lately(another).await.unwrap(), other);
+        assert_eq!(served.load(SeqCst), 4);
+        server.await.unwrap();
     }
 
     /// A JSON-RPC endpoint that answers request n with `answers[n]` (its

@@ -39,13 +39,32 @@ pub(crate) async fn current_runtime(
     state: &AppState,
     d: &attestor_shared::Deployment,
 ) -> ApiResult<RuntimeCheck> {
+    runtime_under(state, d, Owner::Now).await
+}
+
+enum Owner {
+    Now,
+    Lately,
+}
+
+async fn runtime_under(
+    state: &AppState,
+    d: &attestor_shared::Deployment,
+    read: Owner,
+) -> ApiResult<RuntimeCheck> {
     if d.sandbox_id.as_deref().map(str::is_empty).unwrap_or(true) {
         return Ok(RuntimeCheck::NoSandbox);
     }
     if let Some(auth) = state.deployments.boot_authorization(d.seal_id).await? {
         if d.agent_id.is_some() {
-            let owner =
-                attestor_shared::auth::operator::live_owner(state.chain.as_ref(), d).await?;
+            let owner = match read {
+                Owner::Now => {
+                    attestor_shared::auth::operator::live_owner(state.chain.as_ref(), d).await?
+                }
+                Owner::Lately => {
+                    attestor_shared::auth::operator::owner_lately(state.chain.as_ref(), d).await?
+                }
+            };
             if auth.owner != Some(owner) {
                 return Err(ApiError::forbidden(
                     "boot authorization belongs to a previous owner",
@@ -92,7 +111,7 @@ pub async fn handle(
     verify_status_signature(&report, d.agent_seal_addr, state.crypto.as_ref())
         .map_err(|e| ApiError::bad_request(format!("agent_seal_signature: {e}")))?;
 
-    match current_runtime(&state, &d).await? {
+    match runtime_under(&state, &d, Owner::Lately).await? {
         RuntimeCheck::Current => {}
         RuntimeCheck::NoSandbox => {
             tracing::warn!(
@@ -1470,6 +1489,26 @@ mod tests {
             StageStatus::Submitted { .. }
         ));
     }
+    #[tokio::test]
+    async fn a_report_goes_by_the_owner_its_start_was_checked_against_a_moment_ago() {
+        let mut s = make_setup(None, None, 0, 0, StageStatus::Submitted { tx_hash: None, at: Utc::now() });
+        let chain = Arc::new(MockChain::new());
+        chain.set_owner_of(Address::repeat_byte(0x99));
+        chain.set_remembered_owner(Some(Address::ZERO));
+        s.state.chain = chain.clone();
+        s.repo.set_agent_id(s.seal_id, alloy::primitives::U256::from(1u64)).await.unwrap();
+        let report = signed_report(&s, ContainerReportStatus::Running, None);
+        assert_eq!(handle(State(s.state.clone()), Json(report.clone())).await.unwrap().0, StatusCode::OK);
+        assert_eq!(chain.owner_of_calls(), 0);
+        let row = s.repo.get(s.seal_id).await.unwrap().unwrap();
+        assert!(matches!(row.container_stage, StageStatus::Confirmed { .. }));
+        assert_eq!(current_runtime(&s.state, &row).await.err().unwrap().status, StatusCode::FORBIDDEN);
+        assert_eq!(chain.owner_of_calls(), 1);
+        chain.set_remembered_owner(None);
+        assert_eq!(handle(State(s.state.clone()), Json(report)).await.unwrap_err().status, StatusCode::FORBIDDEN);
+        assert_eq!(chain.owner_of_calls(), 2);
+    }
+
     #[tokio::test]
     async fn previous_owner_reports_fail_even_before_the_transfer_indexer_catches_up() {
         let mut s = make_setup(
