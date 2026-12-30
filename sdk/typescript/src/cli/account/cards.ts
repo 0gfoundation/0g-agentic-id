@@ -95,7 +95,7 @@ export async function accountServiceOf(
 /** Refuses whatever would sign for nothing. */
 async function termsOf(ag: CardAgent, giver: CardGiver): Promise<{ cfg: StorageConfig; service: AccountServiceAt; chainId: number }> {
   const { service, chainId, storage: cfg } = await accountServiceOf(ag, giver.service);
-  if (!cfg) throw new Error('this attestor does not take cards for storage');
+  if (!cfg) throw new Error('this attestor does not take storage allowances');
   return { cfg, service, chainId };
 }
 

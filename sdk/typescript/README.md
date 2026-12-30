@@ -640,7 +640,7 @@ a US dollar.
 
 The SDK does the two steps that are the agent's. Offering is the payer's own
 business with the account service, so it belongs to the application: the CLI
-does it with `storage <id> card <dollars>` for your own agent and with
+does it with `allowance <id> <dollars>` for your own agent and with
 `storage offer <storage account id> <dollars>` for somebody else's; an
 application of yours calls `POST /v1/sponsorships` there
 (`sponsor_id`, `beneficiary_id`, `products: ['storage']`, `cap_micros`).

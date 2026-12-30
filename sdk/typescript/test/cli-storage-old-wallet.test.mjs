@@ -18,7 +18,7 @@ test('a card in force keeps its sentence of the wallet needing none of it', asyn
   const { walletPaysLine } = await import('../dist/cli/commands/interactive.js');
   assert.equal(
     walletPaysLine(false),
-    'agent — its own wallet; from its first start with a card on, its saves need none of it: the card pays the storage, AgentDNA the chain\n',
+    'agent — its own wallet; from its first start with an allowance, its saves need none of it: the allowance pays the storage, AgentDNA the chain\n',
   );
 });
 

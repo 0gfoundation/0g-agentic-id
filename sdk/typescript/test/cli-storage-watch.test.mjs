@@ -23,14 +23,14 @@ const wordsOf = async (state, endsAt = END, now = NOW, id = ID, needed = undefin
 test('storageWatchWords: nobody pays says it — the date, the time of day, how long that is, the card command', async () => {
   assert.equal(
     await wordsOf('unpaid'),
-    'nobody pays for its storage: its data is kept until 2026-12-29 20:01 (in 9 hours), then deleted — storage 893 card',
+    'nobody pays for its storage: its data is kept until 2026-12-29 20:01 (in 9 hours), then deleted — allowance 893 <dollars>',
   );
 });
 
 test('storageWatchWords: a card that ends is said as what happens when it does', async () => {
   assert.equal(
     await wordsOf('ending'),
-    'its card ends 2026-12-29 20:01 (in 9 hours): after that its data is deleted — storage 893 card',
+    'its allowance ends 2026-12-29 20:01 (in 9 hours): after that its data is deleted — allowance 893 <dollars>',
   );
 });
 
@@ -38,24 +38,24 @@ test('storageWatchWords: thirty hours left name the time of day and the hours, f
   const in30h = NOW / 1000 + 30 * 3600;
   assert.equal(
     await wordsOf('unpaid', in30h, NOW),
-    'nobody pays for its storage: its data is kept until 2026-12-30 17:01 (in 30 hours), then deleted — storage 893 card',
+    'nobody pays for its storage: its data is kept until 2026-12-30 17:01 (in 30 hours), then deleted — allowance 893 <dollars>',
   );
   const in5d = END + 5 * 86400;
   assert.equal(
     await wordsOf('unpaid', in5d, NOW),
-    'nobody pays for its storage: its data is kept until 2027-01-03, then deleted — storage 893 card',
+    'nobody pays for its storage: its data is kept until 2027-01-03, then deleted — allowance 893 <dollars>',
   );
 });
 
 test('storageWatchWords: a former owner pays, and no card at all, each said in its own words with the command', async () => {
   assert.equal(
     await wordsOf('other'),
-    "a former owner's card pays for its storage: it needs one of your 0G account's cards to start — storage 893 card",
+    "a former owner's allowance pays for its storage: it needs one from your 0G account to start — allowance 893 <dollars>",
   );
   for (const state of ['none', 'waiting']) {
     assert.equal(
       await wordsOf(state, null, NOW, ID, true),
-      'its data is on 0G Storage and no card pays for it: give it one from your 0G account — storage 893 card',
+      'its data is on 0G Storage and no allowance pays for it: give it one from your 0G account — allowance 893 <dollars>',
       state,
     );
     assert.equal(await wordsOf(state, null, NOW, ID, false), null, `${state}: its data has not moved, its own wallet pays`);
@@ -67,11 +67,11 @@ test('storageWatchWords: a former owner pays, and no card at all, each said in i
 test('storageWatchWords: no date, nobody pays without one; no warning where a card pays or the state is unknown', async () => {
   assert.equal(
     await wordsOf('unpaid', null),
-    'nobody pays for its storage: its data does not stay — storage 893 card',
+    'nobody pays for its storage: its data does not stay — allowance 893 <dollars>',
   );
   assert.equal(
     await wordsOf('ending', 0),
-    'its card ends, its data does not stay after — storage 893 card',
+    'its allowance ends, its data does not stay after — allowance 893 <dollars>',
   );
   assert.equal(await wordsOf('active'), null, 'a card that pays warns nobody');
   assert.equal(await wordsOf('pausing'), null, 'a state this version does not know gives no warning');
@@ -105,8 +105,8 @@ test('the storage list: the state column of a row nobody pays for carries the sa
   const activeLine = lines.find((l) => /^894 /.test(l));
   const silentAgents = lines.filter((l) => /^895 |^old storage/.test(l));
   assert.ok(unpaidLine, 'the row of the agent nobody pays for is there');
-  assert.match(unpaidLine, /unpaid — nobody pays for its storage: its data is kept until 2026-12-29 20:01 \(in 9 hours\), then deleted — storage 893 card/);
-  assert.ok(activeLine && activeLine.includes('card active'), 'a row whose card pays reads as today');
+  assert.match(unpaidLine, /unpaid — nobody pays for its storage: its data is kept until 2026-12-29 20:01 \(in 9 hours\), then deleted — allowance 893 <dollars>/);
+  assert.ok(activeLine && activeLine.includes('allowance active'), 'a row whose card pays reads as today');
   assert.ok(!activeLine.includes('nobody pays'), 'a card that pays gives no warning');
 });
 
@@ -116,7 +116,7 @@ test('the storage list: every state that wants a card carries its words, the mon
     const said = [];
     const rows = [{ agentId: 893n, sealId: `0x${'7d'.repeat(32)}`, name: NAME, phase: 'running', storage: { state, capMicros: 200000, endsAt: state === 'unpaid' || state === 'ending' ? END : null } }];
     await storageOp(ioOf(rows, said), []);
-    assert.ok(said.join('\n').includes('storage 893 card'), state);
+    assert.ok(said.join('\n').includes('allowance 893 <dollars>'), state);
   }
 });
 
@@ -138,7 +138,7 @@ test('the storage list: an agent without a card is warned about once its data ha
   const many = Array.from({ length: 20 }, (_, i) => row(100 + i, 'none'));
   await storageOp(ioOf([row(1, 'none'), row(2, 'none'), row(3, 'waiting'), row(4, 'waiting'), row(5, 'waiting'), row(6, 'active'), row(7, 'other'), ...many], said, storage), []);
   const lines = said.join('').split('\n');
-  const warned = (n) => lines.find((l) => l.startsWith(`${n} `))?.includes('no card pays for it');
+  const warned = (n) => lines.find((l) => l.startsWith(`${n} `))?.includes('no allowance pays for it');
   assert.deepEqual([1, 2, 3, 4, 5].map(warned), [true, false, false, false, true], 'moved; not moved; not known; not read; moved');
   assert.ok(!asked.includes(sealOf(6)) && !asked.includes(sealOf(7)), 'the row says enough about every other state');
   assert.equal(asked.length, 25, 'each is asked about once');
@@ -169,7 +169,7 @@ test('the entry card: the warning of the storage is the first line that warns', 
   assert.ok(storageAt !== -1, 'the storage warning is one of the card\'s lines');
   assert.ok(diskAt !== -1, 'the container\'s warning stays');
   assert.ok(storageAt < diskAt, 'the storage warning comes first of all warnings');
-  assert.equal(fields[storageAt], 'warning  ⚠ nobody pays for its storage: its data is kept until 2026-12-29 20:01 (in 9 hours), then deleted — storage 893 card');
+  assert.equal(fields[storageAt], 'warning  ⚠ nobody pays for its storage: its data is kept until 2026-12-29 20:01 (in 9 hours), then deleted — allowance 893 <dollars>');
 });
 
 test('the entry card learns from the listing how its card stands, and asks where the data is', async () => {
@@ -227,7 +227,7 @@ test('the home card: the alerts name the agents nobody pays for, the most urgent
   const one = view([agent(636, 'unpaid', END)]);
   assert.equal(one.length, 1);
   assert.match(one[0], /^agent 636 · bot 636: /, 'the home card names the agent');
-  assert.match(one[0], /nobody pays for its storage: its data is kept until 2026-12-29 20:01 \(in 9 hours\), then deleted — storage 636 card/);
+  assert.match(one[0], /nobody pays for its storage: its data is kept until 2026-12-29 20:01 \(in 9 hours\), then deleted — allowance 636 <dollars>/);
 
   const five = view([
     agent(640, 'unpaid', END + 5 * 86400),
@@ -254,7 +254,7 @@ test('the home card: the alerts name the agents nobody pays for, the most urgent
   const unminted = view([{ agentId: null, sealId: `0x${'5e'.repeat(32)}`, phase: 'deploying', framework: '0g-harness', name: 'fresh', containerStatus: null, storage: { state: 'unpaid', capMicros: null, endsAt: END } }]);
   assert.equal(unminted.length, 1, 'an agent without an agentId yet is named by its seal');
   assert.match(unminted[0], /agent 0x5e5e5e5e5e · fresh: /);
-  assert.match(unminted[0], /storage 0x5e5e5e5e5e card/);
+  assert.match(unminted[0], /allowance 0x5e5e5e5e5e <dollars>/);
 });
 
 test('the refusals name the agent at hand instead of <id>; without one the sentence ends before the command', async () => {
@@ -266,11 +266,11 @@ test('the refusals name the agent at hand instead of <id>; without one the sente
   try {
     setAgentAtHand(ID);
     const missing = explainError(new StorageCardMissingError('other', 'this agent needs a card'));
-    assert.equal(missing.remedy, 'storage 893 card');
+    assert.equal(missing.remedy, 'allowance 893 <dollars>');
     const cap = explainError(new StorageRefusedError('sponsor_cap', noon, 'own', 'used up'));
-    assert.equal(cap.remedy, `storage 893 card <a higher amount> · or wait until ${day}`);
+    assert.equal(cap.remedy, `allowance 893 <a higher amount> · or wait until ${day}`);
     const full = explainError(new StorageCardRefusedError('full', null, 'no room'));
-    assert.equal(full.remedy, 'storage 893 card <a higher amount>');
+    assert.equal(full.remedy, 'allowance 893 <a higher amount>');
 
     setAgentAtHand(null);
     const alone = explainError(new StorageCardMissingError('other', 'this agent needs a card'));
@@ -374,23 +374,23 @@ test('status <id>: the warning of the storage is said, first of all warnings, an
   assert.ok(warning !== -1, 'the warning is there');
   assert.ok(failure !== -1, 'the failure line stays');
   assert.ok(warning < failure, 'first of all warnings');
-  assert.match(text.split('\n')[warning], new RegExp(`nobody pays for its storage: its data is kept until ${day}, then deleted — storage 893 card`));
+  assert.match(text.split('\n')[warning], new RegExp(`nobody pays for its storage: its data is kept until ${day}, then deleted — allowance 893 <dollars>`));
 });
 
 test('status <id>: every state that wants a card is warned of; a card that pays warns of nothing, nor a row without storage', async () => {
   for (const state of ['unpaid', 'ending', 'other']) {
     const rows = { raw: [rawRowOf({ state, cap_micros: null, ends_at: state === 'other' ? null : Math.floor((Date.now() + 5 * 86400_000) / 1000) })], needed: true };
-    assert.ok((await statusOf(rows)).includes('storage 893 card'), `${state} says the card command`);
+    assert.ok((await statusOf(rows)).includes('allowance 893 <dollars>'), `${state} says the card command`);
     assert.equal(rows.asked, 0, `${state}: the row says enough`);
   }
   for (const state of ['none', 'waiting']) {
     const raw = [rawRowOf({ state, cap_micros: null, ends_at: null })];
-    assert.match(await statusOf({ raw, needed: true }), /no card pays for it: .* — storage 893 card/, `${state}: its data has moved`);
-    assert.ok(!(await statusOf({ raw, needed: false })).includes('storage 893 card'), `${state}: its data has not moved, its own wallet pays`);
-    assert.ok(!(await statusOf({ raw })).includes('storage 893 card'), `${state}: not read`);
+    assert.match(await statusOf({ raw, needed: true }), /no allowance pays for it: .* — allowance 893 <dollars>/, `${state}: its data has moved`);
+    assert.ok(!(await statusOf({ raw, needed: false })).includes('allowance 893 <dollars>'), `${state}: its data has not moved, its own wallet pays`);
+    assert.ok(!(await statusOf({ raw })).includes('allowance 893 <dollars>'), `${state}: not read`);
   }
   const paid = await statusOf({ raw: [rawRowOf({ state: 'active', cap_micros: 1000000, ends_at: Math.floor(Date.now() / 1000) })] });
-  assert.ok(!/nobody pays|storage 893 card/.test(paid), 'a card that pays says nothing of it');
+  assert.ok(!/nobody pays|allowance 893 <dollars>/.test(paid), 'a card that pays says nothing of it');
   const unread = await statusOf({ raw: [rawRowOf()] });
-  assert.ok(!/nobody pays|storage 893 card/.test(unread), 'a row that could not be read says nothing of it');
+  assert.ok(!/nobody pays|allowance 893 <dollars>/.test(unread), 'a row that could not be read says nothing of it');
 });

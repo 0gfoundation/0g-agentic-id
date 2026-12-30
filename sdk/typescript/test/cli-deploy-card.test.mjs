@@ -127,8 +127,8 @@ test('a deploy with a card: signed in first, the card in force, then the contain
     assert.ok(first('POST /storage/account/accept') < first('POST /start'), 'the card first');
     assert.ok(first('POST /settings') < first('POST /start'));
     const said = r.out;
-    for (const line of [/minted agentId 43\n/, /storage card given — its data is on 0G Storage from its first run \(agent 43\)/, /\nwaiting for the container/]) assert.match(said, line);
-    assert.ok(said.indexOf('storage card given') < said.indexOf('waiting for the container'));
+    for (const line of [/minted agentId 43\n/, /storage allowance given — its data is on 0G Storage from its first run \(agent 43\)/, /\nwaiting for the container/]) assert.match(said, line);
+    assert.ok(said.indexOf('storage allowance given') < said.indexOf('waiting for the container'));
     assert.match(said, /… running/);
     assert.doesNotMatch(said, /wallet low/);
   } finally { w.close(); }
@@ -156,9 +156,9 @@ test('a deploy whose card is refused: the container comes all the same, and the 
     const at = w.asked.map((x) => x.at);
     assert.ok(at.includes('POST /start'), `${r.out}\n${r.err}\n${at.join('\n')}`);
     assert.ok(!at.includes('POST /storage/account/accept'));
-    assert.match(r.out, /no storage card/);
-    assert.match(r.out, /without a card its saves need OG in its own wallet: \/topup/);
-    assert.ok(r.out.indexOf('no storage card') < r.out.indexOf('waiting for the container'));
+    assert.match(r.out, /no storage allowance/);
+    assert.match(r.out, /without an allowance its saves need OG in its own wallet: \/topup/);
+    assert.ok(r.out.indexOf('no storage allowance') < r.out.indexOf('waiting for the container'));
   } finally { w.close(); }
 });
 

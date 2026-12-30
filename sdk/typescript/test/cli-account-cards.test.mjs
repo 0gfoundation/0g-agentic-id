@@ -290,7 +290,7 @@ test('an account service that /config names differently: nothing is signed, both
 });
 
 test('an attestor without storage takes no card, and one that cannot be read is not such an attestor', async () => {
-  for (const [config, words] of [[{ chain_id: 16602 }, /does not take cards/], [{ chain_id: 16602, storage: null }, /does not take cards/], [null, /the attestor could not be reached/]]) {
+  for (const [config, words] of [[{ chain_id: 16602 }, /does not take storage allowances/], [{ chain_id: 16602, storage: null }, /does not take storage allowances/], [null, /the attestor could not be reached/]]) {
     const { att, acc, give } = await pair({ account: null }, {}, { config });
     await assert.rejects(give(), words);
     assert.equal(acc.seen().length, 0, 'nobody was asked to sign in');
@@ -379,7 +379,7 @@ test('a sign-in ahead that fails says nothing before the card is given, and refu
   const elsewhere = await pair({}, {}, { configUrl: 'https://other-account.example' });
   await assert.rejects(signInGiver(elsewhere.ag, { wallet: walletStub(signed), service: elsewhere.service }), /other-account\.example/);
   const without = await pair({}, {}, { config: { chain_id: 16602 } });
-  await assert.rejects(signInGiver(without.ag, { wallet: walletStub(signed), service: without.service }), /does not take cards/);
+  await assert.rejects(signInGiver(without.ag, { wallet: walletStub(signed), service: without.service }), /does not take storage allowances/);
   assert.deepEqual([signed.length, elsewhere.acc.seen().length, without.acc.seen().length], [0, 0, 0], 'nothing signed, nothing sent');
   for (const q of [elsewhere, without]) { q.att.server.close(); q.acc.server.close(); }
 });

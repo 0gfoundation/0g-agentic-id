@@ -65,7 +65,7 @@ import { accountBehind, OPENED, signsInToAccount } from '../account/setup';
 import { addedMicros, topUp } from '../account/topup';
 import { accountWaySteps } from '../account/wizard';
 import type { AccountServiceWallet } from '../account/service';
-import { storageOp, askStorageCardAtDeploy, cardBeforeStart, dataMovedOf, walletPaysSaves, whereDecides } from '../storage';
+import { allowanceOp, storageOp, askStorageCardAtDeploy, cardBeforeStart, dataMovedOf, walletPaysSaves, whereDecides } from '../storage';
 import { accountServiceFromEnv } from '../storage';
 import { storageWarningWords, storageWatchWords } from '../storageWords';
 import { momentWords } from '../moment';
@@ -74,7 +74,7 @@ import { grantCoversAction } from '../../SandboxGrant';
 
 // Tab-completion candidates for the active REPL level (canonical names only —
 // aliases like link//unuse still work typed out but don't clutter the list).
-export const L1_WORDS = ['list', 'use ', 'hello ', 'call ', 'rate ', 'deploy', 'start ', 'stop ', 'reset ', 'retry ', 'settings ', 'cred ', 'clone ', 'transfer ', 'authorizer ', 'grant ', 'revoke ', 'account', 'storage ', 'balance', 'deposit', 'withdraw', 'ack', 'login', 'whoami', 'status ', 'doctor', 'providers', 'releases', 'help', 'quit'];
+export const L1_WORDS = ['list', 'use ', 'hello ', 'call ', 'rate ', 'deploy', 'start ', 'stop ', 'reset ', 'retry ', 'settings ', 'cred ', 'clone ', 'transfer ', 'authorizer ', 'grant ', 'revoke ', 'account', 'allowance ', 'storage ', 'balance', 'deposit', 'withdraw', 'ack', 'login', 'whoami', 'status ', 'doctor', 'providers', 'releases', 'help', 'quit'];
 const L2_WORDS = ['/hello', '/balance', '/topup', '/start', '/stop', '/reset', '/settings', '/cred', '/think', '/clear', '/compact', '/restart', '/merge', '/sessions', '/activities', '/tasks', '/answer', '/proposals', '/result', '/steps', '/output', '/cancel', '/inbox', '/notices', '/schedules', '/attach', '/files', '/download', '/agentlog', '/startuplog', '/signatures', '/use', '/back', '/help', '/quit'];
 let activeCompletions: string[] = L1_WORDS;
 // First-argument completion per command (Tab after the command word).
@@ -864,7 +864,7 @@ export function commitAlert(warning: string, topped: boolean, card = false): str
   if (!m) return null;
   if (topped) return 'changes not saved on chain yet: topped up since — they go on chain at its next try';
   const w = /wallet \S+ has (\S+) OG, about (\S+) OG is needed/.exec(m[2]);
-  if (w && card) return `changes not saved on chain: the agent wallet has ${w[1]} OG, its next commit needs about ${w[2]} OG — /stop, then /start: from then on its card pays`;
+  if (w && card) return `changes not saved on chain: the agent wallet has ${w[1]} OG, its next commit needs about ${w[2]} OG — /stop, then /start: from then on its allowance pays`;
   if (w) return `changes not saved on chain: the agent wallet has ${w[1]} OG, its next commit needs about ${w[2]} OG — /topup (it commits again by itself)`;
   return `changes not saved on chain${m[1] ? ` (${m[1]} tries)` : ''}: ${m[2]} — it keeps trying`;
 }
@@ -877,7 +877,7 @@ export const shortAddress = (a: string): string => (a.length > 12 ? `${a.slice(0
  *  commits to chain). Exported for the tests. */
 export function walletPaysLine(walletPaysSaves: boolean | undefined): string {
   return walletPaysSaves === false
-    ? 'agent — its own wallet; from its first start with a card on, its saves need none of it: the card pays the storage, AgentDNA the chain\n'
+    ? 'agent — its own wallet; from its first start with an allowance, its saves need none of it: the allowance pays the storage, AgentDNA the chain\n'
     : 'agent — its own wallet, pays only the uploads to 0G Storage\n';
 }
 
@@ -4380,7 +4380,7 @@ function sealPrefixOf(sealId: string): string {
 // ── L1: manager REPL ─────────────────────────────────────────────────────────
 
 const L1_HELP =
-  'commands: list [--all] [--running] · use [id] · hello <id> [full] · call <id> · rate <id> · deploy · start/stop/reset <id> [pay=0g-account|deposit] · settings <id> · cred <id> · status <id> · account [topup [dollars]|allow <days>|revoke] · storage [id] [card [dollars]] · balance · deposit · withdraw · ack · login · whoami · doctor · providers · releases · help [command] · quit';
+  'commands: list [--all] [--running] · use [id] · hello <id> [full] · call <id> · rate <id> · deploy · start/stop/reset <id> [pay=0g-account|deposit] · settings <id> · cred <id> · status <id> · account [topup [dollars]|allow <days>|revoke] · allowance [id] [dollars] · storage [id] · balance · deposit · withdraw · ack · login · whoami · doctor · providers · releases · help [command] · quit';
 
 /** A `·`-separated list wrapped to `width` between items, never inside one. */
 export function fitItems(text: string, width: number | undefined): string {
@@ -4469,17 +4469,18 @@ const L1_HELP_FULL = `manager commands
                           topup adds money by card; allow <days> (1 to 366)
                           permits create, start, stop and delete; revoke
                           ends that — what runs goes on until it is stopped
-  storage [id] [open | card [dollars] [from=…]]
-                          your agents whose data sits on 0G Storage, paid by
-                          a card from a 0G account; storage <id> shows one
-                          agent's card and offers; storage <id> open makes
-                          its storage account when it has none and prints
-                          the line to send to whoever pays; storage <id>
-                          card [dollars] gives the card or changes its
-                          amount (a question first; Enter gives nothing);
-                          storage offer <storage account id> [dollars]
-                          [from=…] offers a card for somebody else's agent,
-                          storage <id> accept <offer id> takes one
+  allowance [id] [dollars] [from=…]
+                          what your agents may spend a month from a 0G
+                          account, today on their storage; allowance <id>
+                          shows one agent's; allowance <id> <dollars> sets
+                          it (a question first; Enter gives nothing)
+  storage [id] [open]     where your agents' data is kept, how much and until
+                          when; storage <id> open makes an agent's storage
+                          account when it has none and prints the line to
+                          send to whoever pays; storage offer <storage
+                          account id> [dollars] [from=…] offers an allowance
+                          for somebody else's agent, storage <id> accept
+                          <offer id> takes one
   balance                 prepaid sandbox balance, burn rate, runway
   deposit [og]            fund the prepaid balance (bare: asks how much;
                           Enter cancels)
@@ -4516,7 +4517,7 @@ export function managerHelp(width?: number): string {
 const L1_HELP_GROUPS: ReadonlyArray<readonly [string, string]> = [
   ['agents', 'list [--all] [--running] · use [id] · status <id> · deploy · start/stop/reset <id> · retry <id> · settings <id> · cred <id> · clone <id> · transfer <id> <to>'],
   ['others', 'hello <id> · call <id> · rate <id> · authorizer <id> · grant/revoke <id> <buyer>'],
-  ['money', 'account [topup [dollars]|allow <days>|revoke] · storage [id] [card [dollars]] · balance · deposit · withdraw'],
+  ['money', 'account [topup [dollars]|allow <days>|revoke] · allowance [id] [dollars] · storage [id] · balance · deposit · withdraw'],
   ['setup', 'login · whoami · ack · doctor · providers · releases · quit'],
 ];
 
@@ -4869,6 +4870,8 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
   // takes keys as usual. Given back before each prompt.
   let keysBackAtPrompt: (() => void) | null = null;
   const baseAsk = ask;
+  /** Commands that one before them asked for (an allowance: stop, then start); one that fails drops the rest. */
+  let follow: string[] = [];
   for (;;) {
     keysBackAtPrompt?.();
     keysBackAtPrompt = null;
@@ -4884,8 +4887,11 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
     // The card after a command (a deposit, a start): read again.
     if (managerInk && Date.now() - mine.readAt > 3000) void readMine();
     let line: string;
+    const next = follow.shift();
     try {
-      if (managerInk) {
+      if (next !== undefined) {
+        line = next;
+      } else if (managerInk) {
         const scr = managerInk;
         onCtrlO = () => { void pickAgent().then((id) => { if (id && managerInk === scr) scr.submit(`use ${id}`); }); };
         scr.endRun();
@@ -5051,15 +5057,16 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         continue;
       }
 
-      if (cmd === 'storage') {
+      if (cmd === 'storage' || cmd === 'allowance') {
         const ag = await withWallet(ctx);
         const wallet = await payingWallet(ctx.env.privateKey);
-        await storageOp({
+        await (cmd === 'allowance' ? allowanceOp : storageOp)({
           ag, ask, say,
           findRow: async (ref) => (await findAgentRow(ag, ref)) ?? null,
           ...(wallet ? { wallet } : {}),
           signsIn: async () => signsInToAccount(await accountIoOf(ag, ctx, ask, irq)),
           accountServiceFromEnv,
+          run: (lines) => { follow = lines; },
         }, args);
         continue;
       }
@@ -5424,10 +5431,12 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
           say(`stopping agent ${row.agentId}…\n`);
           try {
             const r = await waitStopInterruptible(irq, (signal) => ag.agent.stop(row.sealId, row.sandboxId, { wait: 'stopped', signal }));
+            if (r?.phase !== 'stopped') follow = [];
             if (r == null) continue;
             say(`${stopEndedText(row.agentId, r.phase)}\n`);
             continue;
           } catch (e) {
+            follow = [];
             if (e instanceof StopRefusedError) { say(stopRefusedText(row.agentId, e.reason, `run \`stop ${row.agentId}\` again`)); continue; }
             if (e instanceof StopTimedOutError) { say(stopRefusedText(row.agentId, null, '`list` shows when it is through')); continue; }
             throw e;
@@ -6913,7 +6922,7 @@ export function sessionCardFields(c: {
     `phase    ${c.phase}`,
     `sealId   ${c.sealId.slice(0, 10)}…${c.sealId.slice(-6)}`,
   ];
-  if (c.gasWei != null) fields.push(`gas      ${og(c.gasWei)} (agentSeal — ${c.walletPaysSaves === false ? 'its card pays its saves' : 'fund with /topup'})`);
+  if (c.gasWei != null) fields.push(`gas      ${og(c.gasWei)} (agentSeal — ${c.walletPaysSaves === false ? 'its allowance pays its saves' : 'fund with /topup'})`);
   if (c.storage) {
     const watch = storageWatchWords({ id: c.agentId, state: c.storage.state, endsAt: c.storage.endsAt, needed: c.walletPaysSaves === false, now: c.now });
     if (watch) fields.push(`warning  ⚠ ${watch}`);
@@ -8092,7 +8101,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         const unsaved = !!(s.card?.warning && /not committed to chain/.test(s.card.warning));
         if (!(await confirmImpact([
           `reset agent ${s.agentId}: its sandbox is made again from what is on chain`,
-          `- ${unsaved ? `its latest changes are NOT on chain yet and are lost (${s.card?.walletPaysSaves === false ? '/stop, then /start first: its card then pays for them' : '/topup first and let it commit'})` : 'changes not yet committed on chain are lost'}`,
+          `- ${unsaved ? `its latest changes are NOT on chain yet and are lost (${s.card?.walletPaysSaves === false ? '/stop, then /start first: its allowance then pays for them' : '/topup first and let it commit'})` : 'changes not yet committed on chain are lost'}`,
           `- ${runningText(await workRunning())}`,
           '- it asks for the model key, and clears this window\'s chat history',
         ]))) { out('not reset\n'); continue; }
