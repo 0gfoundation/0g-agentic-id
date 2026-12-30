@@ -22,8 +22,8 @@ export class RowWatch {
       if (!row || typeof row !== 'object') return null;
       const { stamp } = row as { stamp?: unknown };
       if (typeof stamp === 'string' && /^[0-9a-f]{1,64}$/.test(stamp)) {
+        if (stamp !== this.seen) this.next = Math.min(this.next, began + GAP_MS);
         this.seen = stamp;
-        this.next = Math.min(this.next, began + GAP_MS);
       }
       return row as Record<string, unknown>;
     } catch {

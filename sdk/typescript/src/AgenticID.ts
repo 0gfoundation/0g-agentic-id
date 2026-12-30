@@ -360,7 +360,10 @@ export class AgentApi {
       return { keyInCredentials: required, beforeWrite: async () => { await this.storeModelKey(sealId, provider, key, { onWarn: opts.onWarn, required }); } };
     }
     if (provider === '0g-compute') return { keyInCredentials: false };
-    const cur = await this.credentials.get(sealId).catch(() => undefined);
+    const cur = await this.credentials.get(sealId).catch((e: { httpStatus?: number }) => {
+      if (e.httpStatus === 404) return undefined;
+      throw e;
+    });
     return { keyInCredentials: !!cur?.definitions.some((d) => d.inference?.provider === provider) };
   }
 

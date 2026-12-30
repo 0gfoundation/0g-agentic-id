@@ -172,7 +172,7 @@ export interface Ctx {
    *  values (component appIds, sandbox provider) default from here so
    *  callers don't hand-copy them per deployment — the hardcoded-default
    *  footgun that made ack() revert "app not found" on non-prod envs.
-   *  `fresh` reads it anew, for everybody who asks from then on. */
+   *  `fresh` reads it anew, for everybody who asks once it has come. */
   attestorConfig: (opts?: { fresh?: boolean }) => Promise<AttestorPublicConfig | null>;
   /** The next {@link Ctx.attestorConfig} reads it anew. */
   forgetConfig: () => void;
@@ -193,25 +193,36 @@ const DEFAULT_COMPONENT_APP_IDS = ['0g-attestor', '0g-kms', '0g-sandbox-provider
 /** One memoized read of GET /config for all who share it, begun with one that
  *  was made already (`known`). A failure answers null — callers fall back to
  *  explicit config / built-in defaults — and is not kept: the next caller
- *  asks again. */
+ *  asks again, and what was read before stays. */
 export function sharedConfig(url: string | undefined, known?: AttestorPublicConfig): Pick<Ctx, 'attestorConfig' | 'forgetConfig'> {
   const base = url?.replace(/\/$/, '');
   let kept: Promise<AttestorPublicConfig | null> | undefined = known && Promise.resolve(known);
+  let begun = 0;
+  let keptFrom = 0;
   return {
     attestorConfig: (opts) => {
       if (!base) return Promise.resolve(null);
       if (kept && !opts?.fresh) return kept;
+      const number = (begun += 1);
       const read: Promise<AttestorPublicConfig | null> = fetch(`${base}/config`, { signal: AbortSignal.timeout(10_000) })
         .then((r) => (r.ok ? (r.json() as Promise<AttestorPublicConfig>) : null))
         .catch(() => null)
         .then((cfg) => {
-          if (cfg === null && kept === read) kept = undefined;
+          if (cfg === null) {
+            if (kept === read) kept = undefined;
+          } else if (number > keptFrom) {
+            kept = read;
+            keptFrom = number;
+          }
           return cfg;
         });
-      kept = read;
+      kept ??= read;
       return read;
     },
-    forgetConfig: () => { kept = undefined; },
+    forgetConfig: () => {
+      kept = undefined;
+      keptFrom = begun;
+    },
   };
 }
 

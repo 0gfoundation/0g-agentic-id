@@ -81,7 +81,10 @@ export class SandboxClient {
 
   async ackStatus(user?: Address, opts: { payFrom?: import('./context').SandboxPayFrom } = {}): Promise<{ allAcked: boolean; missing: string[] }> {
     const who = user ?? this.ctx.account?.address ?? '';
-    return aheadOf(this.ctx).read(`acks:${who.toLowerCase()}:${opts.payFrom ?? 'deposit'}`, () => this.askAckStatus(user, opts));
+    return aheadOf(this.ctx).read(`acks:${who.toLowerCase()}:${opts.payFrom ?? 'deposit'}`, async (isEarly) => {
+      if (isEarly && !(await this.attestorConfig())) throw new Error('the attestor did not say which programs this needs');
+      return this.askAckStatus(user, opts);
+    });
   }
 
   private async askAckStatus(user?: Address, opts: { payFrom?: import('./context').SandboxPayFrom } = {}): Promise<{ allAcked: boolean; missing: string[] }> {

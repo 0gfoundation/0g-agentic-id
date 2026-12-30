@@ -86,6 +86,21 @@ test('a reset without a key goes through for a provider whose key the set holds,
   assert.deepEqual(zg.calls.map((c) => c[0]), ['lifecycle']);
 });
 
+test('a set that could not be read is not taken for one without the key; one the attestor does not know is', async () => {
+  const lost = agentApi();
+  lost.api.credentials.get = async () => { throw new Error('fetch failed'); };
+  await assert.rejects(lost.api.reset(SEAL, { provider: 'anthropic' }), /fetch failed/);
+  assert.deepEqual(lost.calls, [], 'nothing was sent');
+  const refused = agentApi();
+  refused.api.credentials.get = async () => { throw Object.assign(new Error('credentials.get: HTTP 503'), { httpStatus: 503 }); };
+  await assert.rejects(refused.api.retry(SEAL, { provider: 'anthropic' }), /503/);
+  assert.deepEqual(refused.calls, []);
+  const older = agentApi();
+  older.api.credentials.get = async () => { throw Object.assign(new Error('credentials.get: HTTP 404'), { httpStatus: 404 }); };
+  await older.api.reset(SEAL, { provider: 'anthropic' });
+  assert.equal(older.calls.at(-1)[2].keyInCredentials, false);
+});
+
 test('a key the set cannot take still rides the request, and the caller is told', async () => {
   const { api, calls } = agentApi({ failSet: true });
   const warnings = [];

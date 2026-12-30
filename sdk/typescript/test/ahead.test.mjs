@@ -78,3 +78,13 @@ test('one context has one of them, a bare one too', () => {
   assert.equal(aheadOf(ctx), aheadOf(ctx));
   assert.notEqual(aheadOf(ctx), aheadOf({}));
 });
+
+test('who answers is told whether it is asked early', async () => {
+  const ahead = new Ahead();
+  const told = [];
+  const ask = async (isEarly) => { told.push(isEarly); if (isEarly) throw new Error('too early to say'); return 'said'; };
+  ahead.begin([() => ahead.read('acks', ask)]);
+  assert.equal(await ahead.read('acks', ask), 'said');
+  assert.equal(await ahead.read('acks', ask), 'said');
+  assert.deepEqual(told, [true, false, false]);
+});

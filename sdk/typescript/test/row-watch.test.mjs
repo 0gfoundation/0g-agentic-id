@@ -56,13 +56,20 @@ test('a server that stamps nothing is asked every second, in the words it knows'
   } finally { w.close(); }
 });
 
-test('a server that stamps but does not wait is asked five times a second at most', async () => {
+test('a server that stamps but does not wait is asked at once after a change, else at the old pace', async () => {
   const w = await attestor({ holds: false });
   try {
-    const watch = new RowWatch(w.url, 1_000);
-    for (let i = 0; i < 4; i++) await watch.look();
+    const watch = new RowWatch(w.url, 700);
+    await watch.look();
+    await watch.look();
+    await watch.look();
+    w.moves();
+    await watch.look();
+    await watch.look();
     const gaps = w.asked.slice(1).map((x, i) => x.at - w.asked[i].at);
-    assert.ok(gaps.every((g) => g >= 190 && g < 600), gaps.join(' '));
+    const [first, same, still, moved] = gaps;
+    assert.ok([first, moved].every((g) => g >= 190 && g < 600), gaps.join(' '));
+    assert.ok([same, still].every((g) => g >= 690 && g < 1_100), gaps.join(' '));
   } finally { w.close(); }
 });
 

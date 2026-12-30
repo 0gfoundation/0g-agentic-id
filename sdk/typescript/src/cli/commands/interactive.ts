@@ -45,6 +45,7 @@ import { loadKey, saveKey, normalizeKey, saveApiKey, loadConfig, saveConfig, con
 import { parseAgentRef, refMatchesSeal, type AgentRef } from '../ref';
 import { MAX_SUBAGENT_MODELS, subagentSibling, applyAssignments, fillSubagentModels, assertModelFitsFramework, assertModelPresent, touchesModel, assertSubagentDefaultOffered, assertOthersFitFramework, assertVersionsFitFramework, frameworkNeedsToolModels, isHarnessFramework, renderListedVersions, renderSettings, renderVersionsLine, settingsArgs } from '../settings';
 import { answerPending, cachedCredNames, CRED_KEYS, CRED_PRESETS, credOp, credOwnerOp, ensureModelKey } from '../credentials';
+import { keepConnections, placesOf, warmer } from '../warm';
 import { imagesReadTheSet, mayGoKeyless, pickModelKey, replKeyPrompt, resetModelKey } from '../modelkey';
 import { SettingsConflictError, THINKING_LEVELS, type SettingsDoc, type ThinkingLevel } from '../../Settings';
 import { splitHead, tokenize } from '../tokenize';
@@ -4350,7 +4351,15 @@ export async function run(ctx: CommandContext): Promise<void> {
   // readline and the line queue have (livePrompt.ts).
   process.stdin.prependListener('keypress', (_s, key) => liveKeys.before(key));
   process.stdin.on('keypress', (_s, key) => liveKeys.after(key));
+  keepConnections();
+  const warmUp = warmer(async () => {
+    const attestorUrl = ctx.env.attestorUrl;
+    if (!attestorUrl) return [];
+    const ag = await cachedClient?.ag;
+    return placesOf(attestorUrl, ag ? await ag.attestorConfig().catch(() => null) : null);
+  });
   process.stdin.on('keypress', (_s, key) => {
+    if (rl.terminal) warmUp();
     if (key?.name === 'escape') onEscape();
   });
   // One route for the keys on a terminal: the listeners above in their
@@ -8180,7 +8189,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
           `reset agent ${s.agentId}: its sandbox is made again from what is on chain`,
           `- ${unsaved ? `its latest changes are NOT on chain yet and are lost (${s.card?.walletPaysSaves === false ? '/stop, then /start first: its card then pays for them' : '/topup first and let it commit'})` : 'changes not yet committed on chain are lost'}`,
           `- ${runningText(await workRunning())}`,
-          '- it asks for the model key, and clears this window\'s chat history',
+          '- it may ask for the model key, and clears this window\'s chat history',
         ]))) { out('not reset\n'); continue; }
         forgetAgentConversations(String(s.agentId));
         const asked = await askAhead(s.ag, 'reset', s);
