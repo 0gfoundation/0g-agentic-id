@@ -41,15 +41,17 @@ adapter runs.
 - **Fixed at build time, run by hash.** One exact build of it (`HARNESS_REF`
   in `../../images/harness/Dockerfile`), with its whole dependency tree
   locked, is built into a package on the image's base and node: a
-  deterministic tar of the installed tree, named by its sha256. The image
-  carries none. Packages are published on the `artifacts` release and listed
-  on the trust registry's harness list; sealed downloads the one the version
-  rule picks — the owner's pick while listed, else the one running, else the
-  newest listed (`../../LAYERS.md` §5) — and unpacks it as
+  deterministic tar of the installed tree, named by its sha256. Files that
+  nothing loads are left out; the libraries that `package.json` names (viem,
+  zod, x402, MCP) keep every public entry, for the programs an agent
+  publishes. The image carries none. Packages are published on the `artifacts`
+  release and listed on the trust registry's harness list; sealed downloads
+  the one the version rule picks — the owner's pick while listed, else the one
+  running, else the newest listed (`../../LAYERS.md` §5) — and unpacks it as
   `/opt/0g-harness/<sha256>/`, owned by root and read-only to the agent. So
   the plugin set and every platform decision in it ride the package hash,
-  which serve-proofs carry (`harnessHash`), and a new harness version needs
-  no new image.
+  which serve-proofs carry (`harnessHash`), and a new harness version needs no
+  new image.
 - **Out of the agent's reach.** The composition is **not** a `cordis.yml`, a
   profile, or any `$DSH_HOME` patch layer, so an agent editing its own home
   cannot change what mounts next boot. This is the structural form of doctrine
