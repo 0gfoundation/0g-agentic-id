@@ -310,6 +310,10 @@ pub trait AgentStorage: Send + Sync {
         false
     }
 
+    fn offer_files(&self, _agent: SealId, _access: &StorageAccess) -> bool {
+        false
+    }
+
     fn files_ahead(&self, _agent: SealId) -> Option<BoxStream<'static, FileAhead>> {
         None
     }

@@ -429,6 +429,13 @@ impl AgentStorage for AccountStorage {
         }
     }
 
+    fn offer_files(&self, agent: SealId, access: &StorageAccess) -> bool {
+        match &self.service {
+            Some(service) => self.ahead.offer(agent, access, service.clone()),
+            None => false,
+        }
+    }
+
     fn files_ahead(&self, agent: SealId) -> Option<BoxStream<'static, FileAhead>> {
         self.ahead.take(agent)
     }
@@ -1170,8 +1177,8 @@ impl AccountStorage {
         let each = other_accounts(&files, row.account_id.as_deref())
             .into_iter()
             .map(|account| async move {
-                let living = self.living_guest_key(agent, owner, &account).await;
-                let key = living.ok().flatten()?.key;
+                let living = asked_until(self.living_guest_key(agent, owner, &account), until).await;
+                let key = living.flatten()?.key;
                 let began = tokio::time::Instant::now();
                 let told = asked_until(service.standing(&key.0), until).await;
                 let took = began.elapsed();
@@ -1373,44 +1380,42 @@ impl AccountStorage {
 
     /// Whether the storage service serves this key. A refusal is asked again
     /// for a while, and the last answer counts.
-    async fn asked_standing(&self, secret: &[u8; 32]) -> Option<Standing> {
-        let service = self.service.as_deref()?;
-        let began = tokio::time::Instant::now();
-        let told = asked_until(service.standing(secret), began + self.limits.page).await?;
-        self.until_served(secret, told, began).await
-    }
-
     async fn standing_from(
         &self,
         secret: &[u8; 32],
         first_word: Option<FirstWord>,
     ) -> Option<Standing> {
-        match first_word {
-            Some(FirstWord { told: Some(told), took }) => {
-                let as_if_asked_now = tokio::time::Instant::now() - took;
-                self.until_served(secret, told, as_if_asked_now).await
-            }
-            Some(FirstWord { told: None, .. }) => None,
-            None => self.asked_standing(secret).await,
-        }
-    }
-
-    async fn until_served(
-        &self,
-        secret: &[u8; 32],
-        mut told: Standing,
-        began: tokio::time::Instant,
-    ) -> Option<Standing> {
         let service = self.service.as_deref()?;
-        let until = began + self.limits.page;
-        while !told.serves && began.elapsed() + ASKED_AGAIN_AFTER <= self.limits.not_served {
-            tokio::time::sleep(ASKED_AGAIN_AFTER).await;
+        let (mut told, took) = match first_word {
+            Some(FirstWord {
+                told: Some(told), ..
+            }) if told.serves => return Some(told),
+            Some(FirstWord { told, took }) => {
+                if took + ASKED_AGAIN_AFTER > self.limits.page {
+                    return told;
+                }
+                (told, took)
+            }
+            None => (None, std::time::Duration::ZERO),
+        };
+        let began = tokio::time::Instant::now();
+        let until = began + self.limits.page.saturating_sub(took);
+        loop {
+            if told.is_some() {
+                if began.elapsed() + ASKED_AGAIN_AFTER > self.limits.not_served {
+                    return told;
+                }
+                tokio::time::sleep(ASKED_AGAIN_AFTER).await;
+            }
+            if tokio::time::Instant::now() >= until {
+                return told;
+            }
             match asked_until(service.standing(secret), until).await {
-                Some(next) => told = next,
-                None => break,
+                Some(next) if next.serves => return Some(next),
+                Some(next) => told = Some(next),
+                None => return told,
             }
         }
-        Some(told)
     }
 
     /// Reads the cards, settles what is open while the turn is free, and

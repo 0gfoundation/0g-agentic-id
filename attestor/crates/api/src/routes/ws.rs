@@ -8,6 +8,8 @@ use axum::extract::{Query, State};
 use axum::response::IntoResponse;
 use serde::Deserialize;
 
+const MOST_FROM_A_VISITOR: usize = 4 << 10;
+
 #[derive(Debug, Deserialize)]
 pub struct Params {
     seal_id: String,
@@ -22,7 +24,9 @@ pub async fn handle(
         Ok(x) => x,
         Err(_) => return bad_seal_id().into_response(),
     };
-    ws.on_upgrade(move |socket| handle_socket(socket, state, seal_id))
+    ws.max_message_size(MOST_FROM_A_VISITOR)
+        .max_frame_size(MOST_FROM_A_VISITOR)
+        .on_upgrade(move |socket| handle_socket(socket, state, seal_id))
 }
 
 async fn handle_socket(mut socket: WebSocket, state: AppState, seal_id: SealId) {

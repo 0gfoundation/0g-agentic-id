@@ -22,6 +22,7 @@ pub enum StorageCall {
     ReadyToResume(SealId, Address),
     ForBoot(SealId, Address),
     ReadAhead(SealId, Vec<B256>),
+    OfferFiles(SealId, Vec<B256>),
     ForMerge {
         source: SealId,
         reader: SealId,
@@ -178,6 +179,16 @@ impl AgentStorage for MockAgentStorage {
         any
     }
 
+    fn offer_files(&self, agent: SealId, access: &StorageAccess) -> bool {
+        let hashes: Vec<B256> = access.files.iter().map(|f| f.hash).collect();
+        let any = !hashes.is_empty();
+        self.calls
+            .lock()
+            .unwrap()
+            .push(StorageCall::OfferFiles(agent, hashes));
+        any
+    }
+
     fn files_ahead(&self, agent: SealId) -> Option<BoxStream<'static, FileAhead>> {
         let files = self.ahead.lock().unwrap().remove(&agent)?;
         Some(Box::pin(futures::stream::iter(files)))
@@ -256,6 +267,7 @@ pub struct MockAgentFiles {
     pub held: Mutex<HashMap<String, u64>>,
     /// It cannot say.
     pub broken: Mutex<bool>,
+    pub takes: Mutex<Duration>,
 }
 
 impl MockAgentFiles {
@@ -286,6 +298,10 @@ impl MockAgentFiles {
 #[async_trait]
 impl AgentFiles for MockAgentFiles {
     async fn current_files(&self, agent: SealId) -> anyhow::Result<Vec<AgentFile>> {
+        let takes = *self.takes.lock().unwrap();
+        if !takes.is_zero() {
+            tokio::time::sleep(takes).await;
+        }
         self.say()?;
         let files = self.files.lock().unwrap();
         Ok(files.get(&agent).cloned().unwrap_or_default())

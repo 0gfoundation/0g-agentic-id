@@ -4,10 +4,11 @@ use crate::types::SealId;
 use alloy::primitives::B256;
 use futures::future::{BoxFuture, FutureExt, Shared};
 use futures::stream::{BoxStream, FuturesUnordered, StreamExt};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
 
 const TRIES: usize = 2;
 
@@ -37,12 +38,19 @@ type Reading = Shared<BoxFuture<'static, Option<FileAhead>>>;
 struct Batch {
     number: u64,
     bytes: u64,
-    readings: Vec<(B256, Reading)>,
+    readings: Readings,
+    taken: bool,
+}
+
+enum Readings {
+    Begun(Vec<(B256, Reading)>),
+    WhenAsked(Arc<Reader>, Vec<FileToRead>),
 }
 
 #[derive(Default)]
 struct Held {
     agents: HashMap<SealId, Batch>,
+    takers: HashSet<SealId>,
     bytes: u64,
     begun: u64,
 }
@@ -76,12 +84,38 @@ impl Ahead {
         access: &StorageAccess,
         service: Arc<dyn AccountService>,
     ) -> bool {
+        self.is_a_taker(agent) && self.keep(agent, access, service, true)
+    }
+
+    pub(crate) fn offer(
+        self: &Arc<Self>,
+        agent: SealId,
+        access: &StorageAccess,
+        service: Arc<dyn AccountService>,
+    ) -> bool {
+        self.keep(agent, access, service, self.is_a_taker(agent))
+    }
+
+    fn is_a_taker(&self, agent: SealId) -> bool {
+        self.held.lock().unwrap().takers.contains(&agent)
+    }
+
+    fn keep(
+        self: &Arc<Self>,
+        agent: SealId,
+        access: &StorageAccess,
+        service: Arc<dyn AccountService>,
+        at_once: bool,
+    ) -> bool {
         let number = {
             let mut held = self.held.lock().unwrap();
-            let mut former: HashMap<B256, Reading> = held
-                .drop_batch(agent)
-                .map(|batch| batch.readings.into_iter().collect())
-                .unwrap_or_default();
+            let mut former: HashMap<B256, Reading> = match held.drop_batch(agent) {
+                Some(Batch {
+                    readings: Readings::Begun(readings),
+                    ..
+                }) => readings.into_iter().collect(),
+                _ => HashMap::new(),
+            };
             let bytes = access.files.iter().map(|file| file.size).sum::<u64>();
             if access.files.is_empty() || held.bytes + bytes > self.limits.bytes {
                 return false;
@@ -93,17 +127,11 @@ impl Ahead {
                 at_once: self.at_once.clone(),
                 again_after: self.limits.again_after,
             });
-            let readings = access
-                .files
-                .iter()
-                .map(|file| {
-                    let reading = match former.remove(&file.hash) {
-                        Some(reading) if reading.clone().now_or_never() != Some(None) => reading,
-                        _ => reader.clone().begin(file.clone()),
-                    };
-                    (file.hash, reading)
-                })
-                .collect();
+            let readings = if at_once || !former.is_empty() {
+                Readings::Begun(reader.begin_all(&access.files, &mut former))
+            } else {
+                Readings::WhenAsked(reader, access.files.clone())
+            };
             held.begun += 1;
             held.bytes += bytes;
             let number = held.begun;
@@ -113,6 +141,7 @@ impl Ahead {
                     number,
                     bytes,
                     readings,
+                    taken: false,
                 },
             );
             number
@@ -129,14 +158,20 @@ impl Ahead {
 
     pub(crate) fn take(self: &Arc<Self>, agent: SealId) -> Option<BoxStream<'static, FileAhead>> {
         let (number, readings) = {
-            let held = self.held.lock().unwrap();
-            let batch = held.agents.get(&agent)?;
-            let readings: FuturesUnordered<Reading> = batch
-                .readings
-                .iter()
-                .map(|(_, reading)| reading.clone())
-                .collect();
-            (batch.number, readings)
+            let mut held = self.held.lock().unwrap();
+            let batch = held.agents.get_mut(&agent)?;
+            batch.taken = true;
+            if let Readings::WhenAsked(reader, files) = &batch.readings {
+                batch.readings = Readings::Begun(reader.begin_all(files, &mut HashMap::new()));
+            }
+            let Readings::Begun(begun) = &batch.readings else {
+                return None;
+            };
+            let readings: FuturesUnordered<Reading> =
+                begun.iter().map(|(_, reading)| reading.clone()).collect();
+            let number = batch.number;
+            held.takers.insert(agent);
+            (number, readings)
         };
         let kept = self.clone();
         let end = futures::stream::once(async move {
@@ -154,8 +189,15 @@ impl Ahead {
     fn forget(&self, agent: SealId, number: u64) {
         let mut held = self.held.lock().unwrap();
         if held.agents.get(&agent).is_some_and(|b| b.number == number) {
-            held.drop_batch(agent);
+            if held.drop_batch(agent).is_some_and(|batch| !batch.taken) {
+                held.takers.remove(&agent);
+            }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn took_before(&self, agent: SealId) {
+        self.held.lock().unwrap().takers.insert(agent);
     }
 
     #[cfg(test)]
@@ -179,10 +221,37 @@ struct Reader {
     again_after: Duration,
 }
 
+struct Begun(JoinHandle<Option<FileAhead>>);
+
+impl Drop for Begun {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 impl Reader {
+    fn begin_all(
+        self: &Arc<Self>,
+        files: &[FileToRead],
+        former: &mut HashMap<B256, Reading>,
+    ) -> Vec<(B256, Reading)> {
+        files
+            .iter()
+            .map(|file| {
+                let reading = match former.remove(&file.hash) {
+                    Some(reading) if reading.clone().now_or_never() != Some(None) => reading,
+                    _ => self.clone().begin(file.clone()),
+                };
+                (file.hash, reading)
+            })
+            .collect()
+    }
+
     fn begin(self: Arc<Self>, file: FileToRead) -> Reading {
-        let task = tokio::spawn(async move { self.read(&file).await });
-        async move { task.await.ok().flatten() }.boxed().shared()
+        let mut begun = Begun(tokio::spawn(async move { self.read(&file).await }));
+        async move { (&mut begun.0).await.ok().flatten() }
+            .boxed()
+            .shared()
     }
 
     async fn read(&self, file: &FileToRead) -> Option<FileAhead> {

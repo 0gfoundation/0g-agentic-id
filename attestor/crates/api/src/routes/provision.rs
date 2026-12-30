@@ -902,7 +902,7 @@ async fn storage_for_boot(
     let sealed = sealer
         .seal(hybrid_kem::CONTEXT_PROVISION_STORAGE, &document)
         .map_err(|e| ApiError::internal(e.to_string()))?;
-    let files_ahead = !has_a_disk && state.storage.read_ahead(seal_id, &access);
+    let files_ahead = !has_a_disk && state.storage.offer_files(seal_id, &access);
     Ok((Some(sealed), files_ahead))
 }
 
@@ -1392,9 +1392,9 @@ pub(crate) mod tests {
             let access: serde_json::Value = serde_json::from_slice(&sealed).unwrap();
             assert_eq!(access.get("files"), told.map(|files| serde_json::json!(files)).as_ref());
         }
-        let begun = |call: &StorageCall| matches!(call, StorageCall::ReadAhead(..));
-        let begun: Vec<_> = storage.calls().into_iter().filter(begun).collect();
-        assert_eq!(begun, [StorageCall::ReadAhead(seal, vec![B256::repeat_byte(3)])]);
+        let offers = |call: &StorageCall| matches!(call, StorageCall::OfferFiles(..));
+        let offers: Vec<_> = storage.calls().into_iter().filter(offers).collect();
+        assert_eq!(offers, [StorageCall::OfferFiles(seal, vec![B256::repeat_byte(3)])]);
     }
 
     #[tokio::test(start_paused = true)]

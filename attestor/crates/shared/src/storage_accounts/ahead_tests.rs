@@ -107,6 +107,7 @@ impl World {
     }
 
     fn begin(&self, ahead: &Arc<Ahead>, agent: SealId, access: &StorageAccess) -> bool {
+        ahead.took_before(agent);
         ahead.begin(agent, access, self.service.clone())
     }
 
@@ -155,7 +156,8 @@ async fn a_start_finds_the_agents_files_read() {
     let storage = world(store, service, files);
     let access = storage.for_boot(AGENT, LI).await.unwrap().unwrap();
     assert!(storage.files_ahead(AGENT).is_none(), "nobody asked yet");
-    assert!(storage.read_ahead(AGENT, &access));
+    assert!(!storage.read_ahead(AGENT, &access), "none of its containers took any yet");
+    assert!(storage.offer_files(AGENT, &access));
     let got: Vec<FileAhead> = storage.files_ahead(AGENT).unwrap().collect().await;
     assert_eq!(sorted(names_of(&got)), [1, 2]);
     for file in got {
@@ -165,6 +167,53 @@ async fn a_start_finds_the_agents_files_read() {
     }
     assert!(storage.files_ahead(AGENT).is_none(), "they are handed over once");
     assert!(storage.files_ahead(OTHER).is_none());
+    assert!(storage.read_ahead(AGENT, &access), "the next start's are read at once");
+    assert!(!storage.read_ahead(OTHER, &access));
+}
+
+#[tokio::test(start_paused = true)]
+async fn nothing_is_read_for_a_container_that_does_not_ask() {
+    let w = a_world().await;
+    w.keep(&w.own, &[1, 2]);
+    let ahead = Ahead::new(AheadLimits::default());
+    let list = w.names(&w.own, &[1, 2]);
+    let long = AheadLimits::default().keep + Duration::from_secs(1);
+    let service = || w.service.clone();
+
+    assert!(!ahead.begin(AGENT, &list, service()));
+    assert!(ahead.offer(AGENT, &list, service()));
+    tokio::time::sleep(long).await;
+    assert!(ahead.take(AGENT).is_none());
+    assert_eq!(w.asked(), [], "an older container reads them itself");
+
+    assert!(ahead.offer(AGENT, &list, service()));
+    assert_eq!(handed_over(&ahead, AGENT).await.unwrap().len(), 2);
+    assert_eq!(w.asked().len(), 2);
+
+    assert!(ahead.begin(AGENT, &list, service()));
+    tokio::time::sleep(long).await;
+    assert_eq!(w.asked().len(), 4, "read at once, and nobody came");
+    assert!(!ahead.begin(AGENT, &list, service()));
+    assert!(!ahead.begin(AGENT, &list, service()));
+    tokio::time::sleep(long).await;
+    assert_eq!(w.asked().len(), 4, "not again in vain");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reading_nobody_waits_for_is_called_off() {
+    let w = a_world().await;
+    w.keep(&w.own, &[1, 2, 3]);
+    let ahead = Ahead::new(AheadLimits {
+        at_once: 2,
+        ..AheadLimits::default()
+    });
+    w.service.slow_down("read_file", Duration::from_secs(3_600));
+    assert!(w.begin(&ahead, AGENT, &w.names(&w.own, &[1, 2])));
+    tokio::time::sleep(AheadLimits::default().keep + Duration::from_secs(1)).await;
+    w.service.slow_down("read_file", Duration::ZERO);
+    assert!(w.begin(&ahead, OTHER, &w.names(&w.own, &[3])));
+    let got = tokio::time::timeout(Duration::from_secs(1), handed_over(&ahead, OTHER)).await;
+    assert_eq!(names_of(&got.expect("both places are free again").unwrap()), [3]);
 }
 
 #[tokio::test]

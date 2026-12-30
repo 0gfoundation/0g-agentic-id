@@ -3578,6 +3578,30 @@ async fn a_refused_guest_key_names_the_agent_whose_account_it_is() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_refused_key_does_not_hold_up_an_agent_that_is_not_on_the_new_storage() {
+    let store = MemoryStorageStore::new();
+    let service = MockAccountService::new();
+    let files = MockAgentFiles::new();
+    let agent = SealId::repeat_byte(0x11);
+    let account = an_agent_in_order(store.clone(), service.clone(), files.clone(), agent, LI).await;
+    *files.files.lock().unwrap() = HashMap::new();
+    *files.takes.lock().unwrap() = std::time::Duration::from_millis(300);
+    let storage = world(store, service.clone(), files);
+    service.has_used(&account, 1_000_000);
+
+    service.forget_calls();
+    let began = tokio::time::Instant::now();
+    storage.ready(agent, LI).await.unwrap();
+    assert!(began.elapsed() < std::time::Duration::from_secs(1), "{:?}", began.elapsed());
+    let standings = service
+        .calls()
+        .iter()
+        .filter(|call| matches!(call, AccountCall::Standing(_)))
+        .count();
+    assert_eq!(standings, 1, "asked while the list was on its way, not again: {:?}", service.calls());
+}
+
 #[tokio::test]
 async fn a_start_of_an_agent_that_is_not_on_the_new_storage_asks_for_its_cards_only() {
     let store = MemoryStorageStore::new();

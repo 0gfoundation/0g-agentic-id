@@ -589,6 +589,32 @@ async fn an_early_refusal_of_a_source_s_key_is_asked_about_again() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_source_s_refusal_counts_although_the_list_took_the_time() {
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::new();
+    let files = MockAgentFiles::new();
+    let (agent, source) = (SealId::repeat_byte(0x4c), SealId::repeat_byte(0x4d));
+    let account =
+        an_agent_in_order(store.clone(), service.clone(), files.clone(), agent, LI).await;
+    let theirs =
+        an_agent_in_order(store.clone(), service.clone(), files.clone(), source, LI).await;
+    files.stores_in(agent, &[&account, &theirs]);
+    let storage = world(store.clone(), service.clone(), files.clone());
+    storage.ready(agent, LI).await.unwrap();
+    let paid = store.get(source).await.unwrap().unwrap().card_id.unwrap();
+    service.hand_back(&paid);
+    *files.takes.lock().unwrap() = Duration::from_millis(4_800);
+    service.slow_down("standing", Duration::from_millis(400));
+    let began = tokio::time::Instant::now();
+    let told = storage.ready(agent, LI).await.unwrap_err();
+    assert!(
+        matches!(&told, StorageError::Refused { whose: Whose::Agent(whose), reason, .. } if *whose == source && reason == "sponsor_ending"),
+        "{told:?}"
+    );
+    assert!(began.elapsed() <= Duration::from_secs(10), "{:?}", began.elapsed());
+}
+
+#[tokio::test(start_paused = true)]
 async fn all_questions_about_a_key_together_end_after_five_seconds() {
     let service = MockAccountService::new();
     let store = MemoryStorageStore::new();
