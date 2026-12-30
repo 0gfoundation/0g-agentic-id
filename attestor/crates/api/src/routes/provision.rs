@@ -527,14 +527,14 @@ async fn provision(
     // The former container's last save may have come in up to this binding;
     // from here on no other boot can save. What it holds counts from now on.
     wait_for_saves(state, req.seal_id, claim.ticket_hash, None).await?;
-    let encrypted_storage = if commits {
+    let (encrypted_storage, files_ahead) = if commits {
         let ahead = match ahead.filter(|_| !own_save_may_land && checked_at.elapsed() < CHECKS_STAND) {
             Some(ahead) if state.commits.last_block(req.seal_id).await? == ahead.saved => Some(ahead.access),
             _ => None,
         };
         storage_for_boot(state, req.seal_id, owner, ahead, later, &sealer).await?
     } else {
-        None
+        (None, false)
     };
     let commit_block = last_save_is_in(state, req.seal_id, own_save_may_land).await?;
     let first_data = first_data_kept_for(state, &d).await;
@@ -569,6 +569,7 @@ async fn provision(
         last_word,
         owner: d.agent_id.is_some().then_some(owner),
         first_data,
+        files_ahead,
         encrypted_status_binding,
         hybrid_data_keys: state.cfg.pq_data_keys_enabled && encrypted_pq_root.is_some(),
         encrypted_pq_root,
@@ -876,7 +877,7 @@ async fn storage_for_boot(
     ahead: Option<StorageAccess>,
     has_a_disk: bool,
     sealer: &Sealer<'_>,
-) -> ApiResult<Option<alloy::primitives::Bytes>> {
+) -> ApiResult<(Option<alloy::primitives::Bytes>, bool)> {
     let access = match ahead {
         Some(access) => Some(access),
         None => state
@@ -892,16 +893,17 @@ async fn storage_for_boot(
             })?,
     };
     let Some(mut access) = access else {
-        return Ok(None);
+        return Ok((None, false));
     };
     if has_a_disk {
         access.files.clear();
     }
     let document = serde_json::to_vec(&access).map_err(|e| ApiError::internal(e.to_string()))?;
-    sealer
+    let sealed = sealer
         .seal(hybrid_kem::CONTEXT_PROVISION_STORAGE, &document)
-        .map(Some)
-        .map_err(|e| ApiError::internal(e.to_string()))
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let files_ahead = !has_a_disk && state.storage.read_ahead(seal_id, &access);
+    Ok((Some(sealed), files_ahead))
 }
 
 async fn credentials_for_boot(state: &AppState, seal_id: SealId) -> Option<Vec<u8>> {
@@ -1376,19 +1378,23 @@ pub(crate) mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn only_a_new_disk_is_told_which_files_to_read() {
-        use attestor_shared::agent_storage::FileToRead;
+        use attestor_shared::agent_storage::{mocks::StorageCall, FileToRead};
         let (mut state, repo, seal) = setup(None).await;
         let (chain, storage) = (Arc::new(MockChain::new()), MockAgentStorage::new());
         chain.updates.allowed.store(true, std::sync::atomic::Ordering::SeqCst);
         (state.chain, state.storage) = (chain, storage.clone());
-        let files = vec![FileToRead { hash: B256::repeat_byte(3), size: 700 }];
+        let files = vec![FileToRead { account: "one".into(), hash: B256::repeat_byte(3), size: 700 }];
         *storage.boot.lock().unwrap() = Some(StorageAccess { files: files.clone(), ..some_storage() });
         for (req, told) in [(first(&repo, seal).await, Some(files)), (later(&repo, seal).await, None)] {
             let resp = call(&state, req).await.unwrap();
+            assert_eq!(resp.files_ahead, told.is_some(), "only then does it ask for them here");
             let sealed = decrypt(&state, &resp.encrypted_storage.unwrap(), CONTAINER_PRIV);
             let access: serde_json::Value = serde_json::from_slice(&sealed).unwrap();
             assert_eq!(access.get("files"), told.map(|files| serde_json::json!(files)).as_ref());
         }
+        let begun = |call: &StorageCall| matches!(call, StorageCall::ReadAhead(..));
+        let begun: Vec<_> = storage.calls().into_iter().filter(begun).collect();
+        assert_eq!(begun, [StorageCall::ReadAhead(seal, vec![B256::repeat_byte(3)])]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1523,7 +1529,7 @@ pub(crate) mod tests {
             repo.set_agent_id(seal, alloy::primitives::U256::from(7u64)).await.unwrap();
             let s = saving(&mut state, seal);
             let with = |size| StorageAccess {
-                files: vec![FileToRead { hash: B256::repeat_byte(3), size }],
+                files: vec![FileToRead { account: "one".into(), hash: B256::repeat_byte(3), size }],
                 ..some_storage()
             };
             *s.storage.boot.lock().unwrap() = Some(with(1));

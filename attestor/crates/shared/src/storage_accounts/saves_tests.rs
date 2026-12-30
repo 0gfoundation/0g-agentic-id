@@ -6,7 +6,7 @@ use super::rows::MemoryStorageStore;
 use super::tests::{settings, KEYS};
 use super::AccountStorage;
 use crate::account_service::mocks::MockAccountService;
-use crate::agent_storage::{AgentStorage as _, CardStanding, OwnersOnChain, StorageError};
+use crate::agent_storage::{AgentStorage as _, CardStanding, OwnersOnChain, StorageError, Whose};
 use crate::commits::{
     AgentCommit, CommitStore as _, FilesOnChain, InMemoryCommitStore, Outcome, Submitted,
 };
@@ -208,6 +208,46 @@ async fn an_agent_in_order_is_asked_about_everything_at_once() {
 
     attestor.service.hand_back(&card);
     assert!(attestor.storage.ready(AGENT, WANG).await.is_err(), "the card is what counts");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_clone_in_order_is_asked_about_its_source_s_files_at_the_same_time() {
+    let attestor = attestor();
+    attestor.knows(AGENT, Some(5), WANG, None);
+    let (source, paid) = attestor.has_a_card_of(AGENT, WANG).await;
+    attestor.saves(AGENT, &["persona"], &[("persona", &source, MB)], 7).await;
+    attestor.knows(CLONE, None, LI, Some(AGENT));
+    attestor.has_a_card_of(CLONE, LI).await;
+    let made = attestor.service.calls().len();
+    attestor.storage.ready(CLONE, LI).await.unwrap();
+    let asked = attestor.service.calls()[made..].to_vec();
+    assert_eq!(asked.len(), 4, "the cards, a key for the source's files, both keys: {asked:?}");
+
+    let takes = std::time::Duration::from_millis(400);
+    *attestor.chain.answers_after.lock().unwrap() = takes / 2;
+    attestor.service.slow_down("cards", takes * 2);
+    attestor.service.slow_down("standing", takes);
+    for (resumes, questions) in [(false, 3), (true, 2)] {
+        let before = attestor.service.calls().len();
+        let began = tokio::time::Instant::now();
+        match resumes {
+            true => attestor.storage.ready_to_resume(CLONE, LI).await.unwrap(),
+            false => attestor.storage.ready(CLONE, LI).await.unwrap(),
+        }
+        assert!(began.elapsed() < takes * 9 / 4, "{:?}", began.elapsed());
+        let asked = attestor.service.calls()[before..].to_vec();
+        assert_eq!(asked.len(), questions, "each once: {asked:?}");
+    }
+
+    attestor.service.hand_back(&paid);
+    assert!(
+        matches!(
+            attestor.storage.ready(CLONE, LI).await,
+            Err(StorageError::Refused { whose: Whose::Agent(AGENT), .. })
+        ),
+        "nobody pays for the source's files any more"
+    );
+    attestor.storage.ready_to_resume(CLONE, LI).await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]

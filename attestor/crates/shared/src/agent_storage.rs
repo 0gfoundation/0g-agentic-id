@@ -8,10 +8,11 @@
 //! invites the agent to move at its next boot. Whoever has neither is asked
 //! for nothing.
 
-pub use crate::account_service::Deletion;
+pub use crate::account_service::{Deletion, StoredFile};
 use crate::types::SealId;
 use alloy::primitives::{Address, B256};
 use async_trait::async_trait;
+use futures::stream::BoxStream;
 use serde::Serialize;
 use std::collections::HashMap;
 
@@ -107,8 +108,16 @@ pub struct StorageAccess {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct FileToRead {
+    pub account: String,
     pub hash: B256,
     pub size: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileAhead {
+    pub account: String,
+    pub hash: B256,
+    pub file: StoredFile,
 }
 
 const MOST_FILES_NAMED: usize = 512;
@@ -118,6 +127,7 @@ pub fn files_to_read(files: &[AgentFile]) -> Vec<FileToRead> {
     let mut named: Vec<_> = files
         .iter()
         .map(|f| FileToRead {
+            account: f.account.clone(),
             hash: f.hash,
             size: f.size,
         })
@@ -295,6 +305,14 @@ pub trait AgentStorage: Send + Sync {
         agent: SealId,
         owner: Address,
     ) -> Result<Option<StorageAccess>, StorageError>;
+
+    fn read_ahead(&self, _agent: SealId, _access: &StorageAccess) -> bool {
+        false
+    }
+
+    fn files_ahead(&self, _agent: SealId) -> Option<BoxStream<'static, FileAhead>> {
+        None
+    }
 
     /// What `reader` needs to read everything that `source` has stored, with
     /// keys made for the owner that `reader` has now. None when nothing of it
@@ -492,6 +510,7 @@ mod tests {
                 key: B256::repeat_byte(2),
             }],
             files: vec![FileToRead {
+                account: "01a2aca3-507e-7766-93af-0bffe322d384".into(),
                 hash: B256::repeat_byte(3),
                 size: 700,
             }],
@@ -513,7 +532,11 @@ mod tests {
                 "account": "01a2aca3-507e-7766-93af-0bffe322d385",
                 "key": format!("0x{}", "02".repeat(32)),
             }],
-            "files": [{ "hash": format!("0x{}", "03".repeat(32)), "size": 700 }],
+            "files": [{
+                "account": "01a2aca3-507e-7766-93af-0bffe322d384",
+                "hash": format!("0x{}", "03".repeat(32)),
+                "size": 700,
+            }],
         });
         assert_eq!(serde_json::to_value(&access).unwrap(), told);
         access.write = None;

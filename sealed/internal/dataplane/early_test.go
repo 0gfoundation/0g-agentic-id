@@ -3,6 +3,7 @@ package dataplane
 import (
 	"bytes"
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -38,8 +39,8 @@ func downloads(t *testing.T, h common.Hash, want []byte) {
 func TestParseStorage_TakesTheFilesItIsTold(t *testing.T) {
 	a, b := strings.Repeat("0a", 32), strings.Repeat("0b", 32)
 	for told, want := range map[string]int{
-		`,"files":[{"hash":"0x` + a + `","size":7},{"hash":"0x` + b + `","size":0}]`: 2,
-		`,"files":[{"hash":"0x` + a + `","size":-7},{"hash":"not one","size":3}]`:    0,
+		`,"files":[{"hash":"0x` + a + `","size":7,"account":"a"},{"hash":"0x` + b + `","size":0}]`: 2,
+		`,"files":[{"hash":"0x` + a + `","size":-7},{"hash":"not one","size":3}]`:                  0,
 		`,"files":{"0x` + a + `":7}`: 0,
 		``:                           0,
 	} {
@@ -47,7 +48,7 @@ func TestParseStorage_TakesTheFilesItIsTold(t *testing.T) {
 		if err != nil || len(v.Files) != want {
 			t.Fatalf("%s: %+v, %v", told, v, err)
 		}
-		if want > 0 && (v.Files[0].Size != 7 || v.Files[0].Hash != common.HexToHash(a)) {
+		if want > 0 && (v.Files[0].Size != 7 || v.Files[0].Hash != common.HexToHash(a) || v.Files[0].Account != "a" || v.Files[1].Account != "") {
 			t.Fatalf("%+v", v.Files)
 		}
 	}
@@ -59,7 +60,7 @@ func TestDownload_TakesWhatWasReadEarly(t *testing.T) {
 	h1, h2, h3 := r.put("mine", one), r.put("former", two), r.put("mine", late)
 	v = names(v, h1, h2, h1)
 	UseV2(&v)
-	ReadEarly()
+	ReadEarly(nil)
 	defer DropEarly()
 	eventually(t, "both are read", func() bool { return r.called("download") == 2 })
 	downloads(t, h1, one)
@@ -87,7 +88,7 @@ func TestDownload_ReadsAgainWhatCouldNotBeReadEarly(t *testing.T) {
 	v = names(v, h, common.Hash{1})
 	r.hotStatus, r.hotRefuse = 401, &relaywire.Error{Code: "Unauthenticated", Reason: "ACCOUNT", AccountReason: "key_unknown"}
 	UseV2(&v)
-	ReadEarly()
+	ReadEarly(nil)
 	defer DropEarly()
 	eventually(t, "both were tried", func() bool { return r.called("ticket") == 2 })
 	r.mu.Lock()
@@ -111,7 +112,7 @@ func TestReadEarly_LeavesOutWhatIsTooMuchAndWhatWasAskedForMeanwhile(t *testing.
 	}
 	UseV2(&v)
 	r.mu.Lock()
-	ReadEarly()
+	ReadEarly(nil)
 	last := v.Files[len(v.Files)-1].Hash
 	time.Sleep(50 * time.Millisecond)
 	if _, ok := takeEarly(context.Background(), last); ok {
@@ -134,7 +135,7 @@ func TestDropEarly_KeepsNothingAndNobodyWaiting(t *testing.T) {
 	v = names(v, h)
 	UseV2(&v)
 	r.mu.Lock()
-	ReadEarly()
+	ReadEarly(nil)
 	time.Sleep(20 * time.Millisecond)
 	got := make(chan bool)
 	go func() {
@@ -153,11 +154,163 @@ func TestDropEarly_KeepsNothingAndNobodyWaiting(t *testing.T) {
 	}
 	r.mu.Unlock()
 	downloads(t, h, data)
-	ReadEarly()
+	ReadEarly(nil)
 	DropEarly()
 	early.Lock()
 	defer early.Unlock()
 	if early.reads != nil || early.end != nil {
 		t.Fatal("something is kept")
 	}
+}
+
+func handsOver(files ...FileAhead) Ahead {
+	return func(_ context.Context, take func(FileAhead)) error {
+		for _, f := range files {
+			take(f)
+		}
+		return nil
+	}
+}
+
+func TestReadEarly_TakesWhatTheAttestorHandsOver(t *testing.T) {
+	r, v := v2World(t, "former")
+	one, two, late := blob(t, 300), blob(t, 0), blob(t, 500)
+	h1, h2, h3 := r.put("mine", one), r.put("former", two), r.put("former", late)
+	v = names(v, h1, h2, h3)
+	v.Files[2].Account = "former"
+	UseV2(&v)
+	ReadEarly(handsOver(
+		FileAhead{Hash: h2, Account: "former", Chunk: fakeChunk, Body: two},
+		FileAhead{Hash: h1, Account: "mine", Chunk: fakeChunk, Body: one},
+		FileAhead{Hash: common.Hash{9}, Account: "mine", Chunk: fakeChunk, Body: one},
+	))
+	defer DropEarly()
+	eventually(t, "what was left out is read from the storage", func() bool { return r.called("download") == 1 })
+	downloads(t, h1, one)
+	downloads(t, h2, two)
+	downloads(t, h3, late)
+	if tickets, read := r.called("ticket"), r.called("download"); tickets != 1 || read != 1 {
+		t.Fatalf("%d tickets, %d downloads: the key of the file's account is the first one tried", tickets, read)
+	}
+	for h, want := range map[common.Hash]string{h1: "mine", h2: "former", h3: "former"} {
+		if a, ok := AccountOf(h); !ok || a != want {
+			t.Fatalf("AccountOf(%s) = %q, %v", h, a, ok)
+		}
+	}
+}
+
+func TestReadEarly_TakesNothingButTheFileItself(t *testing.T) {
+	data := []byte("the file")
+	for what, change := range map[string]func(f *FileAhead){
+		"other bytes":            func(f *FileAhead) { f.Body = []byte("the fill") },
+		"a part of it":           func(f *FileAhead) { f.Body = f.Body[:3] },
+		"another chunk size":     func(f *FileAhead) { f.Chunk = 2 * fakeChunk },
+		"no chunk size":          func(f *FileAhead) { f.Chunk = 0 },
+		"a chunk size below 0":   func(f *FileAhead) { f.Chunk = -1 },
+		"a chunk size too large": func(f *FileAhead) { f.Chunk = 1 << 40 },
+		"an account not told":    func(f *FileAhead) { f.Account = "another" },
+	} {
+		t.Run(what, func(t *testing.T) {
+			r, v := v2World(t)
+			h := r.put("mine", data)
+			v = names(v, h)
+			UseV2(&v)
+			f := FileAhead{Hash: h, Account: "mine", Chunk: fakeChunk, Body: data}
+			change(&f)
+			ReadEarly(handsOver(f))
+			defer DropEarly()
+			downloads(t, h, data)
+			if n := r.called("download"); n != 1 {
+				t.Fatalf("%d downloads", n)
+			}
+			if a, _ := AccountOf(h); a != "mine" {
+				t.Fatalf("AccountOf = %q", a)
+			}
+		})
+	}
+}
+
+func TestReadEarly_WhoWaitsReadsItselfWhenTheAttestorBreaksOff(t *testing.T) {
+	r, v := v2World(t)
+	waited, idle := blob(t, 300), blob(t, 400)
+	h1, h2 := r.put("mine", waited), r.put("mine", idle)
+	v = names(v, h1, h2)
+	UseV2(&v)
+	broke := make(chan struct{})
+	ReadEarly(func(ctx context.Context, take func(FileAhead)) error {
+		<-broke
+		return errors.New("it broke off")
+	})
+	defer DropEarly()
+	got := make(chan bool)
+	go func() {
+		_, ok := takeEarly(context.Background(), h1)
+		got <- ok
+	}()
+	eventually(t, "somebody waits", func() bool { early.Lock(); defer early.Unlock(); return early.reads[h1] == nil })
+	select {
+	case <-got:
+		t.Fatal("it did not wait for the attestor")
+	case <-time.After(30 * time.Millisecond):
+	}
+	if n := r.called("ticket"); n != 0 {
+		t.Fatalf("%d tickets while the attestor still answers", n)
+	}
+	close(broke)
+	select {
+	case ok := <-got:
+		if ok {
+			t.Fatal("it was given a file that never came")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("somebody still waits")
+	}
+	eventually(t, "the other is read from the storage", func() bool { return r.called("download") == 1 })
+	downloads(t, h2, idle)
+	downloads(t, h1, waited)
+	if n := r.called("download"); n != 2 {
+		t.Fatalf("%d downloads", n)
+	}
+}
+
+func TestDropEarly_EndsWhatTheAttestorSends(t *testing.T) {
+	r, v := v2World(t)
+	data := blob(t, 300)
+	h := r.put("mine", data)
+	v = names(v, h, common.Hash{1})
+	UseV2(&v)
+	ended := make(chan struct{})
+	ReadEarly(func(ctx context.Context, take func(FileAhead)) error {
+		defer close(ended)
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	got := make(chan bool)
+	go func() {
+		_, ok := takeEarly(context.Background(), h)
+		got <- ok
+	}()
+	eventually(t, "somebody waits", func() bool { early.Lock(); defer early.Unlock(); return early.reads[h] == nil })
+	DropEarly()
+	for _, ch := range []<-chan struct{}{ended, asSignal(got)} {
+		select {
+		case <-ch:
+		case <-time.After(5 * time.Second):
+			t.Fatal("something goes on after the end")
+		}
+	}
+	time.Sleep(20 * time.Millisecond)
+	if n := r.called("ticket"); n != 0 {
+		t.Fatalf("%d tickets after the end", n)
+	}
+	downloads(t, h, data)
+}
+
+func asSignal(got <-chan bool) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		<-got
+		close(done)
+	}()
+	return done
 }

@@ -132,6 +132,7 @@ pub async fn handle(
             sandbox_envelope: req.sandbox_envelope,
         })
         .await?;
+    super::files::begin_to_read(&state, req.seal_id, principal.owner);
     laps.lap("checks");
     tracing::info!(seal_id = ?req.seal_id, ms = %laps, "reset accepted");
     Ok((StatusCode::ACCEPTED, Json(json!({"accepted": true}))))

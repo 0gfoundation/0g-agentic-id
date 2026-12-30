@@ -2389,6 +2389,204 @@ async fn a_delete_goes_by_the_storage_services_clock() {
     assert_eq!((seen.len(), seen[1]), (2, server_time));
 }
 
+#[test]
+fn a_read_is_signed_as_the_storage_sdk_signs_it() {
+    let digest = files::read_digest(payouts(), 16602, a_hash(), 1798190000);
+    assert_eq!(
+        hex::encode(digest),
+        "9446c03dfaffae7ba5f976074090efb93cbcc48106a0ab505f1b0ba4e1331cce"
+    );
+    assert_eq!(
+        standing::standing_signature(&[0x42; 32], &digest),
+        "0x5cdf211e96fe42b29fd328fb5d6ad9d61ce8251beba117b903ac815f2fbcc2b3404f22ee697d9205028627ebc88a6fd272c5838f916c630cf3789301fc64092500"
+    );
+}
+
+#[test]
+fn a_ticket_is_shown_to_nobody_on_the_way() {
+    for (url, taken) in [
+        ("https://hot-1.storage.test/v1/files/ab?ticket=t", true),
+        ("http://127.0.0.1:8080/v1/files/ab?ticket=t", true),
+        ("http://[::1]:8080/v1/files/ab?ticket=t", true),
+        ("http://localhost/v1/files/ab?ticket=t", true),
+        ("http://hot-1.storage.test/v1/files/ab?ticket=t", false),
+        ("http://10.0.0.7/v1/files/ab?ticket=t", false),
+        ("http://127.0.0.1.storage.test/ab?ticket=t", false),
+        ("file:///etc/passwd", false),
+        ("ab?ticket=t", false),
+        ("", false),
+    ] {
+        assert_eq!(files::safe_address(url).is_some(), taken, "{url}");
+    }
+}
+
+type Node = Box<dyn Fn() -> Reaction + Send + Sync>;
+
+const CONTENT: &[u8] = b"sealed bytes";
+
+fn storage_rig(ticket: Option<(u16, String)>, node: Node) -> Rig {
+    let asked = format!("/v1/hot/{}", "ab".repeat(32));
+    let over: Override = Box::new(move |r| {
+        if r.path.starts_with("/node/") {
+            return Some(node());
+        }
+        assert_eq!((r.method.as_str(), &r.path), ("POST", &asked));
+        let (status, body) = ticket.clone().unwrap_or_else(|| {
+            let url = format!("http://{}/node/v1/files/ab?ticket=secret", r.headers["host"]);
+            (200, a_ticket(&url, CONTENT.len()))
+        });
+        let body = body.into_bytes();
+        Some(Reaction::Answer { status, body })
+    });
+    rig_with(Arc::new(Fake {
+        routes: Mutex::new(HashMap::new()),
+        over: Some(over),
+        verifies: AtomicUsize::new(0),
+    }))
+}
+
+fn a_ticket(url: &str, size: usize) -> String {
+    format!(
+        r#"{{"url":"{url}","ticket":"secret","providerId":"7","fileSize":{size},"maxBytes":{},"chunkSize":1048576,"expiresAt":1798190600}}"#,
+        4 * size
+    )
+}
+
+fn the_file() -> Node {
+    Box::new(|| Reaction::Answer {
+        status: 200,
+        body: CONTENT.to_vec(),
+    })
+}
+
+#[tokio::test]
+async fn a_file_is_read_from_the_node_its_ticket_names() {
+    let rig = storage_rig(None, the_file());
+    let service = standing_service(&rig.server.url);
+    let said = service.inner.read_file(&[0x42; 32], a_hash(), 12).await;
+    let file = said.unwrap().expect("it is there");
+    assert_eq!((&file.bytes[..], file.chunk_size), (CONTENT, 1 << 20));
+    let requests = rig.server.requests.lock().unwrap();
+    let [ask, read] = &requests[..] else {
+        panic!("{requests:?}");
+    };
+    let signed_at: u64 = ask.headers["x-0g-signed-at"].parse().unwrap();
+    assert!(signed_at.abs_diff(unix_now() as u64) <= 60);
+    let digest = files::read_digest(payouts(), 16602, a_hash(), signed_at);
+    assert_eq!(
+        ask.headers["x-0g-signature"],
+        standing::standing_signature(&[0x42; 32], &digest)
+    );
+    assert!(!ask.headers.contains_key("authorization"));
+    assert_eq!(ask.body, b"{}");
+    assert_eq!(
+        (read.method.as_str(), read.path.as_str()),
+        ("GET", "/node/v1/files/ab?ticket=secret")
+    );
+    assert!(!read.headers.keys().any(|name| name.starts_with("x-0g-")));
+}
+
+#[tokio::test]
+async fn a_file_that_cannot_be_read_is_none_or_an_error_without_the_ticket() {
+    let unavailable = |why: &str| {
+        Err(AccountError::Unavailable {
+            op: "read_file",
+            why: why.into(),
+        })
+    };
+    let answer = |status: u16, body: &'static [u8]| -> Node {
+        Box::new(move || Reaction::Answer {
+            status,
+            body: body.to_vec(),
+        })
+    };
+    let flat = |code: &str, reason: &str, word: &str| {
+        format!(
+            r#"{{"code":"{code}","reason":"{reason}","message":"m","retry":false,"accountReason":"{word}"}}"#
+        )
+    };
+    let cases: Vec<(Option<(u16, String)>, Node, _)> = vec![
+        (Some((404, flat("NotFound", "", ""))), the_file(), Ok(None)),
+        (
+            Some((402, flat("FailedPrecondition", "ACCOUNT", "no_funds"))),
+            the_file(),
+            Err(AccountError::Refused {
+                op: "read_file",
+                code: "no_funds".into(),
+            }),
+        ),
+        (
+            Some((503, flat("Unavailable", "NO_HOT_NODE", ""))),
+            the_file(),
+            unavailable("status 503"),
+        ),
+        (
+            Some((404, "<html>".into())),
+            the_file(),
+            unavailable("status 404"),
+        ),
+        (
+            Some((200, "{}".into())),
+            the_file(),
+            unavailable("the answer cannot be read"),
+        ),
+        (
+            Some((200, a_ticket("https://127.0.0.1:9/x?ticket=secret", 13))),
+            the_file(),
+            unavailable("the file is larger than it was said to be"),
+        ),
+        (
+            Some((200, a_ticket("http://storage.test/x?ticket=secret", 12))),
+            the_file(),
+            unavailable("the ticket names no https address"),
+        ),
+        (
+            Some((200, a_ticket("https://127.0.0.1:9/x?ticket=secret", 12))),
+            the_file(),
+            unavailable("cannot be reached"),
+        ),
+        (
+            None,
+            answer(401, b"{}"),
+            unavailable("a storage node: status 401"),
+        ),
+        (
+            None,
+            answer(200, b"sealed bytes and more"),
+            unavailable("a storage node sent more than the file"),
+        ),
+        (
+            None,
+            answer(200, b"sealed"),
+            unavailable("a storage node sent less than the file"),
+        ),
+        (
+            None,
+            Box::new(|| Reaction::Cut),
+            unavailable("the answer broke off"),
+        ),
+        (
+            None,
+            Box::new(|| Reaction::Redirect {
+                to: "http://127.0.0.1:9/".into(),
+            }),
+            unavailable("a storage node: status 302"),
+        ),
+        (
+            None,
+            Box::new(|| Reaction::Hang),
+            unavailable("no answer in time"),
+        ),
+    ];
+    for (ticket, node, wanted) in cases {
+        let rig = storage_rig(ticket.clone(), node);
+        let service = standing_service(&rig.server.url);
+        let said = service.inner.read_file(&[0x42; 32], a_hash(), 12).await;
+        assert!(!format!("{said:?}").contains("secret"), "{said:?}");
+        assert_eq!(said, wanted, "{ticket:?}");
+    }
+}
+
 #[tokio::test]
 async fn standing_takes_a_page_that_is_missing_for_no_answer() {
     let body = r#"{"code":"NotFound","reason":"","message":"no such route","retry":false}"#;

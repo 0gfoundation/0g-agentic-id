@@ -1577,6 +1577,8 @@ pub struct ProvisionResponse {
     pub owner: Option<Address>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub first_data: Vec<B256>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub files_ahead: bool,
     /// ECIES-encrypted `{"token":"<64 lowercase hex>"}`: the opaque per-boot
     /// status token. The attestor stores only its SHA-256.
     pub encrypted_status_binding: Bytes,

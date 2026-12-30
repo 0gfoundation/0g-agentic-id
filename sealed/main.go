@@ -259,7 +259,11 @@ func runMainPipeline(cfg *config.Bootstrap, adapter manager.Adapter, agent *stat
 		dataplane.Kept(prov.FirstData, firstDataFrom(cfg.AttestorURL))
 	}
 	if _, own := ownRecord(cfg.Attestation.SealID, prov.Owner); !own {
-		dataplane.ReadEarly()
+		var ahead dataplane.Ahead
+		if prov.FilesAhead {
+			ahead = filesFrom(cfg.AttestorURL, cfg.Attestation.SealID, prov.StatusToken, agentSealPriv)
+		}
+		dataplane.ReadEarly(ahead)
 		defer dataplane.DropEarly()
 	}
 

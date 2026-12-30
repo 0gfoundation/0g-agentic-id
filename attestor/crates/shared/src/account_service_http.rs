@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 mod calls;
+mod files;
 mod session;
 mod standing;
 #[cfg(test)]
@@ -183,6 +184,18 @@ impl AccountService for HttpAccountService {
         hash: alloy::primitives::B256,
     ) -> Result<Deletion, crate::account_service::AccountError> {
         self.inner.delete_file(private_key, hash).await
+    }
+
+    async fn read_file(
+        &self,
+        private_key: &[u8; 32],
+        hash: alloy::primitives::B256,
+        most_bytes: u64,
+    ) -> Result<
+        Option<crate::account_service::StoredFile>,
+        crate::account_service::AccountError,
+    > {
+        self.inner.read_file(private_key, hash, most_bytes).await
     }
 
     async fn notices_ready(&self) -> Result<bool, crate::account_service::AccountError> {

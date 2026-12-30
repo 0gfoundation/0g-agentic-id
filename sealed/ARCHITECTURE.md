@@ -160,9 +160,13 @@ once from 0G Storage v2 and 8 from v1, with at most 32 MB waiting. What is
 written, and that it fits its hash, is decided as before, one file after another.
 A new container is told in `encrypted_storage` which files the agent's newest
 version consists of (`files`), and fetches those as soon as it has the keys, up to
-32 at once, while the chain is still being read (`internal/dataplane/early.go`);
-one that does not come that way is read as the others are. That list decides
-nothing: which files there are, the chain says.
+32 at once, while the chain is still being read (`internal/dataplane/early.go`).
+With `files_ahead: true` in the answer the attestor has begun to read them before
+the container was there, and hands them over in one stream (`POST /agent/files`,
+`filesahead.go`), signed for by agentSeal; each has to fit its hash, and one that
+does not come, or does not fit, is read from the storage. A file that comes
+neither way is read as the others are. That list decides nothing: which files
+there are, the chain says.
 The first data of a new agent and of its clones comes from the attestor while the
 storage does not have it yet (`first_data` in its answer, `firstdata.go`); it has
 to have the root the chain names. When the attestor does not hand it over, the
@@ -621,7 +625,7 @@ Reusing StoragePtrs is the performance-critical step: an unchanged 5MB skill sho
 `/provision` decides which storage the agent writes, on every boot. With
 `encrypted_storage` it is v2: `{"version": 1, "relayer", "chain_id", "payouts",
 "write": {"account", "key", "max_bytes", "held_bytes"}, "read": [{"account",
-"key"}], "files": [{"hash", "size"}]}` (`files` only for a new container), sealed
+"key"}], "files": [{"account", "hash", "size"}]}` (`files` only for a new container), sealed
 to the container key. Without the field it is v1. sealed asks
 nobody else and has no switch of its own. The keys are made by the attestor for
 this agent and its storage account: `write` uploads and reads, a `read` key only

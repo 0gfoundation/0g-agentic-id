@@ -115,6 +115,18 @@ pub enum Deletion {
     NotServed(String),
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub struct StoredFile {
+    pub bytes: bytes::Bytes,
+    pub chunk_size: u64,
+}
+
+impl std::fmt::Debug for StoredFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "StoredFile({} bytes)", self.bytes.len())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AccountError {
     /// The address belongs to a key already, of this account or of another
@@ -202,6 +214,18 @@ pub trait AccountService: Send + Sync {
         private_key: &[u8; 32],
         hash: B256,
     ) -> Result<Deletion, AccountError>;
+
+    async fn read_file(
+        &self,
+        _private_key: &[u8; 32],
+        _hash: B256,
+        _most_bytes: u64,
+    ) -> Result<Option<StoredFile>, AccountError> {
+        Err(AccountError::Unavailable {
+            op: "read_file",
+            why: "it hands out no files".into(),
+        })
+    }
 
     /// Whether the notices user has its e-mail address now. Without one no
     /// agent can store anything.

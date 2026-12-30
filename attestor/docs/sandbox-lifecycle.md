@@ -151,6 +151,12 @@ What an owner gives an agent at the deploy (persona, skills) is encrypted and wr
 - **Meanwhile the attestor serves it.** `/provision` names the files (`first_data`) and `GET /first-data/<root>` hands them out, to the agent and to its clones. So a start, a reset and a clone do not wait for the storage. sealed checks what it gets against the hash on chain.
 - **A row goes** a day after the storage has the file, and after 30 days when no agent came of the deploy. A later try of that deploy keeps the data again.
 
+## Files read ahead
+The files of an agent with a storage account of its own are in 0G Storage v2, and a new container needs all of them. The attestor begins to read them when it accepts a reset, or a start that makes a new sandbox. It keeps them in memory, encrypted to the agent as they are in the storage.
+- **The container asks for them in one request.** `/provision` says `files_ahead: true`, and `POST /agent/files` hands the files out in the order in which they are ready. Only the container of the current boot gets them: it signs with its agentSeal over the status token of that boot.
+- **It only saves time.** The container checks each file against its hash. A file that is missing or wrong, and every file after a restart of the attestor, it reads from the storage itself.
+- **The limits:** 128 MiB for all agents together, 32 files of one agent at a time, 3 minutes. An agent that does not fit is not read ahead.
+
 ## Known limits
 - A create that the provider accepted, but whose answer never reached the attestor, leaves a sandbox nobody knows. The window is the time between the provider's answer and the record of it. Its container never gets the agent's key. Ending it needs a list of sandboxes by agent from the provider.
 - The owner's signed request is valid for a few minutes (3 in the SDK). A reset or start that first had to store data or mint can outlive it. The identity is complete then, and the owner sends the request again.
@@ -442,6 +448,15 @@ agent 算作睡着，所有者看到的是启动。只有 provider 以 400 拒�
 - **这期间由认证器提供。** `/provision` 列出这些文件（`first_data`），`GET /first-data/<root>` 把它们
   交给这个 agent 和它的克隆。所以启动、重置和克隆都不等存储。sealed 按链上的哈希核对拿到的内容。
 - **行的去留：** 存储能提供这个文件一天后删除；部署最终没有产生 agent 的，30 天后删除，之后再重试那次部署会重新保管。
+
+## 提前读好的文件
+
+有自己存储账户的 agent，文件都在 0G Storage v2 里，新容器需要其中的每一个。认证器一接受重置
+（或会新建沙箱的启动），就开始从存储读这些文件，放在内存里；内容和存储里一样，是加密给这个 agent 的。
+- **容器用一次请求取走。** `/provision` 回答 `files_ahead: true`，`POST /agent/files` 按读好的先后
+  交出文件。只有当前这次启动的容器拿得到：它用 agentSeal 对这次启动的状态令牌签名。
+- **它只省时间。** 容器按哈希核对每个文件。缺的、不对的，以及认证器重启之后的全部文件，容器自己去存储读。
+- **上限：** 所有 agent 合计 128 MiB，一个 agent 同时读 32 个，保留 3 分钟。放不下的 agent 不提前读。
 
 ## 已知局限
 

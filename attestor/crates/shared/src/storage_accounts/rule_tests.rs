@@ -568,6 +568,27 @@ async fn a_refusal_from_before_the_cards_were_read_is_not_the_last_word() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_early_refusal_of_a_source_s_key_is_asked_about_again() {
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::new();
+    let files = MockAgentFiles::new();
+    let (agent, source) = (SealId::repeat_byte(0x4a), SealId::repeat_byte(0x4b));
+    let account =
+        an_agent_in_order(store.clone(), service.clone(), files.clone(), agent, LI).await;
+    let theirs =
+        an_agent_in_order(store.clone(), service.clone(), files.clone(), source, LI).await;
+    files.stores_in(agent, &[&account, &theirs]);
+    world(store.clone(), service.clone(), files.clone()).ready(agent, LI).await.unwrap();
+    let known = tokio::time::Instant::now() + Duration::from_secs(4);
+    let storage = world_over(store, hears_later(service.clone(), known, "sponsor_cap"), files, None);
+    service.slow_down("cards", Duration::from_millis(2_600));
+    storage
+        .ready(agent, LI)
+        .await
+        .expect("the storage service hears of the new amount while the start waits");
+}
+
+#[tokio::test(start_paused = true)]
 async fn all_questions_about_a_key_together_end_after_five_seconds() {
     let service = MockAccountService::new();
     let store = MemoryStorageStore::new();

@@ -21,6 +21,7 @@ pub enum StorageCall {
     Ready(SealId, Address),
     ReadyToResume(SealId, Address),
     ForBoot(SealId, Address),
+    ReadAhead(SealId, Vec<B256>),
     ForMerge {
         source: SealId,
         reader: SealId,
@@ -46,6 +47,7 @@ pub struct MockAgentStorage {
     pub not_served: Mutex<HashMap<String, String>>,
     /// The files whose deletion is never answered.
     pub silent: Mutex<HashSet<B256>>,
+    pub ahead: Mutex<HashMap<SealId, Vec<FileAhead>>>,
     refusals: Mutex<HashMap<&'static str, StorageError>>,
     takes: Mutex<HashMap<&'static str, Duration>>,
     calls: Mutex<Vec<StorageCall>>,
@@ -75,6 +77,7 @@ impl MockAgentStorage {
             cleaners: Default::default(),
             not_served: Default::default(),
             silent: Default::default(),
+            ahead: Default::default(),
             refusals: Default::default(),
             takes: Default::default(),
             calls: Default::default(),
@@ -163,6 +166,21 @@ impl AgentStorage for MockAgentStorage {
     async fn ready_to_resume(&self, agent: SealId, owner: Address) -> Result<(), StorageError> {
         self.take("ready_to_resume", StorageCall::ReadyToResume(agent, owner))
             .await
+    }
+
+    fn read_ahead(&self, agent: SealId, access: &StorageAccess) -> bool {
+        let hashes: Vec<B256> = access.files.iter().map(|f| f.hash).collect();
+        let any = !hashes.is_empty();
+        self.calls
+            .lock()
+            .unwrap()
+            .push(StorageCall::ReadAhead(agent, hashes));
+        any
+    }
+
+    fn files_ahead(&self, agent: SealId) -> Option<BoxStream<'static, FileAhead>> {
+        let files = self.ahead.lock().unwrap().remove(&agent)?;
+        Some(Box::pin(futures::stream::iter(files)))
     }
 
     async fn for_boot(

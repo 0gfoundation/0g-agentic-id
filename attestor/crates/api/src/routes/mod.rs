@@ -21,6 +21,7 @@ mod delegations_wire;
 mod deploy;
 mod deployment;
 mod deployments;
+mod files;
 mod first_data;
 mod lifecycle_auth;
 mod merge;
@@ -160,6 +161,7 @@ pub fn router(state: AppState) -> Router {
             "/agent/commit",
             post(commit::handle).layer(axum::extract::DefaultBodyLimit::max(commit::MOST_BYTES)),
         )
+        .route("/agent/files", post(files::handle))
         // GET and POST alike are owner-gated: the settings document is the
         // owner's, so it is not in any public tier and this is the only way
         // to read it.

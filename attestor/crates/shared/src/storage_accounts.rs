@@ -10,12 +10,15 @@ use alloy::primitives::Address;
 use sqlx::PgPool;
 use std::sync::Arc;
 
+mod ahead;
 mod checks;
 mod clean;
 mod rows;
 mod settle;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod ahead_tests;
 #[cfg(test)]
 mod clean_tests;
 #[cfg(test)]

@@ -211,6 +211,9 @@ pub async fn handle(
         }
     };
     state.jobs.submit(payload).await?;
+    if action == "create" {
+        super::files::begin_to_read(&state, req.seal_id, principal.owner);
+    }
     laps.lap("job");
     tracing::info!(seal_id = ?req.seal_id, ms = %laps, "start accepted");
 

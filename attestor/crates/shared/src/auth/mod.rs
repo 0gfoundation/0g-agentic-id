@@ -29,6 +29,7 @@ pub mod credentials;
 pub mod delegation;
 pub mod delegation_store;
 pub mod deploy;
+pub mod files;
 pub mod merge;
 pub mod operator;
 pub mod settings;

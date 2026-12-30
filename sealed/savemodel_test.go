@@ -1640,7 +1640,7 @@ func (w *modelWorld) boot(crash int, after bool) {
 	disk := w.disk
 	ended := w.run(gate, func() {
 		if rec, known := loadSynced(); !known || rec.SealID != w.sealID {
-			dataplane.ReadEarly()
+			dataplane.ReadEarly(nil)
 			defer dataplane.DropEarly()
 		}
 		var res *chainBootstrapResult
