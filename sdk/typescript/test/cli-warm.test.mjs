@@ -112,16 +112,21 @@ test('a warm-up asks only what everybody may ask and tells nothing about the own
   } finally { s.close(); }
 });
 
-test('on another network the kept connections are let go and new ones opened', async () => {
+test('on another network the kept connections are let go and new ones opened', async (t) => {
   const s = await server();
   try {
-    let network = '192.168.1.7', renewed = 0;
-    const warm = warmer(async () => [{ url: `${s.url}/health`, times: 1 }], () => network, () => { renewed += 1; });
+    t.mock.timers.enable({ apis: ['Date'] });
+    let network = '192.168.1.7', renewed = 0, looks = 0;
+    const warm = warmer(async () => [{ url: `${s.url}/health`, times: 1 }], () => { looks += 1; return network; }, () => { renewed += 1; });
     warm(); warm();
     await until(() => s.asked.length >= 1);
     assert.deepEqual([renewed, s.asked.length], [0, 1]);
     network = '10.0.0.3';
+    for (let key = 0; key < 500; key += 1) warm();
+    assert.deepEqual([looks, renewed], [1, 0], 'a paste asks for the network once');
+    t.mock.timers.tick(1_000);
     warm(); warm();
+    assert.equal(looks, 2);
     await until(() => s.asked.length >= 2);
     await new Promise((r) => setTimeout(r, 60));
     assert.deepEqual([renewed, s.asked.length], [1, 2]);

@@ -6958,7 +6958,7 @@ async function deployWizard(ag: AgenticID, attestorUrl: string, ask: (q: string)
     say(`minted agentId ${agentId} — offline (no container). Bring it online with: reset ${agentId}\n`);
     return null;
   }
-  say(`${minted ? '' : `minted agentId ${agentId} — `}waiting for the container (can take minutes; Esc stops waiting, not the deploy)…\n`);
+  say(`${minted ? '' : `minted agentId ${agentId} — `}waiting for the container (usually about 10 seconds; Esc stops waiting, not the deploy)…\n`);
   const r = await waitRunningInterruptible(irq, attestorUrl, dep.sealId, agentId, asked, asked && 'start');
   if (!r) { say(`the deploy goes on — enter it later with: use ${agentId}\n`); return null; } // Esc: only the wait ends
   if (apiKey) void ag.credentials.resyncModelKey(dep.sealId, { agentUrl: r.url }).catch(() => undefined);

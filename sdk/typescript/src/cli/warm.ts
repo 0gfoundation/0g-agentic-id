@@ -2,6 +2,7 @@ import { networkInterfaces } from 'node:os';
 
 const KEPT_MS = 55_000;
 const COLD_AFTER_MS = 50_000;
+const LOOK_AGAIN_MS = 1_000;
 const SLOT = Symbol.for('undici.globalDispatcher.1');
 
 export interface Place {
@@ -35,14 +36,18 @@ function addresses(): string {
 
 export function warmer(places: () => Promise<Place[]>, network: () => string = addresses, renew: () => unknown = keepConnections): () => void {
   let last = -Infinity;
+  let looked = Date.now();
   let here = network();
   return () => {
     const now = Date.now();
-    const at = network();
-    if (at !== here) {
-      here = at;
-      last = -Infinity;
-      renew();
+    if (Math.abs(now - looked) >= LOOK_AGAIN_MS) {
+      looked = now;
+      const at = network();
+      if (at !== here) {
+        here = at;
+        last = -Infinity;
+        renew();
+      }
     }
     if (now - last < COLD_AFTER_MS) return;
     last = now;
