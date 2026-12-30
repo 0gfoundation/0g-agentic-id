@@ -3669,11 +3669,12 @@ export function flushDroppedNote(): void {
  * view's (`use`): readline must not edit a line it does not show. `drop`
  * takes listeners out for good (readline's, once it is closed).
  */
-function routeKeys(stdin: NodeJS.ReadStream): { use(f: KeyFn | null): void; drop(fs: unknown[]): void } {
+export function routeKeys(stdin: NodeJS.ReadStream, onEach: () => void = () => undefined): { use(f: KeyFn | null): void; drop(fs: unknown[]): void } {
   let shell = stdin.listeners('keypress') as KeyFn[];
   stdin.removeAllListeners('keypress');
   let only: KeyFn | null = null;
   stdin.on('keypress', (s: string | undefined, key: InkKey | undefined) => {
+    onEach();
     // `false` from the one in use: the key goes on to the shell's listeners.
     if (only && only(s, key) !== false) return;
     for (const f of shell) f.call(stdin, s, key);
@@ -4359,12 +4360,11 @@ export async function run(ctx: CommandContext): Promise<void> {
     return placesOf(attestorUrl, ag ? await ag.attestorConfig().catch(() => null) : null);
   });
   process.stdin.on('keypress', (_s, key) => {
-    if (rl.terminal) warmUp();
     if (key?.name === 'escape') onEscape();
   });
   // One route for the keys on a terminal: the listeners above in their
   // order, or, while the Ink session view is up, the view alone.
-  const keys = rl.terminal ? routeKeys(process.stdin) : null;
+  const keys = rl.terminal ? routeKeys(process.stdin, warmUp) : null;
   rl.on('close', () => keys?.drop(rlKeys));
   const cancelWait = (): boolean => {
     if (!irq.streaming) return false;

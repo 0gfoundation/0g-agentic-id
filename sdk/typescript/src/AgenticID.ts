@@ -328,9 +328,10 @@ export class AgentApi {
    * sealed key's. `keyInCredentials`: the set holds a key for the provider,
    * or is about to, so a create without one in the request is not refused;
    * the key a running container got with its own create does not count, as
-   * the new container will not have it.
+   * the new container will not have it. `create`: the request opens a new
+   * container; without one the set is not asked.
    */
-  private async modelKeyPlan(sealId: Hash, opts: ModelKeyLifecycleOpts, ownerResolved = false): Promise<{ keyInCredentials: boolean; beforeWrite?: () => Promise<void> }> {
+  private async modelKeyPlan(sealId: Hash, opts: ModelKeyLifecycleOpts, { ownerResolved = false, create = true } = {}): Promise<{ keyInCredentials: boolean; beforeWrite?: () => Promise<void> }> {
     if (holderSigns(this.ctx) && opts.keepStoredModelKey !== true && (opts.apiKey !== undefined || opts.sealedModelKey !== undefined)) {
       throw new OwnerWalletRequiredError(CREDENTIAL_SETS_WALLET_MESSAGE);
     }
@@ -359,7 +360,7 @@ export class AgentApi {
       const required = !!sealed && !sealed.secretEnv;
       return { keyInCredentials: required, beforeWrite: async () => { await this.storeModelKey(sealId, provider, key, { onWarn: opts.onWarn, required }); } };
     }
-    if (provider === '0g-compute') return { keyInCredentials: false };
+    if (provider === '0g-compute' || !create) return { keyInCredentials: false };
     const cur = await this.credentials.get(sealId).catch((e: { httpStatus?: number }) => {
       if (e.httpStatus === 404) return undefined;
       throw e;
@@ -1726,7 +1727,7 @@ export class AgentApi {
       provider: arg?.provider ?? arg?.sealedModelKey?.provider, sealedImage: arg?.sealedImage,
       ...requestKey(arg ?? {}), operatorOptions: arg ?? {},
       payFrom: arg?.payFrom, maxHourlyMicros: arg?.maxHourlyMicros,
-      prepareModelKey: () => this.modelKeyPlan(sealId, arg ?? {}, true) });
+      prepareModelKey: (create) => this.modelKeyPlan(sealId, arg ?? {}, { ownerResolved: true, create }) });
   }
   /**
    * Reset (recreate) an agent's container, preserving its on-chain
@@ -1756,7 +1757,7 @@ export class AgentApi {
       sealedImage: opts?.sealedImage, ...requestKey(opts ?? {}),
       operatorOptions: opts ?? {},
       payFrom: opts?.payFrom, maxHourlyMicros: opts?.maxHourlyMicros,
-      prepareModelKey: () => this.modelKeyPlan(sealId, opts ?? {}, true) });
+      prepareModelKey: (create) => this.modelKeyPlan(sealId, opts ?? {}, { ownerResolved: true, create }) });
   }
 
   /**

@@ -1,3 +1,5 @@
+import { networkInterfaces } from 'node:os';
+
 const KEPT_MS = 55_000;
 const COLD_AFTER_MS = 50_000;
 const SLOT = Symbol.for('undici.globalDispatcher.1');
@@ -23,10 +25,25 @@ export function keepConnections(): boolean {
   }
 }
 
-export function warmer(places: () => Promise<Place[]>): () => void {
+function addresses(): string {
+  try {
+    return Object.values(networkInterfaces()).flatMap((all) => all ?? []).map((a) => a.address).sort().join(' ');
+  } catch {
+    return '';
+  }
+}
+
+export function warmer(places: () => Promise<Place[]>, network: () => string = addresses, renew: () => unknown = keepConnections): () => void {
   let last = -Infinity;
+  let here = network();
   return () => {
     const now = Date.now();
+    const at = network();
+    if (at !== here) {
+      here = at;
+      last = -Infinity;
+      renew();
+    }
     if (now - last < COLD_AFTER_MS) return;
     last = now;
     void places().then((all) => Promise.all(all.flatMap(({ url, init, times }) => Array.from({ length: times }, () => touch(url, init)))))
