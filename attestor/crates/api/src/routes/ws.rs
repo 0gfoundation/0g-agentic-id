@@ -40,13 +40,19 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, seal_id: SealId) 
         }
     };
 
-    while let Some(event) = sub.recv().await {
-        let text = match serde_json::to_string(&event.for_everybody()) {
-            Ok(t) => t,
-            Err(_) => continue,
-        };
-        if socket.send(Message::Text(text)).await.is_err() {
-            break;
+    loop {
+        tokio::select! {
+            event = sub.recv() => {
+                let Some(event) = event else { break };
+                let Ok(text) = serde_json::to_string(&event.for_everybody()) else { continue };
+                if socket.send(Message::Text(text)).await.is_err() {
+                    break;
+                }
+            }
+            said = socket.recv() => match said {
+                None | Some(Err(_)) | Some(Ok(Message::Close(_))) => break,
+                Some(Ok(_)) => {}
+            }
         }
     }
 }
@@ -75,5 +81,80 @@ mod everybody_tests {
             "{text}"
         );
         assert!(!text.contains("rpc.example"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod leaving_tests {
+    use super::*;
+    use attestor_shared::traits::EventSubscription;
+    use attestor_shared::{EventBus, WsEvent};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    struct OneListener(Mutex<Option<EventSubscription>>);
+
+    #[async_trait::async_trait]
+    impl EventBus for OneListener {
+        async fn publish(&self, _: WsEvent) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn subscribe(&self, _: SealId) -> anyhow::Result<EventSubscription> {
+            Ok(self.0.lock().unwrap().take().expect("one listener"))
+        }
+    }
+
+    async fn read_until(client: &mut tokio::net::TcpStream, what: &str) -> String {
+        let mut said = Vec::new();
+        let mut some = [0u8; 512];
+        while !String::from_utf8_lossy(&said).contains(what) {
+            let n = tokio::time::timeout(Duration::from_secs(5), client.read(&mut some))
+                .await
+                .expect("an answer")
+                .unwrap();
+            assert_ne!(n, 0, "closed after {:?}", String::from_utf8_lossy(&said));
+            said.extend_from_slice(&some[..n]);
+        }
+        String::from_utf8_lossy(&said).into_owned()
+    }
+
+    #[tokio::test]
+    async fn a_visitor_who_leaves_is_let_go_without_waiting_for_an_event() {
+        let (events, rx) = tokio::sync::mpsc::channel(4);
+        let state = AppState {
+            events: Arc::new(OneListener(Mutex::new(Some(rx)))),
+            ..crate::state::state_for_tests()
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, crate::routes::router(state))
+                .await
+                .unwrap()
+        });
+        let mut client = tokio::net::TcpStream::connect(at).await.unwrap();
+        let ask = format!(
+            "GET /ws/subscribe?seal_id=0x{} HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n\
+             Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+            "aa".repeat(32)
+        );
+        client.write_all(ask.as_bytes()).await.unwrap();
+        assert!(read_until(&mut client, "\r\n\r\n")
+            .await
+            .starts_with("HTTP/1.1 101"));
+        events
+            .send(WsEvent::ContainerRunning {
+                seal_id: SealId::from([0xaa; 32]),
+            })
+            .await
+            .unwrap();
+        read_until(&mut client, "container_running").await;
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(5), events.closed())
+            .await
+            .expect("nobody listens any more");
     }
 }
