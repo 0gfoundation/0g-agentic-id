@@ -45,7 +45,7 @@ import { loadKey, saveKey, normalizeKey, saveApiKey, loadConfig, saveConfig, con
 import { parseAgentRef, refMatchesSeal, type AgentRef } from '../ref';
 import { MAX_SUBAGENT_MODELS, subagentSibling, applyAssignments, fillSubagentModels, assertModelFitsFramework, assertModelPresent, touchesModel, assertSubagentDefaultOffered, assertOthersFitFramework, assertVersionsFitFramework, frameworkNeedsToolModels, isHarnessFramework, renderListedVersions, renderSettings, renderVersionsLine, settingsArgs } from '../settings';
 import { answerPending, cachedCredNames, CRED_KEYS, CRED_PRESETS, credOp, credOwnerOp, ensureModelKey } from '../credentials';
-import { keepConnections, placesOf, warmer } from '../warm';
+import { keepConnections, knocker, placesOf, warmer } from '../warm';
 import { imagesReadTheSet, mayGoKeyless, pickModelKey, replKeyPrompt, resetModelKey } from '../modelkey';
 import { SettingsConflictError, THINKING_LEVELS, type SettingsDoc, type ThinkingLevel } from '../../Settings';
 import { splitHead, tokenize } from '../tokenize';
@@ -3166,7 +3166,7 @@ async function connectSession(s: Session, url: string): Promise<void> {
   // held it is told on their next message). Best-effort — a pre-seat
   // container 404s, and no seat is better than no session.
   try {
-    await s.ag.agent.claimAgent(url, BigInt(s.agentId), clientInstanceId);
+    await s.ag.agent.claimAgent(url, BigInt(s.agentId), clientInstanceId, s.client.identity);
   } catch { /* container predates the seat, or agentId unresolved — proceed */ }
   if (!s.agentSeal) {
     try {
@@ -3413,7 +3413,8 @@ export async function pollRunning(
   const deadline = Date.now() + timeoutMs;
   const t0 = Date.now();
   const watch = new RowWatch(`${attestorUrl}/deployment/${sealId}`, intervalMs);
-  void proxyAddrOf(attestorUrl);
+  const proxy = proxyAddrOf(attestorUrl);
+  const knock = knocker();
   let lastPhase = 'contacting attestor';
   let lastShown = '';
   // Whether the request has visibly started: a fresh `submitted` stage, a new
@@ -3456,6 +3457,7 @@ export async function pollRunning(
         placement?: { preview_urls?: Record<string, unknown> } | null;
         last_provision_error?: string | null; last_provision_error_at?: string | null;
       };
+      void proxy.then((addr) => knock(agentUrlOf(d, null) ?? agentUrlOf(d, addr ?? null)));
       if (!progressed && baseline) {
         const at = Date.parse(d.container_stage?.at ?? '');
         const fresh = Number.isFinite(at) && (baseline.at === undefined || at > baseline.at);
@@ -6959,13 +6961,14 @@ async function deployWizard(ag: AgenticID, attestorUrl: string, ask: (q: string)
     return null;
   }
   say(`${minted ? '' : `minted agentId ${agentId} — `}waiting for the container (usually about 10 seconds; Esc stops waiting, not the deploy)…\n`);
+  const reads = entryReads(ag, attestorUrl, dep.sealId, agentId);
   const r = await waitRunningInterruptible(irq, attestorUrl, dep.sealId, agentId, asked, asked && 'start');
   if (!r) { say(`the deploy goes on — enter it later with: use ${agentId}\n`); return null; } // Esc: only the wait ends
   if (apiKey) void ag.credentials.resyncModelKey(dep.sealId, { agentUrl: r.url }).catch(() => undefined);
   noteDroppedKeys(); // above the entry card, not inside it
   // Enter through attach so a fresh deploy gets the same entry card
   // (avatar / gas / status) as `use`; only the wizard knows the framework.
-  const s = await attach(ag, attestorUrl, agentId, ask);
+  const s = await attach(ag, attestorUrl, agentId, ask, { sealId: dep.sealId, url: r.url, reads });
   s.framework = framework;
   if (!s.agentSeal) s.agentSeal = dep.agentSealAddr;
   return s;
@@ -7029,8 +7032,27 @@ export function sessionCardFields(c: {
   return fields;
 }
 
-async function attach(ag: AgenticID, attestorUrl: string, refInput: string, ask: (q: string) => Promise<string>): Promise<Session> {
+interface EntryReads {
+  art: Promise<string[] | null>;
+  costs: Promise<Awaited<ReturnType<AgenticID['agent']['runtimeCosts']>> | null>;
+  balance: Promise<bigint | null>;
+}
+
+interface FreshAgent { sealId: `0x${string}`; url: string; reads: EntryReads }
+
+function entryReads(ag: AgenticID, attestorUrl: string, sealId: string, agentId: string): EntryReads {
+  return {
+    art: process.stdout.isTTY && !process.env.NO_COLOR ? fetchAvatarLines(attestorUrl, sealId) : Promise.resolve(null),
+    costs: /^\d+$/.test(agentId) ? ag.agent.runtimeCosts(BigInt(agentId)).catch(() => null) : Promise.resolve(null),
+    balance: availableBalance(ag),
+  };
+}
+
+async function attach(ag: AgenticID, attestorUrl: string, refInput: string, ask: (q: string) => Promise<string>, fresh?: FreshAgent): Promise<Session> {
   const ref = parseAgentRef(refInput);
+  const early: Session | undefined = fresh && { ag, attestorUrl, sealId: fresh.sealId, agentId: refInput, phase: 'running' };
+  const connecting = early && fresh ? connectSession(early, fresh.url) : undefined;
+  connecting?.catch(() => undefined);
   // Your own agents first: their rows say all there is, the container's last
   // report too. The public listing is read for an agent that is none of them,
   // or when yours could not be read (undefined).
@@ -7066,7 +7088,9 @@ async function attach(ag: AgenticID, attestorUrl: string, refInput: string, ask:
 
   // `use` selects the agent in ANY phase — lifecycle stays explicit inside
   // the session (/start, /reset). Only a running agent gets a connection.
-  const s: Session = {
+  const url = row.phase === 'running' ? row.url : undefined;
+  const joined = url && early?.sealId === row.sealId ? early : undefined;
+  const s: Session = joined ?? {
     ag, attestorUrl, sealId: row.sealId, agentId,
     phase: row.phase ?? 'unknown',
     sandboxId: row.url ? sbid(row.url) : undefined,
@@ -7076,22 +7100,28 @@ async function attach(ag: AgenticID, attestorUrl: string, refInput: string, ask:
     // fall back to the old ask-once flow.
     framework: row.framework ?? undefined,
   };
+  s.framework ??= row.framework ?? undefined;
   // The agent's card: its own pixel avatar (the attestor renders it from the
   // sealId — the exact image its AgentCard carries), its balances and the
   // container's last report. Each read degrades to absence on failure.
-  const wantArt = !!process.stdout.isTTY && !process.env.NO_COLOR;
+  const reads = joined && fresh ? fresh.reads : entryReads(ag, attestorUrl, row.sealId, agentId);
   const [art, rc, balance, failure] = await Promise.all([
-    wantArt ? fetchAvatarLines(attestorUrl, row.sealId) : Promise.resolve(null),
-    /^\d+$/.test(agentId) ? ag.agent.runtimeCosts(BigInt(agentId)).catch(() => null) : Promise.resolve(null),
-    availableBalance(ag),
-    row.phase === 'running' && row.url
-      ? connectSession(s, row.url).then(() => { s.conversation = conversationAhead(s); return undefined; })
+    reads.art,
+    reads.costs,
+    reads.balance,
+    url
+      ? (joined && connecting ? connecting : connectSession(s, url)).then(() => { s.conversation = conversationAhead(s); return undefined; })
       : failureReasonOf(attestorUrl, row.sealId),
+    mine && reads.costs.then((costs) => {
+      s.card = { gasWei: costs ? costs.sealGasWei : null };
+      return noteWhoPaysSaves(s, mine.storage);
+    }),
   ]);
   // A running agent can still report a warning, e.g. its data not reaching
   // chain because the agentSeal wallet cannot pay: the card says so.
   const avail = rc ? balance : null;
   s.card = {
+    ...s.card,
     name: row.name,
     gasWei: rc ? rc.sealGasWei : null,
     prepaidWei: rc ? rc.prepaidBalanceWei : null,
@@ -7103,7 +7133,6 @@ async function attach(ag: AgenticID, attestorUrl: string, refInput: string, ask:
   };
   s.payFrom = mine ? mine.payFrom ?? null : null;
   s.payer = mine ? mine.placement?.payer ?? null : null;
-  if (mine) await noteWhoPaysSaves(s, mine.storage);
   s.avatar = art;
   if (failure) s.failure = failure;
   setSurface('shell'); // a direct `0g-agentdna <agent>` is in the shell from here

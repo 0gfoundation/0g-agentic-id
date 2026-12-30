@@ -21,7 +21,7 @@ const word = (hex) => `0x${hex.replace(/^0x/, '').toLowerCase().padStart(64, '0'
 /** An attestor, its chain and the 0G account service in one, and the order in
  *  which they were asked. The mint is through once `minted(asked)` says so. A
  *  start is refused at once ('route'), or taken and refused after ('worker'). */
-async function world({ balance = 5_000_000, minted = () => true, refused = null, holds = false } = {}) {
+async function world({ balance = 5_000_000, minted = () => true, refused = null, holds = false, listAfter = 0, startsAfter = 0 } = {}) {
   const asked = [];
   let card = 'none'; let started = false; let account = null; let held = false; let deployedAt = 0;
   const server = createServer((req, res) => {
@@ -34,7 +34,8 @@ async function world({ balance = 5_000_000, minted = () => true, refused = null,
       const base = `http://127.0.0.1:${server.address().port}`;
       const json = (status, o) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(o)); };
       const at = `${req.method} ${url.pathname}`;
-      if (url.pathname !== '/rpc') asked.push({ at, body });
+      const entry = { at, body, when: Date.now() };
+      if (url.pathname !== '/rpc') asked.push(entry);
       const mint = asked.some((r) => r.at === 'POST /deploy') && minted(asked.map((r) => r.at));
       if (url.pathname === '/rpc') {
         const one = (r) => {
@@ -54,7 +55,7 @@ async function world({ balance = 5_000_000, minted = () => true, refused = null,
         };
         return json(200, Array.isArray(body) ? body.map(one) : one(body));
       }
-      const up = () => (started || (held && Date.now() - deployedAt > 1_500)) && !refused;
+      const up = () => ((started && Date.now() - deployedAt >= startsAfter) || (held && Date.now() - deployedAt > 1_500)) && !refused;
       const row = () => ({
         seal_id: SEAL, agent_id: mint ? 43 : null, owner: ME, framework: '0g-harness', phase: up() ? 'running' : mint ? 'offline' : 'deploying',
         agent_card: { name: 'st', url: `${base}/agent` }, created_at: '2026-12-29T00:00:00Z',
@@ -73,7 +74,7 @@ async function world({ balance = 5_000_000, minted = () => true, refused = null,
         }),
         'GET /api/balance': () => ({ balance: '0x8ac7230489e80000', reserved: '0x0', outstanding_debt: '0x0', pending_settlement: '0x0', available: '0x8ac7230489e80000' }),
         'GET /deployments': () => (mint ? [row()] : []),
-        [`GET /deployment/${SEAL}`]: row,
+        [`GET /deployment/${SEAL}`]: () => { entry.up = up(); return row(); },
         'POST /deploy': () => { deployedAt = Date.now(); held = !!body.sandbox_envelope && !!body.await_storage_card; started = !!body.sandbox_envelope && !held; return { seal_id: SEAL, agent_seal_addr: `0x${'33'.repeat(20)}` }; },
         'GET /storage/account': storage,
         'POST /storage/account': () => { account = STORAGE; return storage(); },
@@ -90,6 +91,7 @@ async function world({ balance = 5_000_000, minted = () => true, refused = null,
       };
       if (!answers[at]) return json(404, { error: 'not found' });
       if (refused === 'route' && at === 'POST /start') return json(503, { error: { code: 'busy', message: 'the provider is full' } });
+      if (listAfter && at === 'GET /deployments' && up()) return setTimeout(() => json(200, answers[at]()), listAfter);
       json(200, answers[at]());
     });
   });
@@ -156,6 +158,22 @@ test('a deploy with a card, at an attestor that holds the boot for it: the conta
   } finally { poor.close(); }
 });
 
+test('the chat of a new agent opens while its row is still read; what needs no container is read while it starts', async () => {
+  const w = await world({ holds: true, listAfter: 700, startsAfter: 1_200 });
+  try {
+    const r = await shell(w, LINES);
+    assert.match(r.out, /… running/, `${r.out}\n${r.err}`);
+    const up = w.asked.findIndex((x) => x.up);
+    const before = w.asked.slice(0, up).map((x) => x.at), after = w.asked.slice(up + 1);
+    const told = w.asked.map((x) => `${x.when - w.asked[up].when} ${x.at}`).join('\n');
+    const list = after.find((x) => x.at === 'GET /deployments'), hello = after.find((x) => x.at === 'GET /agent/hello');
+    assert.ok(list && hello && hello.when - list.when < 400, told);
+    assert.equal(before.filter((x) => x === 'GET /agent/hello').length, 1, told);
+    assert.ok(before.lastIndexOf('GET /api/balance') > before.indexOf('POST /deploy'), told);
+    assert.ok(!after.slice(0, after.indexOf(hello) + 2).some((x) => x.at === 'GET /api/balance'), told);
+  } finally { w.close(); }
+});
+
 test('a deploy whose container is refused after the mint names the agent and the way on', async () => {
   const w = await world({ refused: 'route' });
   try {
@@ -192,6 +210,6 @@ test('a deploy without a card asks for the container at once and signs in nowher
     const deploy = w.asked.find((x) => x.at === 'POST /deploy');
     assert.ok(deploy, `${r.out}\n${r.err}\n${at.join('\n')}`);
     assert.ok(deploy.body.sandbox_envelope, 'the container comes with the deploy');
-    assert.ok(!at.some((x) => x.includes('/v1/') || x.includes('/storage/')), at.join('\n'));
+    assert.ok(!at.some((x) => x.includes('/v1/') || /^POST .*\/storage\//.test(x)), at.join('\n'));
   } finally { w.close(); }
 });

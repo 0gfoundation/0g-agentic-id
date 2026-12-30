@@ -1000,9 +1000,9 @@ export class AgentApi {
    * Best-effort by contract: a container from before the seat existed 404s —
    * callers should treat any failure as "no occupancy on this agent".
    */
-  async claimAgent(base: string, agentId: bigint, instanceId: string): Promise<{ displaced?: boolean }> {
+  async claimAgent(base: string, agentId: bigint, instanceId: string, known?: Pick<KnownAgent, 'sealId'>): Promise<{ displaced?: boolean }> {
     const { walletClient, account } = requireRequestSigner(this.ctx);
-    const sealId = await this.id.getSealId(agentId);
+    const sealId = known?.sealId ?? await this.id.getSealId(agentId);
     requireDelegatedAgent(this.ctx, sealId, 'claimAgent');
     requireDelegatedPermission(this.ctx, 'session', 'claimAgent');
     const body = JSON.stringify({ instance: instanceId });

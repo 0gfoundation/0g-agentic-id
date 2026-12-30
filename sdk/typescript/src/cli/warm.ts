@@ -56,6 +56,15 @@ export function warmer(places: () => Promise<Place[]>, network: () => string = a
   };
 }
 
+export function knocker(): (url: string | null) => void {
+  const knocked = new Set<string>();
+  return (url) => {
+    if (!url || knocked.has(url)) return;
+    knocked.add(url);
+    void touch(`${url}/hello`);
+  };
+}
+
 async function touch(url: string, init?: RequestInit): Promise<void> {
   try {
     const answer = await fetch(url, { ...init, signal: AbortSignal.timeout(5_000) });

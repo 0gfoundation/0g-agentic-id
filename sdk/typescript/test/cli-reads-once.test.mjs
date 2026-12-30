@@ -36,7 +36,7 @@ async function proofHeader(body) {
 
 async function world({ phase = 'running', owner = ME, startsAfter = 2_300, signs = true } = {}) {
   const asked = [];
-  let startedAt = 0;
+  let startedAt = 0; let sealReads = 0;
   const server = createServer((req, res) => {
     const chunks = [];
     req.on('data', (c) => chunks.push(c));
@@ -49,6 +49,7 @@ async function world({ phase = 'running', owner = ME, startsAfter = 2_300, signs
       if (url.pathname === '/rpc') {
         const one = (r) => {
           const to = (sig) => (r.params?.[0]?.data ?? '').startsWith(toFunctionSelector(sig));
+          if (r.method === 'eth_call' && to('getSealId(uint256)')) sealReads += 1;
           const result = r.method === 'eth_chainId' ? '0x7a69'
             : r.method === 'eth_getBalance' ? '0x8ac7230489e80000'
               : r.method !== 'eth_call' ? word('1')
@@ -88,7 +89,7 @@ async function world({ phase = 'running', owner = ME, startsAfter = 2_300, signs
     });
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  return { url: `http://127.0.0.1:${server.address().port}`, asked, count: (at) => asked.filter((x) => x.at === at).length, close: () => { server.closeAllConnections?.(); server.close(); } };
+  return { url: `http://127.0.0.1:${server.address().port}`, asked, sealReads: () => sealReads, count: (at) => asked.filter((x) => x.at === at).length, close: () => { server.closeAllConnections?.(); server.close(); } };
 }
 
 const shell = (w, input) => new Promise((resolve, reject) => {
@@ -116,6 +117,7 @@ test('entering your own running agent reads your rows, one signed hello, and not
     assert.ok(w.count('GET /config') <= 3, `${w.count('GET /config')} reads of /config\n${w.asked.map((x) => `${x.when - w.asked[0].when} ${x.at}`).join('\n')}`);
     const at = w.asked.map((x) => x.at);
     assert.ok(at.indexOf('GET /hello') < at.indexOf('POST /_seal/claim'), 'who it is, before anything is signed for it');
+    assert.equal(w.sealReads(), 1, 'its seal is read from the chain once');
   } finally { w.close(); }
 });
 
@@ -147,6 +149,8 @@ test('a start is looked at every second, by its own record', async () => {
     assert.ok(looks.length >= 3 && looks.at(-1) < 4_000, `looked at ${looks} ms`);
     const gaps = looks.slice(1).map((ms, i) => ms - looks[i]);
     assert.ok(gaps.every((ms) => ms > 850 && ms < 1_600), `${gaps} ms between the looks`);
+    const knocks = w.asked.filter((x) => x.at === 'GET /hello').map((x) => x.when - start);
+    assert.ok(knocks.length === 1 && knocks[0] < 2_300, `the way to it is opened once, while it starts: ${knocks} ms`);
   } finally { w.close(); }
 });
 
