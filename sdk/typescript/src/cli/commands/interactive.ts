@@ -1135,6 +1135,18 @@ export function spentAlert(prepaidWei: bigint | undefined, available: bigint): s
 }
 // The session's agent, for `/cred …` completion.
 let sessionSealId: string | null = null;
+
+/** Ctrl-C at an empty prompt: what to say at the first press, and at a second within two seconds the way out of this
+ *  layer. The count starts again after it, so one press too many never leaves two layers. Exported for the tests. */
+export function ctrlCSteps(): (inSession: boolean, now: number) => 'back' | 'exit' | string {
+  let last: { at: number; inSession: boolean } | null = null;
+  return (inSession, now) => {
+    const again = last !== null && last.inSession === inSession && now - last.at < 2000;
+    last = again ? null : { at: now, inSession };
+    if (again) return inSession ? 'back' : 'exit';
+    return inSession ? '(press Ctrl-C again to go back to your agents)' : '(press Ctrl-C again to exit)';
+  };
+}
 /** Entry names for completion: of `agent` (L1), or of the session's agent. */
 const credNamesFor = (agent?: string): string[] => {
   const seal = agent === undefined ? sessionSealId : (agent.startsWith('0x') ? agent : knownSeals.get(agent));
@@ -4260,19 +4272,20 @@ export async function run(ctx: CommandContext): Promise<void> {
     else out('\n');
     return true;
   };
-  let lastSigint = 0;
+  const leaving = ctrlCSteps();
   const onInterrupt = (): void => {
     if (cancelQuestion()) return;
     if (irq.streaming) { irq.streaming.abort(); return; } // interrupt the turn, stay in the REPL
     // Text in the box: Ctrl-C clears it (its earlier lines too) first.
     if ((activeAsk ?? ask).clearBox?.()) return;
-    const now = Date.now();
-    if (now - lastSigint < 2000) { if (!activeInk && rl.terminal) term('\n'); void quitShell(0, true); return; }
-    lastSigint = now;
-    if (activeInk) { out('(press Ctrl-C again to exit)\n'); return; }
+    // One layer at a time: a session goes back to the manager, the manager exits.
+    const step = leaving(sessionSealId !== null, Date.now());
+    if (step === 'back') { if (activeInk) activeInk.submit('/back'); else rl.write('/back\n'); return; }
+    if (step === 'exit') { if (!activeInk && rl.terminal) term('\n'); void quitShell(0, true); return; }
+    if (activeInk) { out(`${step}\n`); return; }
     // Above the prompt: written below it, readline's redraw of a prompt that
     // starts with a newline would erase it.
-    printAbovePrompt('(press Ctrl-C again to exit)', rl);
+    printAbovePrompt(step, rl);
   };
   const onEscape = (): void => {
     if (cancelQuestion()) return;
@@ -4512,7 +4525,8 @@ const L1_HELP_FULL = `manager commands
                           key on this machine / ack status
   help [command|all]      the commands by group; one command's entry; all of
                           them
-  quit                    exit (Ctrl-C twice also works)
+  quit                    exit (Ctrl-C twice also works; in an agent's
+                          session that goes back here first)
 At a question a command asks (a value, an amount, a confirmation), Ctrl-C or
 Esc cancels it and the command.`;
 

@@ -114,3 +114,18 @@ test('a running agent gone quiet (no report past its 5-min heartbeat and 2 more)
   assert.deepEqual([card.status, card.tone], ['running · no report for 19 min', 'warn']);
   assert.deepEqual([agentCardView({ agentId: '636', phase: 'running', card: { warningAt: '2026-12-03T07:14:00Z' }, now }).status], ['running']);
 });
+
+test('Ctrl-C twice leaves one layer at a time, and one press too many never two', async () => {
+  const { ctrlCSteps } = await import('../dist/cli/commands/interactive.js');
+  const press = ctrlCSteps();
+  assert.match(press(true, 1_000), /again to go back to your agents/);
+  assert.equal(press(true, 1_500), 'back');
+  assert.match(press(false, 1_700), /again to exit/, 'a third press only says how to exit');
+  assert.equal(press(false, 1_900), 'exit');
+  const slow = ctrlCSteps();
+  slow(true, 0);
+  assert.match(slow(true, 2_000), /again to go back/, 'two seconds later it counts anew');
+  const between = ctrlCSteps();
+  between(true, 0);
+  assert.match(between(false, 100), /again to exit/, 'a press in the session does not count for the manager');
+});
