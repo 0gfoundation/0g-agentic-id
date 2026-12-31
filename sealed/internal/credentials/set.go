@@ -1,14 +1,3 @@
-// Package credentials loads the owner's credential set into sealed and
-// serves it: entries go to the credential proxy (internal/credproxy), the
-// harness reaches them through two unix sockets, and the owner manages them
-// through /_seal/credentials* on :8080.
-//
-// The owner signs one EIP-712 CredentialSet per agent. It lists each
-// entry's definition hash; each definition carries the keccak of its value's
-// ciphertext; each ciphertext is sealed to this agent's agentSeal key and
-// names the owner, the seal and the chain inside. One signature therefore
-// covers every entry and value, and a value cannot be swapped, moved to
-// another agent, or kept by a later owner.
 package credentials
 
 import (
@@ -208,6 +197,13 @@ func (d *Definition) Binding() string {
 	return "value:" + strings.ToLower(d.ValueHash)
 }
 
+func (d *Definition) grants() string {
+	given := *d
+	given.Description, given.AllowReveal = "", false
+	b, _ := json.Marshal(given)
+	return string(b)
+}
+
 // Document is a signed set with its definitions, values and writebacks, as
 // the owner posts it and the attestor hands it over at boot.
 type Document struct {
@@ -221,10 +217,10 @@ type Document struct {
 // Opened is a verified document.
 type Opened struct {
 	Set     CredentialSet
-	Mark    Mark // the set's place in order, with its digest
+	Mark    Mark
 	Defs    map[string]*Definition
 	Values  map[string][]byte
-	Skipped map[string]string // name → why the entry was left out
+	Skipped map[string]string
 }
 
 // Check is what verifying a document needs from its environment.
@@ -410,8 +406,6 @@ func openEntry(doc Document, e SetEntry, c Check) (*Definition, []byte, string) 
 		return nil, nil, err.Error()
 	}
 	if isWallet(&def) {
-		// The agent signing as its own owner could approve its own requests
-		// and push credential sets.
 		if addr, err := WalletAddress(value); err == nil && addr == c.Owner {
 			return nil, nil, "a wallet entry may not hold the owner's own key"
 		}

@@ -653,9 +653,15 @@ export interface AgentEvent {
  * any path and never need a token for the public `/api/*` surface. `token`
  * reflects the currently-cached credential, if any.
  */
+export interface AgentIdentity {
+  readonly sealId: `0x${string}`;
+  readonly agentSeal: `0x${string}`;
+}
+
 export interface AgentClient {
   readonly token?: string;
   readonly base: string;
+  readonly identity?: AgentIdentity;
   readonly services: AgentServiceEntry[];
   readonly routes: AgentRoute[];
   /**
@@ -1168,8 +1174,10 @@ export function makeAgentClient(params: {
   services: AgentServiceEntry[];
   routes: AgentRoute[];
   token?: string;
+  identity?: AgentIdentity;
   reauth?: () => Promise<string>;
-  logAuth?: () => Promise<{ message: string; signature: string }>;
+  dropAuth?: () => void;
+  logAuth?: () => Promise<{ message: string; signature: string; headers?: Record<string, string> }>;
   /** Address that will redeem serve-proofs from this handle's responses. Sent
    *  as X-Client-Address so the TEE binds each proof to this redeemer (front-run
    *  protection). Omit for anonymous calls (proofs come back unredeemable). */
@@ -1185,14 +1193,19 @@ export function makeAgentClient(params: {
   stallMs?: number;
 }): AgentClient {
   const base = params.base.replace(/\/$/, '');
-  const { services, routes, reauth, clientAddress, instanceId } = params;
+  const { services, routes, reauth, dropAuth, clientAddress, instanceId } = params;
   const canAuth = !!(reauth || params.token);
 
   let cached: string | undefined = params.token;
+  let minting: Promise<string> | undefined;
   const ensureToken = async (): Promise<string | undefined> => {
     if (cached) return cached;
-    if (reauth) cached = await reauth();
-    return cached;
+    if (!reauth) return undefined;
+    minting ??= reauth().then(
+      (token) => { cached = token; minting = undefined; return token; },
+      (err) => { minting = undefined; throw err; },
+    );
+    return minting;
   };
 
   const doFetch = async (path: string, init?: RequestInit): Promise<Response> => {
@@ -1216,11 +1229,13 @@ export function makeAgentClient(params: {
       return fetch(url, { ...init, headers });
     };
 
-    let res = await send(needsBearer ? await ensureToken() : undefined);
-    // Self-heal: the agent rotated its token (e.g. after a reset) → 401. Drop
-    // the stale cache, re-mint once, and retry. Only when we own the auth.
+    let tok = needsBearer ? await ensureToken() : undefined;
+    let res = await send(tok);
     if (res.status === 401 && needsBearer && reauth) {
-      cached = undefined;
+      if (cached === tok) {
+        cached = undefined;
+        dropAuth?.();
+      }
       res = await send(await ensureToken());
     }
     return res;
@@ -1229,6 +1244,7 @@ export function makeAgentClient(params: {
   const client: AgentClient = {
     get token() { return cached; },
     base,
+    ...(params.identity ? { identity: params.identity } : {}),
     services,
     routes,
     fetch: doFetch,
@@ -2079,9 +2095,9 @@ export function makeAgentClient(params: {
   if (params.logAuth) {
     const logAuth = params.logAuth;
     client.logs = async (opts) => {
-      const { message, signature } = await logAuth();
+      const { message, signature, headers: extra } = await logAuth();
       const r = await fetch(`${base}/log/agent`, {
-        headers: { 'X-Auth-Message': message, 'X-Auth-Signature': signature },
+        headers: { 'X-Auth-Message': message, 'X-Auth-Signature': signature, ...extra },
         signal: AbortSignal.timeout(30_000),
       });
       if (!r.ok) throw new Error(`logs: HTTP ${r.status}: ${plainText(await r.text())}`);

@@ -5,10 +5,6 @@
  * made by one copy is no instance of the other's class — a caller's client,
  * or a test stub, on the ESM build would slip past this CommonJS build's
  * checks.
- *
- * LEGACY(pre-1.4.0): every caller tells a deployment from before AgenticID
- * 1.4.0 / FeedbackBatcher v5 / CloneGate 1.2.0 by a revert (trustRegistryOf,
- * the batcher probe, AgenticIDClient.mergeAllowed); the file goes with them.
  */
 
 /** A viem error's fields this SDK reads. */

@@ -48,14 +48,10 @@ error AgenticIDNotPauser();
 ///         registry) was given the zero address.
 error AgenticIDZeroAddress();
 
-/// @notice update / updateAt was called by an address that is not
-///         the agent's bound agentSeal. Once a seal is bound, iData
-///         updates are gated agentSeal-only because they represent
-///         the agent's own runtime state (memory, learned skills,
-///         refreshed config). When no seal is bound (post-mint
-///         pre-/provision, or legacy tokens), the contract falls
-///         back to owner-only and reverts with ERC721IncorrectOwner
-///         instead.
+/// @notice update / updateAt was called by an address that is neither the
+///         agent's bound agentSeal nor a trusted attestor. When no seal is
+///         bound, the contract falls back to owner-only and reverts with
+///         ERC721IncorrectOwner instead.
 error AgenticIDNotAgentSeal(uint256 agentId, address sender, address expected);
 
 /// @notice iTransferFrom was called on a seal-bound agent. Seal-bound agents
@@ -162,7 +158,9 @@ contract AgenticID is
     bytes32 private constant IMAGE = keccak256("image");
 
     /// @notice Current implementation version. Bump on every upgrade.
-    /// @dev 1.4.0 — trust moves to the TrustRegistry (beacon upgrade; storage
+    /// @dev 1.5.0 — update / updateAt also from a trusted attestor (beacon
+    ///      upgrade; storage and ABI unchanged).
+    ///      1.4.0 — trust moves to the TrustRegistry (beacon upgrade; storage
     ///      unchanged, the trust fields retired in place). The implementation
     ///      takes the registry in its constructor, so the upgrade itself
     ///      switches every trust read, with no setter call and no window in
@@ -211,7 +209,7 @@ contract AgenticID is
     ///      function) + new reentrancy-guard storage (ERC-7201 namespaced, no
     ///      collision); no existing storage layout change.
     ///      1.0.0 — initial.
-    string public constant VERSION = "1.4.0";
+    string public constant VERSION = "1.5.0";
 
     event PauserUpdated(address indexed previousPauser, address indexed newPauser);
     event VerifierUpdated(address indexed previousVerifier, address indexed newVerifier);
@@ -413,14 +411,13 @@ contract AgenticID is
         return super._sealedKeysOf(tokenId);
     }
 
-    // ── iData update authorization: agentSeal-first, owner fallback ───────────
+    // ── iData update authorization ────────────────────────────────────────────
     //
     // ERC-7857's default storage extension gates `update` / `updateAt`
     // on `_ownerOf(tokenId) == msg.sender` (NFT-owner-only). AgenticID
-    // diverges: iData represents the agent's own runtime state
-    // (learned skills, memory, refreshed config), which the agent —
-    // running in TEE with `agentSeal_priv` — is best positioned to
-    // author. Once a seal is bound, *only* the agentSeal can update.
+    // diverges: iData represents the agent's own runtime state. Once a seal
+    // is bound, the agentSeal or a trusted attestor updates it, the owner
+    // never.
     //
     // Fallback: when agentSeal is zero (a self-minted agent that was
     // never sealed — the attestor path binds the seal atomically inside
@@ -454,8 +451,7 @@ contract AgenticID is
     function _authorizeIDataUpdate(uint256 tokenId) internal view {
         address seal = _getAgenticIDStorage().agentSeals[tokenId];
         if (seal != address(0)) {
-            // Bound seal: agentSeal-only.
-            if (msg.sender != seal) {
+            if (msg.sender != seal && !isTrustedAttestor(msg.sender)) {
                 revert AgenticIDNotAgentSeal(tokenId, msg.sender, seal);
             }
         } else {

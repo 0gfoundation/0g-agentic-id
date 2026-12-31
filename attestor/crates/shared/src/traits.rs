@@ -5,6 +5,25 @@ use crate::events::WsEvent;
 use crate::types::*;
 use alloy::primitives::{Address, Bytes, TxHash, B256};
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+
+const MOST_BLOCKS_A_SECOND: u64 = 10;
+const BLOCKS_OF_GRACE: u64 = 300;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChainHead {
+    pub block: u64,
+    pub made_at: DateTime<Utc>,
+}
+
+impl ChainHead {
+    pub fn highest_by(&self, now: DateTime<Utc>) -> u64 {
+        let since = u64::try_from((now - self.made_at).num_seconds()).unwrap_or(0);
+        self.block
+            .saturating_add(since.saturating_mul(MOST_BLOCKS_A_SECOND))
+            .saturating_add(BLOCKS_OF_GRACE)
+    }
+}
 
 pub const MAX_OPERATOR_CHECKPOINT_SPAN: u64 = 10_000;
 pub const OPERATOR_TRANSFER_LOG_CHUNK: u64 = 512;
@@ -33,7 +52,47 @@ pub struct OperatorCheckpointSuperseded {
     pub minimum_block: u64,
 }
 
+pub const FIRST_REPORT_SECS: i64 = 30 * 60;
+pub const PROVISION_SECS: i64 = 5 * 60;
+pub const RESUME_NOT_STARTED: &str = "resume_not_started";
+
+#[derive(Debug, thiserror::Error)]
+#[error("its deploy did not finish; retry the deploy first")]
+pub struct IdentityFailed;
+
 // ── Chain ───────────────────────────────────────────────────────────────
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SentUpdate {
+    pub tx_hash: TxHash,
+    pub gas: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Update {
+    pub agent_id: AgentId,
+    pub entries: Vec<IntelligentData>,
+    pub sealed_keys: Vec<Bytes>,
+    pub base: alloy::primitives::B256,
+    pub owner: Address,
+    pub not_before: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stuck {
+    pub nonce: u64,
+    pub block: u64,
+    pub since: tokio::time::Instant,
+    pub refused_at: Option<tokio::time::Instant>,
+    pub refused_for: std::time::Duration,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tended {
+    pub stuck: Option<Stuck>,
+    pub pending: u64,
+    pub hangs: bool,
+}
+
 #[async_trait]
 pub trait ChainClient: Send + Sync {
     async fn register_with_seal(&self, params: MintParams) -> anyhow::Result<TxHash>;
@@ -42,7 +101,16 @@ pub trait ChainClient: Send + Sync {
     async fn wait_receipt(&self, tx_hash: TxHash) -> anyhow::Result<ReceiptSummary>;
 
     async fn get_agent_id_by_seal_id(&self, seal_id: SealId) -> anyhow::Result<Option<AgentId>>;
+
+    async fn transaction_outcome(&self, _tx_hash: TxHash) -> anyhow::Result<TransactionOutcome> {
+        Ok(TransactionOutcome::Pending)
+    }
+
     async fn owner_of(&self, agent_id: AgentId) -> anyhow::Result<Address>;
+
+    async fn owner_at(&self, agent_id: AgentId, _block: u64) -> anyhow::Result<Address> {
+        self.owner_of(agent_id).await
+    }
     async fn operator_checkpoint(
         &self,
     ) -> anyhow::Result<crate::auth::operator::OperatorCheckpoint> {
@@ -76,16 +144,16 @@ pub trait ChainClient: Send + Sync {
         anyhow::bail!("historical operator ownership is not implemented")
     }
 
+    async fn block_timestamp(&self, _block: u64) -> anyhow::Result<i64> {
+        anyhow::bail!("block timestamps are not implemented")
+    }
     async fn is_valid_framework_hash(&self, hash: ImageHash) -> anyhow::Result<bool>;
     async fn is_trusted_attestor(&self, addr: Address) -> anyhow::Result<bool>;
 
-    /// AgenticID `trustRegistry()` (1.4.0+): the contract holding the
-    /// deployer's trust lists (sealed/LAYERS.md §10). LEGACY(pre-1.4.0): None
-    /// when the chain has none — an AgenticID before 1.4.0 has no such
-    /// function and reverts. Only a revert means that; a read that fails for
-    /// any other reason is an error.
-    async fn trust_registry(&self) -> anyhow::Result<Option<Address>> {
-        Ok(None)
+    /// AgenticID `trustRegistry()`: the contract holding the deployer's trust
+    /// lists (sealed/LAYERS.md §10).
+    async fn trust_registry(&self) -> anyhow::Result<Address> {
+        anyhow::bail!("trust registry reads not implemented")
     }
 
     /// TrustRegistry `isListed(kind, hash)`; `kind` is `crate::chain::trust_kind`.
@@ -145,6 +213,18 @@ pub trait ChainClient: Send + Sync {
     async fn intelligent_datas_of(&self, agent_id: AgentId)
         -> anyhow::Result<Vec<IntelligentData>>;
 
+    async fn head(&self) -> anyhow::Result<ChainHead> {
+        anyhow::bail!("this chain client does not know the newest block")
+    }
+
+    async fn entries_since(
+        &self,
+        agent_id: AgentId,
+        _not_before: u64,
+    ) -> anyhow::Result<(Vec<IntelligentData>, u64)> {
+        Ok((self.intelligent_datas_of(agent_id).await?, 0))
+    }
+
     /// ERC-7857 `sealedKeysOf(agentId)` view — the per-iData sealed data
     /// keys (ECIES to the agent's agentSeal), in the same order as
     /// `intelligentDatasOf`. This is the AUTHORITATIVE current state (the
@@ -200,6 +280,24 @@ pub trait ChainClient: Send + Sync {
         anyhow::bail!("merge_allowed: not supported by this chain client")
     }
 
+    /// LEGACY(ecies-data-key): `merge_allowed` as of `block`.
+    async fn merge_allowed_at(
+        &self,
+        _clone_agent_id: AgentId,
+        _block: u64,
+    ) -> anyhow::Result<(AgentId, bool)> {
+        anyhow::bail!("merge_allowed_at: not supported by this chain client")
+    }
+
+    /// LEGACY(ecies-data-key): `intelligent_datas_of` and `sealed_keys_of` as of `block`.
+    async fn idata_and_keys_at(
+        &self,
+        _agent_id: AgentId,
+        _block: u64,
+    ) -> anyhow::Result<(Vec<IntelligentData>, Vec<Bytes>)> {
+        anyhow::bail!("idata_and_keys_at: not supported by this chain client")
+    }
+
     /// CloneGate `recordCloneSource` — the trusted attestor records the
     /// source of a clone minted before CloneGate 1.2.0 (lineage backfill).
     async fn record_clone_source(
@@ -224,6 +322,26 @@ pub trait ChainClient: Send + Sync {
     /// Two-phase deploy: mint with empty URI first, fill via this call
     /// once the canonical AgentCard JSON is uploaded.
     async fn set_agent_uri(&self, agent_id: AgentId, uri: String) -> anyhow::Result<TxHash>;
+
+    async fn attestor_may_update(&self) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
+    async fn update_i_data(&self, _update: Update) -> anyhow::Result<SentUpdate> {
+        anyhow::bail!("update_i_data: not supported by this chain client")
+    }
+
+    async fn update_out(&self, _update: &Update) -> anyhow::Result<Option<SentUpdate>> {
+        Ok(None)
+    }
+
+    async fn updates_left(&self) -> anyhow::Result<Option<u64>> {
+        Ok(None)
+    }
+
+    async fn tend_wallet(&self, _before: Option<Stuck>) -> anyhow::Result<Tended> {
+        Ok(Tended::default())
+    }
 }
 
 // ── Crypto ──────────────────────────────────────────────────────────────
@@ -237,6 +355,11 @@ pub trait CryptoModule: Send + Sync {
     /// seal — the attestor holds no fleet-wide master. Same seal on the same
     /// chain/contract is deterministic (safe to call again on retry/recreate).
     async fn derive_agent_seal(&self, seal_id: SealId) -> anyhow::Result<AgentSealKeyPair>;
+
+    /// The agent's post-quantum root: a version-2 KMS key, from which its
+    /// ML-KEM key is derived (`hybrid_kem::agent_kem_key`). Deterministic per
+    /// seal, like agentSeal; fails where the KMS serves no version-2 keys.
+    async fn derive_pq_root(&self, seal_id: SealId) -> anyhow::Result<[u8; 32]>;
 
     fn aes_gcm_encrypt(&self, plaintext: &[u8], key: &[u8; 32]) -> anyhow::Result<Vec<u8>>;
     fn aes_gcm_decrypt(&self, ciphertext: &[u8], key: &[u8; 32]) -> anyhow::Result<Vec<u8>>;
@@ -266,6 +389,10 @@ pub trait StorageClient: Send + Sync {
     async fn upload(&self, data: Vec<u8>) -> anyhow::Result<StorageUploadResult>;
 
     async fn wait_confirm(&self, tx_hash: TxHash) -> anyhow::Result<()>;
+
+    async fn holds(&self, _root: B256) -> anyhow::Result<bool> {
+        anyhow::bail!("storage lookups are not implemented")
+    }
 }
 
 // ── Sandbox ─────────────────────────────────────────────────────────────
@@ -279,10 +406,12 @@ pub trait SandboxClient: Send + Sync {
     ) -> Result<Bytes, crate::attestor_tls::RelayError> {
         Err(crate::attestor_tls::RelayError::Unavailable)
     }
-    /// Full authenticated issuer scope used by workload attestations. Explicit
-    /// mocks must configure it; the default never authorizes an arbitrary key.
+    /// Full authenticated issuer scope used by workload attestations: of the
+    /// provider that runs `sandbox_id`. Explicit mocks must configure it; the
+    /// default never authorizes an arbitrary key.
     async fn authenticated_service_identity(
         &self,
+        _sandbox_id: &str,
     ) -> anyhow::Result<Option<crate::identity::SandboxServiceIdentity>> {
         Ok(None)
     }
@@ -335,6 +464,23 @@ pub trait SandboxClient: Send + Sync {
     /// - `Err(_)`         → transport / auth / parse failure; caller
     ///   should NOT mutate state on this (could be a flapping RPC).
     async fn get_sandbox(&self, sandbox_id: &str) -> anyhow::Result<Option<SandboxInfo>>;
+
+    async fn grant_lookup(
+        &self,
+        owner: Address,
+        grantee: Address,
+    ) -> anyhow::Result<Option<crate::sandbox::SandboxGrant>>;
+
+    async fn relay_grant(
+        &self,
+        envelope: &SandboxEnvelope,
+        body: Option<&str>,
+        revoke: bool,
+    ) -> anyhow::Result<(u16, String)>;
+
+    async fn start_as_app(&self, seal_id: SealId, sandbox_id: &str) -> anyhow::Result<()>;
+
+    async fn stop_as_app(&self, seal_id: SealId, sandbox_id: &str) -> anyhow::Result<()>;
 }
 
 // ── Deployment repository ───────────────────────────────────────────────
@@ -389,6 +535,85 @@ pub trait DeploymentRepo: Send + Sync {
 
     async fn pending_operator_teardowns(&self) -> anyhow::Result<Vec<(SealId, String)>> {
         Ok(Vec::new())
+    }
+
+    async fn teardown_is_to_stop_first(
+        &self,
+        _seal_id: SealId,
+        _sandbox_id: &str,
+    ) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
+    async fn teardown_was_told_within(
+        &self,
+        _seal_id: SealId,
+        _sandbox_id: &str,
+        _secs: i64,
+    ) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
+    async fn teardown_was_told_to_stop(
+        &self,
+        _seal_id: SealId,
+        _sandbox_id: &str,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// The sandboxes of the rows in the container stage `confirmed`: the
+    /// sweep keeps one report path per provider that runs an agent of the
+    /// account way, whether or not its heartbeat is stale yet.
+    async fn confirmed_sandboxes(&self) -> anyhow::Result<Vec<(SealId, String)>> {
+        Ok(Vec::new())
+    }
+
+    async fn settle_identities(&self) -> anyhow::Result<Vec<(SealId, IdentitySettled)>> {
+        Ok(Vec::new())
+    }
+
+    async fn unresolved_mints(
+        &self,
+        _before: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<Vec<(SealId, Option<TxHash>)>> {
+        Ok(Vec::new())
+    }
+
+    async fn unpublished_cards(
+        &self,
+        _before: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<Vec<SealId>> {
+        Ok(Vec::new())
+    }
+
+    async fn arm_missing_deadlines(
+        &self,
+        _now: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<Vec<SealId>> {
+        Ok(Vec::new())
+    }
+
+    async fn sandboxes_at_rest(&self) -> anyhow::Result<Vec<SandboxAtRest>> {
+        Ok(Vec::new())
+    }
+
+    async fn close_mint(
+        &self,
+        _seal_id: SealId,
+        _tx_hash: Option<TxHash>,
+        _failed: StageStatus,
+    ) -> anyhow::Result<bool> {
+        anyhow::bail!("closing a mint is not implemented")
+    }
+
+    async fn end_start_without_sandbox(
+        &self,
+        _seal_id: SealId,
+        _deadline: chrono::DateTime<chrono::Utc>,
+        _stage: StageStatus,
+    ) -> anyhow::Result<bool> {
+        Ok(false)
     }
 
     async fn complete_operator_teardown(
@@ -471,6 +696,7 @@ pub trait DeploymentRepo: Send + Sync {
         _expected_generation: Option<i64>,
         _stage: StageStatus,
         _deadline: Option<chrono::DateTime<chrono::Utc>>,
+        _deadline_reason: Option<String>,
     ) -> anyhow::Result<bool> {
         anyhow::bail!("runtime transition generation fencing is not implemented")
     }
@@ -478,11 +704,15 @@ pub trait DeploymentRepo: Send + Sync {
     async fn insert(&self, deployment: &Deployment) -> anyhow::Result<()>;
     async fn get(&self, seal_id: SealId) -> anyhow::Result<Option<Deployment>>;
     async fn get_by_agent_id(&self, agent_id: AgentId) -> anyhow::Result<Option<Deployment>>;
+    async fn note_source_version(&self, clone: SealId, version: B256) -> anyhow::Result<()>;
+    async fn versions_used_by_clones(&self, source: SealId) -> anyhow::Result<Vec<B256>>;
     async fn list_by_owner(&self, owner: Address) -> anyhow::Result<Vec<Deployment>>;
 
     /// List every deployment this attestor has handled, newest first.
     /// Used by the Discovery page (public, no owner filter).
     async fn list_all(&self) -> anyhow::Result<Vec<Deployment>>;
+    /// Every wallet that owns an agent, each once.
+    async fn owners(&self) -> anyhow::Result<Vec<Address>>;
 
     async fn set_storage_stage(&self, seal_id: SealId, stage: StageStatus) -> anyhow::Result<()>;
     async fn set_mint_stage(&self, seal_id: SealId, stage: StageStatus) -> anyhow::Result<()>;
@@ -615,14 +845,27 @@ pub trait DeploymentRepo: Send + Sync {
         data_hash: DataHash,
     ) -> anyhow::Result<()>;
 
-    /// Stamp the wall-clock deadline by which the container must
-    /// complete `/provision`. Written by `handle_deploy` /
-    /// `handle_sandbox_recreate` once `sandbox.create` succeeds. NULL
-    /// out by passing `None` (e.g. on successful `/provision`).
     async fn set_provision_deadline(
         &self,
         seal_id: SealId,
         deadline: Option<chrono::DateTime<chrono::Utc>>,
+        reason: Option<String>,
+    ) -> anyhow::Result<()>;
+
+    async fn set_provision_deadline_if(
+        &self,
+        seal_id: SealId,
+        expected_deadline: chrono::DateTime<chrono::Utc>,
+        expected_reason: Option<String>,
+        new_deadline: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<bool> {
+        anyhow::bail!("provision deadline changes are not implemented")
+    }
+
+    async fn set_provision_timeout_reason(
+        &self,
+        seal_id: SealId,
+        reason: Option<String>,
     ) -> anyhow::Result<()>;
 
     /// Record a `/provision` validation failure for visibility. When
@@ -644,20 +887,27 @@ pub trait DeploymentRepo: Send + Sync {
         generation: Option<i64>,
     ) -> anyhow::Result<bool>;
 
-    /// Atomically flip every deployment whose `provision_deadline` has
-    /// passed AND whose `container_stage` is still `Submitted` to
-    /// `Failed { reason }`, clearing the spent deadline. Returns the
-    /// affected `seal_id`s so the caller can publish
-    /// `WsEvent::ContainerFailed`.
-    ///
-    /// Used by the worker sweep loop to convert "container never
-    /// reached /provision" silent stuck-state into an observable
-    /// Failed for the UI's recovery flow.
-    async fn flip_provision_timeouts(
+    async fn record_provision_refusal(
+        &self,
+        _seal_id: SealId,
+        _reason: String,
+        _generation: Option<i64>,
+    ) -> anyhow::Result<bool> {
+        anyhow::bail!("provision refusals are not implemented")
+    }
+
+    async fn expired_provision_candidates(
         &self,
         now: chrono::DateTime<chrono::Utc>,
-        reason: String,
-    ) -> anyhow::Result<Vec<SealId>>;
+    ) -> anyhow::Result<Vec<ExpiredProvision>>;
+
+    async fn set_provision_stage_if(
+        &self,
+        seal_id: SealId,
+        sandbox_id: &str,
+        expired_before: chrono::DateTime<chrono::Utc>,
+        stage: StageStatus,
+    ) -> anyhow::Result<bool>;
 
     /// Bump `last_heartbeat = now()` for the given deployment. Called
     /// from `POST /status` to track container liveness; the worker
@@ -738,6 +988,22 @@ pub trait DeploymentRepo: Send + Sync {
         &self,
         seal_id: SealId,
     ) -> anyhow::Result<Option<crate::auth::status::BootAuthorization>>;
+    /// §6: give an old sandbox its boot back after a reset whose create
+    /// certainly made nothing. In one transaction, only while
+    /// `failed_generation` is still the row's current generation, the
+    /// binding row returns to `old`'s ticket, sandbox, container key, owner,
+    /// operator and operator version, at `generation + 1`, `enabled = FALSE`
+    /// and no binding; the deployment's stage is `Stopped { reason }`, its
+    /// phase derived, `reason` with a new time in `last_provision_error`,
+    /// and no deadline. `false`: nothing was written, the row belongs to
+    /// somebody newer.
+    async fn give_back_boot(
+        &self,
+        seal_id: SealId,
+        failed_generation: i64,
+        old: &crate::auth::status::BootAuthorization,
+        reason: &str,
+    ) -> anyhow::Result<bool>;
     /// In one transaction: compare-and-set the boot claim (enabled,
     /// generation, ticket, strictly newer `started_at`, persisted sandbox),
     /// install the status token hash and the served settings, write
@@ -767,6 +1033,14 @@ pub trait DeploymentRepo: Send + Sync {
         applied_digest: Option<B256>,
         status: &ContainerStatus,
     ) -> anyhow::Result<bool>;
+
+    async fn status_token_is_current(
+        &self,
+        _seal_id: SealId,
+        _token_hash: [u8; 32],
+    ) -> anyhow::Result<bool> {
+        anyhow::bail!("status token currency checks are not implemented")
+    }
 
     /// Write a document ONLY onto a row that has never had one — the
     /// container-seeded recovery path (`POST /settings/seed`), which is
@@ -829,21 +1103,10 @@ pub trait DeploymentRepo: Send + Sync {
         boot: Option<SettingsBoot>,
     ) -> anyhow::Result<Option<i32>>;
 
-    /// Settle the stages an abandoned job (`ReapCause::Abandoned`) left in
-    /// flight, in one transaction:
-    ///   - storage `Submitted` → `Failed`, so `/retry` re-uploads;
-    ///   - with `starts_identity` (`JobPayload::starts_identity`), storage
-    ///     and mint `NotStarted` → `Failed`: nothing else starts them;
-    ///   - container `Submitted` without a provision deadline gets
-    ///     `container_deadline`, under the same condition as
-    ///     `set_provision_deadline`, leaving the outcome to the
-    ///     provision-timeout sweep (the container may still provision).
-    /// Mint `Submitted` is left alone: its transaction may have landed, and
-    /// `/retry` reconciles it by receipt. Every other stage is untouched.
     async fn resolve_abandoned_stages(
         &self,
         seal_id: SealId,
-        starts_identity: bool,
+        completes_identity: bool,
         reason: String,
         now: chrono::DateTime<chrono::Utc>,
         container_deadline: chrono::DateTime<chrono::Utc>,
@@ -858,13 +1121,45 @@ pub trait DeploymentRepo: Send + Sync {
         now: chrono::DateTime<chrono::Utc>,
         threshold_secs: i64,
     ) -> anyhow::Result<Vec<StaleRunner>>;
+
+    async fn set_start_seen_at(
+        &self,
+        _seal_id: SealId,
+        _sandbox_id: &str,
+        _at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> anyhow::Result<bool> {
+        anyhow::bail!("start limit marks are not implemented")
+    }
+
+    async fn clear_start_seen_at(&self, _seal_id: SealId) -> anyhow::Result<()> {
+        anyhow::bail!("start limit marks are not implemented")
+    }
+
+    async fn set_container_warning(
+        &self,
+        _seal_id: SealId,
+        _reason: String,
+        _at: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<bool> {
+        anyhow::bail!("container warnings are not implemented")
+    }
+
+    async fn set_container_warning_for_boot(
+        &self,
+        _seal_id: SealId,
+        _token_hash: [u8; 32],
+        _expected_stage_tag: &'static str,
+        _reason: String,
+        _at: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<bool> {
+        anyhow::bail!("boot-bound container warnings are not implemented")
+    }
 }
 
 /// A running deployment whose last heartbeat is older than the staleness
 /// window.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StaleRunner {
-    pub seal_id: SealId,
+pub struct StaleRunner {    pub seal_id: SealId,
     pub sandbox_id: Option<String>,
     /// Whether the current container completed a 0.4 provision (the row
     /// holds its container record), so it holds a status token and a silent
@@ -873,11 +1168,41 @@ pub struct StaleRunner {
     /// ownership change revoked the container: such a heartbeat is stale
     /// whether or not the agent is alive.
     pub can_report: bool,
+    pub start_seen_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpiredProvision {
+    pub seal_id: SealId,
+    pub sandbox_id: Option<String>,
+    pub timeout_reason: Option<String>,
+    pub start_seen_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub deadline: chrono::DateTime<chrono::Utc>,
+    pub provisioned: bool,
+    pub last_heartbeat: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxAtRest {
+    pub seal_id: SealId,
+    pub sandbox_id: String,
+    pub stage: String,
+    pub changed_at: chrono::DateTime<chrono::Utc>,
+    pub is_boot_on: bool,
+    pub has_ticket: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentitySettled {
+    Proven,
+    Retired,
 }
 
 // ── Idempotency ─────────────────────────────────────────────────────────
 #[async_trait]
 pub trait IdempotencyStore: Send + Sync {
+    /// What `key` is reserved for, None while nobody has used it.
+    async fn get(&self, key: &str) -> anyhow::Result<Option<SealId>>;
     /// Reserve `key` for `seal_id`. If `key` already exists, returns the
     /// previously-reserved `SealId` (caller should dedupe-respond); else
     /// reserves and returns None.
@@ -885,10 +1210,26 @@ pub trait IdempotencyStore: Send + Sync {
 }
 
 // ── Job queue ───────────────────────────────────────────────────────────
+/// Which jobs a worker asks for: stops have a lane of their own, so a stop
+/// never waits behind another agent's create.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lane {
+    Stops,
+    Others,
+}
+
 #[async_trait]
 pub trait JobQueue: Send + Sync {
     async fn submit(&self, payload: JobPayload) -> anyhow::Result<JobId>;
-    async fn claim_next(&self, worker_id: &str) -> anyhow::Result<Option<(JobId, JobPayload)>>;
+    /// Claim the oldest runnable job of `lane`. `sandbox_stop` is the one
+    /// kind of [`Lane::Stops`]. A job is claimable only when no older job of
+    /// the same agent is waiting and still runnable, or running with a sign
+    /// of life in the last 60 s.
+    async fn claim_next(
+        &self,
+        worker_id: &str,
+        lane: Lane,
+    ) -> anyhow::Result<Option<(JobId, JobPayload)>>;
     /// Mark a running job done. A job that is no longer running (the reaper
     /// failed it) keeps its status.
     async fn complete(&self, job_id: JobId) -> anyhow::Result<()>;

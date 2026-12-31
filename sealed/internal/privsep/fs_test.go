@@ -1156,3 +1156,38 @@ func TestRemoveAllReentryStaysInTheTree(t *testing.T) {
 		t.Fatalf("outside gained or lost entries: %v", ents)
 	}
 }
+
+func TestOverwriteStaysInTheFileItFinds(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "record")
+	mustWrite(t, p, "0123456789")
+	before, err := os.Lstat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Overwrite(p, []byte("abc"), ' '); err != nil || readBack(t, p) != "abc       " {
+		t.Fatalf("%v, %q", err, readBack(t, p))
+	}
+	if after, _ := os.Lstat(p); !os.SameFile(before, after) {
+		t.Fatal("it is another file")
+	}
+	if err := Overwrite(p, []byte("more than there is room for"), ' '); err == nil || readBack(t, p) != "abc       " {
+		t.Fatalf("%v, %q", err, readBack(t, p))
+	}
+	if err := Overwrite(filepath.Join(dir, "none"), []byte("x"), ' '); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("a file that is not there: %v", err)
+	}
+	link, second := filepath.Join(dir, "link"), filepath.Join(dir, "second")
+	mustSymlink(t, p, link)
+	wantUnsafe(t, "overwrite through a link", Overwrite(link, []byte("x"), ' '))
+	if err := os.Link(p, second); err != nil {
+		t.Fatal(err)
+	}
+	wantUnsafe(t, "overwrite a file with two names", Overwrite(p, []byte("x"), ' '))
+	if err := Overwrite(dir, []byte("x"), ' '); err == nil {
+		t.Fatal("a directory was overwritten")
+	}
+	if got := readBack(t, p); got != "abc       " {
+		t.Fatalf("changed: %q", got)
+	}
+}

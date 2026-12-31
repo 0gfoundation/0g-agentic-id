@@ -14,6 +14,33 @@ use axum::extract::State;
 use axum::Json;
 use serde::Serialize;
 
+/// Whom an owner signs for when a 0G account pays for the sandbox.
+#[derive(Serialize)]
+pub struct SandboxBrokerInfo {
+    pub app_id: String,
+    pub url: String,
+    /// null while this attestor cannot say who the broker is: there is nobody
+    /// to sign for then. While it cannot be verified, the last known one; a
+    /// stop signed for it goes through, a create or a start does not.
+    pub signer: Option<String>,
+}
+
+/// Where storage paid from 0G accounts is bought (`ATTESTOR_ACCOUNT_*`,
+/// `ATTESTOR_STORAGE_*`). What a client needs to sign in and offer a card;
+/// the payouts contract is part of what is signed and is nobody else's
+/// business here.
+#[derive(Serialize)]
+pub struct StorageAccountsInfo {
+    pub relayer: String,
+    pub chain_id: u64,
+    pub account_url: String,
+    pub signin_domain: String,
+    pub card_micros: i64,
+    /// Where the owner confirms a card in their own account; there is no
+    /// page of ours yet.
+    pub confirm_url: Option<String>,
+}
+
 #[derive(Serialize)]
 pub struct ConfigResponse {
     pub sandbox_proxy_addr: String,
@@ -25,9 +52,10 @@ pub struct ConfigResponse {
     pub chain_id: u64,
     pub agentic_id_addr: String,
 
-    // Trust-roots ack. Frontend uses these to build the pre-deploy ack
-    // modal (TappRegistry.acknowledgeApps batch). Any field empty/null →
-    // the corresponding ack slot is disabled (dev / mock setup).
+    // The apps an agent depends on. A wallet that pays from a deposit
+    // acknowledges `sandbox_app_id` (TappRegistry.acknowledgeApps); the
+    // others are for whoever checks their code. Empty/null: not set (dev /
+    // mock setup).
     pub tapp_registry_addr: String,
     pub attestor_app_id: Option<String>,
     pub kms_app_id: Option<String>,
@@ -35,6 +63,16 @@ pub struct ConfigResponse {
     pub sandbox_provider_addr: Option<String>,
     pub sandbox_serving_addr: Option<String>,
     pub sandbox_snapshot: String,
+    /// The apps a wallet that pays from a deposit acknowledges on TappRegistry
+    /// before it buys a sandbox. Nobody acknowledges anything else. An attestor
+    /// that does not say this wants all three apps from everybody.
+    pub deposit_ack_app_ids: Vec<String>,
+    /// Absent where sandboxes are paid from a deposit only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sandbox_broker: Option<SandboxBrokerInfo>,
+    /// Absent where no 0G account pays for storage.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage: Option<StorageAccountsInfo>,
 
     // Protocol-domain siblings of agentic_id_addr, served so ONE URL
     // describes the whole environment (SDK bootstrap) — the attestor
@@ -67,6 +105,8 @@ pub struct ConfigResponse {
     /// copy is the boundary).
     pub frameworks: Vec<attestor_shared::Framework>,
 
+    pub console_origins: Vec<String>,
+
     /// Present (`"agent-seal-ecies-v1"`) when this deployment's sealed
     /// images open a sealed secret env (issue #166): the SDK then seals the
     /// inference key to the agent's agentSeal key (`GET /agent-seal-pubkey`)
@@ -87,6 +127,7 @@ pub struct ConfigResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_registry_digest: Option<String>,
     /// This attestor's own build version (CARGO_PKG_VERSION).
+    pub sandbox_grantee: Option<String>,
     pub attestor_version: &'static str,
     /// Newest published CLI/SDK version (ATTESTOR_CLI_LATEST) — an older CLI
     /// prints an update hint. Absent when the operator has not set it.
@@ -123,6 +164,24 @@ pub async fn handle(
         state.cfg.sandbox_provider_addr,
         Some(state.cfg.sandbox_endpoint.clone()),
     ));
+    let sandbox_broker = match &state.cfg.sandbox_broker {
+        Some(broker) => Some(SandboxBrokerInfo {
+            app_id: broker.app_id.clone(),
+            url: broker.url.clone(),
+            signer: state.ways.signer_shown().await.map(|a| format!("{a:#x}")),
+        }),
+        None => None,
+    };
+    let storage = state.cfg.storage_accounts.as_ref().map(|accounts| {
+        StorageAccountsInfo {
+            relayer: accounts.relayer.clone(),
+            chain_id: state.cfg.chain_id,
+            account_url: accounts.account_url.clone(),
+            signin_domain: accounts.signin_domain.clone(),
+            card_micros: accounts.card_micros,
+            confirm_url: None,
+        }
+    });
     Ok(Json(ConfigResponse {
         sandbox_proxy_addr: state.cfg.sandbox_proxy_addr.clone(),
         agent_serve_port: state.cfg.agent_serve_port,
@@ -140,6 +199,12 @@ pub async fn handle(
         sandbox_provider_addr: provider.map(|a| format!("{:#x}", a)),
         sandbox_serving_addr: state.cfg.sandbox_serving_addr.map(|a| format!("{:#x}", a)),
         sandbox_snapshot: state.cfg.sandbox_snapshot.clone(),
+        deposit_ack_app_ids: super::preflight::deposit_ack(&state.cfg)
+            .map(|(_, app_id)| app_id.to_string())
+            .into_iter()
+            .collect(),
+        sandbox_broker,
+        storage,
         reputation_registry_addr: state
             .cfg
             .reputation_registry_addr
@@ -160,6 +225,7 @@ pub async fn handle(
             .tee_data_verifier_addr
             .map(|a| format!("{:#x}", a)),
         frameworks: state.cfg.frameworks.clone(),
+        console_origins: state.cfg.console_origins.clone(),
         secret_env_scheme: secret_env_scheme(state.cfg.secret_env_enabled),
         inference_capabilities: state.cfg.inference_capabilities(),
         provider_registry_schema: 1,
@@ -167,6 +233,7 @@ pub async fn handle(
         provider_registry_digest: registry
             .as_ref()
             .map(|r| attestor_shared::provider_registry::accepted_digest(&r.update)),
+        sandbox_grantee: state.sandbox_grantee.clone(),
         attestor_version: env!("CARGO_PKG_VERSION"),
         cli_latest: none_if_empty(&state.cfg.cli_latest),
         cli_notes: none_if_empty(&state.cfg.cli_notes),
@@ -189,6 +256,37 @@ mod tests {
         assert_eq!(none_if_empty("0.1.8"), Some("0.1.8".to_string()));
     }
 
+    #[tokio::test]
+    async fn config_names_the_sandbox_grantee_or_null() {
+        use axum::body::Body;
+        use tower::util::ServiceExt;
+
+        let grantee = alloy::primitives::Address::repeat_byte(0x77);
+        let hex = format!("{grantee:#x}");
+        for (configured, expected) in [
+            (Some(hex.clone()), serde_json::json!(hex)),
+            (None, serde_json::Value::Null),
+        ] {
+            let mut state = crate::state::state_for_tests();
+            state.sandbox_grantee = configured;
+            let response = crate::routes::router(state)
+                .oneshot(
+                    axum::http::Request::get("/config")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            let body: serde_json::Value =
+                serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .unwrap())
+                    .unwrap();
+            assert_eq!(body["sandbox_grantee"], expected);
+        }
+    }
+
     // The hint channel keys off cli_latest being ABSENT vs present in the
     // JSON (review #170): pin the actual serialization, not just the helper.
     fn sample(cli_latest: &str, cli_notes: &str) -> ConfigResponse {
@@ -208,6 +306,9 @@ mod tests {
             sandbox_provider_addr: None,
             sandbox_serving_addr: None,
             sandbox_snapshot: String::new(),
+            deposit_ack_app_ids: vec![],
+            sandbox_broker: None,
+            storage: None,
             reputation_registry_addr: None,
             verified_feedback_addr: None,
             feedback_batcher_addr: None,
@@ -216,12 +317,14 @@ mod tests {
             sandbox_endpoint: None,
             tee_data_verifier_addr: None,
             frameworks: vec![],
+            console_origins: vec![],
             secret_env_scheme: None,
             inference_capabilities: vec![],
             provider_registry_schema: 1,
             provider_registry_version: 0,
             provider_registry_digest: None,
 
+            sandbox_grantee: None,
             attestor_version: "9.9.9",
             cli_latest: none_if_empty(cli_latest),
             cli_notes: none_if_empty(cli_notes),
@@ -268,6 +371,65 @@ mod tests {
         assert!(
             unset.get("cli_notes").is_none(),
             "cli_notes must be absent when unset"
+        );
+    }
+}
+
+#[cfg(test)]
+mod storage_accounts_tests {
+    use super::*;
+    use axum::body::Body;
+    use attestor_shared::config::StorageAccounts;
+    use tower::util::ServiceExt;
+
+    fn accounts() -> StorageAccounts {
+        StorageAccounts {
+            account_url: "https://account.test".into(),
+            signin_domain: "account.test".into(),
+            relayer: "https://storage.test".into(),
+            payouts: "0xcc1C3838D7E0DD987780fff7f28EAC7c70C5489b"
+                .parse()
+                .unwrap(),
+            card_micros: StorageAccounts::CARD_MICROS,
+        }
+    }
+
+    async fn config_of(accounts: Option<StorageAccounts>) -> serde_json::Value {
+        let mut state = crate::state::state_for_tests();
+        state.cfg.storage_accounts = accounts;
+        let response = crate::routes::router(state)
+            .oneshot(
+                axum::http::Request::get("/config").body(Body::empty()).unwrap(),
+            )
+            .await
+            .unwrap();
+        serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_config_names_the_storage_accounts_or_says_nothing() {
+        let set = config_of(Some(accounts())).await;
+        let storage = &set["storage"];
+        assert_eq!(storage["relayer"], "https://storage.test", "{set}");
+        assert_eq!(storage["chain_id"], 1, "{set}");
+        assert_eq!(storage["account_url"], "https://account.test", "{set}");
+        assert_eq!(storage["signin_domain"], "account.test", "{set}");
+        assert_eq!(storage["card_micros"], 1_000_000, "{set}");
+        assert_eq!(storage["confirm_url"], serde_json::Value::Null, "{set}");
+        assert!(
+            storage.get("payouts").is_none(),
+            "payouts are not a client's business: {storage}"
+        );
+
+        let unset = config_of(None).await;
+        assert!(
+            unset.get("storage").is_none(),
+            "absent without the settings: {unset}"
         );
     }
 }

@@ -81,6 +81,7 @@ func restartSealed() {
 	// Let the 202 reach the owner before the stop begins.
 	time.Sleep(restartGrace)
 	logger.Logf("owner restart: stopping the agent; the loader starts sealed again")
+	diskStays.Store(true)
 	ctx, cancel := context.WithTimeout(context.Background(), stopBudget)
 	defer cancel()
 	sealedStop.run(ctx)

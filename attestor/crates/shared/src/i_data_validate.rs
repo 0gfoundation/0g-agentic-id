@@ -18,6 +18,17 @@
 
 use crate::types::IDataInput;
 
+pub const MOST_DEPLOY_ENTRIES: usize = 8;
+
+pub fn few_enough(i_data: &[IDataInput]) -> Result<(), String> {
+    match i_data.len() {
+        n if n > MOST_DEPLOY_ENTRIES => Err(format!(
+            "i_data has {n} entries; an agent is deployed with {MOST_DEPLOY_ENTRIES} at the most"
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// The framework a deploy's agent runs on: the first one this attestor
 /// serves. Returns a human-readable rejection for an iData whose
 /// `framework` entry names another framework, which the agent could not
@@ -43,7 +54,9 @@ pub fn deploy_framework(i_data: &[IDataInput], supported: &[String]) -> Result<S
             _ => return Err("a framework entry must carry a non-empty string `name`".to_string()),
         };
         if name != framework {
-            return Err(format!("unsupported framework {name:?}; supported: {framework}"));
+            return Err(format!(
+                "unsupported framework {name:?}; supported: {framework}"
+            ));
         }
     }
     Ok(framework)
@@ -75,8 +88,22 @@ mod tests {
 
     #[test]
     fn an_idata_without_a_framework_entry_runs_on_the_served_framework() {
-        assert_eq!(deploy_framework(&[persona()], &supported()).unwrap(), "0g-harness");
+        assert_eq!(
+            deploy_framework(&[persona()], &supported()).unwrap(),
+            "0g-harness"
+        );
         assert_eq!(deploy_framework(&[], &supported()).unwrap(), "0g-harness");
+    }
+
+    #[test]
+    fn a_deploy_brings_eight_entries_at_the_most() {
+        for n in [0, 1, 5, 8] {
+            assert_eq!(few_enough(&vec![persona(); n]), Ok(()), "{n}");
+        }
+        for n in [9, 1000] {
+            let why = few_enough(&vec![persona(); n]).unwrap_err();
+            assert!(why.contains(&format!("has {n} entries")), "{why}");
+        }
     }
 
     #[test]
@@ -94,7 +121,10 @@ mod tests {
         );
         for name in ["openclaw", "eliza"] {
             let err = deploy_framework(&[binding(name)], &supported()).unwrap_err();
-            assert!(err.contains(&format!("unsupported framework {name:?}")), "got: {err}");
+            assert!(
+                err.contains(&format!("unsupported framework {name:?}")),
+                "got: {err}"
+            );
         }
         // A second served name is not the framework the deploy runs on.
         let two = vec!["0g-harness".to_string(), "other".to_string()];
@@ -107,8 +137,11 @@ mod tests {
         assert!(deploy_framework(&[no_name], &supported())
             .unwrap_err()
             .contains("non-empty string `name`"));
-        let err = deploy_framework(&[binding("0g-harness"), binding("0g-harness")], &supported())
-            .unwrap_err();
+        let err = deploy_framework(
+            &[binding("0g-harness"), binding("0g-harness")],
+            &supported(),
+        )
+        .unwrap_err();
         assert!(err.contains("more than one"), "got: {err}");
     }
 }

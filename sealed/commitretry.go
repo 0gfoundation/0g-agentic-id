@@ -20,11 +20,14 @@ import (
 // commitBackoff spaces the retries out: after n consecutive failures of the
 // same content the next attempt waits commitRetryFirst·2^(n-1), at most
 // commitRetryMax. A success, or new content to commit (the agent changed
-// something since), starts over.
+// something since), starts over. Commits the attestor sends (anyContent) wait
+// after a failure whatever the content, and at most attestorRetryMax.
 
 const (
 	commitRetryFirst = 30 * time.Second
 	commitRetryMax   = 30 * time.Minute
+	attestorRetryMax = 5 * time.Minute
+	anyContent       = "any"
 )
 
 type commitBackoff struct {
@@ -32,7 +35,9 @@ type commitBackoff struct {
 	failures int
 	content  string    // the drift the failures were for
 	next     time.Time // no attempt for that content before then
-	told     bool      // the wait after the last failure was logged
+	held     time.Time
+	since    time.Time
+	told     bool // the wait after the last failure was logged
 }
 
 var commitRetry = &commitBackoff{}
@@ -55,6 +60,9 @@ func delayAfter(n int) time.Duration {
 func (b *commitBackoff) Wait(now time.Time, content string) (time.Duration, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if now.Before(b.held) {
+		return b.held.Sub(now), false
+	}
 	if b.failures == 0 || content != b.content || !now.Before(b.next) {
 		return 0, false
 	}
@@ -73,16 +81,43 @@ func (b *commitBackoff) Failed(now time.Time, content string) time.Duration {
 	}
 	b.failures++
 	d := delayAfter(b.failures)
+	if content == anyContent {
+		d = min(d, attestorRetryMax)
+	}
 	b.next = now.Add(d)
 	b.told = false
 	return d
+}
+
+func (b *commitBackoff) Hold(now time.Time, wait time.Duration) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.held = now.Add(wait)
+	if b.since.IsZero() {
+		b.since = now
+	}
+}
+
+func (b *commitBackoff) Waited(now time.Time) time.Duration {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.since.IsZero() {
+		return 0
+	}
+	return now.Sub(b.since)
+}
+
+func (b *commitBackoff) NothingWaits() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.since = time.Time{}
 }
 
 // Succeeded starts over.
 func (b *commitBackoff) Succeeded() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.failures, b.content, b.next, b.told = 0, "", time.Time{}, false
+	b.failures, b.content, b.next, b.told, b.held, b.since = 0, "", time.Time{}, false, time.Time{}, time.Time{}
 }
 
 // driftKey names what a tick would commit: each role's content hash.
@@ -113,6 +148,9 @@ func driftKey(plaintexts map[string][]byte) string {
 func commitFailureStatus(err error, consecutive int, short string) (level, message string) {
 	if short != "" {
 		return "warning", short
+	}
+	if refused := storageOr(err, ""); refused != "" {
+		return "warning", refused
 	}
 	summary := summarizeError(err)
 	if severityOf(err) == "warning" {

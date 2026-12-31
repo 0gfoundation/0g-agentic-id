@@ -160,8 +160,8 @@ test('the card: status, money, and what needs the owner — one line for a warni
   v = agentCardView({ ...base, card: { ...base.card, gasWei: 2n * OG, warning: warn } });
   assert.deepEqual(v.alerts, ['changes not saved on chain yet: topped up since — they go on chain at its next try']);
   // Low with no report; a report about something else beside a low wallet.
-  assert.deepEqual(agentCardView(base).alerts, ['agent wallet low — its commits to chain may fail; /topup']);
-  assert.deepEqual(agentCardView({ ...base, card: { ...base.card, warning: 'disk almost full' } }).alerts, ['disk almost full', 'agent wallet low — its commits to chain may fail; /topup']);
+  assert.deepEqual(agentCardView(base).alerts, ['agent wallet low — its uploads to 0G Storage may fail; /topup']);
+  assert.deepEqual(agentCardView({ ...base, card: { ...base.card, warning: 'disk almost full' } }).alerts, ['disk almost full', 'agent wallet low — its uploads to 0G Storage may fail; /topup']);
   // Stopped, out of reach, nothing read yet.
   v = agentCardView({ agentId: '7', phase: 'stopped', stale: true });
   assert.deepEqual(v, { title: 'agent 7', status: 'stopped — /start', tone: 'idle', money: 'balances not read yet', alerts: ['attestor unreachable'] });

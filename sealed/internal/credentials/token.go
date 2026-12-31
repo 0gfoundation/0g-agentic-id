@@ -434,8 +434,6 @@ func (s *Store) rotate(ctx context.Context, def *Definition, gen uint64, value [
 	return true, had
 }
 
-// writeBackOnce seals value for owner, signs it for binding and posts it to
-// the attestor (three tries), with no retry after.
 func (s *Store) writeBackOnce(ctx context.Context, name, binding string, owner common.Address, value []byte) error {
 	wb, err := s.signWriteback(name, value, binding, owner)
 	if err != nil {
@@ -487,8 +485,6 @@ func (s *Store) retryOnce(name string, wb Writeback, value []byte) bool {
 	return true
 }
 
-// signWriteback seals value to agentSeal for owner (the owner the state
-// belongs to) and signs it for binding.
 func (s *Store) signWriteback(name string, value []byte, binding string, owner common.Address) (Writeback, error) {
 	if owner == (common.Address{}) {
 		return Writeback{}, errors.New("the owner is not known yet")

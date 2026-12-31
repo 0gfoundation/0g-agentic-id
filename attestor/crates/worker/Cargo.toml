@@ -35,6 +35,7 @@ uuid.workspace = true
 chrono.workspace = true
 
 [dev-dependencies]
+rand.workspace = true
 # start_paused test runtime (auto-advancing timers) for the orphan-delete
 # retry test — 20s backoffs must not run in real time.
 tokio = { workspace = true, features = ["test-util"] }

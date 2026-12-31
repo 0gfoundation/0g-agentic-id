@@ -16,7 +16,9 @@ Attestor 代表 owner 发起 mint tx、给经过 RA 的 Agent TEE 派
   `/status` 接收、`/probe` 同步探活、WebSocket 实时事件推送
 - **worker** — 异步任务消费者；跑 storage 加密上传 / mint tx /
   sandbox 生命周期；带 60s sweep loop（job retention + job reaper +
-  provision deadline + heartbeat staleness）
+  provision deadline + heartbeat staleness），另有一个 loop 到链上查询未结束的
+  mint，一个 loop 发送各 agent 的提交（见下），每次启动后还会检查一次 sweep 不看的
+  sandbox（见 `docs/sandbox-lifecycle.md`）
 - **indexer** — 链上事件监听 + AgentCard 重建；Postgres 落库后通过
   EventBus 推 WS 给前端
 
@@ -40,21 +42,24 @@ JSON 存储。一行只在 job 处于 pending 时持有 payload：claim 时清�
 worker 从不重新排队 job。job 运行期间每 30 s 刷新该行的 heartbeat；sweep
 里的 reaper 会把 heartbeat 超过 5 min 的 running job（其 worker 已经不在）
 以及 owner envelope 在 30 s 内过期的 pending `/start`、`/stop`、`/reset`
-job（claim 也会跳过这些）标记为失败。对被放弃的 job，它把 `Submitted` 的
-storage stage 置为失败（若是 deploy 或 clone，还包括它没来得及启动的
-storage/mint stage），让 `/retry` 能恢复；给没有 provision deadline 的
-`Submitted` 容器补上标准的 5 min deadline；`Submitted` 的 mint 一律不动，
-它的交易由 `/retry` 按 receipt 对账。被 reap 的行会记录原因，直到这些后续
+job（claim 也会跳过这些）标记为失败。对被放弃的 deploy、clone、retry 或 reset，
+它把还没结束的 storage stage 和还没发出的 mint 置为失败，下一次创建就能把它们补完；
+身份失败的行会交出它的沙箱（见 `docs/sandbox-lifecycle.md` 的“身份”）。它给没有
+provision deadline 的 `Submitted` 容器补上标准的 5 min deadline；`Submitted` 的
+mint 一律不动，由链上结果决定。被 reap 的行会记录原因，直到这些后续
 处理跑完为止：后续处理出错、或者执行 sweep 的 worker 先退出了，下一轮 sweep
 都会重试，期间 retention sweep 也会保留这一行。只是卡住（而非退出）的
 worker 会从下一次 heartbeat 得知自己的 job 已被 reap，随即放弃该 job；
 `done`/`failed` 只会替换 `running`，所以它迟到的结果不会覆盖被 reap 的行。
 
 sweep 还会把容器已经 15 min 没有发 `/status` 的 running deployment 与它的 sandbox
-对账。provider 给出答复时以它为准：sandbox 已删除则把 agent 标为 failed；sandbox 处于
-`error` 则标为 failed 并删除 sandbox；其他非运行状态标为 stopped，owner 可以 resume。
+对账。provider 给出答复时以它为准：sandbox 已删除则把 agent 标为 failed；其他非运行
+状态（包括 `error`）标为 stopped，owner 可以 resume。处于 `error` 的 sandbox 不会因此
+被删除：它的磁盘是 agent 尚未保存的内容的唯一副本。
 sandbox 处于 started，或 provider 查不到它的状态时，由 agent 的 `/healthz` 决定：
-不可达就把 agent 标为 failed 并删除 sandbox。这个判断依赖心跳过期，所以只适用于本可以
+没有应答时，sweep 停掉它的 sandbox，并把 agent 标为 stopped；不删除 sandbox，计费就此
+结束、磁盘保留。provider 让 sandbox 一直停在起始状态且没有期望状态时，心跳过期满半小时同样
+停掉，行记为 Stopped。这个判断依赖心跳过期，所以只适用于本可以
 上报的容器。首次 provision 不是在 0.4 下完成的容器无法上报：attestor 拒绝它的上报。
 对这样的容器只看 provider 的答复；不会探测它，也不会因为不可达而删除它。0.4 容器只有在
 provider 提供有效的 attestor TLS 声明（sealed 用它 pin 这个 attestor）时才能上报。
@@ -62,6 +67,123 @@ provider 提供有效的 attestor TLS 声明（sealed 用它 pin 这个 attestor
 provider 都提供了它，才把过期心跳当作故障；每次 worker 启动后也要先等这 15 min。
 provider 故障期间，running 的 agent 因此保持 running，不会被标为 offline。provider
 自己的答复不受这个等待影响。
+
+**agent 的提交。** 从 AgenticID 1.5.0 起，把 agent 的改动写上链的 `update` 由 attestor
+发送，gas 由它的钱包付。sealed 先在 `POST /agent/commit` 问一声现在收不收，再把提交交到那里。
+`agent_commits` 表对每个 agent 同一时间只收一笔，并限制频率：先可以连续十笔，之后每七分钟
+多一笔；上了链的提交每用 75 万 gas 算一次，一笔最多用 1200 万；没花交易的提交按 30 秒算。
+所有 agent 加起来，24 小时内最多 `ATTESTOR_SAVES_A_DAY` 次（默认 2000，算法相同，没了结的
+也算），一个 agent 最多用其中五分之一（至少 20 次）；总数用完后只收正在停止的容器的最后一笔。
+停止、重置或更换 operator 刚结束的那次启动，它的容器还可以交最后一笔，期限 60 秒，或者到
+下一次启动开始为止。最后一笔可以比频率限制多超前十笔，也可以比这个 agent 的份额多十次。它
+不用等同一个容器没了结的那笔：那笔还没发出交易时直接顶掉它，已经发出时排在它后面。同样内容
+再交一次，得到的是上一次的结果；其他已经完成的提交，在还轮不到新的一笔时也一样。用同一块磁盘
+重新启动的容器，也可以顶掉还没发出交易的那笔。
+
+worker（`crates/worker/src/commits.rs`）同时处理八笔，同一个 agent 的一笔一笔来。它向一个
+已经看到这个 agent 上一笔提交、也看到容器读过的那个区块的链节点读条目，和提交所基于的版本
+（或者排在它前面那笔的版本）一致才发送；拿到钱包后，再看一次条目和 owner。收下的提交，不管
+它的容器后来怎样都会执行。链、数据库或钱包一时办不了，或者 AgenticID 暂停了、暂时不收这个
+attestor 的提交，就放回去，5 秒到 2 分钟后再试，位置让给别的提交。只有下面几种情况，提交会
+不执行就结束：
+
+- 链上已经变了，或者 agent 换了 owner（连续看三次都是）；
+- 合约连续三次拒绝，交易第三次回滚或丢失（每次都计数），或者要用超过 1200 万 gas；
+- 试了 30 分钟还没发出交易，而它的容器还在运行（或者又启动了）：由那个容器重新做一笔（钱包
+  没上链的调用太多时只是等着）；
+- 试了 30 分钟，它要的钱比钱包里的多，而别的提交钱包付得起；
+- 收下已经 6 小时、试了 30 分钟，而它的容器已经不在。这时 agent 的状态里会写明最后存的内容
+  丢了，或者停着的沙箱里还有；
+- 被同一个容器后来的一笔顶掉。
+
+只要它还可能上链，就不会放弃。worker 每次动手前先在 `wallet_transactions` 里找：有没有这笔提交
+已经发出、却没记下来的调用（worker 被杀，或者节点没有答复）。有就跟着那一笔。读不到这个 agent
+的链上条目时也一直等着，不管多久。
+
+**钱包**（`crates/shared/src/wallet.rs`）。attestor 自己发的每个调用（mint、克隆、agent URI、
+提交），从发出之前到上链后 7 天，都记在 `wallet_transactions` 里。下一个 nonce 从这里取，还没
+上链的调用不会再发一次。worker 每 30 秒把没上链的交易重新交给链节点，节点忘了它们、或者节点
+没有对等节点，都不会丢。最早一笔没上链的交易过了 3 分钟、60 个区块还没动静时，所有没上链的
+交易用原来的 nonce 重新签名：比其中最贵的再贵四分之一，小费不低于节点推荐的，最高是它的三倍，
+也不超过 `ATTESTOR_MAX_FEE_GWEI` 的三倍。费用上限跟着涨，每次至少一成，因为两样都涨节点才会换掉原来的
+交易；实际付的是小费加基础费。从第一笔起，钱包付得起几笔就提几笔。新的调用也用这个
+价格，直到最后一笔提过价的交易上链一小时之后。拿最初的交易哈希来查，得到的是真正上链那笔的
+收据。
+
+同时最多有 12 笔提交、各种调用合计 16 笔没上链，因为节点之间对同一个发送者只收这么多；再多的
+提交等着，不会丢，其他调用最多等 5 分钟，之后按没发出去处理。
+
+排在最前面的那笔，如果节点拒收它满 15 分钟、却收下替它的空交易，就由空交易占掉它的 nonce。两次拒收
+之间最多算 2 分钟；节点收下了它，或者只是钱不够，就重新计时。表里没有的调用（更早的镜像发的，或者
+数据库恢复到了更早的时刻）也这样让位：空交易每次贵四分之一，直到节点收下，最多加七次。
+日志会写明是哪一笔、哪个 agent（`concerns`）：提交会再试（最多三次），mint 会失败、可以重试，
+agent 的地址则要把那一行的 `agent_uri` 清空才会重新发送。链回退 N 个区块时，链上已经没有的调用
+在 N + 100 个区块之后再发一次。
+
+链要的价格高于上限时，什么也发不出去，日志每隔几分钟会说明：调高 `ATTESTOR_MAX_FEE_GWEI`，再
+重启 worker。如果最前面那笔因为别的原因停住（节点留着它，却一直不打包），用 `SELECT nonce,
+what, void, tip, priced_at FROM wallet_transactions WHERE settled_at IS NULL ORDER BY nonce`
+看没上链的有哪些，再用 `UPDATE wallet_transactions SET void = TRUE WHERE settled_at IS NULL AND
+nonce = <最前面那笔>` 放弃它：一分钟内会有一笔贵四分之一的空交易占掉它的 nonce。不要删掉这一行，
+这时要用到它的价格。数据库恢复到以前的时刻之后，节点上那笔的价格可能比这一行写的高，怎么顶都会被拒绝：
+先把那个价格写进这一行的 `tip` 和 `most`。
+
+有另一块磁盘的提交没了结时，`/provision` 不答复这个 agent 新的启动；重置之后，还会等旧容器的
+最后一笔，等到那个容器说明不会再存，或者它结束后 20 秒为止。重新启动的容器不用等自己磁盘上
+就有的内容。
+被换掉的沙盒等它自己停好才删，最多等 20 秒（从叫它停时算起）。
+
+上一个真正运行过 agent 的容器如果用的是另一块磁盘、属于同一个 owner，而它的内容可能没有全部上链，
+`/provision` 会在 `lost` 里写明原因，直到新容器的 agent 运行起来为止；sealed 把它给 owner 看 30 分钟。
+容器最后一句话（`over`）按角色写明：它磁盘上的内容存在哪些哈希下。attestor 原样留着，作为 `last_word`
+交给新容器；新容器拿它和自己启动时读到的条目比，有角色对不上才显示 `lost`。所以最后有哪些提交没了结、旧容器
+知道多少，都不要紧。`lost` 里的原因是最新一笔提交为什么被放弃，或者容器说的为什么没能交（`left`）。没来得及
+说话就被杀掉的容器，看它的最后一笔提交；没有最后一笔时，owner 会看到"可能有内容没存上"。attestor 从
+`/status` 听到过它在运行、收过它的提交，或者听到过它的最后一句话，就算它运行过。自己提交的 sealed
+（0.7.0 之前）不用说明。
+
+每笔提交还写明这个版本在 0G Storage v2 上由哪些文件组成，以及容器传上去、但没有哪个版本用到的
+文件（`loose`）。`agent_files` 表记着每个文件从哪一笔提交到哪一笔提交在用，所以任何旧版本的
+文件清单、一个账户现在存了多少（没成功的提交传上去的也算），都查得到。
+
+这些清单别处没有：数据库恢复到更早的时刻之后，在那之后提交过的 agent 就没有链上当前版本的
+清单。要恢复到最后一刻，不要恢复到昨晚的备份。那之后做的克隆补建回来时没有来源，要先写回去
+才能启动：`UPDATE deployments SET clone_params =
+'{"source_seal_id":"0x<来源>","name":"","description":""}' WHERE seal_id = '\x<克隆>'`
+（三个字段都要有，否则所有 agent 的列表都读不出来）；克隆的克隆，两行都要写。下面说的清理不会删它
+要用的文件：indexer 看到 mint 时就记下了它带来的版本（`source_versions`）。
+
+每次保存都往 agent 的存储账户里写新文件，不覆盖旧的，付费的人要为全部文件付钱。worker 每小时
+（`crates/worker/src/clean_up.rs`）删掉没人再需要的文件，用的是账户里一把专用的钥匙，它只能删除。
+同时满足下面几条的文件才会删：
+
+- agent 最新的一次保存就是链上的版本，并且没有保存在进行；
+- 链上的版本和它之前 5 个内容不同的版本都没有用到它；
+- 24 小时内没有哪个版本用到它，也没有哪笔提交提到它；
+- 没有克隆在用包含它的版本。克隆那一行的 `deployments.source_versions` 记着它用过的来源版本：
+  出生时的版本（mint 发出之前就写下），和每次为合并拿到钥匙的那个版本。只要有别的 agent 的行
+  写着某个版本，它就留着，不管那一行的来源是谁。
+
+`agent_files` 多了两列：`going` 是什么时候标记要删的，`gone` 是从什么时候起已经删掉。标记在提交
+用的同一把锁里打上，然后才去请存储删除。没有答复时标记留着，下一轮再问；存储不为这个账户服务时
+（没人付费），这一轮打的标记取消。提交里提到有标记的文件会得到 `409 files_gone`，容器把那份内容重新上传。
+算账户存了多少时，已经删掉的不算。
+
+要盯住 attestor 的钱包。存储 v1 的上传也走它，一次最多占用 750 秒，其间提交要等。最早一笔没
+了结的提交超过 5 分钟，或者 agent 们已经用掉当天次数的一半时，worker 每分钟打一条 error；
+钱包按现在的出价付不起 100 笔提交（一天的总数更少时按总数算）时，每十分钟打一条；交易按最高出价仍
+上不了链时，每隔几分钟打一条。一笔提交 20 秒没有结果时，api 会打一条 warning，所以 worker 停了
+在这里看得到。
+一笔提交用 54.5 万 gas（mainnet 截至 2026-12-25 最近 60 笔的中位数，按由 attestor 发送估算，
+其中 13 万是合约检查发送者用的）：2 gwei 时是 0.0011 0G，testnet 1000 gwei 时是 0.55 0G。
+有提交的 agent 一天一笔（中位数），最多 20 笔（截至 2026-12-25 的 14 天，107 个 agent 共
+233 笔）。打开 `ATTESTOR_PQ_DATA_KEYS_ENABLED` 后，每笔提交都要重写更长的 sealed key，六个条目
+多约 110 万 gas，是中位数的三倍，算三次。把 agent 换到这种 key 的那次启动约用 600 万 gas，算
+八次，所以打开之前先调高 `ATTESTOR_SAVES_A_DAY`（250 个 agent 光是换 key 就用完 2000 次）。
+
+从没有 `wallet_transactions` 的版本升级时，要等钱包没有未上链的交易（`cast nonce <钱包>` 和
+`cast nonce <钱包> --block pending` 相同）。新版本不认识旧镜像发出的调用：其中一笔停住时，所有提交
+要等 20 分钟左右，然后那笔被放弃。
 
 从加密 job payload 的旧版本升级时，先排空队列：停掉 api 和 indexer 服务，
 不再进新 job（indexer 从 checkpoint 继续，不会漏事件），worker 保持运行。
@@ -140,9 +262,13 @@ dev 上通过发布测试计划的那几个：记下它们的 digest，并且只
    agent。容器创建于 0.4 之前的 agent 自第 4 步起都已下线，显示为 `stopped`，只有 reset
    才能恢复：0.4 之前创建的 sandbox 不能 resume（`/start` 带 `start`），会得到 409，因为
    那个运行时无法 provision。preflight 要求时，owner 需重新确认 provider（SDK `ack()`）。
-   请 owner 错开 reset：worker 一次只跑一个 job，签名后约 150 s 内没开始执行的 reset
-   会被丢弃，agent 保持原样。控制台显示 `request expired before it ran — sign it again`；
-   0.2.2 的 CLI 会一直等新容器直到超时，然后提示 agent 没有上线、请重新 reset。
+   请 owner 错开 reset：签名后约 150 s 内没开始执行的 reset 会被丢弃，agent 保持
+   原样，控制台显示 `reset refused: the request ran out before its turn came;
+   sign it again`。worker 仍然一次只执行一个创建、启动或 reset，所以 reset
+   可能要等在别人的作业后面；只有停止有自己的车道（一次八个，同一 agent 的请求仍
+   保持先后）。早于本版的 attestor 显示的是
+   `request expired before it ran — sign it again`。0.2.2 的 CLI 会一直等新容器
+   直到超时，然后提示 agent 没有上线、请重新 reset。
 
    第 4 步 provider 升级时会 archive 所有运行中的 sandbox，所以容器创建于 0.4 之前的
    agent 从那时起都已停止。心跳过期 15 min 后，sweep 发现它的 sandbox 已 archive，把它
@@ -263,39 +389,42 @@ cargo run -p attestor-indexer# 第三个终端
 
 ### 生命周期
 
-NFT owner 可以指定 operator，由 operator 创建、付费并启停自己的 sandbox。设置和凭据仍由 owner 管理。参见 [运行委托 API](./OPERATORS.zh.md) 和 [SDK 使用流程](../sdk/typescript/OPERATORS.zh.md)。
+NFT owner 可以给已铸造的 agent 指定一名运行时 operator（一份签名的 `AgenticID.Operator.v1` 授权）。operator 创建、付费并控制自己的 sandbox，可以启动、停止，凭 `allow_recreate` 还可重建；其余路由不接受该授权。`PUT /operator` 和合约调用只限 owner。日常控制走委托记录（`AgenticID.Delegation` v1，见[委托文档](../docs/delegations.zh.md)）：`session` 记录是属主的浏览器，`operator` 记录是平台替属主在所列 agent 上行事。参见 [运行委托 API](./OPERATORS.zh.md) 和 [SDK 使用流程](../sdk/typescript/OPERATORS.zh.md)。
 
 | 路径 | 干什么 | 鉴权 |
 |---|---|---|
 | `POST /deploy` | 用户部署 agent。`i_data` 不需要 `framework` 条目：部署行记下 `ATTESTOR_FRAMEWORKS` 的第一项（`deploy_framework`，`crates/shared/src/i_data_validate.rs`）；LEGACY(framework-migration)：带了这个条目时，它只能出现一次，并且要写本 attestor 提供的框架（否则 `400`）。sandbox envelope 的 `env` 含 `API_KEY` / `SEAL_SECRET_ENV` 以外的键时返回 `400` 并指出该键。带 `await_credentials: true`（与其余字段一起签名）时，等 agent 的凭据集存好再创建容器；没等到时，mint 完成 10 秒后创建，mint 失败则立即停止等待、不创建容器，最多等 60 秒：SDK 在部署被接受后立即把模型 key 存进凭据集，立即创建的容器会先于它启动 | owner EIP-191 + sandbox envelope EIP-191 |
 | `POST /clone` | 源 owner 为另一 owner 铸一个全新 agent，复用源的链上 iData（dataKey 重封给新 agentSeal）；落 Offline，由新 owner 自行上线。经 CloneGate `cloneFrom` 铸造，`caller` = 验过的 owner，克隆体的来源记在链上（CloneGate 1.2.0+；gate 较旧或未配置时走 `registerWithSeal`）。contract 模式（买家，由源的 clone policy 判断）也经 `cloneFrom` 铸造 | owner EIP-191，校验签名者 == **链上实时 `ownerOf(source)`**（非自声明 owner）；contract 模式：买家的意图 + 实时 policy |
-| `POST /start` / `/stop` / `/retry` / `/reset` | 启停 / 重试 / 重置。只有当前启动票据为其签发的 sandbox 才能 `start`（resume），否则返回 `409`：AgentDNA 0.4 之前创建的 sandbox（没有启动票据，或票据没有签发时间），以及 reset 的 create 失败后仍留在记录上的旧 sandbox，都无法 provision，需 reset。envelope 的 `resource_id` 不是该部署当前 sandbox 的 `start` 或 `stop` 同样返回 `409`（API 与 worker 都会检查），因此 reset 之前留存的 sandbox id 不会以该 agent 的名义被启动或停止。create envelope（reset、首次 provision 的 `start`、`retry`）的 `env` 含 `API_KEY` / `SEAL_SECRET_ENV` 以外的键时返回 `400` 并指出该键，不会排入任何任务 | owner 或已授权 operator 的 envelope；`/retry` 只接受当前 owner 签名的 create envelope（没有时返回 `401`，不看请求体里的 `owner` 字段；operator 被拒绝）。operator 重建需 `allow_recreate`；每个钱包控制自己的 sandbox |
-| `GET /operator` / `PUT /operator` | 读取公开授权摘要；owner 通过带版本的签名指定、更新或撤销 operator。每次授权更新都会撤销当前 boot，并排队清理旧 sandbox | GET 公开；PUT 校验实时 NFT owner 的 EIP-191 签名，见 [委托 API](./OPERATORS.zh.md) |
-| `GET /settings?seal_id=0x…` | owner 读自己的配置文档，连带当前 `version`（下一次写要签的 base）。文档是 owner 的，不进任何公开层——只有这一条路能读。响应还带 `confirmed_version` / `attempts` / `fallback_active`：客户端据此告诉 owner「上次推送没起来、agent 正跑着上一份文档、再推一次就是重试」| owner 对 `AgenticID.Settings.v1:0x<sealId>:<ts>:<base version>` 的 EIP-191 签名（放 `X-Auth-Message`），校验到**链上实时 owner** |
-| `POST /settings` | owner 写 agent 的那一份配置文档。attestor 只当**不透明 blob** 存：不解析、不校验、不打日志，所以扩配置词表永远不用改 attestor。不上链——配置可随时重给，记忆不行。写是 compare-and-swap：base version 过期就 409 带 `current_version`，于是抓包重放回不去旧文档，两个客户端也不会互相无声覆盖 | owner 对 `AgenticID.Settings.v1:0x<sealId>:<ts>:<base version>:<文档 sha256>` 的 EIP-191 签名（放 `X-Auth-Message`），校验到**链上实时 owner** |
-| `GET /credentials?seal_id=0x…` | owner 读取 agent 的凭据集（定义；值只以加密给 agent 的密文出现）、写回，以及下一个凭据集要签的所有权纪元。见 `sealed/CREDENTIALS.zh.md` | owner 对 `AgenticID.Credentials.v1:0x<sealId>:<ts>:0` 的 EIP-191 签名，校验到**链上实时 owner**；mint 之前校验到部署记录里的 owner（mint 给到的地址） |
-| `POST /credentials` | owner 存入新的凭据集（owner 签的 EIP-712 `CredentialSet`，这里校验：agent、纪元、版本、每个定义和值的 hash）。按版本号比较并交换（409 带 `version`、`owner_epoch`）；新凭据集里仍带 `writeback: true` 的条目，其写回一并保留（只有仍绑定同一个值或登录时，sealed 开机才使用它） | owner 对 `AgenticID.Credentials.v1:0x<sealId>:<ts>:<base version>:<请求体 sha256>` 的 EIP-191 签名，校验到**链上实时 owner**；mint 之前校验到部署记录里的 owner（mint 给到的地址） |
-| `GET /credentials/pending` | 签名者名下每个 agent 的凭据待办数量（逐个校验链上实时 owner） | owner 对 `AgenticID.CredentialsPending.v1:<owner>:<ts>` 的 EIP-191 签名 |
-| `GET` / `POST /credentials/notify` | owner 读取或设置（`{"email": … \| null}`）通知地址：agent 待办数量上升或凭据快到期时发邮件到这里；响应说明这个 attestor 是否发邮件 | owner 对 `AgenticID.CredentialsNotify.v1:<owner>:<ts>[:<请求体 sha256>]` 的 EIP-191 签名 |
+| `POST /start` / `/stop` / `/retry` / `/reset` | 启停 / 重试 / 重置。只有当前启动票据为其签发的 sandbox 才能 `start`（resume），否则返回 `409`：AgentDNA 0.4 之前创建的 sandbox（没有启动票据，或票据没有签发时间），以及 reset 的 create 失败后仍留在记录上的旧 sandbox，都无法 provision，需 reset。对部署失败的 agent，任何 create（`reset`、`retry`、首次 `start`）都会先把部署补完：需要时重新存数据、重新铸造。envelope 的 `resource_id` 不是该部署当前 sandbox 的 `start` 或 `stop` 同样返回 `409`（API 与 worker 都会检查），因此 reset 之前留存的 sandbox id 不会以该 agent 的名义被启动或停止。create envelope（reset、首次 provision 的 `start`、`retry`）的 `env` 含 `API_KEY` / `SEAL_SECRET_ENV` 以外的键时返回 `400` 并指出该键，不会排入任何任务 | owner 或 operator 的 envelope：`start` resume 需 `start`，`stop` 需 `stop`，`reset` 以及替换现有 sandbox 的 create 需 `recreate`，创建首个 sandbox 需 `start` 或 `recreate`。`/retry` 接受当前 owner 签名的 create envelope；没有时返回 `401`，不看请求体里的 `owner` 字段。委托记录的持有者为 `POST /start`（resume）与 `POST /stop` 签 envelope 并附带记录头：两者都以 attestor 的 app 身份运行，都需要属主的沙箱授权（没有则 `409 sandbox_grant_missing`——启动需 `start` 动作，停止需 `stop` 动作）；create、reset 与重试从不接受记录。每个钱包控制自己的 sandbox |
+| `GET /operator` / `PUT /operator` | 读取公开授权摘要（`seal_id`、实时 owner、`operator`、`version`、`expires_at`、`allow_recreate`、`checkpoint`）；owner 通过带版本的签名、基于链上 checkpoint 指定、更新或撤销 operator（`AgenticID.Operator.v1`：`allow_recreate` 即重建权限）。指令无效返回 `400`。每次授权更新都会撤销当前 boot，并排队清理旧 sandbox | GET 公开；PUT 校验实时 NFT owner 的 EIP-191 签名，见 [委托 API](./OPERATORS.zh.md) |
+| `GET /settings?seal_id=0x…` | owner 读自己的配置文档，连带当前 `version`（下一次写要签的 base）。文档是 owner 的，不进任何公开层——只有这一条路能读。响应还带 `confirmed_version` / `attempts` / `fallback_active`：客户端据此告诉 owner「上次推送没起来、agent 正跑着上一份文档、再推一次就是重试」| owner 对 `AgenticID.Settings.v1:0x<sealId>:<ts>:<base version>` 的 EIP-191 签名（放 `X-Auth-Message`），校验到**链上实时 owner**；或含 `settings` 的 `session`/`operator` 委托记录的持有者对同一消息的签名（附带 `X-Delegation-Record`/`-Signature` 记录头） |
+| `POST /settings` | owner 写 agent 的那一份配置文档。attestor 只当**不透明 blob** 存：不解析、不校验、不打日志，所以扩配置词表永远不用改 attestor。不上链——配置可随时重给，记忆不行。写是 compare-and-swap：base version 过期就 409 带 `current_version`，于是抓包重放回不去旧文档，两个客户端也不会互相无声覆盖 | owner 对 `AgenticID.Settings.v1:0x<sealId>:<ts>:<base version>:<文档 sha256>` 的 EIP-191 签名（放 `X-Auth-Message`），校验到**链上实时 owner**；或含 `settings` 的 `session`/`operator` 委托记录的持有者对同一消息的签名（附带记录头） |
+| `GET /credentials?seal_id=0x…` | owner 读 agent 的凭据集（定义；值只以加密给 agent 的密文出现）、写回，以及下一个凭据集要签的所有权纪元。每个 agent 一份，属主的；含 `credentials` 的 `session` 记录读到同一份。见 `sealed/CREDENTIALS.zh.md` | owner 对 `AgenticID.Credentials.v1:0x<sealId>:<ts>:0` 的 EIP-191 签名，校验到**链上实时 owner**；mint 之前校验到部署记录里的 owner；或含 `credentials` 的 `session` 记录持有者对同一消息的签名（附带记录头） |
+| `POST /credentials` | 存入新的凭据集。EIP-712 `CredentialSet` 必须由 agent 的属主签署——其他钱包签的凭据集一律 `403 owner_signature_required`，即使请求带着有效的记录。按版本号比较并交换（409 带 `version`、`owner_epoch`）；新凭据集里仍带 `writeback: true` 的条目，其写回一并保留 | owner 对 `AgenticID.Credentials.v1:0x<sealId>:<ts>:<base version>:<请求体 sha256>` 的 EIP-191 签名，校验到**链上实时 owner**；mint 之前校验到部署记录里的 owner；或含 `credentials` 的 `session` 记录持有者对同一消息的签名 |
+| `GET /credentials/pending` | 签名者名下每个 agent 的凭据待办数量（逐个校验链上实时 owner）；含 `credentials` 的 `session` 记录读到同样的数量 | owner 对 `AgenticID.CredentialsPending.v1:<owner>:<ts>` 的 EIP-191 签名；`session` 记录的持有者签同一消息并附带记录头 |
+| `GET` / `POST /credentials/notify` | owner 读取或设置（`{"email": … \| null}`）自己的通知地址，何时发信见 [owner 通知](#owner-通知)；响应说明这个 attestor 是否发邮件 | owner 对 `AgenticID.CredentialsNotify.v1:<owner>:<ts>[:<请求体 sha256>]` 的 EIP-191 签名；GET 接受含 `status` 的 `session` 记录（附带记录头）；POST 只由 owner 亲签 |
+| `GET` / `POST` / `DELETE /sandbox-grant` | 属主的 sandbox provider 授权，转发给 provider。`GET ?owner=` 为公开查询（grantee 与当前授权）。`POST` 收 `{"sandbox_envelope": …, "body": "…"}`，`DELETE` 收 `{"sandbox_envelope": …}`；两个 envelope 都按请求绑定——`action` 为 `POST:/api/grants` / `DELETE:/api/grants/<grantee>`，`body_sha256` 为被转发请求体的哈希（delete 为零字节），`provider` 指明目的地——旧式动词 action 答复 400 `request_binding_required`。attestor 以自身 app 身份签名的每个 sandbox 调用（记录授权的启停、管理删除及其他 `HttpSandbox` 调用）同样按请求绑定：`METHOD:path[?query]` 加请求体哈希 | 属主的 EIP-191 签名 envelope |
+
 | `POST /probe` | 同步探活：失联容器 flip 到 `Failed`；sandbox 仍保留但没在跑的 flip 到 `Stopped`（可 Resume）| 无 |
 
 ### 容器对接（agent runtime → attestor）
 
 | 路径 | 干什么 | 鉴权 |
 |---|---|---|
-| `GET /provision?seal_id=…` | 返回 `{"generation", "certificate_required", "layered"}`：已启用的启动代次（不返回票据），当前是否尚未记录容器公钥、下一次启动必须携带证书，以及本 attestor 是否运行分层流程（`sealed/LAYERS.zh.md` 第 10 节）——链上有信任注册表（AgenticID 的 `trustRegistry()` 不为零）时为 true。只有 AgenticID 拒绝该调用时为 false，1.4.0 之前的 AgenticID 就是这样（revert：JSON-RPC 错误码 3 或 "execution reverted"）；其他读取失败，包括节点返回的其他错误，一律返回 503。结果缓存 60 秒。没有已启用的授权时返回 `403 no authorized boot; reset required` | 公开元数据 |
+| `GET /provision?seal_id=…` | 返回 `{"generation", "certificate_required", "layered"}`：已启用的启动代次（不返回票据），当前是否尚未记录容器公钥、下一次启动必须携带证书，以及本 attestor 是否运行分层流程（`sealed/LAYERS.zh.md` 第 10 节）——始终为 true。没有已启用的授权时返回 `403 no authorized boot; reset required` | 公开元数据 |
 | `GET /attestor-tls?provider=0x…` | 原样（逐字节）转发 sandbox provider 对本 attestor TLS SPKI pin 的最新签名声明（EIP-712 `AttestorTLS`，取自已发现 provider 的 `/api/attestor-tls`）。转发前检查 provider 签名、租期（最长 300 秒）以及本 attestor 自己的 TLS 公钥在 pin 中；到期前 60 秒刷新，声明到期前 15 秒停止下发（sealed 要求剩余超过 5 秒），且只在刷新时询问 sandbox discovery，因此 discovery 续期或不可用不会阻塞或拒绝缓存能回答的请求。未知 provider → 404；没有有效声明 → 503 并带 `Retry-After: 5`。始终 `Cache-Control: no-store`。每份新声明都会打日志；api 启动时取一次并记录结果。sealed 之后对 attestor 的所有连接都钉在这些 pin 上 | 公开 |
-| `POST /provision` | 容器领取 ECIES 加密的 `agentSeal_priv`、owner 配置文档、owner 的凭据集（`encrypted_credentials`：`{document, owner_epoch}` 及其写回，只发给当前所有权），以及不透明的单次启动状态令牌（`encrypted_status_binding`，明文 `{"token":"<64 hex>"}`；只存其 SHA-256，旁边记录实际下发的配置版本和摘要）。**首次启动**携带 v3 证书（`certificate`：`SANDBOX_SEAL_ATTESTATION` 对象，provider 密钥签的 EIP-712 `ImageAttestation`）。attestor 要求签名者与 scope 是已发现的 provider 实例，签发时间在启动票据之前 300 秒到当前时间 + 300 秒之间，镜像在 `validFrameworkHashes` 中，且公钥是 provider 为本 attestor 在当前票据下创建的 sandbox 所报告的公钥（`401 certificate is not for the sandbox this attestor created; reset required`），然后记录容器公钥、镜像和 provider 实例。**之后的启动**不带证书：由已记录的公钥签 boot claim，已记录的 provider 实例必须仍是当前发现的实例（否则 `403 provider instance no longer trusted; reset required`），已记录镜像仍须在白名单中（否则 `401 recorded image_hash not in validFrameworkHashes: the image was retired; reset required`）。没有记录也没有证书 → `409 certificate_required`；证书对应另一把公钥 → `403 container key differs from record; reset required`。每个请求都带 owner 授权的票据、启动代次和容器公钥签名的 boot claim，`boot_started_at` 必须严格递增；create 尚未落库时返回 409。拒绝的请求不删除容器；对已授权启动的 401/403 会打日志（`provision rejected`），在该代次仍有效时记为 `last_provision_error`，并立即把容器 stage 置为 `failed`（发布 `container_failed`）；下一次被接受的启动或新容器的票据会清除它。未确认配置多次启动后回退至 last-known-good（同一次启动的重试，以及同一代次内首次切换到 owner 指定的 sealed，都算同一次尝试）。**分层流程**：由加载器启动 sealed 的容器加上 `sealed_hash`（`0x` + 64 位十六进制），并把它签进 boot claim（`ProvisionBoot.v2:…:<sealed hash>`）；信任注册表的 sealed 名单必须包含它。不在名单上返回 `403`，记为 `last_provision_error`，但不让 agent 下线：sealed 切到最新的已列出版本，在同一代次下重新申领。链上没有信任注册表时带 `sealed_hash` 返回 `400`。不带它的 claim（`ProvisionBoot.v1`）来自没有加载器的镜像，按原流程处理（`crates/shared/src/legacy.rs`）| provider 签名的证书（首次启动）或已记录的容器公钥 + owner 授权的票据、启动代次和容器公钥签名的 boot claim |
+| `POST /provision` | 容器领取 ECIES 加密的 `agentSeal_priv`、owner 配置文档、属主的凭据集（`encrypted_credentials`：`{document, owner_epoch}`，写回已合并，只发给当前所有权）、不透明的单次启动状态令牌（`encrypted_status_binding`，明文 `{"token":"<64 hex>"}`；只存其 SHA-256，旁边记录实际下发的配置版本和摘要），以及不加密的 `owner_since`（当前属主获得该 agent 的 unix 时间，从未易主时为 0）。由 attestor 发送提交时带 `"commits":"attestor"`；只有这时，对有自己存储账户的 agent 才带 `encrypted_storage`（0G Storage v2 的钥匙，加密给这个容器，见 `sealed/ARCHITECTURE.zh.md` §5）；`commit_block` 是它为这个 agent 发送的上一笔提交所在的区块，落后于它的链节点看到的是旧版本；`lost` 写明上一个容器为什么可能没存全；带着 `last_word`（那个容器最后说的话）时，只有链上的条目不在它写的那些里才算数。这个 agent 还有提交没了结，或者重置之后旧容器的最后一笔还可能来时，请求在给这次启动计数之前最多等 10 秒，然后答 `503 commit_running`；sealed 会重试，这一行的 `container_status` 会写明原因；所以启动时从链上读到的就是最终内容。数据已在 0G Storage v2 上的 agent，遇到不能由 attestor 提交的环境，得到 `503 commits_off`：没有谁能替它保存。**首次启动**携带 v3 证书（`certificate`：`SANDBOX_SEAL_ATTESTATION` 对象，provider 密钥签的 EIP-712 `ImageAttestation`）。attestor 要求签名者与 scope 是已发现的 provider 实例，签发时间在启动票据之前 300 秒到当前时间 + 300 秒之间，镜像在 `validFrameworkHashes` 中，且公钥是 provider 为本 attestor 在当前票据下创建的 sandbox 所报告的公钥（`401 certificate is not for the sandbox this attestor created; reset required`），然后记录容器公钥、镜像和 provider 实例。**之后的启动**不带证书：由已记录的公钥签 boot claim，已记录的 provider 实例必须仍是当前发现的实例（否则 `403 provider instance no longer trusted; reset required`），已记录镜像仍须在白名单中（否则 `401 recorded image_hash not in validFrameworkHashes: the image was retired; reset required`）。没有记录也没有证书 → `409 certificate_required`；证书对应另一把公钥 → `403 container key differs from record; reset required`。每个请求都带 owner 授权的票据、启动代次和容器公钥签名的 boot claim，`boot_started_at` 必须严格递增；create 尚未落库时返回 409。拒绝的请求不删除容器；对已授权启动的 401/403 会打日志（`provision rejected`），在该代次仍有效时作为拒绝原因记在该行；容器保持 `submitted`，到 provision deadline 时以这个原因结束。下一次被接受的启动或新容器的票据会清除它。未确认配置多次启动后回退至 last-known-good（同一次启动的重试，以及同一代次内首次切换到 owner 指定的 sealed，都算同一次尝试）。**分层流程**：由加载器启动 sealed 的容器加上 `sealed_hash`（`0x` + 64 位十六进制），并把它签进 boot claim（`ProvisionBoot.v2:…:<sealed hash>`）；信任注册表的 sealed 名单必须包含它。不在名单上返回 `403`，记为 `last_provision_error`，但不让 agent 下线：sealed 切到最新的已列出版本，在同一代次下重新申领。链上没有信任注册表时带 `sealed_hash` 返回 `503`。不带它的 claim（`ProvisionBoot.v1`）来自没有加载器的镜像，按原流程处理（`crates/shared/src/legacy.rs`）| provider 签名的证书（首次启动）或已记录的容器公钥 + owner 授权的票据、启动代次和容器公钥签名的 boot claim |
 | `POST /status` | sealed 心跳与状态（`StatusReport.v2` canonical；`StatusReport.v3` 末尾追加等待 owner 处理的凭据待办数量，按 seal 记录：配置了通知时，数量上升会给 owner 发邮件）。签名覆盖状态令牌哈希和实际使用的配置摘要；在一个事务里检查令牌属于当前启动，再更新状态、心跳与精确版本确认。只有实际使用的配置摘要等于该次启动下发摘要的 `running` / `warning` 上报才能提升配置；旧容器上报被忽略，`error` 不改配置。上报的级别和原因（`error_detail`）作为 `container_status` 记在该行 | agentSeal 原始 keccak 签名 + 当前状态令牌 |
-| `POST /merge/keys` | 克隆体的 sealed 在合并上游之前调用（[`docs/clone-merge.zh.md`](../docs/clone-merge.zh.md)）：CloneGate `mergeAllowed(clone)` 同意时，返回来源当前跟踪的那几项（`APPEND_SYSTEM.md`、`skills/`、`memory/`、`memory-public/`）的 iData 条目，每把数据钥匙都重新封给克隆体的 agentSeal（这样合并能打开来源在克隆之后新加的项）。来源的 policy 不同意，或者请求不是来自克隆体当前的运行环境（与 `/status` 相同的检查：没有记录沙盒、启动授权属于前任主人、operator 启动已撤销），返回 `403`；没有记录来源的 agent 返回 `400` | agentSeal 原始 keccak 签名，签 `MergeKeys.v1:0x<seal>:<unix 秒>`，与 attestor 时钟相差不超过 300 秒 |
-| `POST /credentials/writeback` | 容器把自己获得的值（轮换得到的 refresh token、MCP 登录结果、浏览器对网页登录所列网站的登录状态）加密给自己的 agentSeal 后存下，供下次启动使用。只接受当前启动的容器、凭据集中带 `writeback: true` 的条目 | agentSeal 对 `CredentialWriteback.v2:0x<sealId>:<name>:<binding>:<boot_id>:<密文 keccak256>` 的原始 keccak 签名，`binding` 为 `value:0x<64 位 hex>`、`mcp:0x<64 位 hex>` 或 `browser:0x<64 位 hex>`（见 `sealed/CREDENTIALS.zh.md`） |
+| `POST /agent/commit` | sealed 先问现在收不收，再交来一次提交：`{"payload", "status_binding", "agent_seal_signature"}`，payload 是 JSON 文本。问句 `{"v":1,"seal_id","agent_id","ask":true,"last"}` 不改变任何东西（带上 `"over":{"stored":{"<角色>":["<哈希>",…]}}`（一个对象，最多 8000 字节）时，表示这个容器不会再存，别人不用等它，并写明它磁盘上的内容存在哪些哈希下，不需要条目的角色写 `""`；`"left"` 写明为什么没能交，最多 300 个字），答 `200 {next_in, block, held_bytes, max_bytes, open}`：还要等几秒才收（0：现在就收）、上一笔完成的提交在哪个区块、存储账户存了多少和卡能付多少（有账户才带）；还有一笔没了结、这一笔会顶掉它或排在它后面时，带 `open: true`。提交 `{"v":1,"seal_id","agent_id","base","block","entries":[{"description","hash"}],"sealed_keys","files":[{"account","hash","size"}],"loose":[…],"last"}`：`base` 是它所基于的版本，链上所有条目的 dataHash 按顺序拼起来的 keccak256；`block` 是链上已经有这个版本的一个区块，比它旧的节点不算数。`files` 列出这些条目在 0G Storage v2 上由哪些文件组成，`loose` 列出容器传上去、但没有哪个版本用到的文件，都在 agent 自己的账户里。`again`（`[{"hash","mark"}]`）列出其中 attestor 说过已删掉（`gone`）、而容器之后又看到或重新上传了的，每个都带上当时给的编号。`last` 表示容器收到停止信号时的最后一次提交：可以比频率限制多超前十笔、比 agent 当天的份额多十次，不受总数限制，每次启动一次，这个容器另有一笔没了结时也收，attestor 结束那次启动后 60 秒内仍然收。最多等交易 20 秒，最后一次提交不等：`200 {commit, tx_hash, block}`（`tx_hash` 为 null：链上不用变），`202 {commit}` 已收下、还在进行；提交是新的并且列了文件时，带 `held_bytes` 和 `max_bytes`。同一份 payload 在没了结时再交，得到第一次的答复；了结之后，最后一次提交再交得到它的结果（200 或 409），其他的就是一笔新的，链上已经是它时不花交易；还轮不到新的一笔时，已经完成的提交再交还是答 200。`503 chain_behind`：链还不可能走到 `block`（从这个 attestor 的节点最新的区块算起，每秒最多 10 个区块，再加 300 个）。`409 stale_commit`（链上已不是 `base`）、`commit_running`（另一笔没了结）、`commit_failed`、`files_gone`（提到了已经删掉或就要删掉的文件：顶层的 `gone` 是 `[{"hash","mark"}]`，已经删掉；`going` 是 `["<哈希>"]`，就要删掉；容器重新准备这次提交）、`commits_off`（合约不允许这个 attestor）；`429 commit_pace`，带 `Retry-After`；`413 storage_full`（超过存储卡能付的；已收下的提交不会得到它）、`commit_too_large`（账户记录在案的文件超过 10 万个时也是它；从一半起 worker 每小时打一条 error），请求体超过 8 MiB 时是 `malformed_commit`；`400 malformed_commit`、`files_missing`；`403 not_the_current_boot`，前任 owner 的容器也是它 | agentSeal 对 `AgentCommit.v1:0x<seal>:<状态令牌的 sha256>:<payload 的 sha256>` 的裸 keccak 签名 + 那次启动的状态令牌 |
+| `POST /merge/keys` | 克隆体的 sealed 在合并上游之前调用（[`docs/clone-merge.zh.md`](../docs/clone-merge.zh.md)）：CloneGate `mergeAllowed(clone)` 同意时，返回来源当前跟踪的那几项（`APPEND_SYSTEM.md`、`skills/`、`memory/`、`memory-public/`）的 iData 条目，每把数据钥匙都重新封给克隆体的 agentSeal（这样合并能打开来源在克隆之后新加的项）。带 `block` 时返回那个区块的条目和钥匙，前提是克隆体那时就能合并（`LEGACY(ecies-data-key)`：来源换过 datakey 之后，用来打开上次合并的版本）。来源的 policy 不同意，或者请求不是来自克隆体当前的运行环境（与 `/status` 相同的检查：没有记录沙盒、启动授权属于前任主人、operator 启动已撤销），返回 `403`；没有记录来源的 agent 返回 `400` | agentSeal 原始 keccak 签名，签 `MergeKeys.v1:0x<seal>:<unix 秒>`，与 attestor 时钟相差不超过 300 秒 |
+| `POST /credentials/writeback` | 容器把自己获得的值（轮换得到的 refresh token、MCP 登录结果、浏览器对网页登录所列网站的登录状态）加密给自己的 agentSeal 后存下，供下次启动使用。请求体 `{seal_id, name, writeback}`。只接受当前启动的容器、属主凭据集中带 `writeback: true` 的条目 | agentSeal 对 `CredentialWriteback.v2:0x<sealId>:<name>:<binding>:<boot_id>:<密文 keccak256>` 的原始 keccak 签名，`binding` 为 `value:0x<64 位 hex>`、`mcp:0x<64 位 hex>` 或 `browser:0x<64 位 hex>`（见 `sealed/CREDENTIALS.zh.md`） |
 | `POST /settings/seed` | 容器把从旧 config role 里捞回来的配置文档交还 attestor，保证重建容器后不丢。仅播种且一次性：只在 `settings_version = 0` 时落库；行上没有 sandbox 记录时直接忽略（幽灵容器——这个 agent 历史上每个容器都握着 agentSeal 私钥）| agentSeal 对 `SettingsSeed:0x<sealId>:<sha256>` 的签名 |
 
 ### 读 / 实时
 
 | 路径 | 干什么 |
 |---|---|
-| `GET /deployments` | 列出当前 deployment。带 `?owner=` 和 owner 签名时，自己的行还带各 stage、`sandbox_id`、`last_provision_error`、`container_status`；已发布的版本替换了该 agent 的镜像时，还带 `migrate`（`version`、`framework`、`until`、`urgent`、`state`：`recommended`，7 天内为 `soon`，过期为 `overdue`） |
+| `GET /deployments` | 列出当前 deployment。带 `?owner=` 和 owner 签名时，自己的行还带各 stage、`sandbox_id`、`last_provision_error` 及其时间（`last_provision_error_at`）、`container_status`；已发布的版本替换了该 agent 的镜像时，还带 `migrate`（`version`、`framework`、`until`、`urgent`、`state`：`recommended`，7 天内为 `soon`，过期为 `overdue`）。。记录头（`X-Delegation-Record`/`-Signature`）让记录持有者读属主的行，以记录的 `agents` 与 `status` 权限为限（`operator` 类记录同样适用） |
 | `GET /deployment/:seal_id` | 单条 deployment 详情（无需认证；不返回 settings 文档、容器记录、iData 重试材料）。`container_status`（`{level, reason, at}`）是当前容器最近一次 `/status` 上报：`phase` 把 `warning` 显示为 `running`，所以 agent 在运行却无法应答（例如配置里没有模型）时要看这里。新的启动被授权或被接受时清空，该次启动上报之前不出现 |
 | `GET /agent-seal-pubkey?seal_id=` | agent 的 agentSeal 公钥。SDK（以及本 console 的 Restore/Reset）用它加密推理 key（`SEAL_SECRET_ENV`），owner 钱包签名弹窗里不再出现明文 key（issue #166）。只回答已知 seal_id；按 seal 缓存，并限制同时进行的 KMS 派生数量 |
 | `GET /ws/subscribe` | WebSocket 事件流（indexer / worker 通过 EventBus 推 ） |
@@ -308,7 +437,7 @@ NFT owner 可以指定 operator，由 operator 创建、付费并启停自己的
 
 | 合约 | 用途 |
 |---|---|
-| **AgenticID** | NFT mint、iData 注册、镜像白名单 `isValidFrameworkHash`（1.4.0 起经信任注册表读取）以及 `trustRegistry()` |
+| **AgenticID** | NFT mint、iData 注册、镜像白名单 `isValidFrameworkHash`（1.4.0 起经信任注册表读取）以及 `trustRegistry()`。1.5.0 起还有 `update`：`VERSION()` 允许、而且自己受信时，attestor 发送各 agent 的提交，最多每分钟读一次 |
 | **TrustRegistry** | 部署方的信任决定（AgenticID 1.4.0 起，经其 `trustRegistry()` 找到）：受信 attestor，以及按类别的代码名单——`image`、`sealed`、`harness`。owner 是本环境的 Timelock（列入和信任是排期执行、可取消的操作；mainnet 延迟 1 天，dev/test 为 0）；guardian 密钥可以立即下架、撤销信任。`/provision` 用 sealed 名单检查分层启动的 sealed 程序。attestor 只读它 |
 | **VerifiedFeedbackRegistry** | 验证 ServeProof——agentSeal 的 EIP-191 version 0x00 签名 `keccak256(0x19 ‖ 0x00 ‖ validator ‖ proofHash)`，validator = 本 proxy——并在官方 ERC-8004 reputation registry 之上记录 TEE 标记。attestor 从不写它：只在 `GET /config` 公布地址，并作为 `VERIFIED_FEEDBACK_ADDR` 注入每个新容器（`ATTESTOR_VERIFIED_FEEDBACK_ADDR`）；唯一的读取在 worker / api 启动时——`getIdentityRegistry()` 必须等于 `ATTESTOR_AGENTIC_ID_ADDR`，否则启动失败 |
 | **TappRegistry** | attestor / 0g-kms / 0g-sandbox-provider 三个 Tapp app 的代码身份 + 节点签名注册表，也是 provider 证书与 TLS 声明的 EIP-712 `verifyingContract`；`/provision` 用已认证的 sandbox discovery 校验证书签名者与注册 scope |
@@ -329,14 +458,15 @@ NFT owner 可以指定 operator，由 operator 创建、付费并启停自己的
 | `ATTESTOR_VERIFIED_FEEDBACK_ADDR` | 绑定该 AgenticID 的 VerifiedFeedbackRegistry **proxy**。在 `GET /config` 公布，并作为 ServeProof validator 以 `VERIFIED_FEEDBACK_ADDR` 注入每个新容器。留空或为零地址 ⇒ `/config` 不公布该地址，容器拿到空值，因而不发 `X-Agent-Proof`；填了但不是地址则启动失败，其 `getIdentityRegistry()` 不是 `ATTESTOR_AGENTIC_ID_ADDR` 也启动失败（worker 和 api 启动时各读一次）。容器 env 只在创建时写入，改值需要逐个重建 agent（owner 签名的 `/reset`）|
 | `ATTESTOR_CANONICAL_8004_ADDR` | 官方 ERC-8004 IdentityRegistry（可选；按 chainId 自动选——主网 `0x8004A169…`、测试网 `0x8004A818…`）|
 | `ATTESTOR_TAPP_REGISTRY_ADDR` | TappRegistry 合约地址 |
-| `ATTESTOR_PRIORITY_FEE_GWEI` / `ATTESTOR_MAX_FEE_GWEI` | EIP-1559 小费和费用上限，单位 gwei（默认 2 / 10；Galileo 需要 1000 / 2000，见 `QUIRKS.md` 的 "Gas prices"）|
+| `ATTESTOR_PRIORITY_FEE_GWEI` / `ATTESTOR_MAX_FEE_GWEI` | EIP-1559 小费和费用上限，单位 gwei（默认 2 / 10；Galileo 需要 1000 / 2000，见 `QUIRKS.md` 的 "Gas prices"）。交易停住时，worker 自己最多出到费用上限的三倍（见上文“钱包”）|
+| `ATTESTOR_SAVES_A_DAY` | 24 小时内这个钱包最多为所有 agent 付多少次提交（默认 2000），上了链的每 75 万 gas 算一次。一个 agent 最多用五分之一，至少 20 次。超过后只收正在停止的容器的最后一笔（见上文“agent 的提交”）。按钱包一天付得起的数来设 |
 
 ### Tapp 身份 + KMS
 
 | env | 含义 |
 |---|---|
 | `ATTESTOR_APP_ID` | attestor 自己在 TappRegistry 注册的 appId |
-| `ATTESTOR_KMS_APP_ID` / `ATTESTOR_SANDBOX_APP_ID` | 信任的另外两个 Tapp app（trust-roots ack 用）|
+| `ATTESTOR_KMS_APP_ID` / `ATTESTOR_SANDBOX_APP_ID` | attestor 派生密钥所用的 KMS，以及用链上预存付款时的 sandbox provider。用预存付款的钱包需要 ack 这个 provider 的 app |
 | `ATTESTOR_TAPP_IP` / `ATTESTOR_TAPP_PORT` | tapp-server 本地 gRPC 端点（稳定 app signer 与按 `material` 逐 seal 派生的 KMS key；生产签名与身份发现要求本地 socket）；docker 里通过 `host.docker.internal` 解到宿主 |
 | `MOCK_TEE` / `MOCK_KMS` | dev mock 开关 |
 | `MOCK_APP_PRIVATE_KEY` / `MOCK_APP_ETH_ADDRESS` | `MOCK_TEE=true` 时必填；私钥需推得出地址（启动校验）|
@@ -347,6 +477,10 @@ NFT owner 可以指定 operator，由 operator 创建、付费并启停自己的
 | env | 含义 |
 |---|---|
 | `ATTESTOR_SANDBOX_PROVIDER_ADDR` | 仅开发覆盖（`MOCK_TEE=true`）；生产按 sandbox appId 发现 app_signer |
+| `ATTESTOR_SANDBOX_BROKER_APP_ID` / `ATTESTOR_SANDBOX_BROKER_URL` | 沙箱 broker 的 TappRegistry app id 和 URL，两值同设同空。设置后，owner 也可以从 0G 账户付费买沙箱：attestor 认证 broker 的 app signer 后替 owner 下单，并按它公开的 provider 清单决定哪些 provider 能承载 agent。非 `MOCK_TEE` 时 URL 必须是 `https`，且不能带账号、查询串或 fragment。broker 不可用不影响 api 或 worker 启动 |
+| `ATTESTOR_SANDBOX_IMAGE_HASHES` | JSON 对象，快照名 → `sha256:<64 位十六进制>`。创建时若命名了这里的快照，订单改为向 broker 指定该镜像而不是名字，这样所有提供此镜像的 provider 都能承载。运维说明见 [docs/sandbox-broker.md](docs/sandbox-broker.md) |
+| `ATTESTOR_ACCOUNT_URL` / `ATTESTOR_ACCOUNT_SIGNIN_DOMAIN` / `ATTESTOR_STORAGE_V2_RELAYER` / `ATTESTOR_STORAGE_V2_PAYOUTS` | 用 0G 账户付 agent 的存储费时要连的地方，四个一起设或都不设：账户服务的 URL；登录文本里写的域名；存储服务的 URL，每把 key 都给发往它的请求签名；标明是哪一套部署的合约地址（它在被签名的内容里，从不以 relayer 说的为准）。两个 URL 必须是 `https`，只有回环地址可以用 `http`。设置后，owner 可以用 0G 账户给 agent 开亲情卡（[docs/storage-accounts.md](docs/storage-accounts.md)）；不设时，所有 agent 照旧存储 |
+| `ATTESTOR_STORAGE_CARD_MICROS` | 开卡的人没写金额时，一张卡每月的额度（默认 1,000,000 micro-USD）。这个额度也限制 agent 能存多少：每 GiB 每月 50,000 micro-USD 时是 20 GiB |
 | `ATTESTOR_SANDBOX_SERVING_ADDR` | SandboxServing 合约地址（前端 deploy gate 查 owner 余额 ≥ 0.1 OG 用）|
 | `ATTESTOR_SANDBOX_ENDPOINT` | Dev-only locator; production uses the authorized on-chain HTTPS URL |
 | `ATTESTOR_SANDBOX_SNAPSHOT` | 新 agent 容器创建时用的 sealed runtime snapshot，命名为 `agentdna-base-<镜像 digest 的前 8 位十六进制>`。版本换了镜像时指向新快照（[`RELEASING.zh.md`](../RELEASING.zh.md) §4）|

@@ -48,6 +48,11 @@ func (b *Binding) AdoptSettings(raw []byte) {
 		b.digest = hex.EncodeToString(sum[:])
 	}
 }
+func (b *Binding) Token() string {
+	token, _ := b.snapshot()
+	return token
+}
+
 func (b *Binding) snapshot() (string, string) {
 	if b == nil {
 		return "", ""
@@ -94,11 +99,11 @@ func SetCredentialsPending(f func() int) { credentialsPending.Store(&f) }
 // Status posts a status report (running / error / warning / starting / stopping)
 // for a sealId under this boot's receipt. Failures are logged; this is a
 // best-effort notification.
-func Status(attestorURL string, agentSealPriv []byte, sealID, status, errorDetail string, binding *Binding) {
+func Status(attestorURL string, agentSealPriv []byte, sealID, status, errorDetail string, binding *Binding) (heard bool) {
 	token, digest := binding.snapshot()
 	if token == "" {
 		logger.Logf("FAIL status: no status receipt from /provision")
-		return
+		return false
 	}
 	msg := statusMessage(sealID, status, errorDetail, token, digest)
 	pending := -1
@@ -109,7 +114,7 @@ func Status(attestorURL string, agentSealPriv []byte, sealID, status, errorDetai
 	sig, err := SealSignature(agentSealPriv, msg)
 	if err != nil {
 		logger.Logf("FAIL status: %v", err)
-		return
+		return false
 	}
 
 	body := map[string]any{
@@ -130,24 +135,25 @@ func Status(attestorURL string, agentSealPriv []byte, sealID, status, errorDetai
 	client, err := attestorhttp.Client(attestorURL)
 	if err != nil {
 		logger.Logf("FAIL status: attestor client: %v", err)
-		return
+		return false
 	}
 	resp, err := client.Post(attestorURL+"/status", "application/json", bytes.NewReader(reqBody))
 	if err != nil {
 		logger.Logf("FAIL status: POST error: %v", err)
-		return
+		return false
 	}
 	defer resp.Body.Close()
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	if err != nil {
 		logger.Logf("FAIL status: response body: %v", err)
-		return
+		return false
 	}
 	if resp.StatusCode != http.StatusOK {
 		logger.Logf("FAIL status: HTTP %d: %s", resp.StatusCode, attestorhttp.Excerpt(respBody))
-		return
+		return resp.StatusCode < http.StatusInternalServerError
 	}
 	logger.Logf("OK   status reported: %s", status)
+	return true
 }
 
 // SeedSettings hands attestor a configuration document recovered from a

@@ -5,6 +5,7 @@ import {AgenticIDNotAgentSeal} from "../src/AgenticID.sol";
 import {AgenticIDTestBase} from "./AgenticIDTestBase.sol";
 import {IntelligentData} from "../src/interfaces/IERC7857Metadata.sol";
 import {IERC7857Updatable} from "../src/interfaces/IERC7857Updatable.sol";
+import {MetadataEntry} from "../src/interfaces/IERC8004IdentityRegistry.sol";
 import {IERC721Errors} from "@openzeppelin/contracts/interfaces/draft-IERC6093.sol";
 
 contract DataStorageTest is AgenticIDTestBase {
@@ -193,6 +194,62 @@ contract DataStorageTest is AgenticIDTestBase {
             )
         );
         agenticId.updateAt(agentId, 0, replacement, bytes("sk"));
+    }
+
+    function test_update_byATrustedAttestor() public {
+        (uint256 agentId, ) = _mintWithSeal(alice);
+        IntelligentData[] memory newDatas = new IntelligentData[](2);
+        newDatas[0] = IntelligentData({dataDescription: "a", dataHash: keccak256("a")});
+        newDatas[1] = IntelligentData({dataDescription: "b", dataHash: keccak256("b")});
+        bytes[] memory sealedKeys = _sealedKeys(2);
+
+        vm.prank(attestor);
+        agenticId.update(agentId, newDatas, sealedKeys);
+
+        IntelligentData[] memory stored = agenticId.intelligentDatasOf(agentId);
+        assertEq(stored.length, 2, "both entries stored");
+        assertEq(stored[1].dataHash, keccak256("b"), "entry 1");
+        assertEq(agenticId.sealedKeysOf(agentId)[1], sealedKeys[1], "its key");
+        assertEq(agenticId.ownerOf(agentId), alice, "the owner stays");
+        assertEq(agenticId.getAgentSeal(agentId), SEAL_ADDR, "the seal stays");
+
+        vm.prank(attestor);
+        agenticId.updateAt(agentId, 1, IntelligentData({dataDescription: "c", dataHash: keccak256("c")}), bytes("sk-c"));
+        assertEq(agenticId.intelligentDatasOf(agentId)[1].dataHash, keccak256("c"), "updateAt");
+
+        vm.prank(SEAL_ADDR);
+        agenticId.update(agentId, newDatas, sealedKeys);
+        assertEq(agenticId.intelligentDatasOf(agentId)[1].dataHash, keccak256("b"), "the seal still may");
+    }
+
+    function test_update_notByAnAttestorNoLongerTrusted() public {
+        (uint256 agentId, ) = _mintWithSeal(alice);
+        IntelligentData[] memory newDatas = new IntelligentData[](1);
+        newDatas[0] = IntelligentData({dataDescription: "n", dataHash: keccak256("n")});
+        bytes[] memory sealedKeys = _sealedKeys(1);
+
+        vm.prank(owner);
+        trustRegistry.removeTrustedAttestor(attestor);
+
+        bytes memory refused = abi.encodeWithSelector(AgenticIDNotAgentSeal.selector, agentId, attestor, SEAL_ADDR);
+        vm.prank(attestor);
+        vm.expectRevert(refused);
+        agenticId.update(agentId, newDatas, sealedKeys);
+        vm.prank(attestor);
+        vm.expectRevert(refused);
+        agenticId.updateAt(agentId, 0, newDatas[0], sealedKeys[0]);
+    }
+
+    function test_update_attestorNeedsASeal() public {
+        IntelligentData[] memory datas = new IntelligentData[](1);
+        datas[0] = IntelligentData({dataDescription: "n", dataHash: keccak256("n")});
+        bytes[] memory sealedKeys = _sealedKeys(1);
+        vm.prank(alice);
+        uint256 agentId = agenticId.register("ipfs://x", new MetadataEntry[](0), datas, sealedKeys);
+
+        vm.prank(attestor);
+        vm.expectRevert(abi.encodeWithSelector(IERC721Errors.ERC721IncorrectOwner.selector, attestor, agentId, alice));
+        agenticId.update(agentId, datas, sealedKeys);
     }
 
     // ── On-chain sealedKey storage (V2) ──────────────────────────────────────

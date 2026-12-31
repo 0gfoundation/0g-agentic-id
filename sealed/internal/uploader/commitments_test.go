@@ -128,7 +128,7 @@ func TestUploadsCarryCommitments(t *testing.T) {
 		u := newWith(adapter, state.New(), newMockChain(), newMockStorage(), nil, nil, nil, "https://indexer.example")
 		u.SetPlaintextCommitments(on)
 
-		leaf, err := u.pushLeaf(context.Background(), "APPEND_SYSTEM.md", []byte("persona"), key)
+		leaf, err := u.pushLeaf(context.Background(), "APPEND_SYSTEM.md", []byte("persona"), key, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -141,10 +141,14 @@ func TestUploadsCarryCommitments(t *testing.T) {
 			t.Fatalf("leaf commitments %+v, want %+v", d.Commitments, want)
 		}
 
-		dir, err := u.pushManifest(context.Background(), "skills/", plain, key, nil, "")
-		if err != nil {
+		w := &work{role: "skills/"}
+		if err := u.sortFiles(context.Background(), w, &building{plaintext: plain, dataKey: key, kid: keyID(key)}, false); err != nil {
 			t.Fatal(err)
 		}
+		if err := u.push(context.Background(), w); err != nil {
+			t.Fatal(err)
+		}
+		dir := *w.entry
 		d = description(t, dir.DataDescription)
 		if !on {
 			if d.Commitments != nil {
@@ -153,7 +157,7 @@ func TestUploadsCarryCommitments(t *testing.T) {
 			continue
 		}
 		// Rebuild the filled manifest from storage to recompute the commitment.
-		ct, err := u.storage.(*mockStorage).Download(context.Background(), dir.DataHash)
+		ct, err := u.storage.(*mockStorage).Download(context.Background(), dir.DataHash, dataplane.Location{})
 		if err != nil {
 			t.Fatal(err)
 		}

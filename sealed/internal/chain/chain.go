@@ -7,10 +7,15 @@ package chain
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math/big"
+	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ethereum/go-ethereum"
@@ -20,6 +25,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
+	"github.com/ethereum/go-ethereum/rpc"
 
 	"seal-verify/internal/logger"
 )
@@ -65,15 +71,134 @@ type Client struct {
 	abi      abi.ABI
 	contract common.Address
 	chainID  *big.Int
+	floor    atomic.Uint64
+	patient  atomic.Bool
+
+	mu   sync.Mutex
+	seen map[string][32]byte
+}
+
+var (
+	ErrBehind  = errors.New("the chain node is behind")
+	ErrMayLand = errors.New("the transaction may still be mined")
+)
+
+type mayLand struct{ error }
+
+func (mayLand) Is(target error) bool { return target == ErrMayLand }
+func (m mayLand) Unwrap() error      { return m.error }
+
+const (
+	readTries  = 4
+	patientFor = 60
+)
+
+var (
+	ReadPause = time.Second
+	oneCall   = time.Minute
+)
+
+func (c *Client) BePatient(on bool) { c.patient.Store(on) }
+
+func (c *Client) NotBefore(block uint64) {
+	for {
+		now := c.floor.Load()
+		if block <= now || c.floor.CompareAndSwap(now, block) {
+			return
+		}
+	}
+}
+
+func (c *Client) Floor() uint64 { return c.floor.Load() }
+
+func (c *Client) WaitForFloor(ctx context.Context) error {
+	for told := false; ; {
+		head, err := c.eth.BlockNumber(ctx)
+		if err == nil && head >= c.floor.Load() {
+			return nil
+		}
+		if !told {
+			told = true
+			logger.Logf("waiting for the chain node: it is at block %d (%v), and the agent's last save is in block %d", head, err, c.floor.Load())
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("%w: at block %d, and the agent's last save is in block %d", ErrBehind, head, c.floor.Load())
+		case <-time.After(ReadPause):
+		}
+	}
+}
+
+func (c *Client) note(agentID, block *big.Int, entries []IntelligentData) {
+	all := make([]byte, 0, 32*len(entries))
+	for _, e := range entries {
+		all = append(all, e.DataHash[:]...)
+	}
+	version, id := sha256.Sum256(all), agentID.String()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if known, ok := c.seen[id]; ok && known == version {
+		return
+	}
+	if c.seen == nil {
+		c.seen = map[string][32]byte{}
+	}
+	c.seen[id] = version
+	c.NotBefore(block.Uint64())
+}
+
+func (c *Client) atHead(ctx context.Context, read func(block *big.Int) error) error {
+	var err error
+	tries := readTries
+	if c.patient.Load() {
+		tries = patientFor
+	}
+	for i := range tries {
+		if i > 0 {
+			select {
+			case <-ctx.Done():
+				return fmt.Errorf("%w: %w", ctx.Err(), err)
+			case <-time.After(ReadPause):
+			}
+		}
+		var head uint64
+		if head, err = c.eth.BlockNumber(ctx); err != nil {
+			err = fmt.Errorf("block number: %w", err)
+			continue
+		}
+		if floor := c.floor.Load(); head < floor {
+			err = fmt.Errorf("%w: at block %d, and what is asked for is in block %d", ErrBehind, head, floor)
+			continue
+		}
+		if err = read(new(big.Int).SetUint64(head)); err == nil {
+			return nil
+		}
+	}
+	return err
+}
+
+func DialPatiently(ctx context.Context, rpcURL, contractHex string) (c *Client, err error) {
+	for range patientFor {
+		if c, err = Dial(ctx, rpcURL, contractHex); err == nil {
+			return c, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, err
+		case <-time.After(ReadPause):
+		}
+	}
+	return nil, err
 }
 
 // Dial connects to rpcURL and binds the AgenticID ABI at contractHex.
 // Caller is responsible for c.Close() when done.
 func Dial(ctx context.Context, rpcURL, contractHex string) (*Client, error) {
-	eth, err := ethclient.DialContext(ctx, rpcURL)
+	conn, err := rpc.DialOptions(ctx, rpcURL, rpc.WithHTTPClient(&http.Client{Timeout: oneCall}))
 	if err != nil {
 		return nil, fmt.Errorf("dial rpc: %w", err)
 	}
+	eth := ethclient.NewClient(conn)
 	// Fetch the chain id once at dial. It's part of the serve-proof digest
 	// (domain separation), so the runtime must know it without a per-request
 	// round-trip.
@@ -146,9 +271,16 @@ func (c *Client) GetAgentIdBySealId(ctx context.Context, sealID32 [32]byte) (*bi
 	return res[0].(*big.Int), nil
 }
 
-// IntelligentDatasOf reads the agent's iData array.
-func (c *Client) IntelligentDatasOf(ctx context.Context, agentID *big.Int) ([]IntelligentData, error) {
-	return c.IntelligentDatasOfAt(ctx, agentID, nil)
+// IntelligentDatasOf reads the agent's iData array, never from a block before
+// the one NotBefore names.
+func (c *Client) IntelligentDatasOf(ctx context.Context, agentID *big.Int) (entries []IntelligentData, err error) {
+	err = c.atHead(ctx, func(block *big.Int) (err error) {
+		if entries, err = c.IntelligentDatasOfAt(ctx, agentID, block); err == nil {
+			c.note(agentID, block, entries)
+		}
+		return err
+	})
+	return entries, err
 }
 
 // IntelligentDatasOfAt reads the agent's iData array as it was at block (nil:
@@ -172,11 +304,23 @@ func (c *Client) IntelligentDatasOfAt(ctx context.Context, agentID, block *big.I
 
 // OwnerOf returns the ERC-721 NFT owner of agentID.
 func (c *Client) OwnerOf(ctx context.Context, agentID *big.Int) (common.Address, error) {
+	return c.ownerAt(ctx, agentID, nil)
+}
+
+func (c *Client) OwnerAtHead(ctx context.Context, agentID *big.Int) (owner common.Address, err error) {
+	err = c.atHead(ctx, func(block *big.Int) (err error) {
+		owner, err = c.ownerAt(ctx, agentID, block)
+		return err
+	})
+	return owner, err
+}
+
+func (c *Client) ownerAt(ctx context.Context, agentID, block *big.Int) (common.Address, error) {
 	data, err := c.abi.Pack("ownerOf", agentID)
 	if err != nil {
 		return common.Address{}, err
 	}
-	out, err := c.eth.CallContract(ctx, ethereum.CallMsg{To: &c.contract, Data: data}, nil)
+	out, err := c.eth.CallContract(ctx, ethereum.CallMsg{To: &c.contract, Data: data}, block)
 	if err != nil {
 		return common.Address{}, err
 	}
@@ -197,24 +341,34 @@ func (c *Client) OwnerOf(ctx context.Context, agentID *big.Int) (common.Address,
 // for legacy callers that prefer the lookup shape; ordering can be
 // recovered from intelligentDatasOf if needed.
 func (c *Client) SealedKeysOf(ctx context.Context, tokenID *big.Int) (map[[32]byte][]byte, error) {
-	keys, err := c.SealedKeysListAt(ctx, tokenID, nil)
+	iDatas, keys, err := c.StateOf(ctx, tokenID)
 	if err != nil {
 		return nil, err
 	}
+	m := make(map[[32]byte][]byte, len(keys))
+	for i, d := range iDatas {
+		m[d.DataHash] = keys[i]
+	}
+	return m, nil
+}
 
-	// Pair positionally with intelligentDatasOf to produce the lookup map.
-	iDatas, err := c.IntelligentDatasOf(ctx, tokenID)
-	if err != nil {
-		return nil, fmt.Errorf("intelligentDatasOf for SealedKeysOf pairing: %w", err)
-	}
-	if len(iDatas) != len(keys) {
-		return nil, fmt.Errorf("sealedKeysOf length mismatch: iDatas=%d keys=%d", len(iDatas), len(keys))
-	}
-	result := make(map[[32]byte][]byte, len(keys))
-	for i, e := range iDatas {
-		result[e.DataHash] = keys[i]
-	}
-	return result, nil
+// StateOf reads the agent's iData array and its sealed keys as of one block:
+// element i of both belong together.
+func (c *Client) StateOf(ctx context.Context, tokenID *big.Int) (iDatas []IntelligentData, keys [][]byte, err error) {
+	err = c.atHead(ctx, func(block *big.Int) (err error) {
+		if keys, err = c.SealedKeysListAt(ctx, tokenID, block); err != nil {
+			return err
+		}
+		if iDatas, err = c.IntelligentDatasOfAt(ctx, tokenID, block); err != nil {
+			return fmt.Errorf("intelligentDatasOf for its sealedKeys: %w", err)
+		}
+		if len(iDatas) != len(keys) {
+			return fmt.Errorf("positional pair length mismatch: iDatas=%d sealedKeys=%d", len(iDatas), len(keys))
+		}
+		c.note(tokenID, block, iDatas)
+		return nil
+	})
+	return iDatas, keys, err
 }
 
 // SealedKeysListAt reads sealedKeysOf(tokenID) as it was at block (nil: the
@@ -308,18 +462,25 @@ func (c *Client) Update(
 		return common.Hash{}, fmt.Errorf("sign tx: %w", err)
 	}
 	if err := c.eth.SendTransaction(ctx, signed); err != nil {
-		return common.Hash{}, fmt.Errorf("send tx: %w", err)
+		var answered rpc.Error
+		if err = fmt.Errorf("send tx: %w", err); errors.As(err, &answered) && !strings.Contains(err.Error(), "already known") {
+			return common.Hash{}, err
+		}
+		return signed.Hash(), mayLand{err}
 	}
 
 	receipt, err := bind.WaitMined(ctx, c.eth, signed)
 	if err != nil {
-		return signed.Hash(), fmt.Errorf("wait mined: %w", err)
+		return signed.Hash(), mayLand{fmt.Errorf("wait mined: %w", err)}
 	}
 	if receipt.Status != types.ReceiptStatusSuccessful {
 		return signed.Hash(), fmt.Errorf("update tx reverted: status=%d hash=%s",
 			receipt.Status, signed.Hash().Hex())
 	}
 	logger.Logf("chain.Update OK: tokenId=%s tx=%s gas_used=%d", tokenID.String(), signed.Hash().Hex(), receipt.GasUsed)
+	if receipt.BlockNumber != nil {
+		c.NotBefore(receipt.BlockNumber.Uint64())
+	}
 	return signed.Hash(), nil
 }
 

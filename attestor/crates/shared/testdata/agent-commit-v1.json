@@ -1,0 +1,71 @@
+{
+  "agent_seal_private_key": "0xea5acd14695ac41a6ff1fdc4f7bee031a9606fd7fb854e536f8014d5775159a5",
+  "agent_seal": "0x257ff2af77db46b07720f7fc5da800e75a9280e6",
+  "seal_id": "0xf0f668bf610e5cf9f11d2aa50f924ada10797100e8f05de085842ddb6370a867",
+  "status_binding": "7dcaa334d89e24e0659f034dcd881fcdfaf84ffde04dbd7426969a79d38359a7",
+  "agent_id": "20480",
+  "base_entries": [
+    {
+      "description": "{\"role\":\"APPEND_SYSTEM.md\",\"storage_ptr\":{\"root_hash\":\"0x14ab064d4b21c0483d919ac59ac8115e559da9a9c2d422fbc4e2cc037778cf83\",\"indexer\":\"https://indexer.example\",\"size\":120}}",
+      "hash": "0x14ab064d4b21c0483d919ac59ac8115e559da9a9c2d422fbc4e2cc037778cf83"
+    },
+    {
+      "description": "{\"role\":\"memory/\",\"storage_ptr\":{\"root_hash\":\"0xc064fbca9d9de8dd9bb0624984403b28d0da807a69365d4f7fb09123ecb0c405\",\"indexer\":\"https://relayer.example\",\"size\":300,\"storage\":\"0g-storage-v2\"}}",
+      "hash": "0xc064fbca9d9de8dd9bb0624984403b28d0da807a69365d4f7fb09123ecb0c405"
+    }
+  ],
+  "entries": [
+    {
+      "description": "{\"role\":\"APPEND_SYSTEM.md\",\"storage_ptr\":{\"root_hash\":\"0x5e815286bca594454b291f3b0350ec22aab6de20b6d9efeec67d604f6bce65ee\",\"indexer\":\"https://relayer.example\",\"size\":121,\"storage\":\"0g-storage-v2\"},\"note\":\"a <b> & \\\"c\\\"   灵\"}",
+      "hash": "0x5e815286bca594454b291f3b0350ec22aab6de20b6d9efeec67d604f6bce65ee",
+      "sealed_key": "0xabababababababababababababababababababababababababababababababababababababababab"
+    },
+    {
+      "description": "{\"role\":\"memory/\",\"storage_ptr\":{\"root_hash\":\"0xc064fbca9d9de8dd9bb0624984403b28d0da807a69365d4f7fb09123ecb0c405\",\"indexer\":\"https://relayer.example\",\"size\":300,\"storage\":\"0g-storage-v2\"}}",
+      "hash": "0xc064fbca9d9de8dd9bb0624984403b28d0da807a69365d4f7fb09123ecb0c405",
+      "sealed_key": "0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+    }
+  ],
+  "files": [
+    {
+      "account": "3b9f6c1e-0000-4000-8000-000000000001",
+      "hash": "0xc064fbca9d9de8dd9bb0624984403b28d0da807a69365d4f7fb09123ecb0c405",
+      "size": 300
+    },
+    {
+      "account": "3b9f6c1e-0000-4000-8000-000000000001",
+      "hash": "0xb01d75ab1f3e793fe91166e617848f22e0fc2d8548f3101c3897401f4af694cf",
+      "size": 90
+    },
+    {
+      "account": "3b9f6c1e-0000-4000-8000-000000000001",
+      "hash": "0x5e815286bca594454b291f3b0350ec22aab6de20b6d9efeec67d604f6bce65ee",
+      "size": 121
+    }
+  ],
+  "loose": [
+    {
+      "account": "3b9f6c1e-0000-4000-8000-000000000001",
+      "hash": "0xd2b11e1a7f1b2a8f9f0c0d4e5a6b7c8d9e0f1a2b3c4d5e6f708192a3b4c5d6e7",
+      "size": 45
+    }
+  ],
+  "again": [
+    {
+      "hash": "0xc064fbca9d9de8dd9bb0624984403b28d0da807a69365d4f7fb09123ecb0c405",
+      "mark": 1766966400000001
+    }
+  ],
+  "last": true,
+  "base_version": "0x0cb137cd4a51deca995c1245ce44cb505ecd97310430854e63ada4d46304257c",
+  "block": 41523987,
+  "version": "0xbc83038e064e9234ad9ef48f7ae2aeeb08612fd7cb5d71bedc7455154e305a8c",
+  "payload": "{\"v\":1,\"seal_id\":\"0xf0f668bf610e5cf9f11d2aa50f924ada10797100e8f05de085842ddb6370a867\",\"agent_id\":\"20480\",\"base\":\"0x0cb137cd4a51deca995c1245ce44cb505ecd97310430854e63ada4d46304257c\",\"block\":41523987,\"entries\":[{\"description\":\"{\\\"role\\\":\\\"APPEND_SYSTEM.md\\\",\\\"storage_ptr\\\":{\\\"root_hash\\\":\\\"0x5e815286bca594454b291f3b0350ec22aab6de20b6d9efeec67d604f6bce65ee\\\",\\\"indexer\\\":\\\"https://relayer.example\\\",\\\"size\\\":121,\\\"storage\\\":\\\"0g-storage-v2\\\"},\\\"note\\\":\\\"a \\u003cb\\u003e \\u0026 \\\\\\\"c\\\\\\\" \\u2028 灵\\\"}\",\"hash\":\"0x5e815286bca594454b291f3b0350ec22aab6de20b6d9efeec67d604f6bce65ee\"},{\"description\":\"{\\\"role\\\":\\\"memory/\\\",\\\"storage_ptr\\\":{\\\"root_hash\\\":\\\"0xc064fbca9d9de8dd9bb0624984403b28d0da807a69365d4f7fb09123ecb0c405\\\",\\\"indexer\\\":\\\"https://relayer.example\\\",\\\"size\\\":300,\\\"storage\\\":\\\"0g-storage-v2\\\"}}\",\"hash\":\"0xc064fbca9d9de8dd9bb0624984403b28d0da807a69365d4f7fb09123ecb0c405\"}],\"sealed_keys\":[\"0xabababababababababababababababababababababababababababababababababababababababab\",\"0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\"],\"files\":[{\"account\":\"3b9f6c1e-0000-4000-8000-000000000001\",\"hash\":\"0xc064fbca9d9de8dd9bb0624984403b28d0da807a69365d4f7fb09123ecb0c405\",\"size\":300},{\"account\":\"3b9f6c1e-0000-4000-8000-000000000001\",\"hash\":\"0xb01d75ab1f3e793fe91166e617848f22e0fc2d8548f3101c3897401f4af694cf\",\"size\":90},{\"account\":\"3b9f6c1e-0000-4000-8000-000000000001\",\"hash\":\"0x5e815286bca594454b291f3b0350ec22aab6de20b6d9efeec67d604f6bce65ee\",\"size\":121}],\"loose\":[{\"account\":\"3b9f6c1e-0000-4000-8000-000000000001\",\"hash\":\"0xd2b11e1a7f1b2a8f9f0c0d4e5a6b7c8d9e0f1a2b3c4d5e6f708192a3b4c5d6e7\",\"size\":45}],\"again\":[{\"hash\":\"0xc064fbca9d9de8dd9bb0624984403b28d0da807a69365d4f7fb09123ecb0c405\",\"mark\":1766966400000001}],\"last\":true}",
+  "message": "AgentCommit.v1:0xf0f668bf610e5cf9f11d2aa50f924ada10797100e8f05de085842ddb6370a867:bd85f519c834033245637461512ec66ff249b51e2c666d9e65a0ab8b00c39985:b6f7f3a4ade88a8d979cbf814d4c84d4f61a233d04c316f4eaef332cd3c4ba2f",
+  "signature": "0x0f5fa1fc7225fd0bd67d870a6f05f436df0167dd348662357e629bc0372ba7002b18341bb08b60d692a8f557b7df0d1026c2918434f3d5e89df3105505bf6a411c",
+  "question": {
+    "payload": "{\"v\":1,\"seal_id\":\"0xf0f668bf610e5cf9f11d2aa50f924ada10797100e8f05de085842ddb6370a867\",\"agent_id\":\"20480\",\"ask\":true,\"last\":true,\"over\":{\"stored\":{\"APPEND_SYSTEM.md\":[\"\",\"0x5e815286bca594454b291f3b0350ec22aab6de20b6d9efeec67d604f6bce65ee\"],\"memory/\":[\"0xc064fbca9d9de8dd9bb0624984403b28d0da807a69365d4f7fb09123ecb0c405\"],\"skills/\":[]}}}",
+    "message": "AgentCommit.v1:0xf0f668bf610e5cf9f11d2aa50f924ada10797100e8f05de085842ddb6370a867:bd85f519c834033245637461512ec66ff249b51e2c666d9e65a0ab8b00c39985:3c4037475d2a4c205272ea2b708b5ab321d8b89d0bcfa38e95c9204655dbfb5b",
+    "signature": "0x6199ef50de6aa10f91c920302671671d9fec99b723d43dd30e43153b17a3c1fd5f311f4d5b1e1bc30cdf17f43224fca00b6b60b38414f5fac6202cfaf45ce2401b"
+  }
+}

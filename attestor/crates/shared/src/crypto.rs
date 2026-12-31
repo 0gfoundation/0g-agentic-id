@@ -35,6 +35,14 @@ pub fn seal_material(chain_id: u64, contract: Address, seal_id: SealId) -> Vec<u
     m
 }
 
+/// The KMS material of an agent's post-quantum root: the seal's material and a
+/// label. Frozen like `seal_material`: the agent's ML-KEM key comes from it.
+pub fn pq_root_material(chain_id: u64, contract: Address, seal_id: SealId) -> Vec<u8> {
+    let mut m = seal_material(chain_id, contract, seal_id);
+    m.extend_from_slice(b"0g-agentdna/pq-root/v1");
+    m
+}
+
 pub struct RealCrypto {
     /// KMS handle for per-seal agentSeal derivation.
     kms: Arc<dyn KmsClient>,
@@ -101,6 +109,12 @@ impl CryptoModule for RealCrypto {
         })
     }
 
+    async fn derive_pq_root(&self, seal_id: SealId) -> anyhow::Result<[u8; 32]> {
+        self.kms
+            .derive_v2(&pq_root_material(self.chain_id, self.contract, seal_id))
+            .await
+    }
+
     fn aes_gcm_encrypt(&self, plaintext: &[u8], key: &[u8; 32]) -> anyhow::Result<Vec<u8>> {
         let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
         let mut nonce_bytes = [0u8; 12];
@@ -155,7 +169,10 @@ impl CryptoModule for RealCrypto {
 /// `r‖s‖v` signature, accepting v in {27,28} and {0,1}. No EIP-191 prefix.
 pub fn recover_prehash_signer(digest: &[u8; 32], signature: &[u8]) -> anyhow::Result<Address> {
     if signature.len() != 65 {
-        anyhow::bail!("signature must be 65 bytes (r||s||v), got {}", signature.len());
+        anyhow::bail!(
+            "signature must be 65 bytes (r||s||v), got {}",
+            signature.len()
+        );
     }
     let r_s = &signature[..64];
     let v = signature[64];

@@ -89,8 +89,8 @@ How the implementation maintains this:
 | Host can't read container memory | TDX hardware memory encryption + attestation |
 | Disk persistence is encrypted at rest | `agent_seal_priv` is never written to disk in plaintext; provisioned to memory only |
 | The framework subprocess doesn't have it | 0g-harness's spawn.go builds the subprocess env from an explicit whitelist (`PATH`, `HOME` — the agent's own home, `/home/agent` —, `DSH_HOME` — the framework tree's absolute path, not secret —, the bridge port and token, the settings' model variables, `SEAL_MODEL_API_KEY` when the framework is handed the model key, `AGENT_PUBLIC_URL`, `SEAL_SIGN_SOCK`, `AGENT_SEAL`, `SEAL_OWNER`, the credential proxy's variables) instead of inheriting the bootstrap's env — the key material never crosses the subprocess boundary |
-| Storage uploads keep it in-process | `dataplane.Upload` uploads through the 0g-storage-client Go SDK inside sealed (`internal/dataplane/upload.go`) and builds the SDK's transaction signer from the key sealed already holds, so the key is never handed to a child process — not in an argument list (`/proc/<pid>/cmdline` is readable by every local user, the de-privileged agent included), an environment, a descriptor or a file. The blob goes to the SDK from memory (no temp file). Once its upload has ended (abandoned at the 90s deadline, say), the SDK can no longer sign or send a transaction with the key: that signer refuses, and so does the fullnode client, on every provider retry; only a send already on the wire at that moment can still reach the node, as one could when the CLI was killed at the deadline. The cost is footprint and fault isolation. The SDK links some 360 more non-standard packages into this process (most of them go-ethereum's node stack; details in `QUIRKS.md`), and through them the standard library's `net/http/pprof` and `expvar` (see the next row); `TestLinkedPackages_Reviewed` pins both the non-standard packages and the standard-library packages they import directly. And an upload now shares sealed's process: a panic in a goroutine the SDK starts, or memory exhausted during an upload, ends sealed, and with it the agent (as PID 1, the container too; in the 0g-harness image the loader starts sealed again, at most 5 times in 10 minutes), where it used to end one CLI run (`runBounded` recovers only the goroutine that calls the SDK; see `QUIRKS.md`). The pinned SDK also leaves a goroutine blocked for good behind each submission of a blob over 2 MiB that reverts or whose receipt query fails, which a CLI run took with it when it exited; `Upload` caps how many can pile up (`QUIRKS.md`). The 0g-storage-client CLI is still run, through `privsep.RootCommand` (resolved only in root-only `PATH` directories), for downloads, which involve no key; the image installs it at `/usr/local/bin` (`images/harness/Dockerfile`). Pinned by the `internal/dataplane` tests: `Upload` starts no child process (a source check that nothing on the upload path names a process-starting API, `internal/privsep`'s command builders included; and the root-side guard lists no binary for `Upload`), the dependencies whose source names a process-starting API are a reviewed set, the SDK wiring matches the CLI's, and signing and sending stop with the upload |
-| No HTTP endpoint exposes it | sealed's mux serves derived signatures and public addresses, never the priv bytes. Nor are profiles or process variables served: the `/debug/pprof/*` and `/debug/vars` routes that linked libraries (`net/http/pprof`, `expvar`) register on `http.DefaultServeMux` at init are dropped at start, by replacing that mux (`defaultmux.go`) |
+| Storage uploads keep it in-process | `dataplane.Upload` uploads through the 0g-storage-client Go SDK inside sealed (`internal/dataplane/upload.go`) and builds the SDK's transaction signer from the key sealed already holds, so the key is never handed to a child process — not in an argument list (`/proc/<pid>/cmdline` is readable by every local user, the de-privileged agent included), an environment, a descriptor or a file. The blob goes to the SDK from memory (no temp file). Once its upload has ended (abandoned at the 90s deadline, say), the SDK can no longer sign or send a transaction with the key: that signer refuses, and so does the fullnode client, on every provider retry; only a send already on the wire at that moment can still reach the node, as one could when the CLI was killed at the deadline. The cost is footprint and fault isolation. The SDK links some 360 more non-standard packages into this process (most of them go-ethereum's node stack; details in `QUIRKS.md`), and through them the standard library's `net/http/pprof` and `expvar` (see the next row); `TestLinkedPackages_Reviewed` pins both the non-standard packages and the standard-library packages they import directly. And an upload now shares sealed's process: a panic in a goroutine the SDK starts, or memory exhausted during an upload, ends sealed, and with it the agent (as PID 1, the container too; in the 0g-harness image the loader starts sealed again, at most 5 times in 10 minutes), where it used to end one CLI run (`runBounded` recovers only the goroutine that calls the SDK; see `QUIRKS.md`). The pinned SDK also leaves a goroutine blocked for good behind each submission of a blob over 2 MiB that reverts or whose receipt query fails, which a CLI run took with it when it exited; `Upload` caps how many can pile up (`QUIRKS.md`). The 0g-storage-client CLI is still run, through `privsep.RootCommand` (resolved only in root-only `PATH` directories), for downloads, which involve no key; the image installs it at `/usr/local/bin` (`images/harness/Dockerfile`). Pinned by the `internal/dataplane` tests: `Upload` starts no child process (a source check that nothing on the upload path names a process-starting API, `internal/privsep`'s command builders included; and the root-side guard lists no binary for `Upload`), the dependencies whose source names a process-starting API are a reviewed set, the SDK wiring matches the CLI's, and signing and sending stop with the upload. Under 0G Storage v2, `dataplane.UploadV2` (`internal/dataplane/v2.go`) uploads through the v2 SDK's relayer client in the same process: what signs the relayer's EIP-712 statements is the storage account's key from `/provision`, not `agent_seal_priv`, which v2 does not use at all. The v2 SDK links some 90 more non-standard packages, grpc among them (sealed makes no gRPC call), and through grpc `golang.org/x/net/trace` (see the next row); `TestUploadV2Path_NamesNoProcessAPI` pins that nothing on the v2 upload path names a process-starting API |
+| No HTTP endpoint exposes it | sealed's mux serves derived signatures and public addresses, never the priv bytes. Nor are profiles or process variables served: the `/debug/pprof/*` and `/debug/vars` routes that linked libraries (`net/http/pprof`, `expvar`) register on `http.DefaultServeMux` at init, and the `/debug/requests` and `/debug/events` routes `golang.org/x/net/trace` registers there, are dropped at start, by replacing that mux (`defaultmux.go`) |
 | Provisioning chain doesn't leak it | attestor ECIES-encrypts `agent_seal_priv` to the ephemeral `container_pubkey`; only the holder of the matching `container_privkey` can open it. That keypair is **not** generated inside this container — the 0g-Sandbox sealing layer generates it and injects the private half as `SANDBOX_SEAL_KEY`, which Phase 0 only cross-verifies against `attestation.pubkey` (`internal/config/config.go`). The sandbox layer is therefore inside the TCB for this hop; what keeps the hop honest is that attestor will only encrypt to a pubkey carried in a v3 certificate signed by the key of a sandbox provider it trusts and bound to that provider's chain, TappRegistry, appId and registration epoch, or to the pubkey it recorded from such a certificate. sealed zeroes the key bytes and unsets the env once provisioning succeeds, with a documented `/proc/<pid>/environ` caveat (`config.go:265-282`). Full flow + the gating predicates in [Trust chain](#trust-chain-how-agent_seal_priv-reaches-the-tee) below |
 
 Any future change to sealed that risks crossing this boundary, even
@@ -161,26 +161,27 @@ applications. Each registers in **TappRegistry** with:
   identity** (each TDX instance's attestation-bound signing key)
 - `appAckVersion`: bumps on every `updateApp`, `updateNode`, or
   authorized-invalidator call, giving users a single integer to track
-  whether their previously-acked version is still current
+  whether the version they looked at is still current
 
 Tapp's design philosophy trades strong code-binding pre-checks for
 **strong audit**. App owners are allowed to deploy new versions, but
-every version that runs is measured and recorded on chain. Users
-acknowledge specific versions by calling
-`TappRegistry.acknowledgeApps(appIds[])` from their wallet before
-relying on the apps. AgenticID wires this into its deploy flow:
-**before each new agent deploy**, the current wallet must hold a live
-ack for all three apps' current versions. Versions without an ack
-block deployment until the ack is filled in.
+every version that runs is measured and recorded on chain. A wallet can
+record which version of an app it accepts with
+`TappRegistry.acknowledgeApps(appIds[])`. **AgenticID asks for one such
+ack only:** a wallet that pays for sandboxes from its on-chain deposit
+acknowledges the sandbox provider's app, because SandboxServing settles
+nothing without it. The attestor and the KMS are not acknowledged, and a
+sandbox paid from a 0G account needs no ack at all. So a new version of
+the attestor or of the KMS stops nobody's deploy: whoever wants to know
+what runs has to look, as described below.
 
 This is the trust ground. Everything below assumes that an entity
 identifying as `0g-attestor`, `0g-kms`, or `0g-sandbox-provider` on
 TappRegistry is in fact running the code its current registration
 describes.
 
-That assumption is not something Tapp unilaterally guarantees. **The
-trust is produced by the user themselves.** What Tapp provides is two
-structural properties:
+That assumption is not something Tapp unilaterally guarantees. **It has
+to be checked.** What Tapp provides is two structural properties:
 
 - **Verifiable**: every registration carries `composeHash`,
   `imageHashes`, and node attestation signatures that anyone can
@@ -189,15 +190,17 @@ structural properties:
   Tapp's measure-and-record flow first. Sneaking a different version
   online without leaving an on-chain trail is not possible.
 
-The user (or a delegated tool or third-party auditor) walks through RA
-verification themselves: compare the on-chain code hashes and TEE
-measurements against the code they expect to run. Only when those
-match do they call `TappRegistry.acknowledgeApps(appIds[])` from their
-wallet, declaring "I've reviewed this, I accept it." Tapp forces the
-question into the open; **the final decision rests with the user**.
+Anyone (the user, a tool they use, a third-party auditor) can walk
+through RA verification: compare the on-chain code hashes and TEE
+measurements against the code they expect to run. The 0G scan does this
+for every registered node and publishes the result. The attestor's app
+ids are in its `GET /config`. AgenticID itself trusts the attestor
+signers its owner has entered in the TrustRegistry; **it does not ask
+the user to confirm a version, and it does not tell them when one
+changes.**
 
-Everything below in this doc assumes you've already done that step:
-the apps you've ack'd are in fact the code you reviewed.
+Everything below in this doc assumes that somebody has done that step:
+the apps in the registry run the code that was reviewed.
 
 ### Layer 1: KMS to Attestor — authenticated derivation, no resident master
 
@@ -219,24 +222,22 @@ registration — KMS never accepts a self-declared code identity from
 the Attestor. The mapping is read back from TappRegistry, not asserted
 by the caller.
 
-This also makes plain why the user must ack **both** KMS **and**
-Attestor separately:
+This also makes plain why **both** KMS **and** Attestor have to be
+reviewed, separately:
 
-- **The ack of KMS** backstops **the derivation logic itself**. The
-  user has to be convinced KMS's code really runs the "signer must be
-  on-chain registered" check and derives strictly off the on-chain
-  `app_id` — that it cannot be bypassed by a caller-supplied code
-  identity. Without this ack, nobody has reviewed the verification
-  program at all.
-- **The ack of Attestor** backstops **the code that receives the
+- **The review of KMS** backstops **the derivation logic itself**: that
+  its code really runs the "signer must be on-chain registered" check
+  and derives strictly off the on-chain `app_id`, and that it cannot be
+  bypassed by a caller-supplied code identity.
+- **The review of Attestor** backstops **the code that receives the
   derived keys**. KMS does **not** verify what code the Attestor
   actually runs — it only sees which code that `app_id` points to in
-  TappRegistry. KMS's confidence that "this code deserves the derived
-  keys" comes **entirely** from the user having ack'd that `app_id`.
+  TappRegistry. That this code deserves the derived keys is not
+  something KMS can know.
 
-Neither ack substitutes for the other. Without the KMS ack the
-derivation logic is unreviewed; without the Attestor ack the derived
-keys are handed to unreviewed code.
+Neither substitutes for the other. With KMS unreviewed, the derivation
+logic is; with Attestor unreviewed, the derived keys are handed to
+unreviewed code.
 
 What the Attestor actually receives from KMS: **individual
 `agent_seal_priv` keys**, derived per seal on demand (Layer 2).
@@ -340,29 +341,24 @@ Attestor's validation has three independent gates:
 
 **The first gate** checks the provider signer and complete app-instance
 scope, never current or historical node-list membership as an alternative.
-User ack remains the upstream approval of that sandbox app. A per-boot node
+With a deposit the payer's ack is the upstream approval of that sandbox app;
+with a 0G account the sandbox broker admits the provider. A per-boot node
 rotation keeps the same certificate and container key; a new registration
 epoch or provider key fails every later boot of a container certified under
 the old one (`provider instance no longer trusted; reset required`). Older
 certificate versions are not migrated: every agent is recreated under v3.
 
 **The second gate**, the image list, follows the same spirit as
-Tapp's "code identity on chain, reviewed by the user before use." The
-sealed runtime's image hash is registered on-chain too (the
-TrustRegistry's image list, read through AgenticID), and users should
-manually check that the on-chain hash matches a reproducible build
-from the open-source sealed runtime repository.
+Tapp's "code identity on chain, open to review." The sealed runtime's
+image hash is registered on-chain too (the TrustRegistry's image list,
+read through AgenticID), and users should manually check that the
+on-chain hash matches a reproducible build from the open-source sealed
+runtime repository.
 
 sealed itself is **not** registered as a standalone Tapp app. It is
 a container spawned by 0g-Sandbox, not a top-level app, so it
 deliberately **does not** route through TappRegistry, and
-`acknowledgeApps` does not apply to it. **The one piece missing today
-is the wallet-side ack**: after a user audits the image, there is no
-on-chain place to record "I've reviewed this hash." Closing the gap
-is a matter of adding a per-wallet ack of the current image list on
-the TrustRegistry (mirroring `TappRegistry.acknowledgeApps` in
-shape). sealed neither needs nor
-will be migrated into TappRegistry.
+`acknowledgeApps` does not apply to it.
 
 All three must pass. On success, Attestor **ECIES-encrypts**
 `agent_seal_priv` to `container_pubkey` and returns the ciphertext, which
@@ -377,7 +373,7 @@ overclaim. `container_privkey` never leaves *this* container, but it did
 not originate here either: it is injected by the sandbox layer (step 1),
 so the party that minted it is trusted not to keep a copy. That trust is
 not established by any check sealed performs — it comes from the first
-gate above, i.e. from the sandbox `app_id` the user already ack'd. The
+gate above, i.e. from the sandbox `app_id` the payer ack'd or the broker admitted. The
 same delivery path also carries the owner's settings document, encrypted
 to the same pubkey, so it inherits exactly this hop's assumptions.
 
@@ -605,7 +601,7 @@ guarantees:
 
 ### State binding requires an *activated* agent (why a fresh agent's `data_hashes` can be empty)
 
-`data_hashes` are the 0g-storage roots of the agent's **current** iData,
+`data_hashes` are the 0g-storage hashes (v1 roots, or v2 data hashes) of the agent's **current** iData,
 each cross-checkable against `intelligentDatasOf(tokenId)`. The serve path
 signs a role's hash only when the agent's live plaintext is backed by an
 on-chain storage root — it will **not** sign a purely local content hash a
@@ -613,19 +609,18 @@ counterparty cannot independently fetch and verify. Data-bound reputation
 is worthless if the data isn't retrievable.
 
 That has a consequence for a freshly minted agent. iData reaches chain only
-via `chain.Update`, signed by `agent_seal_priv` — the agent maintaining its
-**own** state, which costs gas the agentSeal must hold. Before the agentSeal
-has gas to commit, the framework-specific iData (config, persona, skills…)
-expanded on first boot lives only on the container's disk, has no storage
-root, and is therefore **absent from `data_hashes`** — the envelope carries
-an empty list. sayHi still verifies identity, code, and response integrity
+through a commit: one the attestor sends for the agent, or, where the attestor
+does not, `chain.Update` signed by `agent_seal_priv`, which costs gas the
+agentSeal must hold. Until the first commit, what the agent has beyond its mint
+lives only on the container's disk, has no storage hash, and is therefore
+**absent from `data_hashes`** — for an agent minted without data the envelope
+carries an empty list. sayHi still verifies identity, code, and response integrity
 (guarantees 1–4, 6–8); only the State-binding row is empty.
 
-This is a deliberate semantic boundary, not a gap: an agent with no gas to
-maintain its own on-chain state has not yet *activated*. serve-proof
-honestly reports "this agent's iData state is not yet established on chain"
-rather than signing an unverifiable local hash. **Funding the agentSeal is
-the activation step** — once it can commit, `data_hashes` fills in and State
+This is a deliberate semantic boundary, not a gap: serve-proof honestly reports
+"this agent's iData state is not yet established on chain" rather than signing
+an unverifiable local hash. Where agentSeal pays for its commits, **funding it
+is the activation step** — once it can commit, `data_hashes` fills in and State
 binding holds from then on.
 
 ---
@@ -734,9 +729,9 @@ That marks out the **load-bearing wall**:
 | sealed proxy controls response headers | Little, now. The proxy drops any `X-Agent-Proof` an upstream backend sets, on every relay path, so the header a client sees is the runtime's own. Even one that got through could carry only socket-domain signatures, which don't verify as serve-proofs, or a genuine proof lifted from another response, whose `task_hash` won't match this one |
 | **Agent doctrine** | Group B fails on what the socket *can* sign: `chain.Update` (an `update` tx via `/sign/transaction`; not under 0g-harness, where the socket refuses it) and any personal_sign / EIP-712 claim the agent issues. The serve-proof's Group B still holds mechanically, and Group A holds on every channel |
 
-`report.Status` and the settings seed are not on that list. sealed signs
-them in-process as a raw keccak256 over `StatusReport.v2:…` /
-`SettingsSeed:…`, and the socket never signs raw hashes, so the agent
+`report.Status`, a commit handed to the attestor and the settings seed are not
+on that list. sealed signs them in-process as a raw keccak256 over
+`StatusReport.v2:…` / `AgentCommit.v1:…` / `SettingsSeed:…`, and the socket never signs raw hashes, so the agent
 cannot fabricate them through it. An earlier version of this table
 listed `report.Status` as socket-fabricable; it is not.
 
@@ -814,9 +809,9 @@ What the socket **never** signs, by invariant (`sealed/internal/proxy/sign.go`):
 
 Every socket signature is over a `0x19 0x45` personal message, a
 `0x19 0x01` EIP-712 digest, or a transaction the socket assembles from
-fields. Of sealed's own in-process signatures, only three sit outside
-those shapes: `report.Status` and the settings seed are raw keccak256
-digests, and the serve-proof is `0x00`. `chain.Update` does not: it is an
+fields. Of sealed's own in-process signatures, only four sit outside
+those shapes: `report.Status`, a commit handed to the attestor and the settings
+seed are raw keccak256 digests, and the serve-proof is `0x00`. `chain.Update` does not: it is an
 ordinary transaction, the same shape `/sign/transaction` produces, so the
 signing domain does not separate the two — which is why that channel
 relies on doctrine (the load-bearing-wall table above), or, under 0g-harness,
@@ -916,7 +911,7 @@ invariants (`internal/privsep`):
   trust store and its toolchains' root-owned configuration). sealed's own
   process runs as root with that same environment, and the same rule
   applies to it: at boot, before its first TLS connection (chain RPC, the
-  attestor, the storage indexer, the inference router), it removes
+  attestor, the storage indexer and relayer, the inference router), it removes
   `SSL_CERT_FILE` and `SSL_CERT_DIR` whatever they name (`ScrubTrustEnv`),
   so the CAs it trusts come from the image. Keeping them when they name
   root-only files would not be enough: `/proc/self/environ` is a
@@ -1034,8 +1029,28 @@ described in `AGENTS.md`.
 takes the key only as its `--key` argument, which `/proc` shows to every uid
 in the container. So `dataplane.Upload` does not run it: it uploads through
 the client's Go SDK inside sealed (`internal/dataplane/upload.go`; the table
-above), and the key-isolation claim holds during uploads too. Downloads
-still run the CLI, through `privsep.RootCommand`, and carry no key.
+above), and the key-isolation claim holds during uploads too. v1 downloads
+still run the CLI, through `privsep.RootCommand`, and carry no key. Under 0G
+Storage v2 uploads and reads run in-process as well, signed with the keys of
+the agent's storage account that `/provision` seals to the container. These are
+not agentSeal: one writes into and reads from that account, others only read (a
+clone's from its source's account, a merge's likewise), and none can publish or
+delete. sealed holds them in memory, writes them nowhere and hands
+them to no child process; agentSeal signs nothing for a storage account
+(`internal/proxy/signrules.go`), so the agent cannot write into one in its own name.
+It can sign in to the account service with agentSeal and open an account there; that
+account is not the one `/provision` names, sealed uses it for nothing, and the attestor
+does not know of it.
+
+**Reads are checked against what the chain names.** A v2 read is checked
+against its data hash as it arrives (the v2 SDK), which is the hash the chain
+names.
+
+**Who may write iData.** The agentSeal, and from AgenticID 1.5.0 a trusted
+attestor. That adds no power: the attestor derives `agent_seal_priv` and could
+sign the same update with it. It changes who pays the gas. What the attestor
+sends is what sealed signed (`AgentCommit.v1`), checked against the current
+boot, against the version on chain it was made from, and in order.
 
 Signing over the socket is analogous to how
 `eth_signTransaction` and

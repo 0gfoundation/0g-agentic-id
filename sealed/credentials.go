@@ -51,8 +51,6 @@ const (
 
 func credStateDir() string { return framework.StatePath("credentials") }
 
-// credentialsBoot is what /provision hands over: the signed set and the
-// owner epoch the attestor vouches for.
 type credentialsBoot struct {
 	Document   credentials.Document `json:"document"`
 	OwnerEpoch uint64               `json:"owner_epoch"`
@@ -146,9 +144,6 @@ func startCredentials(cfg *config.Bootstrap, res *chainBootstrapResult, agentSea
 		if err := json.Unmarshal(prov.Credentials, &boot); err != nil {
 			logger.Logf("warn: credentials: provisioned set is not valid JSON")
 		} else if !loadProvisioned(store, boot, false) {
-			// The owner could not be looked up: tried again in the
-			// background, so a passing chain hiccup does not leave the agent
-			// without its credentials until the owner pushes the set again.
 			go func() {
 				for wait := 5 * time.Second; wait <= 10*time.Minute; wait *= 2 {
 					time.Sleep(wait)
@@ -162,7 +157,6 @@ func startCredentials(cfg *config.Bootstrap, res *chainBootstrapResult, agentSea
 	}
 	go watchOwner(store)
 	report.SetCredentialsPending(store.PendingCount)
-	go reportPendingChanges(cfg, agentSealPriv, store)
 	logger.Logf("OK   credential proxy listening on 127.0.0.1:%d", port)
 	explicit := fmt.Sprintf("http://127.0.0.1:%d/%s", port, token)
 	return framework.RuntimeContext{
@@ -177,9 +171,6 @@ func startCredentials(cfg *config.Bootstrap, res *chainBootstrapResult, agentSea
 	}, reg, store
 }
 
-// loadProvisioned loads the set /provision handed over. It reports false
-// only when the owner could not be looked up, which is worth trying again;
-// a set that does not check out is refused for good.
 func loadProvisioned(store *credentials.Store, boot credentialsBoot, retry bool) bool {
 	opened, err := store.Load(context.Background(), boot.Document, boot.OwnerEpoch)
 	switch {
@@ -187,9 +178,7 @@ func loadProvisioned(store *credentials.Store, boot credentialsBoot, retry bool)
 		logger.Logf("warn: credentials: the owner could not be looked up; loading the provisioned set again shortly")
 		return false
 	case retry && errors.Is(err, credentials.ErrStale):
-		// The owner pushed a newer set meanwhile: nothing left to load.
 	case err != nil:
-		// The reason may name entries: the owner reads it, the public log does not.
 		logger.Logf("warn: credentials: provisioned set refused (the owner's audit log says why)")
 		store.Note("load", "", "set refused: "+err.Error())
 	default:
@@ -263,7 +252,9 @@ func watchOwner(store *credentials.Store) {
 
 // reportPendingChanges sends a status report as soon as a request starts
 // waiting for the owner (or is decided), instead of at the next heartbeat,
-// so the owner's cross-agent view is current within seconds.
+// so the owner's cross-agent view is current within seconds. The status is
+// "running" while nothing is wrong, and the attestor takes that for the word
+// that the agent runs: this starts only once it is up.
 func reportPendingChanges(cfg *config.Bootstrap, agentSealPriv []byte, store *credentials.Store) {
 	var after uint64
 	for {
@@ -276,14 +267,11 @@ func reportPendingChanges(cfg *config.Bootstrap, agentSealPriv []byte, store *cr
 			}
 		}
 		if changed {
-			level, msg := currentStatus.Get()
-			report.Status(cfg.AttestorURL, agentSealPriv, cfg.Attestation.SealID, level, msg, cfg.StatusBinding)
+			tellStatus(cfg.AttestorURL, agentSealPriv, cfg.Attestation.SealID, cfg.StatusBinding)
 		}
 	}
 }
 
-// statePersist keeps the newest loaded set's (owner epoch, version, digest) in
-// sealed's root-only state directory, which survives stop/start.
 type statePersist struct{}
 
 func (statePersist) path() string { return filepath.Join(credStateDir(), "highest-version") }

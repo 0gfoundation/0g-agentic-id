@@ -131,14 +131,13 @@ send a loader image's sealed away without a claim (the earlier loader images,
 which carry a sealed of their own, would claim without its sealed hash), or
 refuse a claim that names one.
 
-### Mainnet caps `eth_getLogs` at 100000 blocks
+### Both public RPCs cap `eth_getLogs` at 100000 blocks
 
-Measured 2026-11-24: mainnet's RPC (`https://evmrpc.0g.ai`) refuses an
-`eth_getLogs` whose `toBlock - fromBlock` exceeds 100000, with `-32602 query
-exceeds max block range 100000`; Galileo's (`https://evmrpc-testnet.0g.ai`)
-answered the whole chain, block 0 to the head, in one call. A log scan that
-must run on mainnet reads in chunks: `script/MigrateTrust.s.sol` takes
-`LOG_CHUNK=100000` there (contracts/UPGRADING.md "AgenticID 1.4.0").
+Mainnet's (`https://evmrpc.0g.ai`, measured 2026-11-24) and Galileo's
+(`https://evmrpc-testnet.0g.ai`, measured 2026-12-25) refuse an `eth_getLogs`
+whose `toBlock - fromBlock` exceeds 100000, with `-32602 query exceeds max block
+range 100000`. A log scan reads in chunks: `script/MigrateTrust.s.sol` takes
+`LOG_CHUNK=100000` (contracts/UPGRADING.md "AgenticID 1.4.0").
 
 ---
 
@@ -214,7 +213,8 @@ core2 = { path = "version-meld/core2" }
 ```
 
 The Go client (`0g-storage-client`) also remains a viable alternative — that's what
-sealed uses (see the next entry for how it uploads).
+sealed uses for 0G Storage v1 (see the next entry for how it uploads, and the one
+after it for v2).
 
 ### sealed uploads in-process through the Go SDK, not `0g-storage-client upload`
 
@@ -251,13 +251,14 @@ deliberate:
   (`sealed/defaultmux.go`), so those routes are never served from the process that
   holds the key.
 - That pin is also the CLI's: the image's `storage-builder` stage
-  (`sealed/images/harness/Dockerfile`) reads the version from
-  `sealed/go.mod` (`go list -m`) and `go install`s the CLI at it, so downloads and
+  (`sealed/images/harness/Dockerfile`) `go install`s the CLI at its
+  `STORAGE_CLIENT_VERSION` ARG, and `TestDockerfile_StorageClientMatchesGoMod`
+  fails when that differs from the `sealed/go.mod` require, so downloads and
   uploads always move together (and a rebuilt image no longer picks up whatever
-  upstream `main` is). A `replace` of the module in `go.mod` would split them (the
-  stage would install upstream's CLI while sealed links the replacement), so the
-  stage refuses to build with one, and `TestGoMod_DoesNotReplaceStorageClient`
-  fails. sealed runs the CLI by absolute path
+  upstream `main` is). The stage reads no `go.mod`, so it builds on its own Go. A
+  `replace` of the module in `go.mod` would split them (the stage would install
+  upstream's CLI while sealed links the replacement), and
+  `TestGoMod_DoesNotReplaceStorageClient` fails. sealed runs the CLI by absolute path
   (`/usr/local/bin/0g-storage-client`), not through a `PATH` lookup.
 - The SDK logs through logrus, partly through the logger in its options and partly
   through logrus's package-level logger. sealed gives each upload a logger of its
@@ -312,6 +313,24 @@ deliberate:
   and with it the agent (the loader starts sealed again, at most 5 times in
   10 minutes). This is the trade accepted to
   keep the key in one process.
+
+### sealed on 0G Storage v2: Go 1.25, grpc, and the base image's storage stage
+
+- The v2 SDK (`github.com/0gfoundation/0g-storage-v2-sdk/0g-storage-client` and
+  `.../0g-storage-common`, v0.3.1) needs Go 1.25: `sealed/go.mod` says `go 1.25.0`,
+  and the sealed program's build stage (`bootstrap-builder` in
+  `sealed/images/harness/Dockerfile`) runs `golang:1.25-alpine`. The image's
+  `storage-builder` stage stays on `golang:1.24-alpine`, which refuses a `go.mod`
+  that says `go 1.25.0` ("go.mod requires go >= 1.25.0 (running go 1.24.13;
+  GOTOOLCHAIN=local)"), so it reads no `go.mod`: it installs the v1 CLI at its
+  `STORAGE_CLIENT_VERSION` (previous entry), and builds the same CLI binary as
+  before.
+- The v2 relayer client (`relayclient`) imports the SDK's `transfer` package, which
+  links grpc; sealed makes no gRPC call. The packages linked into sealed go from 455
+  to 545 non-standard ones, and the stripped linux/amd64 binary from 30.7 MB (Go
+  1.24, v1 SDK only) to 33.0 MB (Go 1.25). grpc brings in `golang.org/x/net/trace`,
+  whose init registers `/debug/requests` and `/debug/events` on
+  `http.DefaultServeMux`; `sealed/defaultmux.go` drops them with the rest.
 
 ### 0g-sandbox billing rejects random keys
 

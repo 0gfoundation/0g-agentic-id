@@ -1,4 +1,5 @@
 import { inferenceModels, inferenceProvider, modelsForProvider, type InferenceProvider } from './Providers';
+import { webcrypto } from './webcrypto';
 /**
  * @file Settings.ts
  * @description The owner's configuration document — the one blob that says
@@ -213,16 +214,7 @@ type Digester = { digest(algorithm: string, data: Uint8Array): Promise<ArrayBuff
 /** WebCrypto, wherever we are: browsers and Node >= 19 expose it globally;
  *  Node 18 (the `engines` floor) needs the node:crypto fallback. */
 function subtleCrypto(): Digester {
-  type WebCrypto = { subtle?: Digester };
-  let c = (globalThis as { crypto?: WebCrypto }).crypto;
-  if (!c?.subtle && typeof require === 'function') {
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    c = (require('crypto') as { webcrypto?: WebCrypto }).webcrypto;
-  }
-  if (!c?.subtle) {
-    throw new Error('Settings: no WebCrypto SubtleCrypto available (need a browser or Node >= 18)');
-  }
-  return c.subtle;
+  return webcrypto('Settings').subtle!;
 }
 
 /** sha256 of a string's UTF-8 bytes, lowercase hex, no `0x`. */

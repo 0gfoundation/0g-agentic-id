@@ -134,12 +134,13 @@ func TestApply_LeafContentThatComesBackIsNotUploadedAgain(t *testing.T) {
 // content back to the default) and added again gets a new key, and its
 // content is uploaded again under it.
 func TestApply_ARoleWithANewKeyUploadsAgain(t *testing.T) {
-	h := newHarness(t, []framework.RoleSpec{{Name: "APPEND_SYSTEM.md", Shape: framework.Leaf}})
+	h := newHarness(t, []framework.RoleSpec{{Name: "APPEND_SYSTEM.md", Shape: framework.Leaf}, {Name: "notes.md", Shape: framework.Leaf}})
+	h.stubLeafRole("notes.md", []byte("another role"))
 	h.stubLeafRole("APPEND_SYSTEM.md", []byte("be brief"))
 	h.apply(t)
 	h.stubLeafRole("APPEND_SYSTEM.md", []byte("{}")) // the default: dropped
 	h.apply(t)
-	if len(h.chain.entries) != 0 {
+	if len(h.chain.entries) != 1 || roleOf(h.chain.entries[0].DataDescription) != "notes.md" {
 		t.Fatalf("the default content left %d entries on chain", len(h.chain.entries))
 	}
 	h.stubLeafRole("APPEND_SYSTEM.md", []byte("be brief"))

@@ -25,8 +25,6 @@ type SignRequest struct {
 // WalletSign signs with a wallet entry's key and returns the signature; the
 // key never leaves. What is signed is not restricted: the owner chose to
 // give the agent this wallet. The owner's audit log says what was signed.
-// A wallet holding the owner's own key is refused: the agent could sign as
-// its owner.
 func (s *Store) WalletSign(ctx context.Context, in SignRequest) (map[string]any, *credproxy.Error) {
 	if err := s.ensureOwner(ctx); err != nil {
 		return nil, err

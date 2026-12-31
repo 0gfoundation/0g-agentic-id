@@ -3,12 +3,13 @@ package main
 // Graceful stop, for sealed running under the loader (cmd/loader).
 //
 // On SIGTERM or SIGINT sealed stops the agent, lets a watcher tick under way
-// finish (a commit included), and exits 0. It starts no commit of its own: a
-// platform stop kills the container about 10 s after the signal, and one
-// upload to 0G storage alone can take most of that, so a commit begun here
-// would be cut off and paid for in vain. What the agent changed since its
-// last commit stays on disk instead: the next boot of the same container
-// keeps it and the watcher commits it (synced.go, framework.UncommittedKeeper).
+// finish (a commit included), hands in a last commit when the attestor sends
+// them and the agent is on 0G Storage v2 (saves.go), and exits 0. It starts
+// none that agentSeal pays: a platform stop kills the container about 10 s after the signal, and
+// one upload to 0G storage v1 alone can take most of that, so a commit begun
+// here would be cut off and paid for in vain. What the agent changed since its
+// last commit stays on disk: the next boot of the same container keeps it and
+// the watcher commits it (synced.go, framework.UncommittedKeeper).
 //
 // Only a sealed that is not PID 1 handles these signals.
 
@@ -88,6 +89,7 @@ type (
 	}
 	stopManager interface {
 		Stop(ctx context.Context)
+		StopWithin(ctx context.Context, graceful time.Duration)
 	}
 )
 
@@ -97,9 +99,18 @@ type (
 //  2. Stop the framework for good (manager.Stop: a reload or restart under
 //     way finishes first, and none follows).
 //  3. Wait for a tick under way, so a commit it began can still land.
-func stopAgent(ctx context.Context, w stopWatcher, mgr stopManager) {
+//
+// graceful is how long the framework may take before it is killed (0: as
+// long as for a restart).
+func stopAgent(ctx context.Context, w stopWatcher, mgr stopManager, graceful time.Duration) {
 	w.Stop()
-	mgr.Stop(ctx)
+	if graceful > 0 {
+		soon, cancel := context.WithTimeout(ctx, restartWait)
+		mgr.StopWithin(soon, graceful)
+		cancel()
+	} else {
+		mgr.Stop(ctx)
+	}
 	select {
 	case <-w.Done():
 		return

@@ -89,6 +89,23 @@ impl ApiError {
         }
     }
 
+    pub fn with_code(status: StatusCode, code: &'static str, msg: impl Into<String>) -> Self {
+        Self {
+            status,
+            code,
+            message: msg.into(),
+            details: None,
+        }
+    }
+
+    pub fn malformed_record(msg: impl Into<String>) -> Self {
+        Self::with_code(StatusCode::BAD_REQUEST, "malformed_record", msg)
+    }
+
+    pub fn too_many(code: &'static str, msg: impl Into<String>) -> Self {
+        Self::with_code(StatusCode::TOO_MANY_REQUESTS, code, msg)
+    }
+
     pub fn unavailable(msg: impl Into<String>) -> Self {
         Self {
             status: StatusCode::SERVICE_UNAVAILABLE,
@@ -110,10 +127,19 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        let message = if self.status.is_server_error() {
+            let cleaned = attestor_shared::without_addresses(&self.message);
+            if cleaned != self.message {
+                tracing::warn!(status = %self.status, message = %self.message, "an answer carried an address");
+            }
+            cleaned
+        } else {
+            self.message
+        };
         let mut body = json!({
             "error": {
                 "code": self.code,
-                "message": self.message,
+                "message": message,
             }
         });
         if let (Some(serde_json::Value::Object(extra)), Some(obj)) =
@@ -132,4 +158,56 @@ impl From<anyhow::Error> for ApiError {
     }
 }
 
+pub(crate) fn signed_canonical_or(
+    e: anyhow::Error,
+    prefix: &str,
+    fallback: fn(String) -> ApiError,
+) -> ApiError {
+    let msg = format!("{prefix}: {e}");
+    let is_record = e
+        .chain()
+        .any(|c| c.is::<attestor_shared::sandbox::SignedObjectParseError>());
+    if is_record {
+        ApiError::malformed_record(msg)
+    } else {
+        fallback(msg)
+    }
+}
+
 pub type ApiResult<T> = Result<T, ApiError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn answered(error: ApiError) -> serde_json::Value {
+        let body = axum::body::to_bytes(error.into_response().into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_error_of_the_attestor_names_no_address() {
+        let raw = "owner_of: error sending request for url (http://10.1.2.3:8545/v1/SECRET-KEY)";
+        for error in [
+            ApiError::unavailable(raw),
+            ApiError::internal(raw),
+            ApiError::from(anyhow::anyhow!(raw)),
+            ApiError::with_code(StatusCode::BAD_GATEWAY, "unavailable", raw),
+        ] {
+            let body = answered(error).await;
+            assert_eq!(
+                body["error"]["message"],
+                "owner_of: error sending request for url (…)"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_error_of_the_caller_stays_word_for_word() {
+        let raw = "endpoint https://agent.example.com:8443/a2a is not reachable";
+        let body = answered(ApiError::bad_request(raw)).await;
+        assert_eq!(body["error"]["message"], raw);
+    }
+}

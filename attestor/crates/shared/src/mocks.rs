@@ -8,15 +8,15 @@
 use crate::events::WsEvent;
 use crate::sandbox::CanonicalSignedMessage;
 use crate::traits::{
-    ChainClient, DeploymentRepo, EventBus, IdempotencyStore, JobQueue, SandboxClient, StorageClient,
+    ChainClient, DeploymentRepo, EventBus, IdempotencyStore, JobQueue, SandboxClient, SentUpdate, StorageClient, IdentitySettled, Update,
 };
 use crate::types::*;
 use alloy::primitives::{keccak256, Address, Bytes, TxHash, B256, U256};
 use async_trait::async_trait;
 use base64::Engine as _;
 use k256::ecdsa::{signature::hazmat::PrehashSigner, RecoveryId, Signature, SigningKey};
-use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 /// Build a validly EIP-191-signed sandbox lifecycle envelope for tests,
@@ -48,14 +48,52 @@ pub fn signed_envelope_with_payload(
     resource_id: &str,
     payload: serde_json::Value,
 ) -> SandboxEnvelope {
+    signed_envelope_full(
+        priv_bytes,
+        action,
+        resource_id,
+        payload,
+        9_999_999_999,
+        "00000000000000000000000000000000",
+    )
+}
+
+pub fn signed_envelope_raw_bytes(
+    priv_bytes: &[u8; 32],
+    msg_bytes: &[u8],
+) -> SandboxEnvelope {
+    let sk = SigningKey::from_bytes(priv_bytes.into()).expect("valid signing key");
+    let encoded = sk.verifying_key().to_encoded_point(false);
+    let addr = Address::from_slice(&keccak256(&encoded.as_bytes()[1..])[12..]);
+    let digest = crate::sandbox::eip191_digest(msg_bytes);
+    let (sig, rec_id): (Signature, RecoveryId) = sk.sign_prehash(&digest).expect("sign prehash");
+    let mut sig_65 = [0u8; 65];
+    sig_65[..64].copy_from_slice(&sig.to_bytes());
+    sig_65[64] = Into::<u8>::into(rec_id) + 27;
+    SandboxEnvelope {
+        wallet_address: addr,
+        signed_message_b64: base64::engine::general_purpose::STANDARD.encode(msg_bytes),
+        wallet_signature: Bytes::from(sig_65.to_vec()),
+    }
+}
+
+pub fn signed_envelope_full(
+    priv_bytes: &[u8; 32],
+    action: &str,
+    resource_id: &str,
+    payload: serde_json::Value,
+    expires_at: i64,
+    nonce: &str,
+) -> SandboxEnvelope {
     let sk = SigningKey::from_bytes(priv_bytes.into()).expect("valid signing key");
     let encoded = sk.verifying_key().to_encoded_point(false);
     let addr = Address::from_slice(&keccak256(&encoded.as_bytes()[1..])[12..]);
 
     let canonical = CanonicalSignedMessage {
         action: action.into(),
-        expires_at: 9_999_999_999,
-        nonce: "00000000000000000000000000000000".into(),
+        body_sha256: None,
+        expires_at,
+        nonce: nonce.into(),
         payload,
         provider: None,
         resource_id: resource_id.into(),
@@ -219,11 +257,16 @@ impl crate::attestor_tls::StatementSource for StaticStatementSource {
 
 // ── ChainClient mock ─────────────────────────────────────────────────────
 
+/// The trust registry `MockChain` answers.
+const MOCK_TRUST_REGISTRY: Address = Address::repeat_byte(0x77);
+
 pub struct MockChain {
+    balance_wei: Mutex<U256>,
     operator_continuity_failure: AtomicBool,
     operator_continuity_rejection: Mutex<Option<crate::traits::OperatorContinuityRejection>>,
     operator_transfers: Mutex<HashMap<AgentId, Vec<u64>>>,
     operator_checkpoint: Mutex<crate::auth::operator::OperatorCheckpoint>,
+    block_timestamps: Mutex<HashMap<u64, i64>>,
     checkpoint_hashes: Mutex<HashMap<u64, B256>>,
     checkpoint_owner: Mutex<Option<Option<Address>>>,
     operator_checkpoint_failure: AtomicBool,
@@ -240,10 +283,16 @@ pub struct MockChain {
     /// Address returned by `owner_of` (for any agent_id). Defaults to ZERO;
     /// set via `set_owner_of` to exercise the lifecycle owner gate in tests.
     owner: Mutex<Address>,
+    owner_of_failure: AtomicBool,
+    owner_of_reverts: AtomicBool,
+    owner_of_fails_first: AtomicUsize,
+    owner_of_calls: AtomicUsize,
+    block_timestamp_calls: AtomicUsize,
     /// On-chain iData + sealed keys returned by `intelligent_datas_of` /
     /// `sealed_keys_of` (for any agent_id). Seed via `seed_idata` to exercise
     /// clone reading the authoritative chain state.
     idata: Mutex<Vec<IntelligentData>>,
+    pub idata_of: Mutex<HashMap<AgentId, Vec<IntelligentData>>>,
     sealed_keys: Mutex<Vec<Bytes>>,
     /// Authorizer returned by `clone_authorizer_of` (0 = none). Seed via
     /// `set_clone_authorizer` (issue #133 contract-mode clone tests).
@@ -258,18 +307,65 @@ pub struct MockChain {
     pub sealed_keys_read_moves_source: Mutex<Option<(Vec<IntelligentData>, Vec<Bytes>)>>,
     /// CloneGate 1.2.0 knobs (clone upstream merge).
     pub clone_gate: MockCloneGate,
+    /// LEGACY(ecies-data-key): past blocks: what `merge_allowed_at` and `idata_and_keys_at`
+    /// answer there; a block not in it is one the node has no state for.
+    pub past: Mutex<HashMap<u64, MockPast>>,
     /// What `identity_registry_of` answers: `Some(addr)` = the registry's
     /// getIdentityRegistry(); `None` (default) = the read fails.
     identity_registry: Mutex<Option<Address>>,
-    /// What `trust_registry` answers; None (default) = a chain without one.
-    trust_registry: Mutex<Option<Address>>,
-    /// `trust_registry` fails as a node error does (not a revert).
+    /// `trust_registry` fails as an unreadable chain does; else it answers
+    /// `MOCK_TRUST_REGISTRY`.
     trust_registry_failure: AtomicBool,
     /// (kind, hash) pairs the trust registry lists.
     listed: Mutex<Vec<(B256, B256)>>,
+    pub updates: MockUpdates,
+}
+
+#[derive(Default)]
+pub struct MockUpdates {
+    pub allowed: AtomicBool,
+    pub gas: AtomicU64,
+    pub unreadable: AtomicBool,
+    pub left: Mutex<Option<u64>>,
+    pub out: Mutex<VecDeque<Option<SentUpdate>>>,
+    pub errors: Mutex<Vec<anyhow::Error>>,
+    pub sent: Mutex<Vec<(AgentId, Vec<IntelligentData>, Vec<Bytes>)>>,
+    pub next: Mutex<Vec<UpdateFate>>,
+    pub fates: Mutex<HashMap<TxHash, UpdateFate>>,
+    pub reads: Mutex<Vec<anyhow::Result<Vec<IntelligentData>>>>,
+    pub asked: Mutex<Vec<(B256, Address, u64)>>,
+    pub head: AtomicU64,
+    pub head_made_at: Mutex<Option<chrono::DateTime<chrono::Utc>>>,
+    pub tends: Mutex<Vec<anyhow::Result<crate::traits::Tended>>>,
+    pub tended: Mutex<Vec<Option<crate::traits::Stuck>>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateFate {
+    Mined,
+    Reverted,
+    Pending,
+    Dropped,
 }
 
 impl MockChain {
+    pub fn mined_in(&self, tx_hash: TxHash, block_number: u64) {
+        let receipt = ReceiptSummary { tx_hash, block_number, success: true, agent_id: None };
+        self.tx_to_receipt.lock().unwrap().insert(tx_hash, receipt);
+    }
+
+    pub fn mine(&self, tx_hash: TxHash, success: bool) {
+        self.tx_to_receipt.lock().unwrap().insert(
+            tx_hash,
+            ReceiptSummary {
+                tx_hash,
+                block_number: 0,
+                success,
+                agent_id: None,
+            },
+        );
+    }
+
     pub fn set_operator_continuity_failure(&self, fail: bool) {
         self.operator_continuity_failure
             .store(fail, Ordering::SeqCst);
@@ -324,10 +420,14 @@ impl MockChain {
         true
     }
     fn preflight_balance(&self) -> U256 {
-        U256::MAX
+        *self.balance_wei.lock().unwrap()
+    }
+    pub fn set_sandbox_balance(&self, wei: U256) {
+        *self.balance_wei.lock().unwrap() = wei;
     }
     pub fn new() -> Self {
         Self {
+            balance_wei: Mutex::new(U256::MAX),
             operator_continuity_failure: AtomicBool::new(false),
             operator_continuity_rejection: Mutex::new(None),
             operator_transfers: Mutex::new(HashMap::new()),
@@ -335,6 +435,7 @@ impl MockChain {
                 number: 1,
                 hash: B256::repeat_byte(1),
             }),
+            block_timestamps: Mutex::new(HashMap::new()),
             checkpoint_hashes: Mutex::new(HashMap::from([(1, B256::repeat_byte(1))])),
             checkpoint_owner: Mutex::new(None),
             operator_checkpoint_failure: AtomicBool::new(false),
@@ -349,23 +450,25 @@ impl MockChain {
             tx_to_receipt: Mutex::new(HashMap::new()),
             tx_counter: AtomicU64::new(1),
             owner: Mutex::new(Address::ZERO),
+            owner_of_failure: AtomicBool::new(false),
+            owner_of_reverts: AtomicBool::new(false),
+            owner_of_fails_first: AtomicUsize::new(0),
+            owner_of_calls: AtomicUsize::new(0),
+            block_timestamp_calls: AtomicUsize::new(0),
             idata: Mutex::new(Vec::new()),
+            idata_of: Mutex::default(),
             sealed_keys: Mutex::new(Vec::new()),
             authorizer: Mutex::new(Address::ZERO),
             can_clone_verdict: Mutex::new(None),
             last_clone_from: Mutex::new(None),
             sealed_keys_read_moves_source: Mutex::new(None),
             clone_gate: MockCloneGate::default(),
+            past: Mutex::new(HashMap::new()),
             identity_registry: Mutex::new(None),
-            trust_registry: Mutex::new(None),
             trust_registry_failure: AtomicBool::new(false),
             listed: Mutex::new(Vec::new()),
+            updates: MockUpdates::default(),
         }
-    }
-
-    /// Give the chain a trust registry (test-only); None = AgenticID before 1.4.0.
-    pub fn set_trust_registry(&self, registry: Option<Address>) {
-        *self.trust_registry.lock().unwrap() = registry;
     }
 
     /// Make `trust_registry` fail as an unreadable chain does (test-only).
@@ -394,8 +497,34 @@ impl MockChain {
     }
 
     /// Set the address `owner_of` returns (test-only).
+    pub fn set_owner_of_failure(&self, failing: bool) {
+        self.owner_of_failure.store(failing, Ordering::SeqCst);
+    }
+
+    /// Make `owner_of` answer with an execution revert (test-only).
+    pub fn set_owner_of_reverts(&self, reverting: bool) {
+        self.owner_of_reverts.store(reverting, Ordering::SeqCst);
+    }
+
+    /// Make `owner_of` fail this many times before it answers (test-only).
+    pub fn set_owner_of_fails_first(&self, times: usize) {
+        self.owner_of_fails_first.store(times, Ordering::SeqCst);
+    }
+
+    pub fn owner_of_calls(&self) -> usize {
+        self.owner_of_calls.load(Ordering::SeqCst)
+    }
+
+    pub fn block_timestamp_calls(&self) -> usize {
+        self.block_timestamp_calls.load(Ordering::SeqCst)
+    }
+
     pub fn set_owner_of(&self, addr: Address) {
         *self.owner.lock().unwrap() = addr;
+    }
+
+    pub fn set_block_timestamp(&self, block: u64, ts: i64) {
+        self.block_timestamps.lock().unwrap().insert(block, ts);
     }
 
     /// Seed the authorizer `clone_authorizer_of` returns (test-only; 0 =
@@ -433,6 +562,15 @@ impl Default for MockChain {
 
 #[async_trait]
 impl ChainClient for MockChain {
+    async fn block_timestamp(&self, block: u64) -> anyhow::Result<i64> {
+        self.block_timestamp_calls.fetch_add(1, Ordering::SeqCst);
+        self.block_timestamps
+            .lock()
+            .unwrap()
+            .get(&block)
+            .copied()
+            .ok_or_else(|| anyhow::anyhow!("block {block} timestamp is not stubbed"))
+    }
     async fn tapp_app_owner(&self, _registry: Address, _app_id: &str) -> anyhow::Result<Address> {
         anyhow::ensure!(
             !self.tapp_owner_failure.load(Ordering::SeqCst),
@@ -488,6 +626,30 @@ impl ChainClient for MockChain {
     }
 
     async fn owner_of(&self, _agent_id: AgentId) -> anyhow::Result<Address> {
+        self.owner_of_calls.fetch_add(1, Ordering::SeqCst);
+        if self.owner_of_reverts.load(Ordering::SeqCst) {
+            return Err(alloy::contract::Error::TransportError(
+                alloy::transports::TransportError::ErrorResp(
+                    alloy::rpc::json_rpc::ErrorPayload::<Box<serde_json::value::RawValue>> {
+                        code: 3,
+                        message: "execution reverted".into(),
+                        data: None,
+                    },
+                ),
+            )
+            .into());
+        }
+        anyhow::ensure!(
+            !self.owner_of_failure.load(Ordering::SeqCst),
+            "owner_of unavailable"
+        );
+        if self
+            .owner_of_fails_first
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1))
+            .is_ok()
+        {
+            anyhow::bail!("owner_of unavailable");
+        }
         Ok(*self.owner.lock().unwrap())
     }
 
@@ -589,17 +751,17 @@ impl ChainClient for MockChain {
         Ok(self.valid_framework.load(Ordering::SeqCst))
     }
 
-    async fn trust_registry(&self) -> anyhow::Result<Option<Address>> {
+    async fn trust_registry(&self) -> anyhow::Result<Address> {
         anyhow::ensure!(
             !self.trust_registry_failure.load(Ordering::SeqCst),
             "server returned an error response: error code -32000: header not found"
         );
-        Ok(*self.trust_registry.lock().unwrap())
+        Ok(MOCK_TRUST_REGISTRY)
     }
 
     async fn is_listed(&self, registry: Address, kind: B256, hash: B256) -> anyhow::Result<bool> {
         anyhow::ensure!(
-            Some(registry) == *self.trust_registry.lock().unwrap(),
+            registry == MOCK_TRUST_REGISTRY,
             "isListed on {registry:#x}, which is not the chain's trust registry"
         );
         Ok(self.listed.lock().unwrap().contains(&(kind, hash)))
@@ -635,8 +797,15 @@ impl ChainClient for MockChain {
 
     async fn intelligent_datas_of(
         &self,
-        _agent_id: AgentId,
+        agent_id: AgentId,
     ) -> anyhow::Result<Vec<IntelligentData>> {
+        let mut first = self.updates.reads.lock().unwrap();
+        if !first.is_empty() {
+            return first.remove(0);
+        }
+        if let Some(entries) = self.idata_of.lock().unwrap().get(&agent_id) {
+            return Ok(entries.clone());
+        }
         Ok(self.idata.lock().unwrap().clone())
     }
 
@@ -698,6 +867,27 @@ impl ChainClient for MockChain {
         self.clone_gate.merge()
     }
 
+    async fn merge_allowed_at(
+        &self,
+        _clone_agent_id: AgentId,
+        block: u64,
+    ) -> anyhow::Result<(AgentId, bool)> {
+        let past = self.past.lock().unwrap();
+        let p = past.get(&block);
+        Ok(p.ok_or_else(|| anyhow::anyhow!("mock: missing trie node"))?.0)
+    }
+
+    async fn idata_and_keys_at(
+        &self,
+        _agent_id: AgentId,
+        block: u64,
+    ) -> anyhow::Result<(Vec<IntelligentData>, Vec<Bytes>)> {
+        let past = self.past.lock().unwrap();
+        let p = past.get(&block);
+        let p = p.ok_or_else(|| anyhow::anyhow!("mock: missing trie node"))?;
+        Ok((p.1.clone(), p.2.clone()))
+    }
+
     async fn record_clone_source(
         &self,
         source_agent_id: AgentId,
@@ -738,6 +928,121 @@ impl ChainClient for MockChain {
         );
         tracing::info!(?tx_hash, %agent_id, %uri, "mock chain: setAgentURI");
         Ok(tx_hash)
+    }
+
+    async fn transaction_outcome(&self, tx_hash: TxHash) -> anyhow::Result<TransactionOutcome> {
+        if let Some(receipt) = self.tx_to_receipt.lock().unwrap().get(&tx_hash) {
+            return Ok(TransactionOutcome::Mined(receipt.clone()));
+        }
+        Ok(match self.updates.fates.lock().unwrap().get(&tx_hash) {
+            Some(UpdateFate::Pending) => TransactionOutcome::Pending,
+            _ => TransactionOutcome::Unknown,
+        })
+    }
+
+    async fn attestor_may_update(&self) -> anyhow::Result<bool> {
+        anyhow::ensure!(
+            !self.updates.unreadable.load(Ordering::SeqCst),
+            "the chain does not answer"
+        );
+        Ok(self.updates.allowed.load(Ordering::SeqCst))
+    }
+
+    async fn head(&self) -> anyhow::Result<crate::traits::ChainHead> {
+        let made_at = *self.updates.head_made_at.lock().unwrap();
+        Ok(crate::traits::ChainHead {
+            block: self.updates.head.load(Ordering::SeqCst),
+            made_at: made_at.unwrap_or_else(chrono::Utc::now),
+        })
+    }
+
+    async fn entries_since(
+        &self,
+        agent_id: AgentId,
+        not_before: u64,
+    ) -> anyhow::Result<(Vec<IntelligentData>, u64)> {
+        let head = self.updates.head.load(Ordering::SeqCst);
+        anyhow::ensure!(head >= not_before, "the chain node is behind");
+        Ok((self.intelligent_datas_of(agent_id).await?, head))
+    }
+
+    async fn tend_wallet(
+        &self,
+        before: Option<crate::traits::Stuck>,
+    ) -> anyhow::Result<crate::traits::Tended> {
+        self.updates.tended.lock().unwrap().push(before);
+        let mut next = self.updates.tends.lock().unwrap();
+        if next.is_empty() {
+            Ok(crate::traits::Tended::default())
+        } else {
+            next.remove(0)
+        }
+    }
+
+    async fn update_i_data(&self, update: Update) -> anyhow::Result<SentUpdate> {
+        let error = {
+            let mut errors = self.updates.errors.lock().unwrap();
+            (!errors.is_empty()).then(|| errors.remove(0))
+        };
+        if let Some(error) = error {
+            return Err(error);
+        }
+        self.updates
+            .asked
+            .lock()
+            .unwrap()
+            .push((update.base, update.owner, update.not_before));
+        if crate::commits::version_of(&self.idata.lock().unwrap()) != update.base {
+            return Err(crate::chain::UpdateRefused::Moved.into());
+        }
+        let Update {
+            agent_id,
+            entries,
+            sealed_keys,
+            ..
+        } = update;
+        let head = self.updates.head.fetch_add(1, Ordering::SeqCst) + 1;
+        let fate = {
+            let mut next = self.updates.next.lock().unwrap();
+            if next.is_empty() {
+                UpdateFate::Mined
+            } else {
+                next.remove(0)
+            }
+        };
+        let tx_hash = self.next_tx_hash();
+        self.updates.fates.lock().unwrap().insert(tx_hash, fate);
+        self.updates
+            .sent
+            .lock()
+            .unwrap()
+            .push((agent_id, entries.clone(), sealed_keys.clone()));
+        if matches!(fate, UpdateFate::Mined | UpdateFate::Reverted) {
+            self.tx_to_receipt.lock().unwrap().insert(
+                tx_hash,
+                ReceiptSummary {
+                    tx_hash,
+                    block_number: head,
+                    success: fate == UpdateFate::Mined,
+                    agent_id: None,
+                },
+            );
+        }
+        if fate == UpdateFate::Mined {
+            self.seed_idata(entries, sealed_keys);
+        }
+        Ok(SentUpdate {
+            tx_hash,
+            gas: self.updates.gas.load(Ordering::SeqCst),
+        })
+    }
+
+    async fn update_out(&self, _: &Update) -> anyhow::Result<Option<SentUpdate>> {
+        Ok(self.updates.out.lock().unwrap().pop_front().flatten())
+    }
+
+    async fn updates_left(&self) -> anyhow::Result<Option<u64>> {
+        Ok(*self.updates.left.lock().unwrap())
     }
 }
 
@@ -793,9 +1098,74 @@ impl StorageClient for MockStorage {
         tracing::info!(?tx_hash, "mock storage: confirmed");
         Ok(())
     }
+
+    async fn holds(&self, _root: B256) -> anyhow::Result<bool> {
+        Ok(true)
+    }
+}
+
+pub fn signed_envelope_with_provider(
+    priv_bytes: &[u8; 32],
+    action: &str,
+    resource_id: &str,
+    provider: Option<String>,
+) -> SandboxEnvelope {
+    let canonical = CanonicalSignedMessage {
+        action: action.into(),
+        body_sha256: None,
+        expires_at: 9_999_999_999,
+        nonce: "00000000000000000000000000000000".into(),
+        payload: serde_json::Value::Object(Default::default()),
+        provider,
+        resource_id: resource_id.into(),
+        agentic_id: None,
+    };
+    signed_message(
+        priv_bytes,
+        &serde_json::to_vec(&canonical).expect("serialize canonical"),
+    )
+}
+
+/// `message` as an owner envelope of the wallet of `priv_bytes`.
+pub fn signed_request(priv_bytes: &[u8; 32], message: serde_json::Value) -> SandboxEnvelope {
+    signed_message(priv_bytes, message.to_string().as_bytes())
+}
+
+fn signed_message(priv_bytes: &[u8; 32], msg_bytes: &[u8]) -> SandboxEnvelope {
+    let sk = SigningKey::from_bytes(priv_bytes.into()).expect("valid signing key");
+    let encoded = sk.verifying_key().to_encoded_point(false);
+    let addr = Address::from_slice(&keccak256(&encoded.as_bytes()[1..])[12..]);
+    let digest = crate::sandbox::eip191_digest(msg_bytes);
+    let (sig, rec_id): (Signature, RecoveryId) = sk.sign_prehash(&digest).expect("sign prehash");
+    let mut sig_65 = [0u8; 65];
+    sig_65[..64].copy_from_slice(&sig.to_bytes());
+    sig_65[64] = Into::<u8>::into(rec_id) + 27;
+
+    SandboxEnvelope {
+        wallet_address: addr,
+        signed_message_b64: base64::engine::general_purpose::STANDARD.encode(msg_bytes),
+        wallet_signature: Bytes::from(sig_65.to_vec()),
+    }
+}
+
+pub fn sandbox_action_matches(action: &str, method: &str, path_and_query: &str) -> bool {
+    let Some((signed_method, target)) = action.split_once(':') else {
+        return false;
+    };
+    if signed_method != method {
+        return false;
+    }
+    target == path_and_query
 }
 
 // ── SandboxClient mock ──────────────────────────────────────────────────
+
+/// No broker and no placement: every sandbox is the deposit provider's.
+pub fn deposit_only() -> std::sync::Arc<crate::sandbox_ways::SandboxWays> {
+    std::sync::Arc::new(crate::sandbox_ways::SandboxWays::deposit_only(
+        std::sync::Arc::new(MockSandbox),
+    ))
+}
 
 pub struct MockSandbox;
 
@@ -851,7 +1221,33 @@ impl SandboxClient for MockSandbox {
             id: sandbox_id.to_string(),
             state: "started".into(),
             desired_state: Some("started".into()),
+                    stop_reason: None,
         }))
+    }
+
+    async fn grant_lookup(
+        &self,
+        _owner: Address,
+        _grantee: Address,
+    ) -> anyhow::Result<Option<crate::sandbox::SandboxGrant>> {
+        Ok(None)
+    }
+
+    async fn relay_grant(
+        &self,
+        _envelope: &SandboxEnvelope,
+        _body: Option<&str>,
+        _revoke: bool,
+    ) -> anyhow::Result<(u16, String)> {
+        Ok((200, "{}".to_string()))
+    }
+
+    async fn start_as_app(&self, _seal_id: SealId, _sandbox_id: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    async fn stop_as_app(&self, _seal_id: SealId, _sandbox_id: &str) -> anyhow::Result<()> {
+        Ok(())
     }
 }
 
@@ -864,9 +1260,22 @@ impl SandboxClient for MockSandbox {
 
 pub struct ConfigurableSandbox {
     pub create_delay_ms: AtomicU64,
+    pub calls: Mutex<Vec<SandboxCall>>,
+    pub grants: Mutex<HashMap<(Address, Address), crate::sandbox::SandboxGrant>>,
+    pub grant_lookup_fails: AtomicBool,
+    pub relayed_grants: Mutex<Vec<(SandboxEnvelope, Option<String>, bool)>>,
+    pub relay_grant_response: Mutex<(u16, String)>,
+    pub app_start_calls: AtomicU64,
+    pub app_stop_calls: AtomicU64,
+    pub app_start_fails: AtomicBool,
+    pub app_stop_fails: AtomicBool,
     /// Authenticated issuer scope is opt-in; no arbitrary-signer acceptance.
     pub authenticated_identity: Mutex<Option<crate::identity::SandboxServiceIdentity>>,
+    /// The provider and URL that discovery reports; none until set.
+    pub service: Mutex<Option<(Address, String)>>,
     pub identity_fails: AtomicBool,
+    /// `service_identity` never returns while set.
+    pub identity_silent: AtomicBool,
     pub attestor_tls: Mutex<Option<std::sync::Arc<crate::attestor_tls::AttestorTlsRelay>>>,
     pub create_id: Mutex<String>,
     pub create_fails: AtomicBool,
@@ -890,6 +1299,10 @@ pub struct ConfigurableSandbox {
     pub sandbox_state: Mutex<Option<String>>,
     pub sandbox_desired_state: Mutex<Option<String>>,
     pub get_sandbox_fails: AtomicBool,
+    /// `get_sandbox` and `stop_as_app` never return while set.
+    pub silent: AtomicBool,
+    pub stops_slowly: AtomicBool,
+    pub stopped: Mutex<HashSet<String>>,
     pub get_sandbox_calls: AtomicU64,
     pub create_calls: AtomicU64,
     pub start_calls: AtomicU64,
@@ -902,12 +1315,31 @@ pub struct ConfigurableSandbox {
     pub create_container_pubkey: Mutex<Option<Vec<u8>>>,
 }
 
+#[derive(Debug, Clone)]
+pub struct SandboxCall {
+    pub method: &'static str,
+    pub envelope: Option<SandboxEnvelope>,
+    pub app_identity: bool,
+    pub sandbox_id: Option<String>,
+}
+
 impl ConfigurableSandbox {
     pub fn new() -> Self {
         Self {
+            calls: Mutex::new(Vec::new()),
+            grants: Mutex::new(HashMap::new()),
+            grant_lookup_fails: AtomicBool::new(false),
+            relayed_grants: Mutex::new(Vec::new()),
+            relay_grant_response: Mutex::new((200, "{}".to_string())),
+            app_start_calls: AtomicU64::new(0),
+            app_stop_calls: AtomicU64::new(0),
+            app_start_fails: AtomicBool::new(false),
+            app_stop_fails: AtomicBool::new(false),
             create_delay_ms: AtomicU64::new(0),
             authenticated_identity: Mutex::new(None),
+            service: Mutex::new(None),
             identity_fails: AtomicBool::new(false),
+            identity_silent: AtomicBool::new(false),
             attestor_tls: Mutex::new(None),
             create_id: Mutex::new("mock-id".to_string()),
             create_fails: AtomicBool::new(false),
@@ -920,6 +1352,9 @@ impl ConfigurableSandbox {
             sandbox_state: Mutex::new(Some("started".to_string())),
             sandbox_desired_state: Mutex::new(None),
             get_sandbox_fails: AtomicBool::new(false),
+            silent: AtomicBool::new(false),
+            stops_slowly: AtomicBool::new(false),
+            stopped: Mutex::new(HashSet::new()),
             get_sandbox_calls: AtomicU64::new(0),
             create_calls: AtomicU64::new(0),
             start_calls: AtomicU64::new(0),
@@ -939,6 +1374,21 @@ impl ConfigurableSandbox {
     pub fn with_create_id(self, id: impl Into<String>) -> Self {
         *self.create_id.lock().unwrap() = id.into();
         self
+    }
+
+    fn record(
+        &self,
+        method: &'static str,
+        envelope: Option<SandboxEnvelope>,
+        app_identity: bool,
+        sandbox_id: Option<String>,
+    ) {
+        self.calls.lock().unwrap().push(SandboxCall {
+            method,
+            envelope,
+            app_identity,
+            sandbox_id,
+        });
     }
 
     /// The error create/start/stop return when their fail flag is set — a
@@ -967,8 +1417,20 @@ impl Default for ConfigurableSandbox {
 
 #[async_trait]
 impl SandboxClient for ConfigurableSandbox {
+    async fn service_identity(&self) -> anyhow::Result<Option<(Address, String)>> {
+        if self.identity_silent.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        anyhow::ensure!(
+            !self.identity_fails.load(Ordering::SeqCst),
+            "configured discovery failure"
+        );
+        Ok(self.service.lock().unwrap().clone())
+    }
+
     async fn authenticated_service_identity(
         &self,
+        _sandbox_id: &str,
     ) -> anyhow::Result<Option<crate::identity::SandboxServiceIdentity>> {
         if self.identity_fails.load(Ordering::SeqCst) {
             anyhow::bail!("configured discovery failure");
@@ -994,6 +1456,7 @@ impl SandboxClient for ConfigurableSandbox {
         boot_ticket: Option<&str>,
     ) -> anyhow::Result<SandboxCreateResponse> {
         self.create_calls.fetch_add(1, Ordering::SeqCst);
+        self.record("create", Some(_envelope.clone()), false, None);
         if let Some(ticket) = boot_ticket {
             self.boot_tickets.lock().unwrap().push(ticket.to_owned());
         }
@@ -1014,6 +1477,7 @@ impl SandboxClient for ConfigurableSandbox {
 
     async fn start(&self, _seal_id: SealId, _envelope: &SandboxEnvelope) -> anyhow::Result<()> {
         self.start_calls.fetch_add(1, Ordering::SeqCst);
+        self.record("start", Some(_envelope.clone()), false, None);
         if self.start_fails.load(Ordering::SeqCst) {
             return Err(self.fail_error());
         }
@@ -1022,6 +1486,7 @@ impl SandboxClient for ConfigurableSandbox {
 
     async fn stop(&self, _seal_id: SealId, _envelope: &SandboxEnvelope) -> anyhow::Result<()> {
         self.stop_calls.fetch_add(1, Ordering::SeqCst);
+        self.record("stop", Some(_envelope.clone()), false, None);
         if self.stop_fails.load(Ordering::SeqCst) {
             return Err(self.fail_error());
         }
@@ -1030,6 +1495,7 @@ impl SandboxClient for ConfigurableSandbox {
 
     async fn admin_delete(&self, sandbox_id: &str) -> anyhow::Result<()> {
         self.admin_delete_calls.fetch_add(1, Ordering::SeqCst);
+        self.record("admin_delete", None, false, Some(sandbox_id.to_string()));
         *self.last_admin_delete_id.lock().unwrap() = Some(sandbox_id.to_string());
         if self.admin_delete_fails.load(Ordering::SeqCst) {
             anyhow::bail!("configured to fail");
@@ -1046,8 +1512,21 @@ impl SandboxClient for ConfigurableSandbox {
 
     async fn get_sandbox(&self, sandbox_id: &str) -> anyhow::Result<Option<SandboxInfo>> {
         self.get_sandbox_calls.fetch_add(1, Ordering::SeqCst);
+        self.record("get_sandbox", None, false, Some(sandbox_id.to_string()));
+        if self.silent.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         if self.get_sandbox_fails.load(Ordering::SeqCst) {
             anyhow::bail!("configured to fail");
+        }
+        let is_as_set_up = self.sandbox_state.lock().unwrap().as_deref() == Some("started");
+        if is_as_set_up && self.stopped.lock().unwrap().contains(sandbox_id) {
+            return Ok(Some(SandboxInfo {
+                id: sandbox_id.to_string(),
+                state: "stopped".to_string(),
+                desired_state: Some("stopped".to_string()),
+                stop_reason: None,
+            }));
         }
         let desired_state = self.sandbox_desired_state.lock().unwrap().clone();
         Ok(self
@@ -1059,7 +1538,88 @@ impl SandboxClient for ConfigurableSandbox {
                 id: sandbox_id.to_string(),
                 state,
                 desired_state,
+                            stop_reason: None,
             }))
+    }
+
+    async fn grant_lookup(
+        &self,
+        owner: Address,
+        grantee: Address,
+    ) -> anyhow::Result<Option<crate::sandbox::SandboxGrant>> {
+        self.record("grant_lookup", None, false, None);
+        if self.grant_lookup_fails.load(Ordering::SeqCst) {
+            anyhow::bail!("configured grant lookup failure");
+        }
+        Ok(self.grants.lock().unwrap().get(&(owner, grantee)).cloned())
+    }
+
+    async fn relay_grant(
+        &self,
+        envelope: &SandboxEnvelope,
+        body: Option<&str>,
+        revoke: bool,
+    ) -> anyhow::Result<(u16, String)> {
+        let msg_bytes = base64::engine::general_purpose::STANDARD
+            .decode(envelope.signed_message_b64.as_bytes())
+            .expect("relay canonical base64");
+        let canonical: crate::sandbox::CanonicalSignedMessage =
+            serde_json::from_slice(&msg_bytes).expect("relay canonical json");
+        let path = if revoke {
+            format!("/api/grants/{}", canonical.resource_id)
+        } else {
+            "/api/grants".to_string()
+        };
+        let method = if revoke { "DELETE" } else { "POST" };
+        anyhow::ensure!(
+            sandbox_action_matches(&canonical.action, method, &path),
+            "the signed action must be {method}:{path}"
+        );
+        let body_bytes = body.unwrap_or_default().as_bytes();
+        anyhow::ensure!(
+            canonical
+                .body_sha256
+                .as_deref()
+                .is_some_and(|signed| crate::sandbox::sha256_hex_matches(signed, body_bytes)),
+            "the signed body hash must be the request body's"
+        );
+        self.record(
+            if revoke { "relay_revoke" } else { "relay_grant" },
+            Some(envelope.clone()),
+            false,
+            None,
+        );
+        self.relayed_grants.lock().unwrap().push((
+            envelope.clone(),
+            body.map(str::to_string),
+            revoke,
+        ));
+        Ok(self.relay_grant_response.lock().unwrap().clone())
+    }
+
+    async fn start_as_app(&self, _seal_id: SealId, sandbox_id: &str) -> anyhow::Result<()> {
+        self.app_start_calls.fetch_add(1, Ordering::SeqCst);
+        self.record("start_as_app", None, true, Some(sandbox_id.to_string()));
+        if self.app_start_fails.load(Ordering::SeqCst) {
+            return Err(self.fail_error());
+        }
+        self.stopped.lock().unwrap().remove(sandbox_id);
+        Ok(())
+    }
+
+    async fn stop_as_app(&self, _seal_id: SealId, sandbox_id: &str) -> anyhow::Result<()> {
+        self.app_stop_calls.fetch_add(1, Ordering::SeqCst);
+        self.record("stop_as_app", None, true, Some(sandbox_id.to_string()));
+        if self.silent.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        if self.app_stop_fails.load(Ordering::SeqCst) {
+            return Err(self.fail_error());
+        }
+        if !self.stops_slowly.load(Ordering::SeqCst) {
+            self.stopped.lock().unwrap().insert(sandbox_id.to_string());
+        }
+        Ok(())
     }
 }
 
@@ -1094,7 +1654,9 @@ pub fn deployment_fixture(seal_id: SealId) -> Deployment {
         provisioned_at: None,
         container_record: None,
         provision_deadline: None,
-        last_provision_error: None,
+        provision_timeout_reason: None,
+        start_seen_at: None,
+        last_provision_error: None, last_provision_refusal: None,
         last_provision_error_at: None,
         container_status: None,
         settings: None,
@@ -1121,6 +1683,9 @@ pub struct MockCloneGate {
     /// Every `record_clone_source` call: (source, clone, to, caller).
     pub recorded: Mutex<Vec<(AgentId, AgentId, Address, Address)>>,
 }
+
+/// One past block of a MockChain: the CloneGate verdict, the iData and the sealed keys.
+pub type MockPast = ((AgentId, bool), Vec<IntelligentData>, Vec<Bytes>);
 
 impl MockCloneGate {
     fn source_of(&self, clone: AgentId) -> AgentId {
@@ -1154,7 +1719,7 @@ pub struct ConfigurableChain {
     /// Last `registerWithSeal` params (to, agent_seal, sealed_keys) so tests
     /// can assert who a mint/clone was minted to.
     pub last_register: Mutex<Option<(Address, Address, Vec<Bytes>)>>,
-    /// Preflight gate knobs: trust-roots ack + prepaid sandbox balance
+    /// Preflight gate knobs: the provider's ack + prepaid sandbox balance
     /// returned by `is_acknowledged` / `sandbox_balance`. Default permissive.
     pub acked: AtomicBool,
     pub balance_wei: Mutex<U256>,
@@ -1164,7 +1729,10 @@ pub struct ConfigurableChain {
     sealed_keys: Mutex<Vec<Bytes>>,
     next_agent_id: AtomicU64,
     tx_counter: AtomicU64,
-    receipts: Mutex<HashMap<TxHash, ReceiptSummary>>,
+    pub receipts: Mutex<HashMap<TxHash, ReceiptSummary>>,
+    pub receipts_unread: AtomicBool,
+    pub lookups_hang: AtomicBool,
+    pub minted_meanwhile: Mutex<Option<AgentId>>,
     /// Authorizer returned by `clone_authorizer_of` (0 = none) — issue #133.
     authorizer: Mutex<Address>,
     /// `can_clone` verdict; `None` = revert (fail-closed Err).
@@ -1184,6 +1752,7 @@ pub struct ConfigurableChain {
     pub clone_from_moved_minted: AtomicBool,
     /// CloneGate 1.2.0 knobs (clone upstream merge).
     pub clone_gate: MockCloneGate,
+    pub dropped: Mutex<HashSet<TxHash>>,
 }
 
 impl ConfigurableChain {
@@ -1201,6 +1770,9 @@ impl ConfigurableChain {
             next_agent_id: AtomicU64::new(1),
             tx_counter: AtomicU64::new(1),
             receipts: Mutex::new(HashMap::new()),
+            receipts_unread: AtomicBool::new(false),
+            lookups_hang: AtomicBool::new(false),
+            minted_meanwhile: Mutex::new(None),
             acked: AtomicBool::new(true),
             balance_wei: Mutex::new(U256::MAX),
             authorizer: Mutex::new(Address::ZERO),
@@ -1211,6 +1783,7 @@ impl ConfigurableChain {
             clone_from_moved_mines: AtomicBool::new(false),
             clone_from_moved_minted: AtomicBool::new(false),
             clone_gate: MockCloneGate::default(),
+            dropped: Mutex::new(HashSet::new()),
         }
     }
 
@@ -1272,6 +1845,23 @@ impl ChainClient for ConfigurableChain {
         if self.register_fails.load(Ordering::SeqCst) {
             anyhow::bail!("configured to fail");
         }
+        if let Some(agent_id) = self.minted_meanwhile.lock().unwrap().take() {
+            let tx_hash = self.next_tx_hash();
+            self.seal_to_agent
+                .lock()
+                .unwrap()
+                .insert(params.seal_id, agent_id);
+            self.receipts.lock().unwrap().insert(
+                tx_hash,
+                ReceiptSummary {
+                    tx_hash,
+                    block_number: 0,
+                    success: false,
+                    agent_id: None,
+                },
+            );
+            return Ok(tx_hash);
+        }
         let agent_id = U256::from(self.next_agent_id.fetch_add(1, Ordering::SeqCst));
         self.seal_to_agent
             .lock()
@@ -1291,6 +1881,10 @@ impl ChainClient for ConfigurableChain {
     }
 
     async fn wait_receipt(&self, tx_hash: TxHash) -> anyhow::Result<ReceiptSummary> {
+        anyhow::ensure!(
+            !self.receipts_unread.load(Ordering::SeqCst),
+            "timeout waiting for tx receipt"
+        );
         self.receipts
             .lock()
             .unwrap()
@@ -1299,7 +1893,21 @@ impl ChainClient for ConfigurableChain {
             .ok_or_else(|| anyhow::anyhow!("mock receipt not found"))
     }
 
+    async fn transaction_outcome(&self, tx_hash: TxHash) -> anyhow::Result<TransactionOutcome> {
+        if self.dropped.lock().unwrap().contains(&tx_hash) {
+            return Ok(TransactionOutcome::Unknown);
+        }
+        Ok(match self.receipts.lock().unwrap().get(&tx_hash) {
+            Some(receipt) => TransactionOutcome::Mined(receipt.clone()),
+            None => TransactionOutcome::Pending,
+        })
+    }
+
     async fn get_agent_id_by_seal_id(&self, seal_id: SealId) -> anyhow::Result<Option<AgentId>> {
+        if self.lookups_hang.load(Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            anyhow::bail!("operation timed out");
+        }
         Ok(self.seal_to_agent.lock().unwrap().get(&seal_id).copied())
     }
 
@@ -1335,8 +1943,12 @@ impl ChainClient for ConfigurableChain {
         Ok(self.preflight_balance())
     }
 
-    async fn token_uri(&self, _agent_id: AgentId) -> anyhow::Result<String> {
-        Ok(String::new())
+    async fn token_uri(&self, agent_id: AgentId) -> anyhow::Result<String> {
+        let last = self.last_set_uri.lock().unwrap().clone();
+        Ok(last
+            .filter(|(agent, _)| *agent == agent_id)
+            .map(|(_, uri)| uri)
+            .unwrap_or_default())
     }
 
     async fn intelligent_datas_of(
@@ -1479,6 +2091,8 @@ pub struct ConfigurableStorage {
     pub upload_calls: AtomicU64,
     pub upload_fails: AtomicBool,
     pub indexer: String,
+    pub held: Mutex<HashSet<B256>>,
+    pub lookup_fails: AtomicBool,
     tx_counter: AtomicU64,
 }
 
@@ -1488,6 +2102,8 @@ impl ConfigurableStorage {
             upload_calls: AtomicU64::new(0),
             upload_fails: AtomicBool::new(false),
             indexer: indexer.into(),
+            held: Mutex::new(HashSet::new()),
+            lookup_fails: AtomicBool::new(false),
             tx_counter: AtomicU64::new(1),
         }
     }
@@ -1513,6 +2129,7 @@ impl StorageClient for ConfigurableStorage {
             anyhow::bail!("configured to fail");
         }
         let root_hash = self.compute_root(&data).await?;
+        self.held.lock().unwrap().insert(root_hash);
         let tx_hash = self.next_tx_hash();
         Ok(StorageUploadResult {
             root_hash,
@@ -1524,6 +2141,11 @@ impl StorageClient for ConfigurableStorage {
 
     async fn wait_confirm(&self, _tx_hash: TxHash) -> anyhow::Result<()> {
         Ok(())
+    }
+
+    async fn holds(&self, root: B256) -> anyhow::Result<bool> {
+        anyhow::ensure!(!self.lookup_fails.load(Ordering::SeqCst), "the storage index is away");
+        Ok(self.held.lock().unwrap().contains(&root))
     }
 }
 
@@ -1538,6 +2160,8 @@ pub struct InMemoryDeploymentRepo {
     operator_transfer_blocks: Mutex<HashMap<AgentId, u64>>,
     pub operator_grants: Mutex<HashMap<SealId, crate::auth::operator::OperatorGrant>>,
     pub operator_teardowns: Mutex<HashSet<(SealId, String)>>,
+    pub teardowns_to_stop_first: Mutex<HashSet<(SealId, String)>>,
+    pub teardowns_told: Mutex<HashMap<(SealId, String), chrono::DateTime<chrono::Utc>>>,
     operator_transfer_invalidated: Mutex<HashSet<SealId>>,
     pub status_bindings: Mutex<HashMap<SealId, [u8; 32]>>,
     /// Settings served to the boot whose token hash is in `status_bindings`.
@@ -1547,6 +2171,7 @@ pub struct InMemoryDeploymentRepo {
     settings_attempt_boots: Mutex<HashMap<SealId, (Option<i64>, SettingsBoot)>>,
     pub by_seal: Mutex<HashMap<SealId, Deployment>>,
     pub by_agent: Mutex<HashMap<AgentId, SealId>>,
+    pub source_versions: Mutex<HashMap<SealId, BTreeSet<B256>>>,
     /// Mirror of `last_heartbeat` (DB column not surfaced on the
     /// `Deployment` struct). Tests checking heartbeat freshness read
     /// from this map directly.
@@ -1557,12 +2182,16 @@ pub struct InMemoryDeploymentRepo {
     pub set_agent_id_calls: AtomicU64,
     pub set_sandbox_id_calls: AtomicU64,
     pub fail_set_sandbox_id: AtomicBool,
+    /// `get` errors while set.
+    pub fail_get: AtomicBool,
     /// `resolve_abandoned_stages` errors while set.
     pub fail_resolve_abandoned_stages: AtomicBool,
+    pub fail_record_provision_error: AtomicBool,
     pub set_i_data_artifacts_calls: AtomicU64,
     pub update_i_data_artifacts_calls: AtomicU64,
     pub set_agent_uri_and_card_calls: AtomicU64,
     pub set_provision_deadline_calls: AtomicU64,
+    pub set_start_seen_at_calls: AtomicU64,
     pub record_provision_error_calls: AtomicU64,
     pub flip_provision_timeouts_calls: AtomicU64,
     pub mark_heartbeat_calls: AtomicU64,
@@ -1587,6 +2216,53 @@ impl InMemoryDeploymentRepo {
         }
     }
 
+    fn retire_row(&self, d: &mut Deployment) {
+        let seal = d.seal_id;
+        if let Some(sandbox) = d.sandbox_id.take().filter(|s| !s.is_empty()) {
+            self.operator_teardowns
+                .lock()
+                .unwrap()
+                .insert((seal, sandbox));
+        }
+        self.retire_status_boot(seal);
+        d.container_record = None;
+        d.container_status = None;
+        d.provisioned_at = None;
+        d.provision_deadline = None;
+        d.provision_timeout_reason = None;
+        d.start_seen_at = None;
+        d.container_stage = StageStatus::NotStarted;
+        d.phase = derive_phase(&d.storage_stage, &d.mint_stage, &d.container_stage);
+        d.updated_at = chrono::Utc::now();
+        self.heartbeats.lock().unwrap().remove(&seal);
+    }
+
+    fn settle_identity(&self, d: &mut Deployment) -> Option<IdentitySettled> {
+        let before = (d.storage_stage.state_tag(), d.mint_stage.state_tag());
+        let evidence = IdentityEvidence {
+            has_agent_id: d.agent_id.is_some(),
+            has_reported: self.heartbeats.lock().unwrap().contains_key(&d.seal_id),
+        };
+        (d.storage_stage, d.mint_stage) = proven_identity(
+            d.storage_stage.clone(),
+            d.mint_stage.clone(),
+            &d.container_stage,
+            evidence,
+            chrono::Utc::now(),
+        );
+        d.phase = derive_phase(&d.storage_stage, &d.mint_stage, &d.container_stage);
+        let has_failed = d.storage_stage.is_failed() || d.mint_stage.is_failed();
+        if has_failed
+            && !evidence.has_reported
+            && !matches!(d.container_stage, StageStatus::Confirmed { .. })
+        {
+            self.retire_row(d);
+            return Some(IdentitySettled::Retired);
+        }
+        (before != (d.storage_stage.state_tag(), d.mint_stage.state_tag()))
+            .then_some(IdentitySettled::Proven)
+    }
+
     fn transition_runtime_inner(
         &self,
         seal: SealId,
@@ -1594,6 +2270,7 @@ impl InMemoryDeploymentRepo {
         expected_generation: Option<i64>,
         stage: StageStatus,
         deadline: Option<chrono::DateTime<chrono::Utc>>,
+        deadline_reason: Option<String>,
         stop_completion: bool,
     ) -> anyhow::Result<bool> {
         if stop_completion
@@ -1641,14 +2318,19 @@ impl InMemoryDeploymentRepo {
         );
         if stopped {
             self.revoke_status_boot(seal);
+            d.container_status = None;
         }
         d.container_stage = stage;
         d.phase = derive_phase(&d.storage_stage, &d.mint_stage, &d.container_stage);
-        d.provision_deadline = if stopped || provisioned {
-            None
-        } else {
-            deadline
-        };
+        if stopped {
+            d.provision_deadline = None;
+            d.provision_timeout_reason = None;
+        } else if !provisioned {
+            d.provision_deadline = deadline;
+            d.provision_timeout_reason = deadline_reason;
+        }
+        d.last_provision_refusal = None;
+        d.start_seen_at = None;
         d.updated_at = chrono::Utc::now();
         self.set_container_stage_calls
             .fetch_add(1, Ordering::SeqCst);
@@ -1696,22 +2378,7 @@ impl InMemoryDeploymentRepo {
             .get(&seal)
             .is_some_and(|a| a.owner == Some(previous_owner) && a.operator.is_some());
         if delegated {
-            if let Some(sandbox) = d.sandbox_id.clone().filter(|s| !s.is_empty()) {
-                self.operator_teardowns
-                    .lock()
-                    .unwrap()
-                    .insert((seal, sandbox));
-            }
-            self.retire_status_boot(seal);
-            d.sandbox_id = None;
-            d.container_record = None;
-            d.container_status = None;
-            d.provisioned_at = None;
-            d.provision_deadline = None;
-            d.container_stage = StageStatus::NotStarted;
-            d.phase = derive_phase(&d.storage_stage, &d.mint_stage, &d.container_stage);
-            d.updated_at = chrono::Utc::now();
-            self.heartbeats.lock().unwrap().remove(&seal);
+            self.retire_row(d);
         }
         Ok(true)
     }
@@ -1728,6 +2395,9 @@ impl InMemoryDeploymentRepo {
         let d = rows
             .get_mut(&seal)
             .ok_or_else(|| anyhow::anyhow!("unknown seal"))?;
+        if d.storage_stage.is_failed() || d.mint_stage.is_failed() {
+            return Err(crate::traits::IdentityFailed.into());
+        }
         if let Some((_, version)) = operator {
             let grants = self.operator_grants.lock().unwrap();
             if !grants
@@ -1774,6 +2444,7 @@ impl InMemoryDeploymentRepo {
                 d.container_record = None;
                 d.last_provision_error = None;
                 d.last_provision_error_at = None;
+                d.last_provision_refusal = None;
                 (None, Some(chrono::Utc::now().timestamp()), None)
             }
             None => (
@@ -1807,6 +2478,8 @@ impl InMemoryDeploymentRepo {
             operator_transfer_blocks: Mutex::new(HashMap::new()),
             operator_grants: Mutex::new(HashMap::new()),
             operator_teardowns: Mutex::new(HashSet::new()),
+            teardowns_to_stop_first: Mutex::new(HashSet::new()),
+            teardowns_told: Mutex::new(HashMap::new()),
             operator_transfer_invalidated: Mutex::new(HashSet::new()),
             status_bindings: Mutex::new(HashMap::new()),
             settings_attempt_boots: Mutex::new(HashMap::new()),
@@ -1814,6 +2487,7 @@ impl InMemoryDeploymentRepo {
             boot_authorizations: Mutex::new(HashMap::new()),
             by_seal: Mutex::new(HashMap::new()),
             by_agent: Mutex::new(HashMap::new()),
+            source_versions: Mutex::default(),
             heartbeats: Mutex::new(HashMap::new()),
             set_storage_stage_calls: AtomicU64::new(0),
             set_mint_stage_calls: AtomicU64::new(0),
@@ -1821,13 +2495,16 @@ impl InMemoryDeploymentRepo {
             set_agent_id_calls: AtomicU64::new(0),
             set_sandbox_id_calls: AtomicU64::new(0),
             fail_set_sandbox_id: AtomicBool::new(false),
+            fail_get: AtomicBool::new(false),
             fail_resolve_abandoned_stages: AtomicBool::new(false),
+            fail_record_provision_error: AtomicBool::new(false),
             set_i_data_artifacts_calls: AtomicU64::new(0),
             update_i_data_artifacts_calls: AtomicU64::new(0),
             set_agent_uri_and_card_calls: AtomicU64::new(0),
             set_provision_deadline_calls: AtomicU64::new(0),
             record_provision_error_calls: AtomicU64::new(0),
             flip_provision_timeouts_calls: AtomicU64::new(0),
+            set_start_seen_at_calls: AtomicU64::new(0),
             mark_heartbeat_calls: AtomicU64::new(0),
             flip_stale_heartbeats_calls: AtomicU64::new(0),
         }
@@ -1961,27 +2638,18 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
             }
         }
         let retired_sandbox_id = d.sandbox_id.clone().filter(|id| !id.is_empty());
+        if let Some(sandbox) = &retired_sandbox_id {
+            self.teardowns_to_stop_first
+                .lock()
+                .unwrap()
+                .insert((seal, sandbox.clone()));
+        }
         grants.insert(seal, grant);
         self.operator_transfer_invalidated
             .lock()
             .unwrap()
             .remove(&seal);
-        if let Some(id) = &retired_sandbox_id {
-            self.operator_teardowns
-                .lock()
-                .unwrap()
-                .insert((seal, id.clone()));
-        }
-        self.retire_status_boot(seal);
-        d.sandbox_id = None;
-        d.container_record = None;
-        d.container_status = None;
-        d.provisioned_at = None;
-        d.provision_deadline = None;
-        d.container_stage = StageStatus::NotStarted;
-        d.phase = derive_phase(&d.storage_stage, &d.mint_stage, &d.container_stage);
-        d.updated_at = chrono::Utc::now();
-        self.heartbeats.lock().unwrap().remove(&seal);
+        self.retire_row(d);
         Ok(Some(crate::auth::operator::OperatorUpdate {
             version,
             retired_sandbox_id,
@@ -2000,7 +2668,224 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         Ok(pending)
     }
 
+    async fn teardown_is_to_stop_first(
+        &self,
+        seal: SealId,
+        sandbox: &str,
+    ) -> anyhow::Result<bool> {
+        let to_stop = self.teardowns_to_stop_first.lock().unwrap();
+        Ok(to_stop.contains(&(seal, sandbox.to_owned())))
+    }
+
+    async fn teardown_was_told_to_stop(&self, seal: SealId, sandbox: &str) -> anyhow::Result<()> {
+        self.teardowns_to_stop_first
+            .lock()
+            .unwrap()
+            .remove(&(seal, sandbox.to_owned()));
+        self.teardowns_told
+            .lock()
+            .unwrap()
+            .entry((seal, sandbox.to_owned()))
+            .or_insert_with(crate::clock::now);
+        Ok(())
+    }
+
+    async fn teardown_was_told_within(
+        &self,
+        seal: SealId,
+        sandbox: &str,
+        secs: i64,
+    ) -> anyhow::Result<bool> {
+        let told = self.teardowns_told.lock().unwrap();
+        Ok(told
+            .get(&(seal, sandbox.to_owned()))
+            .is_some_and(|at| *at > crate::clock::now() - chrono::Duration::seconds(secs)))
+    }
+
+    async fn settle_identities(&self) -> anyhow::Result<Vec<(SealId, IdentitySettled)>> {
+        let mut rows = self.by_seal.lock().unwrap();
+        let mut settled = Vec::new();
+        for d in rows.values_mut() {
+            let confirmed = |stage: &StageStatus| matches!(stage, StageStatus::Confirmed { .. });
+            let has_failed = d.storage_stage.is_failed() || d.mint_stage.is_failed();
+            let holds_one = d.sandbox_id.as_deref().is_some_and(|s| !s.is_empty());
+            if (d.agent_id.is_some() && !confirmed(&d.mint_stage))
+                || (confirmed(&d.container_stage)
+                    && (!confirmed(&d.storage_stage)
+                        || matches!(
+                            d.mint_stage,
+                            StageStatus::NotStarted | StageStatus::Failed { .. }
+                        )))
+                || (has_failed
+                    && (holds_one || matches!(d.container_stage, StageStatus::Submitted { .. })))
+            {
+                if let Some(outcome) = self.settle_identity(d) {
+                    settled.push((d.seal_id, outcome));
+                }
+            }
+        }
+        Ok(settled)
+    }
+
+    async fn unresolved_mints(
+        &self,
+        before: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<Vec<(SealId, Option<TxHash>)>> {
+        let rows = self.by_seal.lock().unwrap();
+        let mut open: Vec<_> = rows
+            .values()
+            .filter(|d| d.agent_id.is_none())
+            .filter_map(|d| match &d.mint_stage {
+                StageStatus::Submitted { tx_hash, at } if *at < before => {
+                    Some((*at, d.seal_id, *tx_hash))
+                }
+                _ => None,
+            })
+            .collect();
+        open.sort();
+        open.truncate(50);
+        Ok(open.into_iter().map(|(_, seal, tx)| (seal, tx)).collect())
+    }
+
+    async fn unpublished_cards(
+        &self,
+        before: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<Vec<SealId>> {
+        let long_confirmed =
+            |stage: &StageStatus| matches!(stage, StageStatus::Confirmed { at } if *at < before);
+        let rows = self.by_seal.lock().unwrap();
+        let mut due: Vec<_> = rows
+            .values()
+            .filter(|d| {
+                d.agent_uri.is_empty()
+                    && d.agent_id.is_some()
+                    && matches!(d.container_stage, StageStatus::Confirmed { .. })
+                    && long_confirmed(&d.storage_stage)
+                    && long_confirmed(&d.mint_stage)
+            })
+            .map(|d| (d.created_at, d.seal_id))
+            .collect();
+        due.sort();
+        due.truncate(3);
+        Ok(due.into_iter().map(|(_, seal)| seal).collect())
+    }
+
+    async fn arm_missing_deadlines(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<Vec<SealId>> {
+        let bindings = self.status_bindings.lock().unwrap().clone();
+        let boots = self.boot_authorizations.lock().unwrap().clone();
+        let mut rows = self.by_seal.lock().unwrap();
+        let heartbeats = self.heartbeats.lock().unwrap();
+        let mut armed = Vec::new();
+        for d in rows.values_mut() {
+            let holds_one = d.sandbox_id.as_deref().is_some_and(|s| !s.is_empty());
+            let has_ticket = boots
+                .get(&d.seal_id)
+                .is_some_and(|b| b.ticket_issued_at.is_some());
+            if !matches!(d.container_stage, StageStatus::Submitted { .. })
+                || d.provision_deadline.is_some()
+                || (holds_one && !has_ticket)
+            {
+                continue;
+            }
+            let has_provisioned = bindings.contains_key(&d.seal_id)
+                && boots.get(&d.seal_id).map_or(true, |b| b.enabled);
+            let secs = if has_provisioned {
+                crate::traits::FIRST_REPORT_SECS
+            } else {
+                crate::traits::PROVISION_SECS
+            };
+            d.provision_deadline = Some(now + chrono::Duration::seconds(secs));
+            if heartbeats.contains_key(&d.seal_id) {
+                d.provision_timeout_reason = Some(crate::traits::RESUME_NOT_STARTED.into());
+            }
+            armed.push(d.seal_id);
+        }
+        Ok(armed)
+    }
+
+    async fn sandboxes_at_rest(&self) -> anyhow::Result<Vec<crate::traits::SandboxAtRest>> {
+        let boots = self.boot_authorizations.lock().unwrap().clone();
+        let rows = self.by_seal.lock().unwrap();
+        let mut at_rest: Vec<&Deployment> = rows
+            .values()
+            .filter(|d| d.sandbox_id.as_deref().is_some_and(|s| !s.is_empty()))
+            .filter(|d| match d.container_stage {
+                StageStatus::Failed { .. } | StageStatus::NotStarted => true,
+                StageStatus::Confirmed { .. } => boots.get(&d.seal_id).is_some_and(|b| !b.enabled),
+                _ => false,
+            })
+            .collect();
+        at_rest.sort_by_key(|d| std::cmp::Reverse(d.updated_at));
+        Ok(at_rest
+            .into_iter()
+            .map(|d| crate::traits::SandboxAtRest {
+                seal_id: d.seal_id,
+                sandbox_id: d.sandbox_id.clone().unwrap_or_default(),
+                stage: d.container_stage.state_tag().to_string(),
+                changed_at: d.updated_at,
+                is_boot_on: boots.get(&d.seal_id).is_some_and(|b| b.enabled),
+                has_ticket: boots
+                    .get(&d.seal_id)
+                    .is_some_and(|b| b.ticket_issued_at.is_some()),
+            })
+            .collect())
+    }
+
+    async fn close_mint(
+        &self,
+        seal_id: SealId,
+        tx_hash: Option<TxHash>,
+        failed: StageStatus,
+    ) -> anyhow::Result<bool> {
+        let mut rows = self.by_seal.lock().unwrap();
+        let Some(d) = rows.get_mut(&seal_id) else {
+            return Ok(false);
+        };
+        let is_theirs = matches!(&d.mint_stage, StageStatus::Submitted { tx_hash: held, .. } if *held == tx_hash);
+        if d.agent_id.is_some() || !is_theirs {
+            return Ok(false);
+        }
+        d.mint_stage = failed;
+        let _ = self.settle_identity(d);
+        Ok(true)
+    }
+
+    async fn end_start_without_sandbox(
+        &self,
+        seal_id: SealId,
+        deadline: chrono::DateTime<chrono::Utc>,
+        stage: StageStatus,
+    ) -> anyhow::Result<bool> {
+        let mut rows = self.by_seal.lock().unwrap();
+        let Some(d) = rows.get_mut(&seal_id) else {
+            return Ok(false);
+        };
+        if !matches!(d.container_stage, StageStatus::Submitted { .. })
+            || d.sandbox_id.as_deref().is_some_and(|s| !s.is_empty())
+            || d.provision_deadline != Some(deadline)
+        {
+            return Ok(false);
+        }
+        d.container_stage = stage;
+        d.phase = derive_phase(&d.storage_stage, &d.mint_stage, &d.container_stage);
+        d.provision_deadline = None;
+        d.provision_timeout_reason = None;
+        d.start_seen_at = None;
+        d.last_provision_refusal = None;
+        d.container_status = None;
+        d.updated_at = chrono::Utc::now();
+        self.revoke_status_boot(seal_id);
+        Ok(true)
+    }
+
     async fn complete_operator_teardown(&self, seal: SealId, sandbox: &str) -> anyhow::Result<()> {
+        self.teardowns_told
+            .lock()
+            .unwrap()
+            .remove(&(seal, sandbox.to_owned()));
         self.operator_teardowns
             .lock()
             .unwrap()
@@ -2104,6 +2989,23 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         auth.container_pubkey = pin;
         d.sandbox_id = Some(sandbox);
         d.updated_at = chrono::Utc::now();
+        if matches!(
+            d.container_stage,
+            StageStatus::Failed { .. } | StageStatus::Stopped { .. }
+        ) {
+            let now = chrono::Utc::now();
+            d.container_stage = StageStatus::Submitted {
+                tx_hash: None,
+                at: now,
+            };
+            d.provision_deadline =
+                Some(now + chrono::Duration::seconds(crate::traits::PROVISION_SECS));
+            d.provision_timeout_reason = None;
+            d.start_seen_at = None;
+            d.last_provision_refusal = None;
+            drop(auths);
+            let _ = self.settle_identity(d);
+        }
         Ok(true)
     }
 
@@ -2114,8 +3016,9 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         generation: Option<i64>,
         stage: StageStatus,
         deadline: Option<chrono::DateTime<chrono::Utc>>,
+        deadline_reason: Option<String>,
     ) -> anyhow::Result<bool> {
-        self.transition_runtime_inner(seal, sandbox, generation, stage, deadline, false)
+        self.transition_runtime_inner(seal, sandbox, generation, stage, deadline, deadline_reason, false)
     }
 
     async fn complete_runtime_stop(
@@ -2125,7 +3028,7 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         generation: Option<i64>,
         stage: StageStatus,
     ) -> anyhow::Result<bool> {
-        self.transition_runtime_inner(seal, sandbox, generation, stage, None, true)
+        self.transition_runtime_inner(seal, sandbox, generation, stage, None, None, true)
     }
 
     async fn insert(&self, d: &Deployment) -> anyhow::Result<()> {
@@ -2137,7 +3040,24 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
     }
 
     async fn get(&self, seal_id: SealId) -> anyhow::Result<Option<Deployment>> {
+        anyhow::ensure!(
+            !self.fail_get.load(Ordering::SeqCst),
+            "deployments unavailable"
+        );
         Ok(self.by_seal.lock().unwrap().get(&seal_id).cloned())
+    }
+
+    async fn note_source_version(&self, clone: SealId, version: B256) -> anyhow::Result<()> {
+        anyhow::ensure!(self.by_seal.lock().unwrap().contains_key(&clone), "no such clone");
+        self.source_versions.lock().unwrap().entry(clone).or_default().insert(version);
+        Ok(())
+    }
+
+    async fn versions_used_by_clones(&self, source: SealId) -> anyhow::Result<Vec<B256>> {
+        let noted = self.source_versions.lock().unwrap();
+        let of_others = noted.iter().filter(|(clone, _)| **clone != source);
+        let versions: BTreeSet<_> = of_others.flat_map(|(_, versions)| versions).copied().collect();
+        Ok(versions.into_iter().collect())
     }
 
     async fn get_by_agent_id(&self, agent_id: AgentId) -> anyhow::Result<Option<Deployment>> {
@@ -2163,14 +3083,18 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         Ok(self.by_seal.lock().unwrap().values().cloned().collect())
     }
 
+    async fn owners(&self) -> anyhow::Result<Vec<Address>> {
+        anyhow::ensure!(!self.fail_get.load(Ordering::SeqCst), "db unavailable");
+        let agents = self.by_seal.lock().unwrap();
+        let owners: std::collections::BTreeSet<Address> = agents.values().map(|d| d.owner).collect();
+        Ok(owners.into_iter().collect())
+    }
+
     async fn set_storage_stage(&self, seal_id: SealId, stage: StageStatus) -> anyhow::Result<()> {
         self.set_storage_stage_calls.fetch_add(1, Ordering::SeqCst);
         self.mut_with(seal_id, |d| {
             d.storage_stage = stage;
-            // Recompute phase from all stages, matching the Postgres
-            // `update_stage` helper (which does this atomically in a tx).
-            d.phase =
-                crate::types::derive_phase(&d.storage_stage, &d.mint_stage, &d.container_stage);
+            let _ = self.settle_identity(d);
         })
     }
 
@@ -2178,8 +3102,7 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         self.set_mint_stage_calls.fetch_add(1, Ordering::SeqCst);
         self.mut_with(seal_id, |d| {
             d.mint_stage = stage;
-            d.phase =
-                crate::types::derive_phase(&d.storage_stage, &d.mint_stage, &d.container_stage);
+            let _ = self.settle_identity(d);
         })
     }
 
@@ -2192,10 +3115,17 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
                 StageStatus::Stopped { .. } | StageStatus::Failed { .. }
             ) {
                 self.revoke_status_boot(seal_id);
+                d.container_status = None;
                 d.provision_deadline = None;
+                d.provision_timeout_reason = None;
+            d.last_provision_refusal = None;
+                d.start_seen_at = None;
             }
             if matches!(stage, StageStatus::Submitted { .. }) {
                 d.provision_deadline = None;
+                d.provision_timeout_reason = None;
+            d.last_provision_refusal = None;
+                d.start_seen_at = None;
             }
             d.container_stage = stage;
             d.phase =
@@ -2257,6 +3187,9 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         d.sandbox_id = None;
         d.provisioned_at = None;
         d.provision_deadline = None;
+        d.provision_timeout_reason = None;
+            d.last_provision_refusal = None;
+        d.start_seen_at = None;
         d.container_record = None;
         d.container_status = None;
         d.phase = derive_phase(&d.storage_stage, &d.mint_stage, &d.container_stage);
@@ -2266,7 +3199,10 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
     async fn set_agent_id(&self, seal_id: SealId, agent_id: AgentId) -> anyhow::Result<()> {
         self.set_agent_id_calls.fetch_add(1, Ordering::SeqCst);
         self.by_agent.lock().unwrap().insert(agent_id, seal_id);
-        self.mut_with(seal_id, |d| d.agent_id = Some(agent_id))
+        self.mut_with(seal_id, |d| {
+            d.agent_id = Some(agent_id);
+            let _ = self.settle_identity(d);
+        })
     }
 
     async fn set_framework(&self, seal_id: SealId, framework: String) -> anyhow::Result<()> {
@@ -2308,9 +3244,8 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
             return Ok(None);
         };
         let sandbox = d.sandbox_id.clone();
-        let mut stale_grant = false;
         if let Some(grant) = self.operator_grants.lock().unwrap().get_mut(&seal) {
-            stale_grant = grant.owner != live_owner;
+            let stale_grant = grant.owner != live_owner;
             let mut invalidated = self.operator_transfer_invalidated.lock().unwrap();
             if stale_grant && !invalidated.contains(&seal) {
                 grant.version = grant
@@ -2320,37 +3255,13 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
                 invalidated.insert(seal);
             }
         }
-        let mut retire_delegated = false;
         if let Some(a) = self.boot_authorizations.lock().unwrap().get(&seal) {
-            if a.enabled && a.owner == Some(live_owner) {
-                return Ok(if a.sandbox_id.is_some() && a.sandbox_id == sandbox {
-                    None
-                } else {
-                    sandbox
-                });
+            let holds_theirs = a.sandbox_id.is_some() && a.sandbox_id == sandbox;
+            if a.owner == Some(live_owner) && (holds_theirs || a.enabled) {
+                return Ok(if holds_theirs { None } else { sandbox });
             }
-            retire_delegated = stale_grant && a.owner != Some(live_owner) && a.operator.is_some();
         }
-        if retire_delegated {
-            if let Some(sandbox) = sandbox.as_ref().filter(|s| !s.is_empty()) {
-                self.operator_teardowns
-                    .lock()
-                    .unwrap()
-                    .insert((seal, sandbox.clone()));
-            }
-            self.retire_status_boot(seal);
-            d.sandbox_id = None;
-            d.provisioned_at = None;
-            d.provision_deadline = None;
-            d.container_stage = StageStatus::NotStarted;
-            d.phase = derive_phase(&d.storage_stage, &d.mint_stage, &d.container_stage);
-            d.updated_at = chrono::Utc::now();
-            self.heartbeats.lock().unwrap().remove(&seal);
-        } else {
-            self.revoke_status_boot(seal);
-        }
-        d.container_record = None;
-        d.container_status = None;
+        self.retire_row(d);
         Ok(sandbox)
     }
 
@@ -2463,13 +3374,26 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         &self,
         seal_id: SealId,
         deadline: Option<chrono::DateTime<chrono::Utc>>,
+        reason: Option<String>,
     ) -> anyhow::Result<()> {
         self.set_provision_deadline_calls
             .fetch_add(1, Ordering::SeqCst);
         self.mut_with(seal_id, |d| {
             if deadline.is_none() || !self.status_bindings.lock().unwrap().contains_key(&seal_id) {
                 d.provision_deadline = deadline;
+                d.provision_timeout_reason = reason;
+                d.last_provision_refusal = None;
             }
+        })
+    }
+
+    async fn set_provision_timeout_reason(
+        &self,
+        seal_id: SealId,
+        reason: Option<String>,
+    ) -> anyhow::Result<()> {
+        self.mut_with(seal_id, |d| {
+            d.provision_timeout_reason = reason;
         })
     }
 
@@ -2482,6 +3406,10 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
     ) -> anyhow::Result<bool> {
         self.record_provision_error_calls
             .fetch_add(1, Ordering::SeqCst);
+        anyhow::ensure!(
+            !self.fail_record_provision_error.load(Ordering::SeqCst),
+            "row write unavailable"
+        );
         if let Some(generation) = generation {
             let current = self
                 .boot_authorizations
@@ -2499,6 +3427,9 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
             d.last_provision_error_at = Some(now);
             if mark_failed {
                 d.provision_deadline = None;
+                d.provision_timeout_reason = None;
+            d.last_provision_refusal = None;
+                d.start_seen_at = None;
                 d.container_stage = StageStatus::Failed {
                     at: now,
                     reason: reason.clone(),
@@ -2510,42 +3441,221 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         Ok(true)
     }
 
-    async fn flip_provision_timeouts(
+    async fn record_provision_refusal(
+        &self,
+        seal_id: SealId,
+        reason: String,
+        generation: Option<i64>,
+    ) -> anyhow::Result<bool> {
+        if let Some(generation) = generation {
+            let current = self
+                .boot_authorizations
+                .lock()
+                .unwrap()
+                .get(&seal_id)
+                .is_some_and(|a| a.enabled && a.generation == generation);
+            if !current {
+                return Ok(false);
+            }
+        }
+        let now = chrono::Utc::now();
+        self.mut_with(seal_id, |d| {
+            d.last_provision_error = Some(reason.clone());
+            d.last_provision_error_at = Some(now);
+            d.last_provision_refusal = Some(reason);
+        })?;
+        Ok(true)
+    }
+
+    async fn expired_provision_candidates(
         &self,
         now: chrono::DateTime<chrono::Utc>,
-        reason: String,
-    ) -> anyhow::Result<Vec<SealId>> {
-        self.flip_provision_timeouts_calls
-            .fetch_add(1, Ordering::SeqCst);
-        let mut affected = Vec::new();
+    ) -> anyhow::Result<Vec<crate::traits::ExpiredProvision>> {
+        let provisioned = self.status_bindings.lock().unwrap().clone();
+        let heartbeats = self.heartbeats.lock().unwrap().clone();
+        let g = self.by_seal.lock().unwrap();
+        Ok(g.values()
+            .filter(|d| {
+                d.provision_deadline.is_some_and(|dl| dl < now)
+                    && matches!(d.container_stage, StageStatus::Submitted { .. })
+            })
+            .map(|d| crate::traits::ExpiredProvision {
+                seal_id: d.seal_id,
+                sandbox_id: d.sandbox_id.clone(),
+                timeout_reason: d.provision_timeout_reason.clone(),
+                start_seen_at: d.start_seen_at,
+                deadline: d.provision_deadline.expect("expired rows carry a deadline"),
+                provisioned: provisioned.contains_key(&d.seal_id),
+                last_heartbeat: heartbeats.get(&d.seal_id).copied(),
+            })
+            .collect())
+    }
+
+    async fn set_provision_deadline_if(
+        &self,
+        seal_id: SealId,
+        expected_deadline: chrono::DateTime<chrono::Utc>,
+        expected_reason: Option<String>,
+        new_deadline: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<bool> {
         let mut g = self.by_seal.lock().unwrap();
-        for d in g.values_mut() {
-            let Some(deadline) = d.provision_deadline else {
-                continue;
-            };
-            if deadline >= now {
-                continue;
-            }
-            if !matches!(d.container_stage, StageStatus::Submitted { .. }) {
-                continue;
-            }
-            d.container_stage = StageStatus::Failed {
-                at: now,
-                reason: reason.clone(),
-            };
-            d.provision_deadline = None;
-            d.phase =
-                crate::types::derive_phase(&d.storage_stage, &d.mint_stage, &d.container_stage);
-            d.updated_at = now;
-            affected.push(d.seal_id);
+        let Some(d) = g.get_mut(&seal_id) else {
+            return Ok(false);
+        };
+        if !matches!(d.container_stage, StageStatus::Submitted { .. })
+            || d.provision_deadline != Some(expected_deadline)
+            || d.provision_timeout_reason != expected_reason
+        {
+            return Ok(false);
         }
-        Ok(affected)
+        d.provision_deadline = Some(new_deadline);
+        Ok(true)
+    }
+
+    async fn set_provision_stage_if(
+        &self,
+        seal_id: SealId,
+        sandbox_id: &str,
+        expired_before: chrono::DateTime<chrono::Utc>,
+        stage: StageStatus,
+    ) -> anyhow::Result<bool> {
+        let mut g = self.by_seal.lock().unwrap();
+        let Some(d) = g.get_mut(&seal_id) else {
+            return Ok(false);
+        };
+        if d.sandbox_id.as_deref() != Some(sandbox_id)
+            || !matches!(d.container_stage, StageStatus::Submitted { .. })
+            || !d
+                .provision_deadline
+                .is_some_and(|deadline| deadline < expired_before)
+        {
+            return Ok(false);
+        }
+        d.provision_deadline = None;
+        d.provision_timeout_reason = None;
+            d.last_provision_refusal = None;
+        d.start_seen_at = None;
+        d.container_stage = stage;
+        d.container_status = None;
+        d.phase = derive_phase(&d.storage_stage, &d.mint_stage, &d.container_stage);
+        Ok(true)
+    }
+
+    async fn set_start_seen_at(
+        &self,
+        seal_id: SealId,
+        sandbox_id: &str,
+        at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> anyhow::Result<bool> {
+        self.set_start_seen_at_calls.fetch_add(1, Ordering::SeqCst);
+        let mut g = self.by_seal.lock().unwrap();
+        let Some(d) = g.get_mut(&seal_id) else {
+            return Ok(false);
+        };
+        if d.sandbox_id.as_deref() != Some(sandbox_id) {
+            return Ok(false);
+        }
+        if at.is_some() && d.start_seen_at.is_some() {
+            return Ok(false);
+        }
+        d.start_seen_at = at;
+        Ok(true)
+    }
+
+    async fn clear_start_seen_at(&self, seal_id: SealId) -> anyhow::Result<()> {
+        self.by_seal
+            .lock()
+            .unwrap()
+            .get_mut(&seal_id)
+            .map(|d| d.start_seen_at = None);
+        Ok(())
+    }
+
+    async fn status_token_is_current(
+        &self,
+        seal_id: SealId,
+        token_hash: [u8; 32],
+    ) -> anyhow::Result<bool> {
+        Ok(self
+            .status_bindings
+            .lock()
+            .unwrap()
+            .get(&seal_id)
+            .map(|h| *h == token_hash)
+            .unwrap_or(false))
+    }
+
+    async fn set_container_warning(
+        &self,
+        seal_id: SealId,
+        reason: String,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<bool> {
+        let mut g = self.by_seal.lock().unwrap();
+        let Some(d) = g.get_mut(&seal_id) else {
+            return Ok(false);
+        };
+        let unchanged = matches!(
+            &d.container_status,
+            Some(cs) if cs.level == crate::types::ContainerReportStatus::Warning
+                && cs.reason.as_deref() == Some(reason.as_str())
+        );
+        if unchanged {
+            return Ok(false);
+        }
+        d.container_status = Some(crate::types::ContainerStatus {
+            level: crate::types::ContainerReportStatus::Warning,
+            reason: Some(reason),
+            at,
+        });
+        Ok(true)
+    }
+
+    async fn set_container_warning_for_boot(
+        &self,
+        seal_id: SealId,
+        token_hash: [u8; 32],
+        expected_stage_tag: &'static str,
+        reason: String,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<bool> {
+        let mut g = self.by_seal.lock().unwrap();
+        let Some(d) = g.get_mut(&seal_id) else {
+            return Ok(false);
+        };
+        if self
+            .status_bindings
+            .lock()
+            .unwrap()
+            .get(&seal_id)
+            .map(|h| *h != token_hash)
+            .unwrap_or(true)
+        {
+            return Ok(false);
+        }
+        if d.container_stage.state_tag() != expected_stage_tag {
+            return Ok(false);
+        }
+        let unchanged = matches!(
+            &d.container_status,
+            Some(cs) if cs.level == crate::types::ContainerReportStatus::Warning
+                && cs.reason.as_deref() == Some(reason.as_str())
+        );
+        if unchanged {
+            return Ok(false);
+        }
+        d.container_status = Some(crate::types::ContainerStatus {
+            level: crate::types::ContainerReportStatus::Warning,
+            reason: Some(reason),
+            at,
+        });
+        Ok(true)
     }
 
     async fn resolve_abandoned_stages(
         &self,
         seal_id: SealId,
-        starts_identity: bool,
+        completes_identity: bool,
         reason: String,
         now: chrono::DateTime<chrono::Utc>,
         container_deadline: chrono::DateTime<chrono::Utc>,
@@ -2558,19 +3668,29 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         let Some(d) = g.get_mut(&seal_id) else {
             return Ok(Default::default());
         };
+        let _ = self.settle_identity(d);
+        let was_open = completes_identity
+            && matches!(
+                d.storage_stage,
+                StageStatus::NotStarted | StageStatus::Submitted { .. }
+            );
+        let was_unminted = completes_identity && matches!(d.mint_stage, StageStatus::NotStarted);
         let failed = StageStatus::Failed { at: now, reason };
-        let mut out = AbandonedStages::default();
-        if matches!(d.storage_stage, StageStatus::Submitted { .. })
-            || (starts_identity && matches!(d.storage_stage, StageStatus::NotStarted))
-        {
+        if was_open {
             d.storage_stage = failed.clone();
-            out.storage_failed = true;
         }
-        if starts_identity && matches!(d.mint_stage, StageStatus::NotStarted) {
+        if was_unminted {
             d.mint_stage = failed;
-            out.mint_failed = true;
         }
-        if matches!(d.container_stage, StageStatus::Submitted { .. })
+        let mut out = AbandonedStages::default();
+        if was_open || was_unminted {
+            let _ = self.settle_identity(d);
+            out.storage_failed = was_open && d.storage_stage.is_failed();
+            out.mint_failed = was_unminted && d.mint_stage.is_failed();
+        }
+        if !d.storage_stage.is_failed()
+            && !d.mint_stage.is_failed()
+            && matches!(d.container_stage, StageStatus::Submitted { .. })
             && d.provision_deadline.is_none()
             && !provisioned
         {
@@ -2578,8 +3698,6 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
             out.container_deadline_set = true;
         }
         if out != Default::default() {
-            d.phase =
-                crate::types::derive_phase(&d.storage_stage, &d.mint_stage, &d.container_stage);
             d.updated_at = now;
         }
         Ok(out)
@@ -2623,6 +3741,52 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         self.prepare_runtime_boot(seal, ticket, owner, None, None)
     }
 
+    async fn give_back_boot(
+        &self,
+        seal: SealId,
+        failed_generation: i64,
+        old: &crate::auth::status::BootAuthorization,
+        reason: &str,
+    ) -> anyhow::Result<bool> {
+        let mut rows = self.by_seal.lock().unwrap();
+        let mut auths = self.boot_authorizations.lock().unwrap();
+        let Some(boot) = auths.get_mut(&seal) else {
+            return Ok(false);
+        };
+        if boot.generation != failed_generation {
+            return Ok(false);
+        }
+        *boot = crate::auth::status::BootAuthorization {
+            generation: boot.generation + 1,
+            ticket_hash: old.ticket_hash,
+            ticket_issued_at: old.ticket_issued_at,
+            enabled: false,
+            started_at: 0,
+            owner: old.owner,
+            sandbox_id: old.sandbox_id.clone(),
+            container_pubkey: old.container_pubkey.clone(),
+            operator: old.operator,
+            operator_version: old.operator_version,
+        };
+        let now = chrono::Utc::now();
+        if let Some(d) = rows.get_mut(&seal) {
+            let stopped = StageStatus::Stopped {
+                at: now,
+                reason: reason.to_string(),
+            };
+            d.container_stage = stopped.clone();
+            d.last_provision_error = Some(reason.to_string());
+            d.last_provision_error_at = Some(now);
+            d.last_provision_refusal = None;
+            d.provision_deadline = None;
+            d.provision_timeout_reason = None;
+            d.start_seen_at = None;
+            d.container_status = None;
+            d.updated_at = now;
+        }
+        Ok(true)
+    }
+
     async fn boot_authorization(
         &self,
         seal: SealId,
@@ -2662,9 +3826,39 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         a.started_at = claim.started_at;
         d.container_record = Some(record.clone());
         d.provisioned_at.get_or_insert(chrono::Utc::now());
-        d.provision_deadline = None;
-        d.last_provision_error = None;
-        d.last_provision_error_at = None;
+        let is_first = !self.status_bindings.lock().unwrap().contains_key(&seal);
+        if matches!(d.container_stage, StageStatus::Submitted { .. }) {
+            if is_first || d.provision_deadline.is_none() {
+                d.provision_deadline = Some(
+                    chrono::Utc::now()
+                        + chrono::Duration::seconds(crate::traits::FIRST_REPORT_SECS),
+                );
+            }
+        } else {
+            d.provision_deadline = None;
+            d.provision_timeout_reason = None;
+        }
+        d.last_provision_refusal = None;
+        d.start_seen_at = None;
+        let keeps_told_refusal = |d: &Deployment| {
+            let at = match d.container_stage {
+                StageStatus::Submitted { at, .. }
+                | StageStatus::Confirmed { at }
+                | StageStatus::Failed { at, .. }
+                | StageStatus::Stopped { at, .. } => at,
+                StageStatus::NotStarted => return false,
+            };
+            d.last_provision_error.as_deref().is_some_and(|text| {
+                (text.starts_with("start refused: ")
+                    || text.starts_with("stop refused: ")
+                    || text.starts_with("reset refused: "))
+                    && d.last_provision_error_at.is_some_and(|told| told >= at)
+            })
+        };
+        if !keeps_told_refusal(&*d) {
+            d.last_provision_error = None;
+            d.last_provision_error_at = None;
+        }
         d.container_status = None;
         self.status_bindings
             .lock()
@@ -2702,6 +3896,13 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         {
             return Ok(false);
         }
+        let runs = matches!(stage, StageStatus::Confirmed { .. });
+        if matches!(stage, StageStatus::Submitted { .. }) {
+            d.settings_attempts = 0;
+        } else {
+            d.provision_deadline = None;
+            d.provision_timeout_reason = None;
+        }
         d.container_stage = stage;
         d.phase = derive_phase(&d.storage_stage, &d.mint_stage, &d.container_stage);
         d.container_status = Some(status.clone());
@@ -2715,10 +3916,13 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
             d.settings_confirmed_version = d.settings_version;
             d.settings_attempts = 0;
         }
-        self.heartbeats
-            .lock()
-            .unwrap()
-            .insert(seal_id, chrono::Utc::now());
+        if runs {
+            self.heartbeats
+                .lock()
+                .unwrap()
+                .insert(seal_id, chrono::Utc::now());
+            let _ = self.settle_identity(d);
+        }
         self.mark_heartbeat_calls.fetch_add(1, Ordering::SeqCst);
         self.set_container_stage_calls
             .fetch_add(1, Ordering::SeqCst);
@@ -2806,28 +4010,45 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         }
     }
 
+    async fn confirmed_sandboxes(&self) -> anyhow::Result<Vec<(SealId, String)>> {
+        let rows = self.by_seal.lock().unwrap();
+        Ok(rows
+            .values()
+            .filter_map(|d| {
+                matches!(
+                    d.container_stage,
+                    crate::types::StageStatus::Confirmed { .. }
+                )
+                .then(|| d.sandbox_id.clone())
+                .flatten()
+                .map(|sb| (d.seal_id, sb))
+            })
+            .collect())
+    }
+
     async fn stale_running_candidates(
         &self,
         now: chrono::DateTime<chrono::Utc>,
         threshold_secs: i64,
     ) -> anyhow::Result<Vec<crate::traits::StaleRunner>> {
         let cutoff = now - chrono::Duration::seconds(threshold_secs);
-        let stale: Vec<SealId> = {
+        let stale: Vec<(SealId, chrono::DateTime<chrono::Utc>)> = {
             let hb = self.heartbeats.lock().unwrap();
             hb.iter()
                 .filter(|(_, t)| **t < cutoff)
-                .map(|(id, _)| *id)
+                .map(|(id, t)| (*id, *t))
                 .collect()
         };
         let g = self.by_seal.lock().unwrap();
         let mut out = Vec::new();
-        for seal_id in stale {
+        for (seal_id, heartbeat) in stale {
             if let Some(d) = g.get(&seal_id) {
                 if d.phase == crate::types::DeploymentPhase::Running {
                     out.push(crate::traits::StaleRunner {
                         seal_id,
                         sandbox_id: d.sandbox_id.clone(),
                         can_report: d.container_record.is_some(),
+                        start_seen_at: d.start_seen_at,
                     });
                 }
             }
@@ -2921,11 +4142,41 @@ impl Default for InMemoryJobQueue {
 #[async_trait]
 impl JobQueue for InMemoryJobQueue {
     async fn submit(&self, payload: JobPayload) -> anyhow::Result<JobId> {
-        self.submitted.lock().unwrap().push(payload);
+        let seal = payload.seal_id();
+        let mut submitted = self.submitted.lock().unwrap();
+        if payload.kind() == "sandbox_stop" {
+            if let JobPayload::SandboxStop { sandbox_envelope, .. } = &payload {
+                let same = submitted.iter().any(|earlier| {
+                    matches!(
+                        earlier,
+                        JobPayload::SandboxStop { sandbox_envelope: waiting, .. }
+                            if waiting.signed_message_b64 == sandbox_envelope.signed_message_b64
+                                && waiting.wallet_address == sandbox_envelope.wallet_address
+                    )
+                });
+                if same {
+                    return Ok(uuid::Uuid::new_v4());
+                }
+            }
+            submitted.retain(|earlier| {
+                earlier.seal_id() != seal
+                    || !matches!(
+                        earlier,
+                        JobPayload::SandboxStart { .. }
+                            | JobPayload::SandboxRecreate { .. }
+                            | JobPayload::ResumeDeploy { .. }
+                    )
+            });
+        }
+        submitted.push(payload);
         Ok(uuid::Uuid::new_v4())
     }
 
-    async fn claim_next(&self, _worker_id: &str) -> anyhow::Result<Option<(JobId, JobPayload)>> {
+    async fn claim_next(
+        &self,
+        _worker_id: &str,
+        _lane: crate::traits::Lane,
+    ) -> anyhow::Result<Option<(JobId, JobPayload)>> {
         Ok(None)
     }
 
@@ -3030,6 +4281,10 @@ impl Default for InMemoryIdempotencyStore {
 
 #[async_trait]
 impl IdempotencyStore for InMemoryIdempotencyStore {
+    async fn get(&self, key: &str) -> anyhow::Result<Option<SealId>> {
+        Ok(self.map.lock().unwrap().get(key).copied())
+    }
+
     async fn try_reserve(&self, key: &str, seal_id: SealId) -> anyhow::Result<Option<SealId>> {
         let mut m = self.map.lock().unwrap();
         if let Some(existing) = m.get(key).copied() {
@@ -3038,5 +4293,75 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
             m.insert(key.to_string(), seal_id);
             Ok(None)
         }
+    }
+}
+
+#[cfg(test)]
+mod job_queue_tests {
+    use super::*;
+    use crate::traits::JobQueue as _;
+
+    fn blank_envelope() -> SandboxEnvelope {
+        SandboxEnvelope {
+            wallet_address: alloy::primitives::Address::ZERO,
+            signed_message_b64: String::new(),
+            wallet_signature: alloy::primitives::Bytes::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stop_voids_the_waiting_start_reset_and_retry_of_its_agent() {
+        let queue = InMemoryJobQueue::new();
+        let seal = SealId::repeat_byte(0x21);
+        let other = SealId::repeat_byte(0x22);
+        let envelope = blank_envelope();
+        for payload in [
+            JobPayload::SandboxStart {
+                seal_id: seal,
+                sandbox_envelope: envelope.clone(),
+                delegation: None,
+            },
+            JobPayload::SandboxRecreate {
+                seal_id: seal,
+                sandbox_envelope: envelope.clone(),
+            },
+            JobPayload::ResumeDeploy {
+                seal_id: seal,
+                artifacts: vec![],
+                sandbox_envelope: Some(envelope.clone()),
+            },
+            JobPayload::ResumeDeploy {
+                seal_id: seal,
+                artifacts: vec![],
+                sandbox_envelope: None,
+            },
+            JobPayload::ResumeDeploy {
+                seal_id: other,
+                artifacts: vec![],
+                sandbox_envelope: Some(envelope),
+            },
+        ] {
+            queue.submit(payload).await.unwrap();
+        }
+        queue
+            .submit(JobPayload::SandboxStop {
+                seal_id: seal,
+                sandbox_envelope: blank_envelope(),
+                delegation: None,
+            })
+            .await
+            .unwrap();
+        let left: Vec<&'static str> = queue
+            .submitted
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|job| job.kind())
+            .collect();
+        assert_eq!(
+            left,
+            vec!["resume_deploy", "sandbox_stop"],
+            "the stop voids the waiting start, reset and retry of its agent"
+        );
     }
 }

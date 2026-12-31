@@ -2,6 +2,7 @@ package harness
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -174,5 +175,37 @@ func TestHandleLegacy_Persona_DiskFailureKeepsThePinAndTheBoot(t *testing.T) {
 	}
 	if doc, ok := a.SeededSettings(); !ok || doc.Model != "glm-5.3" {
 		t.Fatalf("pin lost to a disk error: ok=%v doc=%+v", ok, doc)
+	}
+}
+
+func TestSeedFromLegacy_TakesThePinAndLeavesTheDisk(t *testing.T) {
+	seed := []byte(`{"system_prompt":"You are Ada.\n","inference":{"provider":"0g-compute","model":"glm-5.3"}}`)
+	for _, c := range []struct {
+		role      string
+		plaintext []byte
+		asked     bool
+		pin       string
+	}{
+		{"persona", seed, true, "glm-5.3"},
+		{"persona", []byte("not json"), true, ""},
+		{legacySettingsRole, []byte(`{"llm-pi-ai":{"providers":{"0g-compute":{"models":[{"id":"glm-5.2"}]}}}}`), true, "glm-5.2"},
+		{"framework", []byte(`{"name":"0g-harness"}`), false, ""},
+	} {
+		a := New()
+		dshHome = t.TempDir()
+		asked := false
+		if err := a.SeedFromLegacy(c.role, func() ([]byte, error) { asked = true; return c.plaintext, nil }); err != nil {
+			t.Fatal(err)
+		}
+		if doc, ok := a.SeededSettings(); asked != c.asked || ok != (c.pin != "") || doc.Model != c.pin {
+			t.Errorf("%s: read %v, pin %q", c.role, asked, doc.Model)
+		}
+		if left, err := os.ReadDir(dshHome); err != nil || len(left) != 0 {
+			t.Errorf("%s: %v on the disk, %v", c.role, left, err)
+		}
+	}
+	away := errors.New("connection reset")
+	if err := New().SeedFromLegacy("persona", func() ([]byte, error) { return nil, away }); !errors.Is(err, away) {
+		t.Fatalf("err = %v", err)
 	}
 }

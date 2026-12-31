@@ -34,8 +34,8 @@ type WalletFunds struct {
 }
 
 // FundsFor reads the seal wallet for the step applyErr (an Apply error)
-// failed at: the update transaction, or else a storage submit. An error means
-// it could not tell.
+// failed at: the update transaction, or else a storage submit (which takes
+// no gas under 0G Storage v2). An error means it could not tell.
 func (u *Uploader) FundsFor(ctx context.Context, applyErr error) (WalletFunds, error) {
 	r, ok := u.chain.(FundsReader)
 	if !ok {
@@ -50,9 +50,13 @@ func (u *Uploader) FundsFor(ctx context.Context, applyErr error) (WalletFunds, e
 	if err != nil {
 		return WalletFunds{}, err
 	}
-	gas := int64(StorageSubmitGas)
-	if applyErr != nil && strings.Contains(applyErr.Error(), "chain.Update") {
-		gas = UpdateGas
+	var gas int64
+	switch {
+	case applyErr != nil && strings.Contains(applyErr.Error(), "chain.Update"):
+		gas = UpdateGas + u.keyGas
+	case applyErr != nil && strings.Contains(applyErr.Error(), commitFailed):
+	case u.uploadsPayGas():
+		gas = StorageSubmitGas
 	}
 	return WalletFunds{Address: addr, Balance: balance, Need: new(big.Int).Mul(price, big.NewInt(gas))}, nil
 }

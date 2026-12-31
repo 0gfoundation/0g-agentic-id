@@ -68,7 +68,7 @@ func recorded(t *testing.T, record string) (file, rest string) {
 // returns what the CLI wrote there, and removes the directory.
 func TestDownloadStagesInRootOnlyScratch(t *testing.T) {
 	record := fakeCLI(t)
-	body, err := Download(context.Background(), "0xabc", "http://indexer.invalid")
+	body, err := Download(context.Background(), "0xabc", Location{Indexer: "http://indexer.invalid"})
 	if err != nil {
 		t.Fatal(err)
 	}

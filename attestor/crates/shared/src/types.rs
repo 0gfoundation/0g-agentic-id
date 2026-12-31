@@ -169,7 +169,10 @@ impl SandboxEnvelope {
         }
         let bytes =
             base64::engine::general_purpose::STANDARD.decode(self.signed_message_b64.as_bytes())?;
-        Ok(serde_json::from_slice::<Signed>(&bytes)?.expires_at)
+        Ok(
+            crate::sandbox::parse_signed_object::<Signed>(&bytes)?
+                .expires_at,
+        )
     }
 }
 
@@ -414,6 +417,42 @@ pub fn derive_phase(
     DeploymentPhase::Deploying
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IdentityEvidence {
+    pub has_agent_id: bool,
+    pub has_reported: bool,
+}
+
+pub fn proven_identity(
+    storage: StageStatus,
+    mint: StageStatus,
+    container: &StageStatus,
+    evidence: IdentityEvidence,
+    now: chrono::DateTime<chrono::Utc>,
+) -> (StageStatus, StageStatus) {
+    let confirmed = |stage: &StageStatus| matches!(stage, StageStatus::Confirmed { .. });
+    let runs = confirmed(container);
+    let storage = if runs && !confirmed(&storage) {
+        StageStatus::Confirmed { at: now }
+    } else {
+        storage
+    };
+    let mint = match mint {
+        StageStatus::Confirmed { .. } => mint,
+        _ if evidence.has_agent_id => StageStatus::Confirmed { at: now },
+        StageStatus::NotStarted if runs || evidence.has_reported => StageStatus::Submitted {
+            tx_hash: None,
+            at: now,
+        },
+        StageStatus::Failed { .. } if runs => StageStatus::Submitted {
+            tx_hash: None,
+            at: now,
+        },
+        _ => mint,
+    };
+    (storage, mint)
+}
+
 /// The sandbox provider instance that signed a container certificate: its
 /// TappRegistry scope and the recovered provider signer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -526,6 +565,12 @@ pub struct Deployment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provision_deadline: Option<DateTime<Utc>>,
 
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provision_timeout_reason: Option<String>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_seen_at: Option<DateTime<Utc>>,
+
     /// Last `/provision` validation error (image_hash rejected, signer
     /// mismatch, stale attestation, etc.) — surfaces in the UI so
     /// "still booting" is distinguishable from "broken". Cleared by the
@@ -536,6 +581,8 @@ pub struct Deployment {
     pub last_provision_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_provision_error_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_provision_refusal: Option<String>,
 
     /// The last status the container reported on `POST /status`, for the
     /// boot it describes. `phase` folds `warning` into `running` (the agent
@@ -588,6 +635,22 @@ pub struct Deployment {
 }
 
 impl Deployment {
+    /// True when only a new sandbox brings the agent up: resuming the deploy
+    /// (`/retry`) then creates one, and otherwise buys nothing.
+    pub fn needs_fresh_sandbox(&self) -> bool {
+        match self.container_stage {
+            StageStatus::Failed { .. } | StageStatus::Stopped { .. } => true,
+            StageStatus::NotStarted | StageStatus::Submitted { .. } => self.sandbox_id.is_none(),
+            StageStatus::Confirmed { .. } => false,
+        }
+    }
+
+    pub fn is_an_unfinished_clone(&self) -> bool {
+        self.clone_params.is_some()
+            && (self.agent_uri.is_empty()
+                || !matches!(self.mint_stage, StageStatus::Confirmed { .. }))
+    }
+
     /// True once the current container has completed `/provision`: the
     /// timestamp and its container record (key, image, provider instance)
     /// are written.
@@ -686,12 +749,25 @@ pub struct SandboxInfo {
     pub state: String,
     #[serde(default, rename = "desiredState")]
     pub desired_state: Option<String>,
+    /// Why the broker stopped the sandbox, in its own word (`no_funds`,
+    /// `stop_asked`, …). The deposit provider never names one.
+    #[serde(default)]
+    pub stop_reason: Option<String>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use alloy::primitives::{Address, B256, U256};
+
+    #[test]
+    fn the_deposit_providers_answer_names_no_stop_reason() {
+        let deposit: SandboxInfo = serde_json::from_str(
+            r#"{"id":"sb-1","state":"stopped","desiredState":"stopped"}"#,
+        )
+        .unwrap();
+        assert_eq!(deposit.stop_reason, None);
+    }
 
     fn envelope(secret: &str) -> SandboxEnvelope {
         SandboxEnvelope {
@@ -708,8 +784,14 @@ mod tests {
             StageStatus::NotStarted,
             StageStatus::Submitted { tx_hash: None, at },
             StageStatus::Confirmed { at },
-            StageStatus::Stopped { at, reason: "r".into() },
-            StageStatus::Failed { at, reason: "r".into() },
+            StageStatus::Stopped {
+                at,
+                reason: "r".into(),
+            },
+            StageStatus::Failed {
+                at,
+                reason: "r".into(),
+            },
         ] {
             assert_eq!(
                 serde_json::to_value(&stage).unwrap()["state"],
@@ -726,12 +808,18 @@ mod tests {
             extra: Default::default(),
         };
         let out = format!("{idata:?}");
-        assert!(out.contains("persona") && !out.contains("sk-plaintext-secret"), "{out}");
+        assert!(
+            out.contains("persona") && !out.contains("sk-plaintext-secret"),
+            "{out}"
+        );
 
         let env = envelope("c2lnbmVkLW1lc3NhZ2Utc2VjcmV0");
         let out = format!("{env:?}");
         assert!(!out.contains("c2lnbmVkLW1lc3NhZ2Utc2VjcmV0"), "{out}");
-        assert!(out.contains(&format!("{:?}", Address::repeat_byte(0x11))), "{out}");
+        assert!(
+            out.contains(&format!("{:?}", Address::repeat_byte(0x11))),
+            "{out}"
+        );
 
         let job = JobPayload::Deploy {
             seal_id: B256::repeat_byte(1),
@@ -764,11 +852,29 @@ mod tests {
                 sandbox_envelope: None,
                 await_credentials: false,
             },
-            JobPayload::SandboxStart { seal_id: seal, sandbox_envelope: envelope("x") },
-            JobPayload::SandboxStop { seal_id: seal, sandbox_envelope: envelope("x") },
-            JobPayload::SandboxRecreate { seal_id: seal, sandbox_envelope: envelope("x") },
-            JobPayload::ResumeDeploy { seal_id: seal, artifacts: vec![], sandbox_envelope: None },
-            JobPayload::SandboxTeardown { seal_id: seal, expected_sandbox_id: None },
+            JobPayload::SandboxStart {
+                seal_id: seal,
+                sandbox_envelope: envelope("x"),
+            delegation: None,
+            },
+            JobPayload::SandboxStop {
+                seal_id: seal,
+                sandbox_envelope: envelope("x"),
+            delegation: None,
+            },
+            JobPayload::SandboxRecreate {
+                seal_id: seal,
+                sandbox_envelope: envelope("x"),
+            },
+            JobPayload::ResumeDeploy {
+                seal_id: seal,
+                artifacts: vec![],
+                sandbox_envelope: None,
+            },
+            JobPayload::SandboxTeardown {
+                seal_id: seal,
+                expected_sandbox_id: None,
+            },
             JobPayload::Clone {
                 new_seal_id: seal,
                 source_seal_id: B256::repeat_byte(8),
@@ -781,7 +887,10 @@ mod tests {
             },
         ];
         for job in jobs {
-            let tag = serde_json::to_value(&job).unwrap()["kind"].as_str().unwrap().to_string();
+            let tag = serde_json::to_value(&job).unwrap()["kind"]
+                .as_str()
+                .unwrap()
+                .to_string();
             assert_eq!(job.kind(), tag);
             assert_eq!(job.seal_id(), seal);
         }
@@ -941,6 +1050,7 @@ mod tests {
                 JobPayload::SandboxStart {
                     seal_id: seal,
                     sandbox_envelope: env.clone(),
+                delegation: None,
                 },
                 Some(1_800_000_000),
             ),
@@ -948,6 +1058,7 @@ mod tests {
                 JobPayload::SandboxStop {
                     seal_id: seal,
                     sandbox_envelope: env.clone(),
+                delegation: None,
                 },
                 Some(1_800_000_000),
             ),
@@ -995,6 +1106,7 @@ mod tests {
         assert!(JobPayload::SandboxStop {
             seal_id: seal,
             sandbox_envelope: unreadable,
+        delegation: None,
         }
         .expires_at()
         .is_err());
@@ -1029,7 +1141,11 @@ mod tests {
         d.i_data = vec![IDataArtifact {
             role: "framework".into(),
             description: String::new(),
-            storage_root: StorageRoot { root_hash: B256::ZERO, indexer: String::new(), size: 0 },
+            storage_root: StorageRoot {
+                root_hash: B256::ZERO,
+                indexer: String::new(),
+                size: 0,
+            },
             sealed_key: Bytes::from_static(b"sealed"),
             data_hash: B256::ZERO,
             ciphertext: Bytes::from_static(b"ct"),
@@ -1064,7 +1180,9 @@ mod tests {
             provisioned_at: None,
             container_record: None,
             provision_deadline: None,
-            last_provision_error: None,
+            provision_timeout_reason: None,
+            start_seen_at: None,
+            last_provision_error: None, last_provision_refusal: None,
             last_provision_error_at: None,
             container_status: None,
             settings: None,
@@ -1228,6 +1346,41 @@ mod tests {
     // ── derive_phase ──────────────────────────────────────────────────
 
     #[test]
+    fn only_an_agent_whose_sandbox_is_gone_needs_another() {
+        let at = Utc::now();
+        let failed = || StageStatus::Failed {
+            at,
+            reason: "gone".into(),
+        };
+        let stopped = || StageStatus::Stopped {
+            at,
+            reason: "user".into(),
+        };
+        let submitted = || StageStatus::Submitted { tx_hash: None, at };
+        for (stage, sandbox, needed) in [
+            (failed(), Some("sb-1"), true),
+            (failed(), None, true),
+            (stopped(), Some("sb-1"), true),
+            (submitted(), Some("sb-1"), false),
+            (submitted(), None, true),
+            (StageStatus::NotStarted, None, true),
+            (StageStatus::NotStarted, Some("sb-1"), false),
+            (StageStatus::Confirmed { at }, Some("sb-1"), false),
+            (StageStatus::Confirmed { at }, None, false),
+        ] {
+            let mut d = crate::mocks::deployment_fixture(SealId::ZERO);
+            d.sandbox_id = sandbox.map(Into::into);
+            d.container_stage = stage;
+            assert_eq!(
+                d.needs_fresh_sandbox(),
+                needed,
+                "{:?}, {sandbox:?}",
+                d.container_stage
+            );
+        }
+    }
+
+    #[test]
     fn derive_phase_failed_short_circuits() {
         // Even if container is Confirmed, a Failed mint dominates.
         let phase = derive_phase(
@@ -1362,7 +1515,19 @@ pub struct ProvisionRequest {
     /// ProvisionBoot.v1 (`legacy`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sealed_hash: Option<B256>,
+    /// This boot's one-time ML-KEM-768 public key (1184 bytes). Sent only when
+    /// `GET /provision` answered `hybrid_kem`, together with `sealed_hash`, and
+    /// signed into the claim as ProvisionBoot.v3. Every ciphertext of the
+    /// answer is then hybrid (`hybrid_kem`): to this key and the container key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kem_public_key: Option<Bytes>,
     pub container_signature: Bytes,
+}
+
+impl ProvisionRequest {
+    pub fn kem_key(&self) -> Option<&[u8]> {
+        self.kem_public_key.as_ref().map(|key| key.as_ref())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1382,9 +1547,33 @@ pub struct ProvisionResponse {
     /// there is no set for the current ownership.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encrypted_credentials: Option<Bytes>,
+    /// Where and with which keys this agent stores its data
+    /// (`agent_storage::StorageAccess`), ECIES-encrypted to the same container
+    /// key. Omitted when it stores as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encrypted_storage: Option<Bytes>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commits: Option<String>,
+    /// The block of the last save this attestor sent for the agent: a chain
+    /// node that is behind it shows an older version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_block: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_word: Option<serde_json::Value>,
     /// ECIES-encrypted `{"token":"<64 lowercase hex>"}`: the opaque per-boot
     /// status token. The attestor stores only its SHA-256.
     pub encrypted_status_binding: Bytes,
+    pub owner_since: Option<i64>,
+    /// The agent's post-quantum root (32 bytes; `CryptoModule::derive_pq_root`).
+    /// Only in a hybrid answer, and only with `ATTESTOR_PQ_KEYS_ENABLED`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encrypted_pq_root: Option<Bytes>,
+    /// sealed is to seal data keys on chain in the hybrid form, and to move the
+    /// agent off ECIES ones (`ATTESTOR_PQ_DATA_KEYS_ENABLED`). Only with the root.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hybrid_data_keys: bool,
 }
 
 // ── /status ─────────────────────────────────────────────────────────────
@@ -1528,7 +1717,7 @@ pub struct StorageUploadResult {
 }
 
 // ── Chain: mint params + receipt ────────────────────────────────────────
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct IntelligentData {
     pub description: String,
     pub data_hash: DataHash,
@@ -1562,6 +1751,15 @@ pub struct MergeKeysRequest {
     /// Unix seconds; refused outside ±`MERGE_KEYS_MAX_SKEW_SECS`.
     pub timestamp: i64,
     pub agent_seal_signature: Bytes,
+    /// LEGACY(ecies-data-key): the source's keys as of this block instead of its current ones,
+    /// for the version the clone last merged. Not signed: the answer is sealed to the clone
+    /// either way, and an attestor from before this field answers with the current keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block: Option<u64>,
+    /// The token of the boot that asks, as `POST /agent/commit` has it. Not signed, like `block`.
+    /// A sealed from before this field leaves it out and hears nothing about 0G Storage v2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_binding: Option<String>,
 }
 
 /// One of the source's current iData entries with its data key sealed to the
@@ -1577,6 +1775,11 @@ pub struct MergeKeyEntry {
 pub struct MergeKeysResponse {
     pub source_agent_id: AgentId,
     pub entries: Vec<MergeKeyEntry>,
+    /// What to read the source's files with (`agent_storage::StorageAccess`
+    /// without `write`), ECIES-encrypted to the clone's agentSeal like the
+    /// entries' keys. Omitted when none of them is on the new storage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encrypted_read: Option<Bytes>,
 }
 
 /// Clone mint parameters (policy mode, issue #133; owner mode on CloneGate
@@ -1621,6 +1824,13 @@ pub struct ReceiptSummary {
     pub agent_id: Option<AgentId>,
 }
 
+#[derive(Debug, Clone)]
+pub enum TransactionOutcome {
+    Unknown,
+    Pending,
+    Mined(ReceiptSummary),
+}
+
 // ── Jobs ────────────────────────────────────────────────────────────────
 //
 // `PostgresJobQueue` stores JobPayload as plain JSON in `jobs.payload`. The
@@ -1660,6 +1870,8 @@ pub enum JobPayload {
     SandboxStart {
         seal_id: SealId,
         sandbox_envelope: SandboxEnvelope,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delegation: Option<(Address, B256)>,
     },
     /// Stop a running sandbox. Worker calls
     /// `SandboxClient::stop(seal_id, envelope)` which relays to
@@ -1667,6 +1879,8 @@ pub enum JobPayload {
     SandboxStop {
         seal_id: SealId,
         sandbox_envelope: SandboxEnvelope,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delegation: Option<(Address, B256)>,
     },
     /// Recreate the sandbox from scratch — used to recover an
     /// `inactive` agent whose previous sandbox never completed
@@ -1767,11 +1981,11 @@ impl JobPayload {
         }
     }
 
-    /// Whether the job drives a new deployment's storage and mint tracks
-    /// from `NotStarted`. Nothing else starts them, so if such a job dies the
-    /// reaper fails the tracks it never started.
-    pub fn starts_identity(kind: &str) -> bool {
-        matches!(kind, "deploy" | "clone")
+    pub fn completes_identity(kind: &str) -> bool {
+        matches!(
+            kind,
+            "deploy" | "clone" | "resume_deploy" | "sandbox_recreate"
+        )
     }
 
     /// When the job stops being runnable (unix seconds): the owner envelope's
@@ -1816,6 +2030,12 @@ pub struct ReapedJob {
     pub kind: Option<String>,
     pub seal_id: Option<SealId>,
     pub cause: ReapCause,
+    /// When a worker took the job; None when none did. What the row says since
+    /// then can tell by itself how the request went on.
+    pub taken_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// A later job of the same agent is waiting, running or done: it tells
+    /// the owner, so the reaped one stays silent.
+    pub followed: bool,
 }
 
 /// What `DeploymentRepo::resolve_abandoned_stages` changed.

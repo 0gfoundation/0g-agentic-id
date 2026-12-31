@@ -27,6 +27,7 @@ type mockStorage struct {
 	blobs         map[[32]byte][]byte
 	uploadCount   int
 	downloadCount int
+	asked         []dataplane.Location
 }
 
 func newMockStorage() *mockStorage {
@@ -42,10 +43,11 @@ func (m *mockStorage) Upload(_ context.Context, ct []byte) ([32]byte, error) {
 	return root, nil
 }
 
-func (m *mockStorage) Download(_ context.Context, root [32]byte) ([]byte, error) {
+func (m *mockStorage) Download(_ context.Context, root [32]byte, at dataplane.Location) ([]byte, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.downloadCount++
+	m.asked = append(m.asked, at)
 	ct, ok := m.blobs[root]
 	if !ok {
 		return nil, fmt.Errorf("mockStorage: blob 0x%x not found", root)
@@ -582,7 +584,7 @@ func decryptViaTestKey(t *testing.T, h *uploadHarness, e chain.IntelligentData) 
 	rb, _ := hex.DecodeString(rootHex)
 	var root [32]byte
 	copy(root[:], rb)
-	ct, err := h.storage.Download(context.Background(), root)
+	ct, err := h.storage.Download(context.Background(), root, desc.StoragePtr.Location(""))
 	if err != nil {
 		t.Fatalf("download: %v", err)
 	}

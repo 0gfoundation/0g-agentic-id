@@ -32,11 +32,12 @@ import { run as providers } from './commands/providers';
 import { run as releases } from './commands/releases';
 import { dueReleaseNotice } from './releaseNotice';
 import { run as cred } from './commands/cred';
+import { run as operator } from './commands/operator';
 import { run as interactive } from './commands/interactive';
 
 /** One-shot commands. Bare, an agent ref or `use <agent>` opens the
  *  interactive shell instead (see route). */
-const COMMANDS: Record<string, CommandRun> = { doctor, status, list, update, settings, cred, providers, releases };
+const COMMANDS: Record<string, CommandRun> = { doctor, status, list, update, settings, cred, operator, providers, releases };
 
 // Help is written for LLM consumption as much as for humans: exact syntax,
 // env contract, exit-code semantics, runnable examples — it is the ground
@@ -67,11 +68,15 @@ INTERACTIVE SHELL (default — no command)
                          lifecycle without entering the session (reset
                          asks the key)
     settings <id> [k=v]  show/change the agent's configuration document
+    account [topup [dollars]|allow <days>|revoke]
+                         what this wallet lets AgentDNA pay for from its
+                         0G account, and until when
     balance              prepaid balance + burn rate
     deposit [og]         fund the prepaid balance
     withdraw [og]        refund prepaid funds (time-locked; bare claims)
-    ack                  acknowledge the TEE trust root (implicit in
-                         deploy/start/reset)
+    ack                  acknowledge the sandbox provider's version
+                         (only needed to pay from a deposit;
+                         deploy/start/reset do it when it is needed)
     login [provider]     guided setup: attestor URL, owner key, each
                          provider's model key (Enter keeps the current
                          value; keys echo *)
@@ -96,7 +101,8 @@ INTERACTIVE SHELL (default — no command)
 
 COMMANDS
   doctor           Check every deploy prerequisite (attestor reachable, RPC,
-                   wallet, gas, trust-root ack, sandbox balance). Each failing
+                   wallet, gas, the sandbox provider's version acknowledged —
+                   a deposit payer's, sandbox balance). Each failing
                    item prints a remedy. Exit 0 all green; exit 3 otherwise,
                    carrying the FIRST failing check's code. Diagnostics only:
                    its ack and deposit remedies are transactions you run in
@@ -167,6 +173,23 @@ COMMANDS
                    Owner-signed (all but cred presets); needs
                    AGENTIC_PRIVATE_KEY. A write is a compare-and-swap like
                    settings (CREDENTIALS_CONFLICT, exit 3).
+  operator         Delegation records a platform acts under on the
+                   owner's agents (docs/delegations.md). Owner-signed
+                   (AGENTIC_PRIVATE_KEY) and registered at the attestor.
+                     operator issue <holder> --agents <id,…>
+                                    --permissions <name,…> [--expires <days>]
+                                    issue an operator record for the
+                                    platform's wallet <holder>: one wallet
+                                    signature, then one JSON object
+                                    {record, signature} on stdout to hand
+                                    to the platform. --permissions takes
+                                    only start, stop, status, session, logs,
+                                    settings, merge (never credentials).
+                     operator list   the owner's operator records and
+                                    their state (active, expired, revoked)
+                     operator revoke <id>
+                                    revoke one by its id (operator list)
+                                    with the owner's signature
   providers        Read the platform provider registry (--json for export).
   releases         The attestor's release notices: what each release
                    changed, the images it replaces and when their
@@ -188,6 +211,13 @@ OPTIONS
                    under (data|error.details).checks.
   --mine           (list) only deployments owned by AGENTIC_PRIVATE_KEY.
   --phase <p>      (list) filter: deploying|running|stopped|offline|failed.
+  --agents <id,…>  (operator issue) the agents the record covers: decimal
+                   agentIds or 0x… sealIds, separated by commas.
+  --permissions <name,…>
+                   (operator issue) what the platform may do, from start,
+                   stop, status, session, logs, settings, merge.
+  --expires <days> (operator issue) when the record stops working; omitted,
+                   it never does.
   --help           Show this help.
   --version        Print the package version (identical to the SDK's).
 
@@ -225,7 +255,10 @@ EXAMPLES
   0g-agentdna settings 286
   0g-agentdna settings 286 model=0gm-1.0-35b-a3b thinking=high
   echo "$GITHUB_TOKEN" | 0g-agentdna cred 286 set github preset=github
-  0g-agentdna list --mine --phase failed --json | jq -r '.data[].sealId'`;
+  0g-agentdna list --mine --phase failed --json | jq -r '.data[].sealId'
+  0g-agentdna operator issue 0xPlatform… --agents 286 --permissions start,stop
+  0g-agentdna operator list
+  0g-agentdna operator revoke 0x…`;
 
 /** Package version, read at runtime from the SDK's own package.json
  *  (dist/cli/main.js → ../../package.json). */
@@ -284,6 +317,9 @@ async function main(): Promise<number> {
       version: { type: 'boolean', default: false },
       mine: { type: 'boolean', default: false },
       phase: { type: 'string' },
+      agents: { type: 'string' },
+      permissions: { type: 'string' },
+      expires: { type: 'string' },
     },
   });
 
@@ -313,7 +349,7 @@ async function main(): Promise<number> {
     env: readEnv(),
     json: values.json,
     positionals: rest,
-    flags: { mine: values.mine, phase: values.phase },
+    flags: { mine: values.mine, phase: values.phase, agents: values.agents, permissions: values.permissions, expires: values.expires },
   };
   // The release notice runs alongside a one-shot command and prints after it,
   // on stderr, in a terminal only; it waits at most 1.5 s past the command.

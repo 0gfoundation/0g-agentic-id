@@ -83,3 +83,22 @@ func TestStatusWithoutReceiptSendsNothing(t *testing.T) {
 		t.Fatalf("%d unbound status reports sent", calls)
 	}
 }
+
+func TestStatusSaysWhetherItWasHeard(t *testing.T) {
+	t.Setenv("ATTESTOR_ALLOW_UNPINNED_DEV", "true")
+	answer := http.StatusOK
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(answer) }))
+	key := make([]byte, 32)
+	key[31] = 1
+	heard := func() bool {
+		return Status(srv.URL, key, strings.Repeat("aa", 32), "running", "", NewBinding("token"))
+	}
+	for status, want := range map[int]bool{200: true, 401: true, 409: true, 500: false, 503: false} {
+		if answer = status; heard() != want {
+			t.Errorf("%d: heard %v", status, !want)
+		}
+	}
+	if srv.Close(); heard() {
+		t.Error("heard by nobody")
+	}
+}

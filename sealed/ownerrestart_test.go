@@ -55,6 +55,7 @@ func TestOwnerRestarterSealedStopsThenExits(t *testing.T) {
 	t.Cleanup(func() {
 		exitSealed, restartGrace, sealedStop.hooks = oldExit, oldGrace, oldHooks
 		sealedSettled.Store(false)
+		diskStays.Store(false)
 	})
 
 	sealedSettled.Store(true)

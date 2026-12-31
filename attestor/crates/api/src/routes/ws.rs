@@ -41,7 +41,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, seal_id: SealId) 
     };
 
     while let Some(event) = sub.recv().await {
-        let text = match serde_json::to_string(&event) {
+        let text = match serde_json::to_string(&event.for_everybody()) {
             Ok(t) => t,
             Err(_) => continue,
         };
@@ -56,4 +56,24 @@ fn bad_seal_id() -> (axum::http::StatusCode, &'static str) {
         axum::http::StatusCode::BAD_REQUEST,
         "seal_id must be 0x-prefixed 32-byte hex",
     )
+}
+
+#[cfg(test)]
+mod everybody_tests {
+    use super::*;
+    use attestor_shared::WsEvent;
+
+    #[test]
+    fn the_events_a_visitor_receives_carry_no_address_of_the_attestor() {
+        let event = WsEvent::MintFailed {
+            seal_id: Default::default(),
+            reason: "mint submit: error sending request for url (https://rpc.example/)".into(),
+        };
+        let text = serde_json::to_string(&event.for_everybody()).unwrap();
+        assert!(
+            text.contains("mint submit: error sending request for url (…)"),
+            "{text}"
+        );
+        assert!(!text.contains("rpc.example"), "{text}");
+    }
 }

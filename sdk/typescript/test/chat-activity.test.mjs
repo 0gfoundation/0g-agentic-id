@@ -24,7 +24,7 @@ function sseServer() {
     res.write('data: [DONE]\n\n');
     res.end();
   });
-  return new Promise((res) => srv.listen(0, () => res(srv)));
+  return new Promise((res) => srv.listen(0, '127.0.0.1', () => res(srv)));
 }
 
 const routes = [{ prefix: '/v1/', kind: 'chat', auth: 'none', signed: false }];

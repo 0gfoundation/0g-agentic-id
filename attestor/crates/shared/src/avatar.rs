@@ -78,7 +78,12 @@ fn make_palette(b: &[u8; 32]) -> [String; 9] {
     let sc = (b[1] % 4) as usize;
     let ch = 0.08 + (b[2] as f64 / 255.0) * 0.10;
     let l0 = 0.50 + (b[3] as f64 / 255.0) * 0.20;
-    let offsets = [[180.0, 180.0], [120.0, 240.0], [30.0, -30.0], [150.0, 210.0]];
+    let offsets = [
+        [180.0, 180.0],
+        [120.0, 240.0],
+        [30.0, -30.0],
+        [150.0, 210.0],
+    ];
     let o1 = offsets[sc][0];
     let o2 = offsets[sc][1];
     let sk_l = 0.72 + (b[4] as f64 / 255.0) * 0.14;
@@ -1763,7 +1768,10 @@ struct BitReader<'a> {
 
 impl<'a> BitReader<'a> {
     fn new(b: &'a [u8; 32], start_byte: usize) -> Self {
-        Self { b, i: start_byte * 8 }
+        Self {
+            b,
+            i: start_byte * 8,
+        }
     }
     fn read(&mut self) -> u8 {
         if self.i >= 256 {
@@ -2007,7 +2015,9 @@ mod tests {
         let url = seed_to_data_url(&[0u8; 32]);
         assert!(url.starts_with("data:image/svg+xml;base64,"));
         let b64 = url.trim_start_matches("data:image/svg+xml;base64,");
-        let bytes = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .unwrap();
         let svg = std::str::from_utf8(&bytes).unwrap();
         assert!(svg.starts_with("<svg"));
         assert!(svg.contains("viewBox=\"0 0 16 16\""));

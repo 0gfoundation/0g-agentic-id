@@ -108,3 +108,18 @@ routing, and retains the existing stop/state-persistence semantics.
 If the database cannot save an accepted create result after bounded retries, the
 worker preserves the sandbox and reports its ID for attestor admin intervention.
 Automatic recovery requires that persisted result.
+
+
+## Delegation records
+
+Day-to-day control no longer needs an operator grant: the owner signs a
+delegation record (`AgenticID.Delegation` v1, see
+[delegations](../docs/delegations.md)). A `session` record is the owner's
+browser; an `operator` record is a platform acting for the owner on the listed
+agents with permissions from `delegations.operator_allowed`. Records carry no
+grant version, no checkpoint and no stored state on the attestor side beyond
+the record the attestor remembers when it sees it. Money and ownership —
+deployment, cloning, grant writes, credential-set signatures, the notification
+address and every contract call — never accept a record. The v1 operator grant
+covers only what it covered in v0.6.2: its own sandbox, create, start, stop and
+recreate.

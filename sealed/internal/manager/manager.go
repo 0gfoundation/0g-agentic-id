@@ -202,11 +202,14 @@ func (m *Manager) Start(ctx context.Context, params StartParams) error {
 }
 
 // Stop terminates supervision and the agent process, for good: a reload or
-// crash-restart under way finishes first (or ctx ends the wait), and none
+// crash-restart under way ends first (or ctx ends the wait), and none
 // starts the agent again afterwards. The shared agent state is left as it
 // is, because sealed's stop (shutdown.go) lets a commit the watcher has
 // under way finish with it. Idempotent.
-func (m *Manager) Stop(ctx context.Context) {
+func (m *Manager) Stop(ctx context.Context) { m.StopWithin(ctx, m.cfg.GracefulStopTimeout) }
+
+// StopWithin is Stop that kills the framework after graceful.
+func (m *Manager) StopWithin(ctx context.Context, graceful time.Duration) {
 	m.once.Do(func() {
 		close(m.stopCh)
 		m.baseCancel()
@@ -217,12 +220,12 @@ func (m *Manager) Stop(ctx context.Context) {
 	for !m.inFlight.CompareAndSwap(false, true) {
 		select {
 		case <-ctx.Done():
-			_ = m.adapter.Stop(ctx, m.cfg.GracefulStopTimeout)
+			_ = m.adapter.Stop(ctx, graceful)
 			return
 		case <-time.After(stopPollInterval):
 		}
 	}
-	_ = m.adapter.Stop(ctx, m.cfg.GracefulStopTimeout)
+	_ = m.adapter.Stop(ctx, graceful)
 }
 
 // stopPollInterval is how often Stop checks whether a reload or restart
@@ -247,10 +250,8 @@ func (m *Manager) Reload(ctx context.Context) error {
 		return nil
 	}
 	defer m.inFlight.Store(false)
-	select {
-	case <-m.stopCh:
+	if m.stopping() {
 		return ErrStopped
-	default:
 	}
 
 	logger.Logf("manager: reload — stopping current process")
@@ -262,7 +263,10 @@ func (m *Manager) Reload(ctx context.Context) error {
 		m.agent.SetPhase(state.PhaseFailed)
 		return fmt.Errorf("reload pre-start: %w", err)
 	}
-	res, err := m.adapter.Start(ctx, m.params.Runtime)
+	res, err := m.startAgain(ctx)
+	if errors.Is(err, ErrStopped) {
+		return err
+	}
 	if err != nil {
 		m.agent.SetPhase(state.PhaseFailed)
 		return fmt.Errorf("reload start: %w", err)
@@ -275,6 +279,27 @@ func (m *Manager) Reload(ctx context.Context) error {
 	m.recovered()
 	logger.Logf("manager: reload complete; back to Running")
 	return nil
+}
+
+func (m *Manager) startAgain(ctx context.Context) (framework.StartResult, error) {
+	if m.stopping() {
+		return framework.StartResult{}, ErrStopped
+	}
+	res, err := m.adapter.Start(ctx, m.params.Runtime)
+	if err == nil && m.stopping() {
+		_ = m.adapter.Stop(ctx, 0)
+		return framework.StartResult{}, ErrStopped
+	}
+	return res, err
+}
+
+func (m *Manager) stopping() bool {
+	select {
+	case <-m.stopCh:
+		return true
+	default:
+		return false
+	}
 }
 
 // Busy reports a start, reload or restart under way: a Reload asked for
@@ -436,7 +461,7 @@ func (m *Manager) restart(ctx context.Context) {
 		if err := m.preStart(ctx); err != nil {
 			logger.Logf("manager: restart attempt %d: pre-start failed: %v", attempt, err)
 			lastErr = err
-		} else if res, err := m.adapter.Start(ctx, m.params.Runtime); err != nil {
+		} else if res, err := m.startAgain(ctx); err != nil {
 			logger.Logf("manager: restart attempt %d failed: %v", attempt, err)
 			lastErr = err
 		} else if m.reloadAsked.Load() {

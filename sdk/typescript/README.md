@@ -28,7 +28,7 @@ One entry point: agent, reputation, and admin namespaces + top-level ops.
 | `ag.agent` | agent lifecycle (deploy / clone / transfer), reads (owner, agentSeal, iData…), agent-seal gas top-up |
 | `ag.reputation` | capture a TEE-signed serve-proof, verify it, submit/read on-chain feedback |
 | `ag.credentials` | the owner's credentials for an agent's sealed credential proxy: set, remove, approve requests, MCP login, audit |
-| `ag.ack()` / `ag.ackStatus()` | acknowledge the TEE trust-root component set (attestor + kms + sandbox-provider) |
+| `ag.ack()` / `ag.ackStatus()` | acknowledge the sandbox provider's version (only a wallet that pays from a deposit does) |
 | `ag.deposit()` / `ag.getBalance()` | fund / read the prepaid sandbox balance (pay-as-you-go runtime) |
 | `ag.getBalanceDetail()` / `ag.requestRefund()` / `ag.withdrawRefund()` | full 3-value account view; withdraw prepaid funds (time-locked two-step) |
 
@@ -62,6 +62,116 @@ const agentId = 33n;          // ERC-7857 tokenId (ERC-721-compatible)
 const owner = '0xAaAa...';    // the address that owns the agent
 const buyer = '0xBbBb...';    // the address leaving feedback (attribution is msg.sender)
 ```
+
+## Delegation records: a browser login, a platform record
+
+The browser entry (`@0gfoundation/0g-agentdna/browser`) logs the console in
+once with the wallet and then acts through a `session` delegation record
+([docs/delegations.md](../docs/delegations.md)). The attestor takes the
+record right after the wallet signs it:
+
+```ts
+import { AgentDNA, createSessionLogin, localStorageLoginStore, signOutThisDevice } from '@0gfoundation/0g-agentdna/browser';
+
+const store = localStorageLoginStore();
+let login = await store.load();
+if (!login) {
+  login = await createSessionLogin({ provider: window.ethereum, domain, attestorUrl });  // one wallet prompt, one registration
+  await store.save(login);
+}
+const ag = await AgentDNA.fromAttestor(attestorUrl, {
+  delegation: { record: login.record, signature: login.signature, holderKey: login.holderKey },
+});
+
+await ag.agent.getSettings(sealId);      // signed by the holder, record riding the request
+await ag.agent.start(sealId, sandboxId); // lifecycle envelope, holder-signed too
+await ag.delegations.list();             // the attestor's logins and operator records
+
+await signOutThisDevice(store, (l) => ag.delegations.revoke(l));  // holder-signed, no wallet
+```
+
+The holder key is generated and kept in the browser. Money and ownership
+(transfer, deploy/clone, operator grants) and every credential set still ask
+the wallet: under the login alone `ag.credentials` lists entries, answers
+pending requests and runs the web-login routes, while `put`, `remove`,
+`setAllowReveal`, `setModelKey`, `sealModelKey`, `removeModelKey` and
+`setNotifyAddress` throw `OwnerWalletRequiredError`. Hand the writes the owner's
+wallet and it signs the new set, once; the login signs everything around it:
+
+```ts
+await ag.credentials.put(sealId, entries, { baseVersion, wallet: { walletClient, account } });
+await ag.credentials.setModelKey(sealId, '0g-compute', key, { wallet: { walletClient, account } });
+```
+
+A write also hands the new set to the running agent and tells in `applied`,
+`pushWarning` and `skipped` whether the agent took it: until it does, it goes on
+with the old one. With `push: false` a write only stores;
+`ag.credentials.apply(sealId)` hands the stored set over, as often as needed and
+without a signature. A runtime older than 0.7.0 knows no logins and takes a set
+from the owner only: `ag.credentials.apply(sealId, { wallet })`.
+
+Sign out everywhere is
+`ag.delegations.revokeSessions()`, which the wallet signs. The bundle is
+proven free of Node built-ins by an esbuild test in `npm test`.
+
+The login key sits in the console origin's storage (localStorage), so any
+script running on that origin can use it until it expires or is revoked —
+the 7-day cap and sign-out bound that damage, and your console must serve a
+strict `Content-Security-Policy`, since nothing else walls the key off from
+scripts on the same origin.
+
+### Issuing a platform record
+
+An owner issues an `operator` record for a platform from the wallet; it is
+signed once and registered at once:
+
+```ts
+import { createOperatorRecord } from '@0gfoundation/0g-agentdna';
+
+const { record, signature } = await createOperatorRecord({
+  attestorUrl, provider: window.ethereum, domain,
+  holder: platformAddress,
+  agents: [sealId],
+  permissions: ['start', 'stop', 'logs'],   // from operator_allowed; never credentials
+});
+```
+
+The owner hands `{ record, signature }` to the platform, which keeps a key
+for `holder` and works with `new AgentDNA({ ..., delegation: { record,
+signature, holderKey } })`: its "my agents" are the record's `agents`, and a
+call the record does not cover is refused before any request
+(`MissingPermissionError`, `AgentOutOfScopeError`). The CLI issues the same
+record with `0g-agentdna operator issue`.
+
+### Start and stop from a record
+
+A record's start and stop go through the attestor and are billed to the
+owner. Start needs the owner's one-time sandbox grant: the owner's wallet
+signs once, at the attestor, that the attestor may start and stop their
+sandboxes. The console calls `createSessionLogin` and then
+`ensureSandboxGrant`:
+
+```ts
+import { ensureSandboxGrant } from '@0gfoundation/0g-agentdna/browser';
+
+const { grantee, prompted } = await ensureSandboxGrant({
+  attestorUrl, provider: window.ethereum,
+});
+```
+
+The wallet prompt appears only the first time ever for that owner — on a new
+device or a new login `ensureSandboxGrant` sees the stored grant and prompts
+nothing (`prompted: false`, the wallet untouched). After that,
+`ag.agent.start(sealId, sandboxId)` on the session never asks the wallet: the
+attestor starts with its own identity under the grant, and `ag.agent.stop`
+needs no grant.
+
+`agent.start` throws `SandboxGrantMissingError` (`code:
+'sandbox_grant_missing'`) when the owner has no grant or revoked it — call
+`ensureSandboxGrant` again to re-prompt once. `ag.sandboxGrant.revoke()`
+(taken from the owner's wallet, not a session) takes the grant back;
+`ag.sandboxGrant.status(owner?)` reads it, and `ag.sandboxGrant.allow()`
+creates it outside the browser helper.
 
 ## `ag.agent` — lifecycle + reads
 
@@ -121,6 +231,7 @@ await ag.agent.topUpAgentSeal(await ag.agent.getAgentSeal(agentId), parseEther('
 
 // runtime lifecycle (owner or appointed operator; on-chain identity preserved)
 await ag.agent.stop(sealId, sandboxId);
+await ag.agent.stop(sealId, sandboxId, { wait: 'stopped' });
 await ag.agent.start(sealId, sandboxId);      // resume a STOPPED container
 await ag.agent.start(sealId, { apiKey });     // owner: resume current sandbox, or first provision if no mapping
 await ag.agent.reset(sealId, { framework, apiKey });   // recreate an EXISTING container
@@ -128,6 +239,13 @@ await ag.agent.reset(sealId, { framework, apiKey });   // recreate an EXISTING c
 // provisioned before first store the default model (0g-compute) as its settings
 // (one more owner signature), so it does not boot without a model.
 await ag.agent.retry(sealId, { apiKey });     // resume a 'failed' deploy (do NOT redeploy — that orphans the mint)
+Stop only asks the attestor: it answers 202 and its worker carries the stop
+out, so the call above returns as soon as the request is taken on — the stop
+has not happened yet. With `wait: 'stopped'` the call blocks until the public
+row says it landed: it resolves on any phase but `running`, throws
+`StopRefusedError` when the row records a new `stop refused: …`, and after
+`timeoutMs` (90 s) an error saying the agent has not stopped yet and still
+runs.
 await ag.agent.listDeployments();             // public listing; sandboxId/lastProvisionError/containerStatus null (owner+agentSeal present on minted rows)
 await ag.agent.listMyDeployments();           // owner-signed; full detail
 // row → { agentId, sealId, phase, sandboxId, url, owner, agentSeal, name, createdAt, lastProvisionError, containerStatus, migrate }
@@ -284,8 +402,8 @@ Two distinct balances: **`ag.deposit()`** funds the prepaid sandbox balance (com
 ```ts
 import { parseEther } from 'viem';
 
-// trust-root acknowledgment (TappRegistry — spans attestor + kms + sandbox-provider)
-await ag.ackStatus(owner);   // → { allAcked, missing }
+// the deposit payer's acknowledgment of the sandbox provider's version
+await ag.ackStatus(owner);   // → { allAcked, missing }   on the deposit way; nothing on the 0G-account way
 await ag.components(owner);  // → per-component detail
 const ackTx = await ag.ack();   // → "0x…", or null if nothing was missing
 if (ackTx) await ag.waitForTransaction(ackTx);
@@ -296,7 +414,7 @@ const depositTx = await ag.deposit({ amountWei: parseEther('0.5') });
 await ag.waitForTransaction(depositTx);
 ```
 
-`deploy()`/`clone()` **preflight** both prerequisites (all components acked + balance ≥ 0.1 OG). Bare writes (`ack`/`deposit`/`topUpAgentSeal`) return before mining — `await ag.waitForTransaction(tx)` before reading state back; `giveFeedback` mines the canonical write internally and returns a pending `attestTx` to wait on (more in the [guide](./GUIDE.md#top-level-ops-not-scoped-to-one-agent)).
+`deploy()`/`clone()` **preflight** both prerequisites (what the pay way needs acknowledged + balance ≥ 0.1 OG). Bare writes (`ack`/`deposit`/`topUpAgentSeal`) return before mining — `await ag.waitForTransaction(tx)` before reading state back; `giveFeedback` mines the canonical write internally and returns a pending `attestTx` to wait on (more in the [guide](./GUIDE.md#top-level-ops-not-scoped-to-one-agent)).
 
 ## iData & framework
 
@@ -318,6 +436,84 @@ await ag.agent.runtimeCosts(agentId);    // + that agent's evolution-gas balance
 //     costPerMinWei, estimatedRunwayMinutes }
 // Pass { cpu, memGb } if the container spec differs.
 ```
+
+## Paying from a 0G account
+
+An attestor that names a `sandbox_broker` in `GET /config` can also buy a
+sandbox through that broker, paid from the 0G account behind your wallet instead
+of the prepaid sandbox deposit. The wallet signs as it does on the deposit way,
+and the broker looks up whose account that is. When the account does not pay,
+the attestor's own sentence reaches you as `AccountRefusedError`. A grant on this
+way always ends — days are the caller's to name, at most 366.
+
+```ts
+const account = await ag.sandboxAccount();  // signed by the wallet, changes nothing
+if (account === null) { /* no 0G account stands behind this wallet */ }
+else account;  // accountId, serve (and reason, when not), balanceMicros, leftMicros,
+               // sponsored, runningHourlyMicros, spentTodayMicros, spentMonthMicros,
+               // keyId (null: the account's user signs in with this wallet)
+```
+
+Opening an account, binding a wallet to it and topping it up belong to the
+application: the SDK does none of them, and the 0G account service has the API
+for it. The CLI does them for its user: `deploy` asks who pays and leads through
+it, `account` opens an account or adds the wallet to one that you have, and
+`account topup [dollars]` adds money by card.
+
+```ts
+// one grant: for this wallet's 0G account, this attestor may create, start,
+// stop and delete sandboxes for 90 days — one signature, replaced on renewal
+const until = Math.floor(Date.now() / 1000) + 90 * 86400;
+await ag.sandboxGrant.allow({ payFrom: '0g-account', actions: ['create', 'start', 'stop', 'delete'], validUntil: until });
+await ag.sandboxGrant.status(undefined, { payFrom: '0g-account' }); // what holds now (grant: actions, valid_until)
+
+// every row says the way: '0g-account' | 'deposit' | null
+const rows = await ag.agent.listMyDeployments();                    // rows[0].payFrom, rows[0].placement
+const { sandboxId, payFrom } = await ag.agent.deployment(rows[0].sealId);
+
+// deploy names the way it pays from; start/stop of an existing sandbox
+// follow the way it was bought on (naming the other one is refused unsigned)
+await ag.agent.deploy({ name: 'Sage', description: 'helps', idempotencyKey: 'sage-1',
+  sandbox: { payFrom: '0g-account' } }, { wait: 'minted' });
+await ag.agent.start(rows[0].sealId, { payFrom: payFrom ?? 'deposit' });
+await ag.agent.stop(rows[0].sealId, sandboxId ?? rows[0].sandboxId!);
+```
+
+A deploy on this way needs a living grant naming `create`, and no acknowledgment (the broker checks the providers); a start
+needs the grant that names `start`; a stop needs none. In the CLI `deploy`
+asks once who pays, `reset <id> [pay=0g-account|deposit]` moves an agent
+between the ways (only a reset moves it), and `account allow <days>` and
+`account revoke` manage the permission. Only a wallet that pays from a deposit acknowledges
+an app — the sandbox provider's; nobody acknowledges the attestor or the KMS
+([what that means](https://github.com/0gfoundation/0g-agentic-id/blob/main/sealed/TRUST_MODEL.md#tapp-as-the-trust-ground)).
+
+### The price and the highest one signed for
+
+`ag.sandboxOffer({ snapshot? })` (or the standalone `sandboxOffer(attestorUrl, { snapshot? })`)
+reads what an agent costs on this way now: both prices in millionths of a
+dollar per hour and how many providers carry the image; `null` prices mean
+nobody does at the moment. Every create that this way pays names the highest
+price it signs for, `maxHourlyMicros` in `deploy({ sandbox: { … } })`, `start`,
+`reset` and `retry`: given a whole number from 1 to 2^53-1 it is signed;
+otherwise the offer for the very snapshot is read and the lowest price and a
+half more, rounded up, is signed. Nobody offers the image: `SandboxOfferError`,
+nothing signed. Rows also carry what the placement locked: `rows[0].placement.hourlyMicros`
+and `stoppedHourlyMicros`, when the broker named them.
+
+### What the last request refused
+
+A start, stop or reset the attestor refused without changing anything is on
+the row as `rows[0].lastRefused` — `{ request, reason, at } | null`, for any
+phase, until the row moves on — and the waits (`waitForRunning`, `waitForMint`
+with a `before`) end with `RequestRefusedError` (`request`, `reason`) for a
+fresh one. `StopRefusedError` is one of these: its request is `stop`. A grant
+request that timed out or lost its answer is never guessed: the permission is
+read back up to three times, and what does not hold is
+`SandboxGrantUnknownError`. `SandboxOfferError`, `RequestRefusedError` and
+`SandboxGrantUnknownError` are exported from the package root and the browser
+entry.
+
+---
 
 ## Interacting with a running agent
 
@@ -431,3 +627,59 @@ const pub  = await ag.agent.connect(agentId);        // explicit PUBLIC handle (
 - **Serve-proof binding** — attribution is `msg.sender` at submission; each proof also names a `submitter` (the redeemer) and is signed for exactly one VerifiedFeedbackRegistry. Treat proofs as sensitive regardless of transport.
 - **0G receipt timing** — `waitForTransaction` is tuned for 0G (120s + retries); if it times out the tx likely still landed — confirm by reading state.
 - **On-chain types** — `value`/`summaryValue` are `int128`, `feedbackIndex` is `uint64` (all bigint).
+
+## Storage paid from a 0G account
+
+When the attestor's `GET /config` names a `storage` block, an agent can keep
+its data on 0G Storage, paid by a **card**: a sponsorship of product
+`storage` to the agent's own storage account, given by any 0G account — the
+owner's or a company's. The attestor makes the storage account (`open`),
+whoever pays offers it a card at the 0G account service, and the attestor
+takes the offer in the agent's name (`accept`). Money is whole millionths of
+a US dollar.
+
+The SDK does the two steps that are the agent's. Offering is the payer's own
+business with the account service, so it belongs to the application: the CLI
+does it with `allowance <id> <dollars>` for your own agent and with
+`storage offer <storage account id> <dollars>` for somebody else's; an
+application of yours calls `POST /v1/sponsorships` there
+(`sponsor_id`, `beneficiary_id`, `products: ['storage']`, `cap_micros`).
+
+What the card's amount does: it is the ceiling for a month at the storage
+service — `max_bytes` is what it pays for a whole month (20 GiB per 1 USD).
+What it does not do: once the amount is used up, nothing new is written or
+read, but what is stored already **goes on costing** beyond the amount, until
+30 days after the card has ended. The giver ends a card at 0G Account. When the giver ends the card, what is stored stays on the giver's bill for 30 days more and is then kept for another 30 days that nobody pays for; when the giver's money runs out, only those last 30 days remain. After that it may be erased.
+
+```ts
+let s = await ag.storage.status('0x<seal id>');            // account, state, cap, offers…
+if (!s.account) s = await ag.storage.open('0x<seal id>');  // s.account: what a card is offered to
+// … whoever pays offers that account a card, and `offerId` comes back …
+s = await ag.storage.accept('0x<seal id>', offerId);
+```
+
+A container learns at its boot where the agent's data goes. A running agent
+that gets a card moves its data at its next start; until then its own wallet
+pays for what it saves. A new agent has its data there from the first run when
+it is minted without `sandbox`, given the card, and only then started:
+
+```ts
+const dep = await ag.agent.deploy({ name, description, inference });
+const { account } = await ag.storage.open(dep.sealId);
+await ag.storage.accept(dep.sealId, await offerCard(account!)); // offerCard: yours
+await ag.agent.waitForMint(dep.sealId, { before: dep.stagesBefore });
+await ag.agent.start(dep.sealId, { payFrom: '0g-account' });
+```
+
+Each row of `listMyDeployments()` also carries `storage: { state, capMicros,
+endsAt } | null` — null while the attestor takes no cards. The three calls take
+`{ deadline: { at } }` (Unix ms), one limit for several of them; what a wallet
+takes to sign is added to it. Refusals are typed: `StorageCardMissingError`
+(the agent's data needs a card), `StorageRefusedError` (`reason`, `resetsAt`,
+`whose`) and `StorageCardRefusedError` (the giver's side), each with the
+attestor's sentence.
+
+A sign-in at the account service opens the whole 0G account of the wallet that
+signs it, so the CLI signs one only for the service it knows (chain 16602's) or
+the one you set in `AGENTDNA_ACCOUNT_URL` and `AGENTDNA_ACCOUNT_DOMAIN`, both
+or neither.

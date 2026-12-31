@@ -217,7 +217,8 @@ owner。
 | 写入方 | 入口 | 权威 | 是否持久 | 何时生效 |
 |---|---|---|---|---|
 | owner | `POST /settings`(attestor) | EIP-191 签 `AgenticID.Settings.v1:0x<sealId>:<ts>:<base version>:<sha256 hex>`;±300s;签名者与**链上实时 owner** 比对 | **是** | 下次开机 |
-| owner | `POST /_seal/settings`(容器) | EIP-191 签 `0GSealSettings:0x<sealID>:<ts>:<audience>:<sha256(body)>`;同样比对实时 owner | 否 | 立即 |
+| owner | `POST /_seal/settings`(容器) | EIP-191 签 `0GSealSettings:0x<sealID>:<ts>:<sha256(body)>:<audience>`;同样比对实时 owner | 否 | 立即 |
+| 委托记录的持有者 | 上面两个入口 | 同样的消息,由持有者的 key 签,并带上 `X-Delegation-Record` 与 `X-Delegation-Signature`:`session` 记录(session 预设含 `settings`)或列出了 `settings` 的 `operator` 记录(`docs/delegation-permissions.json`;`ARCHITECTURE.zh.md` §7) | 同 owner | 同 owner |
 | agent | `POST $SEAL_SIGN_SOCK/settings` | 0600 的 unix socket **本身就是**凭据 | 否 | 立即 |
 | 容器 | `POST /settings/seed`(attestor) | agentSeal 签名;只能落在从未配置过的行上 | 是,仅一次 | 仅迁移用(§10) |
 
@@ -446,6 +447,9 @@ worker 在 owner 授权的 create 前生成独立票据，通过保留的内部�
 （原始 keccak256）并 POST，仅在需要时附带证书。POST 要求票据、容器私钥证明（首次
 provision 对照证书里的 pubkey，之后对照记录的 pubkey）及实际 sandbox 身份均匹配，
 并复核链上 owner。重复或更早的启动请求不能换新凭据。票据在框架启动前从环境中清除。
+同一个应答里另有明文的 `owner_since`：现任 owner 取得该 agent 的 unix 时间（从未转移
+过、字段缺失或不是整数时为 0）。它不是一项设置：sealed 在整次启动内保留它，并据此
+拒绝所有早于这个时间签发的委托记录（`ARCHITECTURE.zh.md` §7）。
 
 stop 和启动失败会在同一事务中撤销凭据，包括 sandbox provider 报告未启动的 resume；
 resume 失败从不删除 sandbox。resume 先开新代次，再调用 sandbox.start。reset 在

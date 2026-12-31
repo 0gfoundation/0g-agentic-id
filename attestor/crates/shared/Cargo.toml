@@ -13,16 +13,20 @@ async-trait.workspace = true
 futures.workspace = true
 
 serde.workspace = true
+sha2.workspace = true
 serde_json.workspace = true
 bytes.workspace = true
+regex = "1.12"
 
 alloy.workspace = true
 
 k256.workspace = true
+ml-kem.workspace = true
+zeroize.workspace = true
 elliptic-curve.workspace = true
 generic-array.workspace = true
 typenum.workspace = true
-sha2.workspace = true
+
 hkdf.workspace = true
 sha3.workspace = true
 sha1.workspace = true
@@ -58,6 +62,11 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 # alloy 0.3 — they coexist; we only convert H256 ↔ B256 at the boundary.
 zg-storage-client.workspace = true
 ethers = "2.0"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tracing-subscriber.workspace = true
 
 [build-dependencies]
 tonic-build.workspace = true

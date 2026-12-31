@@ -264,8 +264,14 @@ mod tests {
         let hash = keccak256(seed_message(seal_id, &digest_hex).as_bytes());
         let sig: Vec<u8> = agent.sign_hash_sync(&hash).unwrap().into();
 
-        verify_seed_signature(seal_id, &digest_hex, &sig, agent.address(), crypto().as_ref())
-            .expect("agentSeal signature must verify");
+        verify_seed_signature(
+            seal_id,
+            &digest_hex,
+            &sig,
+            agent.address(),
+            crypto().as_ref(),
+        )
+        .expect("agentSeal signature must verify");
         let err = verify_seed_signature(
             seal_id,
             &digest_hex,
@@ -287,9 +293,8 @@ mod tests {
 
         // Same signature, different document → different digest → mismatch.
         let other = settings_digest_hex(br#"{"model":"expensive"}"#);
-        let err =
-            verify_seed_signature(seal_id, &other, &sig, agent.address(), crypto().as_ref())
-                .unwrap_err();
+        let err = verify_seed_signature(seal_id, &other, &sig, agent.address(), crypto().as_ref())
+            .unwrap_err();
         assert!(err.to_string().contains("signer mismatch"), "got: {err}");
     }
 }

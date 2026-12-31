@@ -348,8 +348,6 @@ func (r *Registry) inspectsBody(host string) bool {
 	return false
 }
 
-// BasicFor names the first entry (by name) that may go to host as a Basic
-// auth password, with the fixed username it goes with.
 func (r *Registry) BasicFor(host string) (username, name string, ok bool) {
 	host = NormalizeHost(host)
 	for _, n := range r.Names() {

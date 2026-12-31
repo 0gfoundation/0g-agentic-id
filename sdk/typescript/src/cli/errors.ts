@@ -47,7 +47,20 @@ export type ErrorCode =
   // exit 4 — timeout
   | 'TIMEOUT'
   // exit 5 — auth/ownership
-  | 'AUTH_REJECTED';
+  | 'AUTH_REJECTED'
+  /** The 0G account way of a sandbox: its refusals and answers. */
+  | 'ACCOUNT_REFUSED'
+  | 'SELLER_WRONG_SELLER'
+  | 'SELLER_NOT_THE_PAYER'
+  | 'SELLER_SANDBOX_BROKER_UNAVAILABLE'
+  | 'GRANT_SUPERSEDED'
+  | 'SANDBOX_GRANT_MISSING'
+  /** Storage v2, paid by a card from a 0G account: its refusals. */
+  | 'STORAGE_CARD_MISSING'
+  | 'STORAGE_REFUSED'
+  | 'STORAGE_CARD_REFUSED';
+
+
 
 /** Semantic exit codes (see file header for caller guidance). */
 export const EXIT = {
@@ -60,6 +73,9 @@ export const EXIT = {
 } as const;
 
 const EXIT_BY_CODE: Record<ErrorCode, number> = {
+  STORAGE_CARD_MISSING: EXIT.REMEDIABLE,
+  STORAGE_REFUSED: EXIT.REMEDIABLE,
+  STORAGE_CARD_REFUSED: EXIT.REMEDIABLE,
   UNKNOWN: EXIT.UNKNOWN,
   NOT_IMPLEMENTED: EXIT.UNKNOWN,
   UNKNOWN_COMMAND: EXIT.USAGE,
@@ -87,6 +103,12 @@ const EXIT_BY_CODE: Record<ErrorCode, number> = {
   AGENT_NOT_RUNNING: EXIT.REMEDIABLE,
   TIMEOUT: EXIT.TIMEOUT,
   AUTH_REJECTED: EXIT.AUTH,
+  ACCOUNT_REFUSED: EXIT.REMEDIABLE,
+  SELLER_WRONG_SELLER: EXIT.REMEDIABLE,
+  SELLER_NOT_THE_PAYER: EXIT.REMEDIABLE,
+  SELLER_SANDBOX_BROKER_UNAVAILABLE: EXIT.REMEDIABLE,
+  GRANT_SUPERSEDED: EXIT.REMEDIABLE,
+  SANDBOX_GRANT_MISSING: EXIT.REMEDIABLE,
 };
 
 /**
@@ -169,6 +191,12 @@ export function shellTo(cmd: string, purpose: string): string {
 let agentAtHand: { ref: string; session: boolean } | null = null;
 export function setAgentAtHand(ref: string | null, session = false): void {
   agentAtHand = ref ? { ref, session } : null;
+}
+
+/** The ref of the agent a command works on, if one is at hand — messages name
+ *  it in their commands; without it they end before the command. */
+export function agentRefAtHand(): string | null {
+  return agentAtHand?.ref ?? null;
 }
 
 /**

@@ -23,7 +23,7 @@
 //! contract mode policy-gated. The clone lands Offline for `target_owner` to
 //! bring online later (their sandbox, their billing).
 
-use crate::error::{ApiError, ApiResult};
+use crate::error::{signed_canonical_or, ApiError, ApiResult};
 use crate::state::AppState;
 use attestor_shared::{
     auth::clone::{verify_clone_contract_intent, verify_clone_signature},
@@ -96,7 +96,7 @@ pub async fn handle(
                 .await
                 .map_err(|e| ApiError::internal(format!("owner_of: {e}")))?;
             verify_clone_signature(&req, owner, state.crypto.as_ref())
-                .map_err(|e| ApiError::unauthorized(format!("owner_signature: {e}")))?;
+                .map_err(|e| signed_canonical_or(e, "owner_signature", ApiError::unauthorized))?;
             billing_party = owner;
             job_authorization = JobCloneAuth::Owner;
             owner_signer = Some(owner);
@@ -125,7 +125,7 @@ pub async fn handle(
             //    retarget, re-source, re-armor (different auth data), or
             //    carry it across a policy rotation.
             verify_clone_contract_intent(&req, req.target_owner, authorizer, state.crypto.as_ref())
-                .map_err(|e| ApiError::unauthorized(format!("clone intent: {e}")))?;
+                .map_err(|e| signed_canonical_or(e, "clone intent", ApiError::unauthorized))?;
 
             // 3. Policy pre-check (UX only; the mint's atomic consult is
             //    authoritative). Fail-closed on deny / revert / timeout, and
@@ -157,9 +157,9 @@ pub async fn handle(
         }
     }
 
-    // Same deploy-edge preflight as /deploy, against the signing party: their
-    // ack + balance must hold NOW — not minutes later in a worker 402.
-    super::preflight::check_owner_ready(&state, billing_party).await?;
+    // Same deploy-edge preflight as /deploy, against the signing party: what
+    // they need must hold NOW — not minutes later in a worker 402.
+    super::preflight::check_cloner_ready(&state, billing_party).await?;
 
     // The clone copies the source card verbatim — no caller overrides. A name
     // is required, so reject if the source card has none.
@@ -257,7 +257,9 @@ pub async fn handle(
         provisioned_at: None,
         container_record: None,
         provision_deadline: None,
-        last_provision_error: None,
+        provision_timeout_reason: None,
+        start_seen_at: None,
+        last_provision_error: None, last_provision_refusal: None,
         last_provision_error_at: None,
         container_status: None,
         settings: None,
@@ -329,6 +331,7 @@ pub(crate) mod tests {
     };
     use attestor_shared::sandbox::eip191_digest;
     use attestor_shared::CloneAuthorization;
+    use axum::http::StatusCode;
     use attestor_shared::{
         AgentId, Config, IDataArtifact, IntelligentData, StageStatus, StorageRoot,
     };
@@ -363,6 +366,8 @@ pub(crate) mod tests {
             sandbox_app_id: None,
             sandbox_provider_addr: None,
             sandbox_serving_addr: None,
+            sandbox_broker: None,
+            storage_accounts: None,
             reputation_registry_addr: None,
             verified_feedback_addr: None,
             feedback_batcher_addr: None,
@@ -370,7 +375,10 @@ pub(crate) mod tests {
             standard_clone_authorizer_addr: None,
             tee_data_verifier_addr: None,
             console_enabled: true,
+            console_origins: vec![],
             secret_env_enabled: false,
+            pq_keys_enabled: false,
+            pq_data_keys_enabled: false,
 
             cli_latest: String::new(),
             cli_notes: String::new(),
@@ -454,7 +462,9 @@ pub(crate) mod tests {
             provisioned_at: None,
             container_record: None,
             provision_deadline: None,
-            last_provision_error: None,
+            provision_timeout_reason: None,
+            start_seen_at: None,
+            last_provision_error: None, last_provision_refusal: None,
             last_provision_error_at: None,
             container_status: None,
             settings: None,
@@ -481,6 +491,11 @@ pub(crate) mod tests {
             idempotency: Arc::new(InMemoryIdempotencyStore::new()),
             jobs: jobs.clone(),
             events: Arc::new(InMemoryEventBus::new()),
+            delegations: attestor_shared::auth::delegation_store::in_memory(),
+            ways: attestor_shared::mocks::deposit_only(),
+            sandbox_grantee: None,
+            storage: Arc::new(attestor_shared::agent_storage::NoStorage),
+            commits: attestor_shared::commits::InMemoryCommitStore::new(),
         };
         Setup {
             state,
@@ -609,6 +624,40 @@ pub(crate) mod tests {
                 assert_eq!(*new_seal_id, resp.0.seal_id);
             }
             other => panic!("expected Clone job, got {other:?}"),
+        }
+    }
+
+    /// A clone creates no sandbox. Where there are two ways to pay for one,
+    /// nobody has to have a deposit to make it.
+    #[tokio::test]
+    async fn only_where_there_is_no_other_way_a_clone_needs_a_deposit() {
+        use attestor_shared::broker_mocks::{account_way, MockBroker, MockProviders, BROKER_APP};
+        use attestor_shared::sandbox_ways::{InMemorySpentEnvelopes, SandboxWays};
+        for with_broker in [true, false] {
+            let mut s = make_setup();
+            let owner = PrivateKeySigner::random();
+            s.chain.set_owner_of(owner.address());
+            s.chain.set_sandbox_balance(alloy::primitives::U256::ZERO);
+            s.state.cfg.sandbox_serving_addr = Some(Address::repeat_byte(8));
+            s.state.cfg.sandbox_provider_addr = Some(Address::repeat_byte(9));
+            if with_broker {
+                s.state.ways = Arc::new(SandboxWays::new(
+                    s.state.sandbox.clone(),
+                    Some((
+                        BROKER_APP.into(),
+                        account_way(MockBroker::new(), MockProviders::new()),
+                    )),
+                    attestor_shared::broker::in_memory_placements(),
+                    InMemorySpentEnvelopes::new(),
+                ));
+            }
+            let req = signed_clone_req(&owner, "idem-1", s.source_agent_id, owner.address());
+            let answer = handle(axum::extract::State(s.state.clone()), axum::Json(req)).await;
+            if with_broker {
+                answer.expect("a clone creates no sandbox");
+            } else {
+                assert_eq!(answer.unwrap_err().code, "insufficient_sandbox_balance");
+            }
         }
     }
 
@@ -843,6 +892,47 @@ pub(crate) mod tests {
             .await
             .expect_err("intent signed under a rotated authorizer must be rejected");
         assert!(format!("{err:?}").contains("authorizer"), "got: {err:?}");
+        assert!(s.jobs.submitted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_array_owner_canonical_on_clone_is_refused_as_malformed_record() {
+        let s = make_setup();
+        let owner = PrivateKeySigner::random();
+        s.chain.set_owner_of(owner.address());
+        let target = Address::from([0xbb; 20]);
+        let mut req = signed_clone_req(&owner, "idem-array-1", s.source_agent_id, target);
+        let raw = r#"["AgenticID.Clone.v1"]"#.as_bytes();
+        req.owner_signed_message_b64 = Some(B64.encode(raw));
+        req.owner_signature = Some(Bytes::from(signer_sign(&owner, raw)));
+
+        let err = handle(axum::extract::State(s.state.clone()), axum::Json(req))
+            .await
+            .expect_err("a signed canonical is a JSON object, never an array");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "malformed_record", "{}", err.message);
+        assert!(s.jobs.submitted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_array_intent_canonical_on_contract_clone_is_refused_as_malformed_record() {
+        let s = make_setup();
+        let buyer = PrivateKeySigner::random();
+        s.chain.set_clone_authorizer(AUTHORIZER);
+        s.chain.set_can_clone_verdict(Some(true));
+        let mut req = contract_clone_req(&buyer, "idem-array-2", s.source_agent_id, b"purchase-1");
+        let raw = r#"["AgenticID.CloneContract.v1"]"#.as_bytes();
+        req.authorization = Some(CloneAuthorization::Contract {
+            intent_signature: Bytes::from(signer_sign(&buyer, raw)),
+            intent_signed_message_b64: B64.encode(raw),
+            auth_data: Bytes::copy_from_slice(b"purchase-1"),
+        });
+
+        let err = handle(axum::extract::State(s.state.clone()), axum::Json(req))
+            .await
+            .expect_err("a signed canonical is a JSON object, never an array");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "malformed_record", "{}", err.message);
         assert!(s.jobs.submitted.lock().unwrap().is_empty());
     }
 }

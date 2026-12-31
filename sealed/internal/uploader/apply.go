@@ -3,13 +3,13 @@ package uploader
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
+	"errors"
 	"fmt"
+	"slices"
 
 	"seal-verify/internal/chain"
 	"seal-verify/internal/dataplane"
-	"seal-verify/internal/framework"
+	"seal-verify/internal/hybridkem"
 	"seal-verify/internal/logger"
 )
 
@@ -60,151 +60,201 @@ func (u *Uploader) Apply(ctx context.Context, plaintexts map[string][]byte) erro
 // merged content and the record of what it merged together). The caller
 // keeps it from running beside another Apply (watcher.Exclusive).
 func (u *Uploader) ApplyWith(ctx context.Context, plaintexts map[string][]byte, up *UpstreamCommit) error {
-	chainEntries, err := u.chain.IntelligentDatasOf(ctx, u.tokenID)
-	if err != nil {
-		return fmt.Errorf("uploader.Apply: read chain entries: %w", err)
-	}
-	chainSealedKeys, err := u.chain.SealedKeysOf(ctx, u.tokenID)
-	if err != nil {
-		return fmt.Errorf("uploader.Apply: read sealedKeysOf: %w", err)
-	}
+	return u.apply(ctx, func() map[string][]byte { return plaintexts }, up, applyMode{})
+}
 
-	// Lock every declared role for the duration so a concurrent Apply
-	// (e.g. a future caller besides the watcher tick) can't race.
+func (u *Uploader) HandInLast(ctx context.Context, read func() map[string][]byte) error {
+	return u.apply(ctx, read, nil, applyMode{last: true})
+}
+
+type Version struct {
+	Data    string `json:"data"`
+	Content string `json:"content"`
+}
+
+func (u *Uploader) OnHandIn(f func(changes map[string]Version)) { u.handingIn = f }
+
+func (u *Uploader) OnLanded(f func(role string, v Version)) { u.onLanded = f }
+
+func (u *Uploader) OnOpen(f func(open bool)) { u.onOpen = f }
+
+func (u *Uploader) EarlierMayBeOpen() {
+	u.earlier = true
+	u.noteOpen()
+}
+
+func (u *Uploader) Remember(versions map[string][]Version) {
+	for role, list := range versions {
+		for _, v := range list {
+			u.own(v.outcomeOf(role))
+		}
+	}
+}
+
+// applyMode: last is the commit of a container told to stop; with rekey every
+// role with an ECIES data key moves to a new one in the same update (rekey.go).
+type applyMode struct {
+	last, rekey bool
+	holder      string
+}
+
+// outcome: contentHash is the role's content as the watcher reads it, onChain
+// the content as the next boot reads it from the chain. They differ while a
+// file is over its size limit: the chain then keeps its committed version.
+type outcome struct {
+	role        string
+	contentHash string
+	onChain     string
+	dataHash    string // 0x... when on chain after this tx; "" when role was dropped
+}
+
+func (o outcome) version() Version { return Version{Data: o.dataHash, Content: o.onChain} }
+
+func (v Version) outcomeOf(role string) outcome {
+	return outcome{role: role, contentHash: v.Content, onChain: v.Content, dataHash: v.Data}
+}
+
+func (u *Uploader) readChain(ctx context.Context) (st chainState, err error) {
+	for range 3 {
+		if st.entries, err = u.chain.IntelligentDatasOf(ctx, u.tokenID); err != nil {
+			return st, fmt.Errorf("read chain entries: %w", err)
+		}
+		if st.keys, err = u.chain.SealedKeysOf(ctx, u.tokenID); err != nil {
+			return st, fmt.Errorf("read sealedKeysOf: %w", err)
+		}
+		if err = st.whole(); err == nil {
+			return st, nil
+		}
+	}
+	return st, err
+}
+
+const MostVersions = 64
+
+func (u *Uploader) owned(role, dataHash string) int {
+	return slices.IndexFunc(u.versions[role], func(v outcome) bool { return v.dataHash == dataHash })
+}
+
+func (u *Uploader) own(o outcome) {
+	if o.dataHash == "" {
+		return
+	}
+	list := slices.DeleteFunc(u.versions[o.role], func(v outcome) bool { return v.dataHash == o.dataHash })
+	list = append(list, o)
+	u.versions[o.role] = list[max(0, len(list)-MostVersions):]
+}
+
+func (u *Uploader) record(o outcome) {
+	u.agent.RecordChainUpload(o.role, o.contentHash, o.dataHash)
+	if u.onLanded != nil {
+		u.onLanded(o.role, o.version())
+	}
+}
+
+func (u *Uploader) catchUp(entries []chain.IntelligentData) {
 	for _, r := range u.adapter.Roles() {
-		lock := u.lockFor(r.Name)
-		lock.Lock()
-		defer lock.Unlock()
-	}
-
-	type outcome struct {
-		role        string
-		contentHash string
-		dataHash    string // 0x... when on chain after this tx; "" when role was dropped
-	}
-	var outcomes []outcome
-
-	newEntries := make([]chain.IntelligentData, 0, len(u.adapter.Roles()))
-	newSealedKeys := make([][]byte, 0, len(u.adapter.Roles()))
-
-	for _, r := range u.adapter.Roles() {
-		plaintext, ok := plaintexts[r.Name]
-		if !ok {
-			// Caller didn't compute plaintext for this role (EvolutionFor
-			// likely failed this tick). Conservatively preserve chain
-			// entry if it exists — otherwise omit.
-			if chainEntry := findChainEntry(chainEntries, r.Name); chainEntry != nil {
-				sk, ok := chainSealedKeys[chainEntry.DataHash]
-				if !ok {
-					return fmt.Errorf("uploader.Apply: role %q has iData but no sealedKey", r.Name)
-				}
-				newEntries = append(newEntries, *chainEntry)
-				newSealedKeys = append(newSealedKeys, sk)
-			}
+		e := findChainEntry(entries, r.Name)
+		if e == nil || u.known(r.Name, e) {
 			continue
 		}
+		i := u.owned(r.Name, rootHexOf(*e))
+		if i < 0 {
+			continue
+		}
+		logger.Logf("uploader: %s on chain is a version this container handed in earlier (%s); going on from there", r.Name, rootHexOf(*e))
+		u.record(u.versions[r.Name][i])
+	}
+}
 
-		contentSum := sha256.Sum256(plaintext)
-		contentHashHex := hex.EncodeToString(contentSum[:])
-		defaultSum := sha256.Sum256(u.adapter.Defaults(r.Name))
-		isDefault := contentSum == defaultSum
-
-		chainEntry := findChainEntry(chainEntries, r.Name)
-		cachedChainHash := u.agent.ChainEntry(r.Name).ContentHash
-
-		switch {
-		case isDefault:
-			// §16.10: defaults plaintext → no chain entry. Omit. If chain
-			// did have it, the omission drops it on the next chain.Update.
-			if chainEntry != nil {
-				outcomes = append(outcomes, outcome{r.Name, contentHashHex, ""})
-			}
-
-		case chainEntry != nil && cachedChainHash == contentHashHex:
-			// In sync with chain. Reuse the existing entry verbatim — no
-			// new encryption, no new storage upload, sealedKey unchanged.
-			sk, ok := chainSealedKeys[chainEntry.DataHash]
-			if !ok {
-				return fmt.Errorf("uploader.Apply: role %q has iData but no sealedKey", r.Name)
-			}
-			newEntries = append(newEntries, *chainEntry)
-			newSealedKeys = append(newSealedKeys, sk)
-
-		default:
-			// Diverged from chain. Encrypt + upload + build fresh entry,
-			// unless an earlier attempt that did not reach the chain built
-			// it already for this plaintext (pending.go).
-			dataKey, sealedKey, err := u.resolveKey(r.Name, chainEntry, chainSealedKeys)
-			if err != nil {
-				return err
-			}
-			basis := basisOf(chainEntry)
-			kid := keyID(dataKey)
-			leaf := u.shapeOf(r.Name) != framework.DirectoryManifest
-			newEntry, reused := u.pending.leaf(r.Name, basis, contentHashHex)
-			if reused {
-				logger.Logf("uploader.Apply: %s reuses the blob an earlier attempt uploaded (0x%x)", r.Name, newEntry.DataHash)
-			} else if e, ok := u.uploaded.whole(r.Name, kid, contentHashHex); ok && leaf {
-				// This content was uploaded before in this boot (uploaded.go).
-				newEntry, reused = e, true
-				logger.Logf("uploader.Apply: %s reuses the blob uploaded earlier for this content (0x%x)", r.Name, newEntry.DataHash)
-			}
-			if !reused {
-				if leaf {
-					newEntry, err = u.pushLeaf(ctx, r.Name, plaintext, dataKey)
-				} else {
-					newEntry, err = u.pushManifest(ctx, r.Name, plaintext, dataKey, chainEntry, basis)
-				}
-				if err != nil {
-					return err
-				}
-				if chainEntry == nil || newEntry.DataHash != chainEntry.DataHash {
-					u.pending.keepLeaf(r.Name, basis, contentHashHex, newEntry)
-				}
-				if leaf {
-					u.uploaded.keepWhole(r.Name, kid, contentHashHex, newEntry)
-				}
-			}
-			newEntries = append(newEntries, newEntry)
-			newSealedKeys = append(newSealedKeys, sealedKey)
-			outcomes = append(outcomes, outcome{
-				role:        r.Name,
-				contentHash: contentHashHex,
-				dataHash:    "0x" + hex.EncodeToString(newEntry.DataHash[:]),
-			})
+func (u *Uploader) save(ctx context.Context, read func() map[string][]byte, up *UpstreamCommit, mode applyMode) (err error) {
+	u.isMoved = true
+	defer func() {
+		if err != nil && u.open != nil && !errors.Is(err, ErrUnsettled) {
+			err = fmt.Errorf("%w; %w", err, ErrUnsettled)
+		}
+	}()
+	asked, over := false, false
+	if mode.last && (u.earlier || u.open != nil && !u.open.commit.Last) {
+		open, err := u.mayHandIn(ctx, true)
+		if err != nil {
+			return err
+		}
+		asked, over, u.aside, u.earlier = true, !open, open, !open
+		u.setOpen(nil)
+	}
+	if u.open != nil {
+		if err := u.settle(ctx); err != nil {
+			return err
 		}
 	}
-
-	// The upstream record goes through as it is, or as up replaces it.
-	upEntry, upSealedKey, err := u.upstreamEntry(ctx, up, chainEntries, chainSealedKeys)
+	st, err := u.readChain(ctx)
+	if err != nil {
+		return fmt.Errorf("uploader.Apply: %w", err)
+	}
+	u.isMoved = anyOnV2(st.entries)
+	u.catchUp(st.entries)
+	if over {
+		u.forgetEarlier()
+	}
+	if up != nil {
+		u.CarryUpstream(up)
+	} else if up = u.carried(findChainEntry(st.entries, UpstreamRole)); up != nil {
+		logger.Logf("uploader.Apply: carrying the upstream record of merge %s, whose own commit has not been seen on chain", up.Merge)
+	}
+	mode.rekey = mode.rekey || u.movesAndRekeys(st.entries)
+	p, err := u.prepare(ctx, read(), up, st, mode, asked)
 	if err != nil {
 		return err
 	}
-	if upEntry != nil {
-		newEntries = append(newEntries, *upEntry)
-		newSealedKeys = append(newSealedKeys, upSealedKey)
+	tell := u.mustTell()
+	if !p.Send && !tell {
+		u.nothingToSend(p)
+		return p.waits()
+	}
+
+	var outcomes []outcome
+	var record *keptRecord
+	newEntries := make([]chain.IntelligentData, 0, len(p.works))
+	newSealedKeys := make([][]byte, 0, len(p.works))
+	for _, w := range p.works {
+		if w.build == nil {
+			continue
+		}
+		if err := u.push(ctx, w); err != nil {
+			if err = u.staysAsItIs(w, st, err); err != nil {
+				return err
+			}
+		}
+	}
+	if p.count(st); !p.Send {
+		if !tell {
+			u.nothingToSend(p)
+			return p.waits()
+		}
+		p.inTheOrderOf(st.entries)
+	}
+	for _, w := range p.works {
+		if w.entry != nil {
+			newEntries = append(newEntries, *w.entry)
+			newSealedKeys = append(newSealedKeys, w.sealed)
+			if w.up != nil {
+				record = recordOf(*w.entry, w.up)
+			}
+		}
+		if w.records {
+			o := w.outcome()
+			outcomes = append(outcomes, o)
+			u.own(o)
+		}
 	}
 
 	// Any other chain entry whose role isn't declared in adapter.Roles() is
 	// naturally absent from newEntries (the loop above never visits it).
 	// Log the drops so the audit trail is legible.
-	for _, e := range chainEntries {
-		role := roleOf(e.DataDescription)
-		if !u.isDeclared(role) && role != UpstreamRole {
+	for _, e := range st.entries {
+		if role := roleOf(e.DataDescription); !u.keeps(role) {
 			logger.Logf("uploader.Apply: dropping legacy chain role %q", role)
 		}
-	}
-
-	// Skip the tx if computed state equals current chain state. A role that
-	// drifted only in form (a manifest whose held entries resolve to exactly
-	// what is committed: pushManifest then returns the chain entry itself)
-	// is still recorded, so its new plaintext hash counts as in sync and the
-	// next tick does not resolve it again.
-	if entriesEqual(newEntries, chainEntries) {
-		for _, o := range outcomes {
-			u.agent.RecordChainUpload(o.role, o.contentHash, o.dataHash)
-		}
-		return nil
 	}
 
 	if u.commitGate != nil {
@@ -216,20 +266,72 @@ func (u *Uploader) ApplyWith(ctx context.Context, plaintexts map[string][]byte, 
 			return fmt.Errorf("uploader.Apply: %w", err)
 		}
 	}
+	u.keyGas = keyGasOf(newSealedKeys, st.keys)
 	logger.Logf("uploader.Apply: submitting wholesale update tx (%d entries, %d state changes)",
 		len(newEntries), len(outcomes))
-	if _, err = u.chain.Update(ctx, u.tokenID, newEntries, newSealedKeys, u.agentSealPriv); err != nil {
-		return fmt.Errorf("uploader.Apply: chain.Update: %w", err)
+	if err := u.handIn(ctx, &handedIn{
+		commit:   Commit{AgentID: u.tokenID, Base: st.entries, Block: u.readFrom(), Entries: newEntries, SealedKeys: newSealedKeys, Last: mode.last},
+		outcomes: outcomes,
+		doubts:   p.doubts,
+		record:   record,
+	}); err != nil {
+		return err
 	}
-	// Everything kept for a retry is on chain now.
-	u.pending.reset()
+	return p.waits()
+}
 
-	// Sync chainSnapshot for every role whose state changed (added,
-	// rebuilt, or dropped).
-	for _, o := range outcomes {
-		u.agent.RecordChainUpload(o.role, o.contentHash, o.dataHash)
+func (u *Uploader) prepare(ctx context.Context, plaintexts map[string][]byte, up *UpstreamCommit, st chainState, mode applyMode, asked bool) (*plan, error) {
+	lost := map[string]bool{}
+	for {
+		p, err := u.decide(ctx, plaintexts, up, st, mode, lost)
+		if err != nil {
+			return nil, fmt.Errorf("uploader.Apply: %w", err)
+		}
+		if !p.Send && p.copies == 0 && !u.mustTell() {
+			return p, nil
+		}
+		if u.committer != nil && !asked {
+			if _, err := u.mayHandIn(ctx, mode.last); err != nil {
+				return nil, err
+			}
+			asked = true
+		}
+		if err := u.fits(p.Bytes); err != nil {
+			return nil, fmt.Errorf("uploader.Apply: %w", err)
+		}
+		role, err := u.bring(ctx, p)
+		if err != nil {
+			return nil, fmt.Errorf("uploader.Apply: %w", err)
+		}
+		if role == "" {
+			return p, nil
+		}
+		if lost[role] {
+			return nil, fmt.Errorf("uploader.Apply: the files of %s cannot be brought into the agent's own storage account", role)
+		}
+		lost[role] = true
 	}
-	return nil
+}
+
+// nothingToSend records that the chain is in sync. A role that drifted only
+// in form (a manifest whose held entries resolve to exactly what is
+// committed) is recorded too, so its new plaintext hash counts as in sync and
+// the next tick does not resolve it again.
+func (u *Uploader) nothingToSend(p *plan) {
+	u.heldBack.Store(false)
+	for _, w := range p.works {
+		for _, c := range w.copies {
+			if hash, err := hashOf(c.RootHash); err == nil {
+				delete(u.loose, hash)
+			}
+		}
+		if w.records {
+			o := w.outcome()
+			u.own(o)
+			u.record(o)
+		}
+	}
+	u.allIsHere(p.doubts)
 }
 
 // resolveKey decides whether to reuse the chain entry's existing data_key
@@ -245,27 +347,40 @@ func (u *Uploader) resolveKey(
 	if chainEntry != nil {
 		sealedKey, ok := chainSealedKeys[chainEntry.DataHash]
 		if !ok {
-			return nil, nil, fmt.Errorf("uploader.Apply: chain inconsistency (no sealedKey for existing iData)")
+			return nil, nil, fmt.Errorf("chain inconsistency (no sealedKey for existing iData)")
 		}
-		dataKey, err := dataplane.UnsealDataKey(sealedKey, u.agentSealPriv)
+		dataKey, err := dataplane.OpenDataKey(sealedKey, u.agentSealPriv, u.agentKEM)
 		if err != nil {
-			return nil, nil, fmt.Errorf("uploader.Apply: unseal data_key: %w", err)
+			return nil, nil, fmt.Errorf("unseal data_key: %w", err)
 		}
 		return dataKey, sealedKey, nil
 	}
-	if k, ok := u.pending.key(role); ok {
-		return k.dataKey, k.sealedKey, nil
+	k, err := u.newKey(role)
+	return k.dataKey, k.sealedKey, err
+}
+
+// newKey returns the data key kept under name (a role, or a role's move to a
+// new key: rekeyOf), minting and sealing it the first time.
+func (u *Uploader) newKey(name string) (pendingKey, error) {
+	if k, ok := u.pending.key(name); ok {
+		return k, nil
 	}
 	dataKey, err := dataplane.NewDataKey()
 	if err != nil {
-		return nil, nil, fmt.Errorf("uploader.Apply: new data_key: %w", err)
+		return pendingKey{}, fmt.Errorf("new data_key: %w", err)
 	}
-	sealedKey, err := dataplane.SealDataKey(dataKey, u.agentSealPub)
+	var sealedKey []byte
+	if u.sealsHybrid() {
+		sealedKey, err = hybridkem.Seal(u.agentSealPub, u.agentKEM.Public(), hybridkem.ContextDataKey, dataKey)
+	} else { // LEGACY(ecies-data-key)
+		sealedKey, err = dataplane.SealDataKey(dataKey, u.agentSealPub)
+	}
 	if err != nil {
-		return nil, nil, fmt.Errorf("uploader.Apply: seal data_key: %w", err)
+		return pendingKey{}, fmt.Errorf("seal data_key: %w", err)
 	}
-	u.pending.keepKey(role, pendingKey{dataKey: dataKey, sealedKey: sealedKey})
-	return dataKey, sealedKey, nil
+	k := pendingKey{dataKey: dataKey, sealedKey: sealedKey}
+	u.pending.keepKey(name, k)
+	return k, nil
 }
 
 // isDeclared returns true if role is one of adapter.Roles().

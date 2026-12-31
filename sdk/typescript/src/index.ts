@@ -27,12 +27,44 @@ if (typeof (globalThis as { fetch?: unknown }).fetch !== 'function') {
 
 // ── Facade + namespaces ──
 export { AgenticID as AgentDNA, AgenticID, AgentApi, AdminApi, ReputationApi } from './AgenticID';
+export type { DelegationsApi, SandboxPlacement } from './AgenticID';
 export type { ContainerStatus, DeployAccepted, WaitLevel, ModelKeyLifecycleOpts } from './AgenticID';
+export { SandboxSellerError, AccountRefusedError } from './SandboxSeller';
+export {
+  AgentStorageError, StorageCardMissingError, StorageCardRefusedError, StorageRefusedError,
+  STORAGE_AUTH_DOMAIN, STORAGE_STATES, storageAuthMessage, storageOfRow, agentStorageOf,
+} from './AgentStorage';
+export type { AgentStorageStatus, StorageCallOpts, StorageConfig, StorageOffer, CardState, StorageRowOfDeployment } from './AgentStorage';
+export { sandboxOffer, SandboxOfferError } from './SandboxOffer';
+export type { SandboxOffer } from './SandboxOffer';
+export type { SandboxAccount } from './SandboxAccount';
+export { StopRefusedError, RequestRefusedError } from './AgenticID';
+export type { LastRefused } from './AgenticID';
+export type { SandboxPayFrom, SandboxBrokerConfig, AttestorPublicConfig } from './context';
 export { fetchReleases, releaseNoticeOf, agentMigrationOf } from './Releases';
 export type { ReleaseNotice, ReleaseMigration, AgentMigration, MigrationState } from './Releases';
 export { makeAgentClient } from './AgentClient';
+export {
+  sandboxCanonical,
+  sandboxGrantBody,
+  sandboxGrantRequest,
+  sandboxGrantStatus,
+  ensureSandboxGrant,
+  SandboxGrantUnavailableError,
+  SandboxGrantMissingError,
+  SandboxGrantSupersededError,
+  SandboxGrantUnknownError,
+  GRANT_RELAY_TIMEOUT_MS,
+  GRANT_STATUS_RETRY_DELAY_MS,
+  GRANT_STATUS_ATTEMPTS,
+} from './SandboxGrant';
 export type {
-  AgentClient, AgentServiceEntry, AgentRoute, ChatMessage, ChatCompletion, AgentTask,
+  SandboxGrantInfo, SandboxGrantStatus, SandboxCanonicalInput, SandboxEnvelope,
+  EnsureSandboxGrantOptions, EnsureSandboxGrantResult, GrantSigner,
+} from './SandboxGrant';
+export type { KnownAgent } from './AgenticID';
+export type {
+  AgentClient, AgentIdentity, AgentServiceEntry, AgentRoute, ChatMessage, ChatCompletion, AgentTask,
   AgentActivityInfo, AgentActivityStop, AgentActivityDetail, AgentStep, AgentStepText, AgentStepToolCall, AgentTurnSteps, AgentCommandOutput, HarnessTaskSteps, SkillProposal, SkillProposalState, SkillProposalSummary, AgentTaskInfo, AgentTaskStop, AgentInbox, AgentInboxMessage, AgentSchedule, AgentEvent,
   ChatImage, ChatNotice, UploadedFile, SteerResult, AgentSession, AgentSessionMessage, AgentSessionMessages, SessionPromptResult, HarnessTask, HarnessTaskState, HarnessTaskRecord, HarnessTaskSummary, HarnessTaskFeedEvent, CreateTaskOptions, TaskInputResult, SteerState, AgentFile, AgentFileDir,
 } from './AgentClient';
@@ -41,6 +73,9 @@ export { AGENT_FRAMEWORK, defaultIData, DEFAULT_PERSONA_INFERENCE, deploymentFac
 export type { DeploymentFacts } from './AttestorClient';
 export type { DefaultIDataParams } from './AttestorClient';
 export type { AgenticIDConfig as AgentDNAConfig, AgenticIDConfig, CredentialMarkRecord } from './context';
+export {
+  AgentOutOfScopeError, MissingPermissionError, OwnerWalletRequiredError, recordHeaders, requireDelegatedAgent, requireDelegatedPermission,
+} from './context';
 
 // ── Namespace implementation classes (advanced / typing) ──
 export { SandboxClient } from './SandboxClient';
@@ -51,6 +86,41 @@ export { AttestorClient, CLONE_DOMAIN, CLONE_CONTRACT_DOMAIN, DEPLOY_DOMAIN, b64
 export type { CloneParams, DeployParams, IDataInput, DeployCloneResponse } from './AttestorClient';
 export { OPERATOR_DOMAIN, OperatorConflictError, OperatorCheckpointSupersededError } from './Operators';
 export type { OperatorState, OperatorOptions, OperatorCheckpoint, RuntimeBinding } from './Operators';
+export {
+  DELEGATION_DOMAIN_NAME,
+  DELEGATION_DOMAIN_VERSION,
+  DELEGATION_KINDS,
+  DELEGATION_REFUSALS,
+  DELEGATION_RECORD_HEADER,
+  DELEGATION_SIGNATURE_HEADER,
+  DELEGATION_REVOKE_TAG,
+  DELEGATION_LIST_TAG,
+  SESSION_MAX_SECONDS,
+  SESSION_PRESET,
+  OPERATOR_ALLOWED,
+  DELEGATION_PERMISSIONS,
+  isDelegationPermission,
+  SEALED_TAG_PERMISSIONS,
+  ISSUED_AT_MAX_FUTURE_SECONDS,
+  RECORD_TIMESTAMP_MAX,
+  delegationTypedData,
+  delegationTypes,
+  delegationDigest,
+  parseDelegationRecord,
+  parseDelegationRecordB64,
+  delegationRecordWireB64,
+  delegationHeaders,
+  listedDelegationOf,
+  checkDelegation,
+  checkDelegationRules, DELEGATION_REVOKE_ALL_TAG,
+  verifyDelegationSignature,
+} from './Delegations';
+export type {
+  DelegationCutoffs, DelegationRecord, DelegationDomain, DelegationKind, DelegationRefusal, DelegationVerdict, ListedDelegation,
+} from './Delegations';
+export * from './DelegationLogin';
+export { createOperatorRecord, registerDelegation } from './DelegationRecords';
+export type { CreateOperatorRecordOptions, IssuedDelegation, RecordSigner } from './DelegationRecords';
 // Sealed secret env (issue #166): the inference key sealed to the agent's
 // agentSeal key instead of riding the signed envelope in clear.
 export { SECRET_ENV_SCHEME, SECRET_ENV_VAR, SecretEnvRefusedError, sealSecretEnv } from './secretEnv';
@@ -87,8 +157,12 @@ export {
   MAX_WEB_LOGIN_SITES,
   CREDENTIALS_DOMAIN_NAME,
   CREDENTIALS_DOMAIN_VERSION,
+  CREDENTIAL_SETS_WALLET_MESSAGE,
 } from './Credentials';
 export type {
+  CredentialSetSigner,
+  CredentialWriteOpts,
+  AppliedSet,
   CredentialSigner,
   CredentialMCP,
   CredentialBrowser,

@@ -1,12 +1,12 @@
 //! POST /deploy — accept a deploy request, reserve sealId, enqueue worker job.
 
-use crate::error::{ApiError, ApiResult};
+use crate::error::{signed_canonical_or, ApiError, ApiResult};
 use crate::state::AppState;
 use alloy::primitives::Address;
 use attestor_shared::{
     auth::deploy::verify_deploy_signature,
     derive_phase,
-    sandbox::{check_owner_env, verify_envelope},
+    sandbox::{check_owner_env, verify_envelope, CanonicalSignedMessage},
     CryptoModule, DeployRequest, DeployResponse, Deployment, DeploymentPhase, JobPayload,
     SandboxEnvelope, StageStatus, WsEvent,
 };
@@ -31,25 +31,33 @@ pub async fn handle(
     // nothing and reads only the framework the agent runs on for its
     // deployment row (whether the content boots is sealed's contract — see
     // i_data_validate). Everything else in i_data is opaque owner content.
-    let framework =
-        attestor_shared::i_data_validate::deploy_framework(&req.i_data, &state.cfg.framework_names())
-            .map_err(ApiError::bad_request)?;
+    attestor_shared::i_data_validate::few_enough(&req.i_data).map_err(ApiError::bad_request)?;
+    let framework = attestor_shared::i_data_validate::deploy_framework(
+        &req.i_data,
+        &state.cfg.framework_names(),
+    )
+    .map_err(ApiError::bad_request)?;
 
     // Owner authorization: verify EIP-191 signature over the canonical
     // deploy payload AND that every outer field matches what was signed.
     // Rejects both "forged signer" and "tampered-after-sign" attacks.
     verify_deploy_signature(&req, state.crypto.as_ref())
-        .map_err(|e| ApiError::bad_request(format!("owner_signature: {e}")))?;
+        .map_err(|e| signed_canonical_or(e, "owner_signature", ApiError::bad_request))?;
 
-    // Preflight the owner's two prerequisites (trust-roots ack + prepaid
-    // sandbox balance) HERE, with request context — otherwise the failure
-    // surfaces minutes later as an async worker 402 nobody can attribute.
-    if req.sandbox_envelope.is_some() {
-        super::preflight::check_owner_ready(&state, req.owner).await?;
-    } else {
-        // Mint-only owners may delegate compute to an operator later. They
-        // acknowledge trust roots without funding a sandbox account.
-        super::preflight::check_owner_trust_ready(&state, req.owner).await?;
+    // Sent again, it is answered with what the first one made, whatever has
+    // changed since: its envelope is used by now, and the first one's sandbox
+    // may have spent the balance.
+    if let Some(existing) = state.idempotency.get(&req.idempotency_key).await? {
+        return already_deployed(&state, &req.idempotency_key, existing).await;
+    }
+
+    // Preflight what the owner needs to pay for the sandbox HERE, with request
+    // context — otherwise the failure surfaces minutes later as an async
+    // worker 402 nobody can attribute. A mint without a sandbox needs nothing:
+    // whoever brings the agent online later is asked then.
+    if let Some(env) = &req.sandbox_envelope {
+        let way = super::ways::way_named(&state, env).await?;
+        super::preflight::check_payer_ready(&state, req.owner, way).await?;
     }
 
     tracing::info!(owner = %req.owner, key = %req.idempotency_key, n_idata = req.i_data.len(), framework = %framework, "deploy request");
@@ -59,12 +67,17 @@ pub async fn handle(
     //    Optional: absent = mint-only deploy (no container provisioned; the
     //    agent lands Offline and is brought online later via /start).
     if let Some(env) = &req.sandbox_envelope {
-        check_sandbox_envelope(
+        let signed = check_sandbox_envelope(
             env,
             req.owner,
             state.crypto.as_ref(),
             Utc::now().timestamp(),
         )?;
+        state
+            .ways
+            .check_create(env, &signed)
+            .await
+            .map_err(super::ways::refused)?;
     }
 
     // generate sealId + agentSeal
@@ -78,18 +91,7 @@ pub async fn handle(
         .try_reserve(&req.idempotency_key, seal_id)
         .await?
     {
-        // already deployed — return prior sealId
-        tracing::info!(key = %req.idempotency_key, "idempotency hit");
-        let d = state
-            .deployments
-            .get(existing)
-            .await?
-            .ok_or_else(|| ApiError::internal("idempotency points to missing deployment"))?;
-        return Ok(Json(DeployResponse {
-            seal_id: d.seal_id,
-            agent_seal_addr: d.agent_seal_addr,
-            subscribe_url: subscribe_url(&state, d.seal_id),
-        }));
+        return already_deployed(&state, &req.idempotency_key, existing).await;
     }
 
     // insert deployment row (all stages NotStarted). `agent_card` starts
@@ -118,7 +120,9 @@ pub async fn handle(
         provisioned_at: None,
         container_record: None,
         provision_deadline: None,
-        last_provision_error: None,
+        provision_timeout_reason: None,
+        start_seen_at: None,
+        last_provision_error: None, last_provision_refusal: None,
         last_provision_error_at: None,
         container_status: None,
         settings: None,
@@ -169,6 +173,25 @@ pub async fn handle(
     }))
 }
 
+/// The answer to a deploy whose key is taken: the agent the first one made.
+async fn already_deployed(
+    state: &AppState,
+    key: &str,
+    existing: attestor_shared::SealId,
+) -> ApiResult<Json<DeployResponse>> {
+    tracing::info!(%key, "idempotency hit");
+    let d = state
+        .deployments
+        .get(existing)
+        .await?
+        .ok_or_else(|| ApiError::internal("idempotency points to missing deployment"))?;
+    Ok(Json(DeployResponse {
+        seal_id: d.seal_id,
+        agent_seal_addr: d.agent_seal_addr,
+        subscribe_url: subscribe_url(state, d.seal_id),
+    }))
+}
+
 /// The edge checks on a deploy's sandbox envelope: signed by the deploy
 /// owner, a `create` for no existing resource, not expired, and an `env`
 /// that carries only the inference key (`check_owner_env`).
@@ -177,14 +200,14 @@ fn check_sandbox_envelope(
     owner: Address,
     crypto: &dyn CryptoModule,
     now_secs: i64,
-) -> ApiResult<()> {
+) -> ApiResult<CanonicalSignedMessage> {
     if env.wallet_address != owner {
         return Err(ApiError::bad_request(
             "sandbox envelope signer must match deploy owner",
         ));
     }
     let canonical = verify_envelope(env, crypto)
-        .map_err(|e| ApiError::bad_request(format!("sandbox envelope: {e}")))?;
+        .map_err(|e| signed_canonical_or(e, "sandbox envelope", ApiError::bad_request))?;
     if canonical.action != "create" {
         return Err(ApiError::bad_request(format!(
             "sandbox envelope action must be 'create', got {}",
@@ -206,7 +229,7 @@ fn check_sandbox_envelope(
     // when the job reaches the sandbox create.
     check_owner_env(&canonical.payload)
         .map_err(|e| ApiError::bad_request(format!("sandbox envelope: {e}")))?;
-    Ok(())
+    Ok(canonical)
 }
 
 fn subscribe_url(state: &AppState, seal_id: attestor_shared::SealId) -> String {
@@ -221,7 +244,7 @@ fn subscribe_url(state: &AppState, seal_id: attestor_shared::SealId) -> String {
 mod tests {
     use super::*;
     use attestor_shared::crypto::RealCrypto;
-    use attestor_shared::mocks::signed_envelope_with_payload;
+    use attestor_shared::mocks::{signed_envelope_raw_bytes, signed_envelope_with_payload};
     use axum::http::StatusCode;
 
     const OWNER_PRIV: [u8; 32] = [0x11; 32];
@@ -254,5 +277,73 @@ mod tests {
                 err.message
             );
         }
+    }
+
+    #[test]
+    fn an_array_sandbox_envelope_canonical_is_refused_as_malformed_record() {
+        let crypto = RealCrypto::new_for_test([0u8; 32]);
+        let raw = br#"["create"]"#;
+        let env = signed_envelope_raw_bytes(&OWNER_PRIV, raw.as_slice());
+        let err = check_sandbox_envelope(&env, env.wallet_address, &crypto, 0)
+            .expect_err("a signed canonical is a JSON object, never an array");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "malformed_record", "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn a_deploy_with_too_many_entries_is_refused_at_the_edge() {
+        let entry = attestor_shared::IDataInput {
+            role: "persona".into(),
+            plaintext: serde_json::json!({}),
+            extra: Default::default(),
+        };
+        let env = attestor_shared::mocks::signed_envelope_raw_bytes(&OWNER_PRIV, b"{}");
+        for (entries, says) in [(8, false), (9, true)] {
+            let req = attestor_shared::DeployRequest {
+                idempotency_key: "idem-many".into(),
+                owner: env.wallet_address,
+                owner_signature: env.wallet_signature.clone(),
+                owner_signed_message_b64: env.signed_message_b64.clone(),
+                name: "n".into(),
+                description: "d".into(),
+                image: None,
+                i_data: vec![entry.clone(); entries],
+                sandbox_envelope: None,
+                await_credentials: false,
+            };
+            let state = crate::state::state_for_tests();
+            let err = handle(axum::extract::State(state), axum::Json(req))
+                .await
+                .expect_err("the signature is of something else");
+            assert_eq!(err.status, StatusCode::BAD_REQUEST);
+            assert_eq!(err.message.contains("8 at the most"), says, "{}", err.message);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_array_owner_canonical_on_deploy_is_refused_as_malformed_record() {
+        let state = crate::state::state_for_tests();
+        let raw = br#"["AgenticID.Deploy.v1"]"#;
+        let env = attestor_shared::mocks::signed_envelope_raw_bytes(&OWNER_PRIV, raw.as_slice());
+        let req = attestor_shared::DeployRequest {
+            idempotency_key: "idem-array".into(),
+            owner: env.wallet_address,
+            owner_signature: env.wallet_signature.clone(),
+            owner_signed_message_b64: env.signed_message_b64.clone(),
+            name: "n".into(),
+            description: "d".into(),
+            image: None,
+            i_data: vec![],
+            sandbox_envelope: None,
+            await_credentials: false,
+        };
+        let err = handle(
+            axum::extract::State(state),
+            axum::Json(req),
+        )
+        .await
+        .expect_err("a signed canonical is a JSON object, never an array");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "malformed_record", "{}", err.message);
     }
 }

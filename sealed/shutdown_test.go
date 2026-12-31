@@ -128,10 +128,13 @@ func (f *stopFakes) Done() <-chan struct{} { return f.done }
 type stopManagerFake struct{ f *stopFakes }
 
 func (m stopManagerFake) Stop(context.Context) { m.f.record("manager.Stop") }
+func (m stopManagerFake) StopWithin(_ context.Context, d time.Duration) {
+	m.f.record("manager.Stop within " + d.String())
+}
 
 func TestStopAgentOrder(t *testing.T) {
 	f := newStopFakes()
-	stopAgent(context.Background(), f, stopManagerFake{f})
+	stopAgent(context.Background(), f, stopManagerFake{f}, 0)
 	want := []string{"watcher.Stop", "manager.Stop"}
 	if got := f.recorded(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("order %v, want %v", got, want)
@@ -148,7 +151,7 @@ func TestStopAgentWaitsForTheTickUnderWay(t *testing.T) {
 	f := newStopFakes()
 	returned := make(chan struct{})
 	go func() {
-		stopAgent(context.Background(), watcherBusy{f}, stopManagerFake{f})
+		stopAgent(context.Background(), watcherBusy{f}, stopManagerFake{f}, 0)
 		close(returned)
 	}()
 	deadline := time.Now().Add(2 * time.Second)
@@ -176,7 +179,7 @@ func TestStopAgentGivesUpOnAStuckTick(t *testing.T) {
 	f := newStopFakes()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
-	stopAgent(ctx, watcherBusy{f}, stopManagerFake{f})
+	stopAgent(ctx, watcherBusy{f}, stopManagerFake{f}, 0)
 	want := []string{"watcher.Stop", "manager.Stop"}
 	if got := f.recorded(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("order %v, want %v", got, want)

@@ -21,6 +21,22 @@ use rustls::{DigitallySignedStruct, Error as TlsError, SignatureScheme};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
+/// The cryptography of every connection this process opens: it offers the hybrid
+/// key exchange X25519MLKEM768 first and X25519 to a peer that does not know it.
+pub fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
+/// Makes [`provider`] the default of the process. Each program calls it before it
+/// opens a connection: an HTTP client made before that has the older key exchange.
+pub fn install() {
+    let _ = Arc::unwrap_or_clone(provider()).install_default();
+    let first = rustls::crypto::CryptoProvider::get_default()
+        .and_then(|p| p.kx_groups.first())
+        .map(|g| g.name());
+    tracing::info!(key_exchange = ?first, "TLS of outgoing connections");
+}
+
 /// Accepts a peer only when its certificate carries one of the expected public keys.
 #[derive(Debug)]
 pub struct PinnedKeys {
@@ -45,7 +61,7 @@ impl PinnedKeys {
                 .into_iter()
                 .map(|k| k.trim_start_matches("0x").to_lowercase())
                 .collect(),
-            provider: Arc::new(rustls::crypto::ring::default_provider()),
+            provider: provider(),
         }
     }
 
@@ -139,9 +155,9 @@ impl ServerCertVerifier for PinnedKeys {
 /// Shared by the HTTP client below and by gRPC, so both hops decide trust the same way
 /// and cannot drift into two conventions.
 pub fn client_config(expected: impl IntoIterator<Item = String>) -> rustls::ClientConfig {
-    rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    rustls::ClientConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()
-        .expect("ring supports the TLS protocol versions")
+        .expect("the provider supports the TLS protocol versions")
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(PinnedKeys::new(expected)))
         .with_no_client_auth()
@@ -160,5 +176,101 @@ mod tests {
     #[test]
     fn an_empty_pin_set_is_recognisable_rather_than_silently_permissive() {
         assert!(PinnedKeys::new(Vec::new()).is_empty());
+    }
+
+    use rustls::crypto::{aws_lc_rs, ring, CryptoProvider};
+    use rustls::pki_types::{pem::PemObject, PrivateKeyDer};
+    use rustls::NamedGroup;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn only_hybrid() -> CryptoProvider {
+        CryptoProvider {
+            kx_groups: vec![aws_lc_rs::kx_group::X25519MLKEM768],
+            ..aws_lc_rs::default_provider()
+        }
+    }
+
+    /// Answers every request with 200, over TLS with `crypto` alone.
+    async fn server(crypto: CryptoProvider) -> (String, String) {
+        let cert = CertificateDer::from_pem_slice(include_bytes!("../testdata/tls-a.cert.pem"));
+        let key = PrivateKeyDer::from_pem_slice(include_bytes!("../testdata/tls-a.key.pem"));
+        let cert = cert.unwrap();
+        let pin = spki_sha256(&cert).unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(crypto))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key.unwrap())
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("https://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                if let Ok(mut tls) = acceptor.accept(tcp).await {
+                    let _ = tls.read(&mut [0u8; 4096]).await;
+                    let _ = tls
+                        .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                        .await;
+                    let _ = tls.shutdown().await;
+                }
+            }
+        });
+        (url, pin)
+    }
+
+    async fn asked(client: reqwest::Client, url: &str) -> Result<u16, reqwest::Error> {
+        client.get(url).send().await.map(|r| r.status().as_u16())
+    }
+
+    fn pinned(pin: &str) -> reqwest::Client {
+        reqwest::Client::builder()
+            .no_proxy()
+            .use_preconfigured_tls(client_config([pin.to_string()]))
+            .build()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_pinned_client_reaches_a_server_that_takes_only_the_hybrid_key_exchange() {
+        let (url, pin) = server(only_hybrid()).await;
+        assert_eq!(asked(pinned(&pin), &url).await.unwrap(), 200);
+        assert!(asked(pinned(&"0".repeat(64)), &url).await.is_err(), "another key");
+    }
+
+    #[tokio::test]
+    async fn a_pinned_client_reaches_a_server_that_does_not_know_the_hybrid_one() {
+        let (url, pin) = server(ring::default_provider()).await;
+        assert_eq!(asked(pinned(&pin), &url).await.unwrap(), 200);
+    }
+
+    #[tokio::test]
+    async fn after_install_an_ordinary_client_has_the_hybrid_key_exchange() {
+        install();
+        let groups = &CryptoProvider::get_default().unwrap().kx_groups;
+        assert_eq!(groups[0].name(), NamedGroup::X25519MLKEM768);
+        assert!(groups.iter().any(|g| g.name() == NamedGroup::X25519));
+        for crypto in [only_hybrid(), ring::default_provider()] {
+            let (url, _) = server(crypto).await;
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .use_rustls_tls()
+                .danger_accept_invalid_certs(true)
+                .build()
+                .unwrap();
+            assert_eq!(asked(client, &url).await.unwrap(), 200);
+        }
+    }
+
+    #[test]
+    fn every_program_installs_it_before_it_reads_its_settings() {
+        for main in [
+            include_str!("../../api/src/main.rs"),
+            include_str!("../../indexer/src/main.rs"),
+            include_str!("../../worker/src/main.rs"),
+        ] {
+            let at = main.find("pinned_tls::install();").expect("installed");
+            assert!(at < main.find("Config::from_env()").unwrap());
+        }
     }
 }

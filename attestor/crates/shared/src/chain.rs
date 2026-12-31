@@ -7,33 +7,34 @@
 //! generated Rust encoders/decoders exactly match the on-chain
 //! contract. No hand-written signatures.
 //!
-//! Gas: `with_recommended_fillers()` auto-estimates EIP-1559 fees, but on
-//! 0G testnet the `eth_maxPriorityFeePerGas` RPC returns 1 wei and the
-//! mempool rejects the tx ("tip cap below minimum 2 gwei"). We therefore
-//! skip `GasFiller` entirely and set fees manually per tx, keeping only
-//! `NonceFiller`, `ChainIdFiller` and `WalletFiller`. Gas limit is
-//! estimated explicitly before each tx.
+//! Transactions leave through `wallet.rs`: nonce, price and signature are set
+//! there. The gas limit is estimated explicitly before each tx.
 
 use crate::auth::operator::OperatorCheckpoint;
+use crate::nonce_submit::NonceLock;
 use crate::traits::{
-    ChainClient, OperatorContinuity, OperatorContinuityRejection, MAX_OPERATOR_CHECKPOINT_SPAN,
-    OPERATOR_TRANSFER_LOG_CHUNK,
+    ChainClient, ChainHead, OperatorContinuity, OperatorContinuityRejection, SentUpdate, Stuck, Tended,
+    Update, MAX_OPERATOR_CHECKPOINT_SPAN, OPERATOR_TRANSFER_LOG_CHUNK,
 };
 use crate::types::*;
+use crate::wallet::{PostgresBook, Wallet, WalletBook};
 use alloy::eips::{BlockId, BlockNumberOrTag, RpcBlockHash};
-use alloy::network::{Ethereum, EthereumWallet, Network, TransactionBuilder};
+use alloy::network::{Ethereum, EthereumWallet, TransactionBuilder};
 use alloy::primitives::B256;
 use alloy::primitives::{Address, Bytes, TxHash, U256};
-use alloy::providers::fillers::{ChainIdFiller, NonceFiller, NonceManager};
 use alloy::providers::{Provider, ProviderBuilder};
-use alloy::rpc::types::{Filter, TransactionRequest};
+use alloy::rpc::types::state::{AccountOverride, StateOverride};
+use alloy::rpc::types::{Filter, TransactionReceipt, TransactionRequest};
 use alloy::signers::local::PrivateKeySigner;
 use alloy::sol;
 use alloy::sol_types::{SolCall, SolEvent};
-use alloy::transports::{Transport, TransportResult};
+use alloy::transports::Transport;
 use async_trait::async_trait;
 use std::marker::PhantomData;
 use std::sync::Arc;
+
+const RECEIPT_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
+const RECEIPT_POLL: std::time::Duration = std::time::Duration::from_secs(10);
 
 sol!(
     #[sol(rpc)]
@@ -235,10 +236,36 @@ pub fn decode_revert_data_in_error(err: &str) -> Option<String> {
     Some(format!("{decoded:?}"))
 }
 
+fn summary_of(tx_hash: TxHash, receipt: &TransactionReceipt) -> ReceiptSummary {
+    let success = receipt.status();
+    let block_number = receipt.block_number.unwrap_or(0);
+    let agent_id = receipt.inner.logs().iter().find_map(|log| {
+        if let Ok(ev) = AgenticID::Registered::decode_log(&log.inner, true) {
+            return Some(ev.data.agentId);
+        }
+        ICloneGate::ClonedFrom::decode_log(&log.inner, true)
+            .ok()
+            .map(|ev| ev.data.newAgentId)
+    });
+    tracing::info!(
+        ?tx_hash,
+        block_number,
+        success,
+        ?agent_id,
+        "alloy: receipt mined"
+    );
+    ReceiptSummary {
+        tx_hash,
+        block_number,
+        success,
+        agent_id,
+    }
+}
+
 /// Map any chain-RPC error to anyhow::Error, appending the decoded
 /// revert name if present. Used on `.map_err(decode_err)` at every
 /// `estimate_gas` / `send_transaction` call site.
-fn decode_err<E: std::fmt::Display>(e: E) -> anyhow::Error {
+pub(crate) fn decode_err<E: std::fmt::Display>(e: E) -> anyhow::Error {
     let s = e.to_string();
     match decode_revert_data_in_error(&s) {
         Some(d) => anyhow::anyhow!("{s} [{d}]"),
@@ -251,29 +278,6 @@ const GAS_LIMIT_BUFFER_NUMERATOR: u128 = 120;
 const GAS_LIMIT_BUFFER_DENOMINATOR: u128 = 100;
 
 const GWEI_TO_WEI: u128 = 1_000_000_000;
-
-/// Nonce source that reads the account's **pending** nonce (mempool-inclusive)
-/// instead of alloy's default `latest`. `SimpleNonceManager` calls
-/// `get_transaction_count(addr)`, which defaults to the `latest` block and so
-/// does NOT count a tx we just broadcast but haven't mined — serial sends then
-/// reuse the same nonce and collide (#54). Reading `pending` counts our own
-/// in-flight tx. Everything else (the fill pipeline) is alloy's `NonceFiller`;
-/// this only swaps the block tag. Stateless → self-heals every send (unlike
-/// `CachedNonceManager`, which never re-reads and wedges on any drift).
-#[derive(Clone, Debug, Default)]
-struct PendingNonceManager;
-
-#[async_trait]
-impl NonceManager for PendingNonceManager {
-    async fn get_next_nonce<P, T, N>(&self, provider: &P, address: Address) -> TransportResult<u64>
-    where
-        P: Provider<T, N>,
-        N: Network,
-        T: Transport + Clone,
-    {
-        provider.get_transaction_count(address).pending().await
-    }
-}
 
 /// A checkpoint is a complete, already-existing block-end view. Hash checks
 /// distinguish reorged/absent anchors from RPC failures without trusting clocks.
@@ -310,26 +314,16 @@ where
     /// deployed in this environment — clone contract-mode calls fail with a
     /// named error.
     clone_gate: Option<Address>,
-    sender: Address,
-    priority_fee_wei: u128,
-    max_fee_wei: u128,
-    // Serializes the read-nonce→submit window for every write from `sender`.
-    // SimpleNonceManager reads the pending nonce fresh on each send; without
-    // this lock two concurrent sends read the same nonce and collide (#54:
-    // "nonce too low" / "replacement transaction underpriced"). Held only
-    // across submit (sub-second), NOT the receipt wait, so txs still pipeline.
-    // tokio Mutex (not std) because the guard is held across an `.await`.
-    submit_lock: tokio::sync::Mutex<()>,
-    submit_pool: sqlx::PgPool,
+    wallet: Wallet<T, P>,
     /// AgenticID's `trustRegistry()` answer (`TRUST_REGISTRY_TTL`).
-    trust_registry_answer: AnswerCache<Option<Address>>,
+    trust_registry_answer: AnswerCache<Address>,
+    may_update_answer: AnswerCache<bool>,
     _t: PhantomData<T>,
 }
 
 /// How long `trust_registry` keeps the chain's answer. The address is fixed
 /// in the AgenticID implementation and changes only with a beacon upgrade,
-/// so `GET /provision`, which every boot calls, reads it from the chain at
-/// most once a minute.
+/// so the claims of the boots within a minute share one read.
 const TRUST_REGISTRY_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// One chain answer, kept for `ttl` after it was read. A read that failed is
@@ -376,52 +370,69 @@ fn is_execution_revert(e: &alloy::transports::TransportError) -> bool {
     })
 }
 
+/// The same for an error of a chain read, in either shape the reads come back
+/// in: a bare transport error, or the same wrapped in `alloy::contract::Error`,
+/// which the Solidity call builders use and which does not keep the inner
+/// error in the chain of causes.
+pub fn is_execution_revert_answer(error: &anyhow::Error) -> bool {
+    if let Some(transport) = error.downcast_ref::<alloy::transports::TransportError>() {
+        return is_execution_revert(transport);
+    }
+    match error.downcast_ref::<alloy::contract::Error>() {
+        Some(alloy::contract::Error::TransportError(transport)) => is_execution_revert(transport),
+        _ => false,
+    }
+}
+
 impl<T, P> AlloyChain<T, P>
 where
     T: Transport + Clone + Send + Sync + 'static,
     P: Provider<T> + Clone + Send + Sync + 'static,
 {
+    fn call_of(&self, update: &Update) -> TransactionRequest {
+        let data = |d: &IntelligentData| AgenticID::IntelligentData {
+            dataDescription: d.description.clone(),
+            dataHash: d.data_hash,
+        };
+        let call = AgenticID::updateCall {
+            tokenId: update.agent_id,
+            newDatas: update.entries.iter().map(data).collect(),
+            sealedKeys: update.sealed_keys.clone(),
+        };
+        TransactionRequest::default()
+            .with_from(self.wallet.address())
+            .with_to(self.contract_addr)
+            .with_input(call.abi_encode())
+    }
+
+    async fn ask_whether_attestors_may_update(&self) -> anyhow::Result<bool> {
+        let c = AgenticID::new(self.contract_addr, self.provider.clone());
+        let version = c.VERSION().call().await?._0;
+        let answer = agentic_id_lets_attestors_update(&version)
+            && c.isTrustedAttestor(self.wallet.address()).call().await?._0;
+        self.may_update_answer
+            .put(std::time::Instant::now(), answer);
+        Ok(answer)
+    }
+
     pub fn new(
         provider: P,
         contract_addr: Address,
-        sender: Address,
-        priority_fee_gwei: u64,
-        max_fee_gwei: u64,
         clone_gate: Option<Address>,
-        submit_pool: sqlx::PgPool,
+        wallet: Wallet<T, P>,
     ) -> Arc<Self> {
         Arc::new(Self {
             provider,
             contract_addr,
             clone_gate,
-            sender,
-            priority_fee_wei: priority_fee_gwei as u128 * GWEI_TO_WEI,
-            max_fee_wei: max_fee_gwei as u128 * GWEI_TO_WEI,
-            submit_lock: tokio::sync::Mutex::new(()),
-            submit_pool,
+            wallet,
             trust_registry_answer: AnswerCache::new(TRUST_REGISTRY_TTL),
+            may_update_answer: AnswerCache::new(TRUST_REGISTRY_TTL),
             _t: PhantomData,
         })
     }
 }
 
-/// Build an HTTP + wallet-fitted provider and return a type-erased chain
-/// client. We skip `GasFiller` (0G testnet's `eth_maxPriorityFeePerGas`
-/// returns 1 wei which the mempool rejects) and set EIP-1559 fees
-/// manually per tx. We use `PendingNonceManager` (above): it reads the
-/// account's **pending** nonce every send, so it counts our own just-broadcast
-/// txs and always reflects reality (backlog, retries, restarts) — stateless,
-/// self-healing. NB alloy's `SimpleNonceManager` reads the DEFAULT `latest`
-/// block, which does NOT count in-flight txs, so serial sends reuse a nonce and
-/// collide (that was #54). Its residual race — two concurrent sends reading
-/// `pending` before either broadcasts — is closed by `AlloyChain::submit_lock`,
-/// which orders read-after-broadcast per write.
-///
-/// We deliberately do NOT use `CachedNonceManager` (local counter, never
-/// re-reads chain): for a long-lived key serving every user's mint, any failed
-/// tx / restart / reorg desyncs its counter permanently and wedges ALL
-/// subsequent mints until restart. pending-read + lock gives the same collision
-/// safety while self-healing, at the cost of one RPC per send — negligible.
 pub fn connect_http(
     rpc_url: &str,
     contract_addr: Address,
@@ -431,30 +442,50 @@ pub fn connect_http(
     clone_gate: Option<Address>,
     submit_pool: sqlx::PgPool,
 ) -> anyhow::Result<Arc<dyn ChainClient>> {
-    let signer = PrivateKeySigner::from_slice(&signer_priv)?;
-    let sender = signer.address();
-    let wallet = EthereumWallet::from(signer);
     let url: reqwest::Url = rpc_url.parse()?;
     let transport = rpc_http_transport(url, crate::nonce_submit::RPC_TIMEOUT)?;
-    let is_local = transport.guess_local();
-    let provider = ProviderBuilder::new()
-        .filler(ChainIdFiller::default())
-        .filler(NonceFiller::<PendingNonceManager>::default())
-        .wallet(wallet)
-        .on_client(alloy::rpc::client::RpcClient::new(transport, is_local));
-    // Startup marker so a live process proves which build/strategy is running
-    // (a missing line means the binary predates the #54 fix — stale image).
-    tracing::info!(sender = %sender, "chain client ready — mint nonce = pending-read + submit_lock (#54)");
-    let chain = AlloyChain::new(
-        provider,
+    let sender = PrivateKeySigner::from_slice(&signer_priv)?.address();
+    tracing::info!(sender = %sender, "chain client ready");
+    connect_over(
+        transport,
         contract_addr,
-        sender,
-        priority_fee_gwei,
-        max_fee_gwei,
+        signer_priv,
+        (priority_fee_gwei, max_fee_gwei),
         clone_gate,
-        submit_pool,
+        NonceLock::postgres(submit_pool.clone()),
+        PostgresBook::new(submit_pool, sender),
+    )
+}
+
+pub fn connect_over<T>(
+    transport: T,
+    contract_addr: Address,
+    signer_priv: [u8; 32],
+    (priority_fee_gwei, max_fee_gwei): (u64, u64),
+    clone_gate: Option<Address>,
+    lock: NonceLock,
+    book: Arc<dyn WalletBook>,
+) -> anyhow::Result<Arc<dyn ChainClient>>
+where
+    T: Transport + Clone + Send + Sync + 'static,
+{
+    let signer = PrivateKeySigner::from_slice(&signer_priv)?;
+    let provider =
+        ProviderBuilder::new().on_client(alloy::rpc::client::RpcClient::new(transport, false));
+    let prices = (
+        priority_fee_gwei as u128 * GWEI_TO_WEI,
+        max_fee_gwei as u128 * GWEI_TO_WEI,
     );
-    Ok(chain)
+    let address = signer.address();
+    let wallet = Wallet::new(
+        provider.clone(),
+        EthereumWallet::from(signer),
+        address,
+        prices,
+        lock,
+        book,
+    );
+    Ok(AlloyChain::new(provider, contract_addr, clone_gate, wallet))
 }
 
 pub(crate) fn rpc_http_transport(
@@ -508,80 +539,58 @@ where
         .abi_encode();
 
         let mut tx = TransactionRequest::default()
-            .with_from(self.sender)
+            .with_from(self.wallet.address())
             .with_to(self.contract_addr)
             .with_input(call_data);
 
-        // Estimate gas limit, add 20% safety margin.
-        let gas = self.provider.estimate_gas(&tx).await.map_err(decode_err)? as u128;
-        let gas_limit = (gas * GAS_LIMIT_BUFFER_NUMERATOR) / GAS_LIMIT_BUFFER_DENOMINATOR;
+        let gas_limit = self.gas_for_mint(&tx, params.to).await?;
         tx.set_gas_limit(gas_limit);
-        tx.set_max_priority_fee_per_gas(self.priority_fee_wei);
-        tx.set_max_fee_per_gas(self.max_fee_wei);
 
-        tracing::info!(
-            gas_limit,
-            priority = self.priority_fee_wei,
-            max_fee = self.max_fee_wei,
-            "alloy: sending registerWithSeal"
-        );
+        tracing::info!(gas_limit, "alloy: sending registerWithSeal");
 
-        // Serialize the nonce-read→submit window (see `submit_lock`). Guard is
-        // released as soon as the tx is broadcast (pending nonce bumped), not
-        // held through the receipt wait, so mints still pipeline into mempool.
-        let pending = crate::nonce_submit::with_nonce_lock(
-            &self.submit_pool,
-            self.sender.as_slice(),
-            "registerWithSeal",
-            crate::nonce_submit::SUBMIT_TIMEOUT,
-            || async {
-                let _guard = self.submit_lock.lock().await;
-                self.provider.send_transaction(tx).await.map_err(decode_err)
-            },
-        )
-        .await?;
-        let tx_hash = *pending.tx_hash();
+        let tx_hash = self.wallet.send("registerWithSeal", tx).await?;
         tracing::info!(?tx_hash, "alloy: registerWithSeal submitted");
         Ok(tx_hash)
     }
 
     async fn wait_receipt(&self, tx_hash: TxHash) -> anyhow::Result<ReceiptSummary> {
-        use std::time::Duration;
-        for _ in 0..300 {
-            if let Some(receipt) = self.provider.get_transaction_receipt(tx_hash).await? {
-                let success = receipt.status();
-                let block_number = receipt.block_number.unwrap_or(0);
-
-                // Mint-transaction agent ids: `Registered` (deploy and every
-                // registerWithSeal — the gate's cloneFrom mints through it, so
-                // clone receipts carry it too) with the gate's `ClonedFrom`
-                // as a redundant fallback.
-                let agent_id = receipt.inner.logs().iter().find_map(|log| {
-                    if let Ok(ev) = AgenticID::Registered::decode_log(&log.inner, true) {
-                        return Some(ev.data.agentId);
-                    }
-                    ICloneGate::ClonedFrom::decode_log(&log.inner, true)
-                        .ok()
-                        .map(|ev| ev.data.newAgentId)
-                });
-
-                tracing::info!(
-                    ?tx_hash,
-                    block_number,
-                    success,
-                    ?agent_id,
-                    "alloy: receipt mined"
-                );
-                return Ok(ReceiptSummary {
-                    tx_hash,
-                    block_number,
-                    success,
-                    agent_id,
-                });
+        let mut last_error = None;
+        let until = tokio::time::Instant::now() + RECEIPT_WAIT;
+        while tokio::time::Instant::now() < until {
+            match tokio::time::timeout(RECEIPT_POLL, self.transaction_outcome(tx_hash)).await {
+                Ok(Ok(TransactionOutcome::Mined(receipt))) => return Ok(receipt),
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => {
+                    tracing::warn!(?tx_hash, error = %e, "alloy: receipt poll failed; polling on");
+                    last_error = Some(e.to_string());
+                }
+                Err(_) => {
+                    tracing::warn!(?tx_hash, "alloy: receipt poll had no answer; polling on");
+                    last_error = Some("no answer from the chain".to_string());
+                }
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
-        anyhow::bail!("timeout waiting for tx receipt: {tx_hash:?}");
+        match last_error {
+            Some(e) => anyhow::bail!("timeout waiting for tx receipt: {tx_hash:?} (last poll error: {e})"),
+            None => anyhow::bail!("timeout waiting for tx receipt: {tx_hash:?}"),
+        }
+    }
+
+    async fn transaction_outcome(&self, tx_hash: TxHash) -> anyhow::Result<TransactionOutcome> {
+        let sent = self.wallet.outcome(tx_hash, summary_of);
+        if let Some(outcome) = tokio::time::timeout(RECEIPT_POLL, sent).await?? {
+            return Ok(outcome);
+        }
+        let receipt = self.provider.get_transaction_receipt(tx_hash);
+        if let Some(receipt) = tokio::time::timeout(RECEIPT_POLL, receipt).await?? {
+            return Ok(TransactionOutcome::Mined(summary_of(tx_hash, &receipt)));
+        }
+        let read = self.provider.get_transaction_by_hash(tx_hash);
+        Ok(match tokio::time::timeout(RECEIPT_POLL, read).await?? {
+            Some(_) => TransactionOutcome::Pending,
+            None => TransactionOutcome::Unknown,
+        })
     }
 
     async fn get_agent_id_by_seal_id(&self, seal_id: SealId) -> anyhow::Result<Option<AgentId>> {
@@ -593,6 +602,17 @@ where
     async fn owner_of(&self, agent_id: AgentId) -> anyhow::Result<Address> {
         let c = AgenticID::new(self.contract_addr, self.provider.clone());
         Ok(c.ownerOf(agent_id).call().await?._0)
+    }
+
+    async fn block_timestamp(&self, block: u64) -> anyhow::Result<i64> {
+        let header = self
+            .provider
+            .get_block_by_number(BlockNumberOrTag::Number(block), false)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("block {block} is not readable"))?
+            .header;
+        i64::try_from(header.timestamp)
+            .map_err(|_| anyhow::anyhow!("block {block} timestamp exceeds range"))
     }
 
     async fn operator_checkpoint(&self) -> anyhow::Result<OperatorCheckpoint> {
@@ -809,6 +829,51 @@ where
         Ok((r.sourceAgentId, r.allowed))
     }
 
+    async fn merge_allowed_at(
+        &self,
+        clone_agent_id: AgentId,
+        block: u64,
+    ) -> anyhow::Result<(AgentId, bool)> {
+        let gate = self.clone_gate.ok_or_else(|| {
+            anyhow::anyhow!("clone gate not configured (ATTESTOR_CLONE_GATE_ADDR unset)")
+        })?;
+        let c = ICloneGate::new(gate, self.provider.clone());
+        let r = c
+            .mergeAllowed(clone_agent_id)
+            .block(block.into())
+            .call()
+            .await?;
+        Ok((r.sourceAgentId, r.allowed))
+    }
+
+    async fn idata_and_keys_at(
+        &self,
+        agent_id: AgentId,
+        block: u64,
+    ) -> anyhow::Result<(Vec<IntelligentData>, Vec<Bytes>)> {
+        let c = AgenticID::new(self.contract_addr, self.provider.clone());
+        let datas = c
+            .intelligentDatasOf(agent_id)
+            .block(block.into())
+            .call()
+            .await?
+            ._0;
+        let keys = c
+            .sealedKeysOf(agent_id)
+            .block(block.into())
+            .call()
+            .await?
+            ._0;
+        let datas = datas
+            .into_iter()
+            .map(|d| IntelligentData {
+                description: d.dataDescription,
+                data_hash: d.dataHash,
+            })
+            .collect();
+        Ok((datas, keys))
+    }
+
     async fn record_clone_source(
         &self,
         source_agent_id: AgentId,
@@ -827,38 +892,24 @@ where
         }
         .abi_encode();
         let mut tx = TransactionRequest::default()
-            .with_from(self.sender)
+            .with_from(self.wallet.address())
             .with_to(gate)
             .with_input(call_data);
         let gas = self.provider.estimate_gas(&tx).await.map_err(decode_err)? as u128;
         let gas_limit = (gas * GAS_LIMIT_BUFFER_NUMERATOR) / GAS_LIMIT_BUFFER_DENOMINATOR;
         tx.set_gas_limit(gas_limit);
-        tx.set_max_priority_fee_per_gas(self.priority_fee_wei);
-        tx.set_max_fee_per_gas(self.max_fee_wei);
         tracing::info!(
             gas_limit,
             source = %source_agent_id,
             clone = %clone_agent_id,
             "alloy: sending recordCloneSource (lineage backfill)"
         );
-        let pending = crate::nonce_submit::with_nonce_lock(
-            &self.submit_pool,
-            self.sender.as_slice(),
-            "recordCloneSource",
-            crate::nonce_submit::SUBMIT_TIMEOUT,
-            || async {
-                let _guard = self.submit_lock.lock().await;
-                self.provider.send_transaction(tx).await.map_err(decode_err)
-            },
-        )
-        .await?;
-        Ok(*pending.tx_hash())
+        self.wallet.send("recordCloneSource", tx).await
     }
 
     async fn clone_from(&self, params: CloneFromParams) -> anyhow::Result<TxHash> {
         // Encode the call and construct the tx request from scratch — same
-        // explicit-gas pattern as register_with_seal (mempool tip-cap quirk,
-        // 20% gas buffer, submit_lock-serialized broadcast).
+        // explicit-gas pattern as register_with_seal (20% gas buffer).
         let gate = self.clone_gate.ok_or_else(|| {
             anyhow::anyhow!("clone gate not configured (ATTESTOR_CLONE_GATE_ADDR unset)")
         })?;
@@ -875,15 +926,12 @@ where
         .abi_encode();
 
         let mut tx = TransactionRequest::default()
-            .with_from(self.sender)
+            .with_from(self.wallet.address())
             .with_to(gate)
             .with_input(call_data);
 
-        let gas = self.provider.estimate_gas(&tx).await.map_err(decode_err)? as u128;
-        let gas_limit = (gas * GAS_LIMIT_BUFFER_NUMERATOR) / GAS_LIMIT_BUFFER_DENOMINATOR;
+        let gas_limit = self.gas_for_mint(&tx, params.to).await?;
         tx.set_gas_limit(gas_limit);
-        tx.set_max_priority_fee_per_gas(self.priority_fee_wei);
-        tx.set_max_fee_per_gas(self.max_fee_wei);
 
         tracing::info!(
             gas_limit,
@@ -893,18 +941,7 @@ where
             "alloy: sending cloneFrom"
         );
 
-        let pending = crate::nonce_submit::with_nonce_lock(
-            &self.submit_pool,
-            self.sender.as_slice(),
-            "cloneFrom",
-            crate::nonce_submit::SUBMIT_TIMEOUT,
-            || async {
-                let _guard = self.submit_lock.lock().await;
-                self.provider.send_transaction(tx).await.map_err(decode_err)
-            },
-        )
-        .await?;
-        let tx_hash = *pending.tx_hash();
+        let tx_hash = self.wallet.send("cloneFrom", tx).await?;
         tracing::info!(?tx_hash, "alloy: cloneFrom submitted");
         Ok(tx_hash)
     }
@@ -919,20 +956,12 @@ where
         Ok(c.isTrustedAttestor(addr).call().await?._0)
     }
 
-    async fn trust_registry(&self) -> anyhow::Result<Option<Address>> {
+    async fn trust_registry(&self) -> anyhow::Result<Address> {
         if let Some(answer) = self.trust_registry_answer.get(std::time::Instant::now()) {
             return Ok(answer);
         }
         let c = AgenticID::new(self.contract_addr, self.provider.clone());
-        let answer = match c.trustRegistry().call().await {
-            Ok(r) => (r._0 != Address::ZERO).then_some(r._0),
-            // LEGACY(pre-1.4.0): the contract refused the call, as an
-            // AgenticID without the function does (0G answers JSON-RPC code
-            // 3, "execution reverted"). Every other error, one the node
-            // answered included, stays an error, never "no registry".
-            Err(alloy::contract::Error::TransportError(e)) if is_execution_revert(&e) => None,
-            Err(e) => return Err(e.into()),
-        };
+        let answer = c.trustRegistry().call().await?._0;
         self.trust_registry_answer
             .put(std::time::Instant::now(), answer);
         Ok(answer)
@@ -1035,15 +1064,13 @@ where
         .abi_encode();
 
         let mut tx = TransactionRequest::default()
-            .with_from(self.sender)
+            .with_from(self.wallet.address())
             .with_to(self.contract_addr)
             .with_input(call_data);
 
         let gas = self.provider.estimate_gas(&tx).await.map_err(decode_err)? as u128;
         let gas_limit = (gas * GAS_LIMIT_BUFFER_NUMERATOR) / GAS_LIMIT_BUFFER_DENOMINATOR;
         tx.set_gas_limit(gas_limit);
-        tx.set_max_priority_fee_per_gas(self.priority_fee_wei);
-        tx.set_max_fee_per_gas(self.max_fee_wei);
 
         tracing::info!(
             %agent_id,
@@ -1051,21 +1078,208 @@ where
             "alloy: sending setAgentURI"
         );
 
-        let pending = crate::nonce_submit::with_nonce_lock(
-            &self.submit_pool,
-            self.sender.as_slice(),
-            "setAgentURI",
-            crate::nonce_submit::SUBMIT_TIMEOUT,
-            || async {
-                let _guard = self.submit_lock.lock().await;
-                self.provider.send_transaction(tx).await.map_err(decode_err)
-            },
-        )
-        .await?;
-        let tx_hash = *pending.tx_hash();
+        let tx_hash = self.wallet.send("setAgentURI", tx).await?;
         tracing::info!(?tx_hash, %agent_id, "alloy: setAgentURI submitted");
         Ok(tx_hash)
     }
+
+    async fn attestor_may_update(&self) -> anyhow::Result<bool> {
+        match self.may_update_answer.get(std::time::Instant::now()) {
+            Some(answer) => Ok(answer),
+            None => self.ask_whether_attestors_may_update().await,
+        }
+    }
+
+    async fn head(&self) -> anyhow::Result<ChainHead> {
+        let newest = self
+            .provider
+            .get_block_by_number(BlockNumberOrTag::Latest, false)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("the newest block is not readable"))?;
+        let made_at = i64::try_from(newest.header.timestamp)
+            .ok()
+            .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
+            .ok_or_else(|| anyhow::anyhow!("the newest block has no time that can be read"))?;
+        Ok(ChainHead {
+            block: newest.header.number,
+            made_at,
+        })
+    }
+
+    async fn entries_since(
+        &self,
+        agent_id: AgentId,
+        not_before: u64,
+    ) -> anyhow::Result<(Vec<IntelligentData>, u64)> {
+        let head = self.provider.get_block_number().await?;
+        anyhow::ensure!(
+            head >= not_before,
+            "the chain node is behind: at block {head}, and the agent's last save is in block {not_before}"
+        );
+        let c = AgenticID::new(self.contract_addr, self.provider.clone());
+        let raw = c
+            .intelligentDatasOf(agent_id)
+            .block(head.into())
+            .call()
+            .await?
+            ._0;
+        Ok((
+            raw.into_iter()
+                .map(|d| IntelligentData {
+                    description: d.dataDescription,
+                    data_hash: d.dataHash,
+                })
+                .collect(),
+            head,
+        ))
+    }
+
+    async fn update_out(&self, update: &Update) -> anyhow::Result<Option<SentUpdate>> {
+        let out = self.wallet.is_out("update", &self.call_of(update)).await?;
+        Ok(out.map(|(tx_hash, limit)| SentUpdate {
+            tx_hash,
+            gas: (limit * GAS_LIMIT_BUFFER_DENOMINATOR / GAS_LIMIT_BUFFER_NUMERATOR) as u64,
+        }))
+    }
+
+    async fn update_i_data(&self, update: Update) -> anyhow::Result<SentUpdate> {
+        let mut tx = self.call_of(&update);
+        let Update {
+            agent_id, base, owner, not_before, ..
+        } = update;
+        let gas = match self.provider.estimate_gas(&tx).await {
+            Ok(gas) => gas as u128,
+            Err(e) if is_execution_revert(&e) => {
+                let why = decode_err(e).to_string();
+                return Err(if is_paused(&why) {
+                    UpdateRefused::Paused
+                } else if !self.ask_whether_attestors_may_update().await? {
+                    UpdateRefused::NotAllowed
+                } else {
+                    UpdateRefused::Reverts(why)
+                }
+                .into());
+            }
+            Err(e) => return Err(decode_err(e)),
+        };
+        if gas > MOST_UPDATE_GAS {
+            return Err(UpdateRefused::TooMuchGas(gas).into());
+        }
+        tx.set_gas_limit((gas * GAS_LIMIT_BUFFER_NUMERATOR) / GAS_LIMIT_BUFFER_DENOMINATOR);
+        let still = || async move {
+            let (live, block) = self.entries_since(agent_id, not_before).await?;
+            if crate::commits::version_of(&live) != base {
+                return Ok(Err(UpdateRefused::Moved));
+            }
+            if self.owner_at(agent_id, block).await? != owner {
+                return Ok(Err(UpdateRefused::Sold));
+            }
+            Ok(Ok(()))
+        };
+        let tx_hash = self.wallet.send_if("update", tx, still).await??;
+        tracing::info!(?tx_hash, %agent_id, gas, "alloy: update submitted");
+        Ok(SentUpdate {
+            tx_hash,
+            gas: gas as u64,
+        })
+    }
+
+    async fn owner_at(&self, agent_id: AgentId, block: u64) -> anyhow::Result<Address> {
+        let c = AgenticID::new(self.contract_addr, self.provider.clone());
+        Ok(c.ownerOf(agent_id).block(block.into()).call().await?._0)
+    }
+
+    async fn updates_left(&self) -> anyhow::Result<Option<u64>> {
+        let balance = self.provider.get_balance(self.wallet.address()).await?;
+        let price = U256::from(self.wallet.tip_now().await?) * U256::from(crate::commits::GAS_OF_A_SAVE);
+        if price.is_zero() {
+            return Ok(None);
+        }
+        Ok(Some((balance / price).try_into().unwrap_or(u64::MAX)))
+    }
+
+    async fn tend_wallet(&self, before: Option<Stuck>) -> anyhow::Result<Tended> {
+        self.wallet.tend(before).await
+    }
+}
+
+const MOST_UPDATE_GAS: u128 = 12_000_000;
+const MOST_MINT_GAS: u128 = 9_000_000;
+const GAS_FOR_THE_RECEIVER: u128 = 100_000;
+
+impl<T, P> AlloyChain<T, P>
+where
+    T: Transport + Clone + Send + Sync,
+    P: Provider<T> + Clone + Send + Sync + 'static,
+{
+    async fn gas_for_mint(&self, tx: &TransactionRequest, to: Address) -> anyhow::Result<u128> {
+        let with_room = |gas: u128| {
+            gas.saturating_mul(GAS_LIMIT_BUFFER_NUMERATOR) / GAS_LIMIT_BUFFER_DENOMINATOR
+        };
+        let gas = self.provider.estimate_gas(tx).await.map_err(decode_err)? as u128;
+        let mut limit = with_room(gas);
+        if !self.provider.get_code_at(to).await?.is_empty() {
+            let no_code = AccountOverride {
+                code: Some(Bytes::new()),
+                ..Default::default()
+            };
+            let without = StateOverride::from_iter([(to, no_code)]);
+            match self.provider.estimate_gas(tx).overrides(&without).await {
+                Ok(plain) => {
+                    let plain = plain as u128;
+                    if gas > plain + GAS_FOR_THE_RECEIVER {
+                        return Err(MintRefused::Receiver(gas).into());
+                    }
+                    limit = with_room(plain) + GAS_FOR_THE_RECEIVER;
+                }
+                Err(e) if is_execution_revert(&e) => {
+                    return Err(MintRefused::Receiver(gas).into());
+                }
+                Err(e) => {
+                    tracing::warn!(%to, error = %e, "no estimate of a mint without the receiver's code")
+                }
+            }
+        }
+        if limit > MOST_MINT_GAS {
+            return Err(MintRefused::TooMuchGas(gas).into());
+        }
+        Ok(limit)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum MintRefused {
+    #[error("the mint takes {0} gas, more than one mint may: the agent brings too much data")]
+    TooMuchGas(u128),
+    #[error("the mint takes {0} gas and depends on this wallet's own code; use another wallet")]
+    Receiver(u128),
+}
+
+fn is_paused(why: &str) -> bool {
+    ["EnforcedPause", "0xd93c0665"].iter().any(|w| why.contains(w))
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum UpdateRefused {
+    #[error("AgenticID refuses the update: {0}")]
+    Reverts(String),
+    #[error("AgenticID is paused")]
+    Paused,
+    #[error("AgenticID takes no saves from this attestor")]
+    NotAllowed,
+    #[error(transparent)]
+    NoRoom(#[from] crate::wallet::NoRoom),
+    #[error("the update takes {0} gas, more than one save may")]
+    TooMuchGas(u128),
+    #[error("the chain moved on since the save was made")]
+    Moved,
+    #[error("the agent has another owner than when the save was made")]
+    Sold,
+}
+
+pub fn agentic_id_lets_attestors_update(version: &str) -> bool {
+    let mut parts = version.trim().split('.').map(|p| p.parse::<u64>());
+    matches!((parts.next(), parts.next()), (Some(Ok(major)), Some(Ok(minor))) if (major, minor) >= (1, 5))
 }
 
 // Silence unused imports when generic bound uses them transitively.
@@ -1080,6 +1294,16 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attestors_update_from_1_5_on() {
+        for yes in ["1.5.0", "1.10.0", "2.0.0", " 1.5.1 "] {
+            assert!(agentic_id_lets_attestors_update(yes), "{yes}");
+        }
+        for no in ["1.4.0", "1.4.9", "0.9.0", "", "1", "v1.5.0", "one.five"] {
+            assert!(!agentic_id_lets_attestors_update(no), "{no}");
+        }
+    }
 
     #[test]
     fn clone_gate_owner_path_starts_at_1_2_0() {
@@ -1263,8 +1487,15 @@ mod tests {
         let provider = alloy::providers::RootProvider::<_, Ethereum>::new(
             alloy::rpc::client::RpcClient::new(transport, true),
         );
-        let pool = sqlx::PgPool::connect_lazy("postgres://localhost/unused").unwrap();
-        AlloyChain::new(provider, AGENTIC_ID, Address::ZERO, 1, 2, None, pool)
+        let wallet = Wallet::new(
+            provider.clone(),
+            EthereumWallet::default(),
+            Address::ZERO,
+            (GWEI_TO_WEI, 2 * GWEI_TO_WEI),
+            NonceLock::in_memory(),
+            crate::wallet::InMemoryBook::new(),
+        );
+        AlloyChain::new(provider, AGENTIC_ID, None, wallet)
     }
 
     fn checkpoint_block(checkpoint: OperatorCheckpoint) -> serde_json::Value {
@@ -1413,31 +1644,10 @@ mod tests {
         );
     }
 
-    /// AgenticID before 1.4.0 has no `trustRegistry()`: 0G answers the call
-    /// with code 3 (measured on Galileo). A revert, and only a revert, is "no
-    /// registry"; an error the node answered for another reason, or no
-    /// answer at all, is an error, and is not kept.
+    /// A failed read is an error and is not kept; an answer is.
     #[tokio::test]
-    async fn trust_registry_is_none_only_when_the_call_reverts() {
+    async fn trust_registry_keeps_the_answer_and_never_a_failure() {
         use std::sync::atomic::Ordering::SeqCst;
-        let (url, served, server) = jsonrpc_peer(vec![serde_json::json!({
-            "error": {"code": 3, "message": "execution reverted", "data": "0x"}
-        })])
-        .await;
-        let chain = chain_at(url);
-        assert_eq!(chain.trust_registry().await.unwrap(), None);
-        assert_eq!(chain.trust_registry().await.unwrap(), None);
-        assert_eq!(served.load(SeqCst), 1, "the answer is kept");
-        server.await.unwrap();
-
-        // A node that reports the revert under another code.
-        let (url, _, server) = jsonrpc_peer(vec![serde_json::json!({
-            "error": {"code": -32000, "message": "execution reverted"}
-        })])
-        .await;
-        assert_eq!(chain_at(url).trust_registry().await.unwrap(), None);
-        server.await.unwrap();
-
         // No answer: nothing listens there.
         let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", closed.local_addr().unwrap())
@@ -1449,15 +1659,15 @@ mod tests {
         let registry = Address::repeat_byte(0x77);
         let (url, served, server) = jsonrpc_peer(vec![
             serde_json::json!({"error": {"code": -32000, "message": "header not found"}}),
-            serde_json::json!({"error": {"code": -32603, "message": "internal error"}}),
+            serde_json::json!({"error": {"code": 3, "message": "execution reverted", "data": "0x"}}),
             serde_json::json!({"result": format!("0x{}", hex::encode(registry.into_word()))}),
         ])
         .await;
         let chain = chain_at(url);
         assert!(chain.trust_registry().await.is_err());
         assert!(chain.trust_registry().await.is_err());
-        assert_eq!(chain.trust_registry().await.unwrap(), Some(registry));
-        assert_eq!(chain.trust_registry().await.unwrap(), Some(registry));
+        assert_eq!(chain.trust_registry().await.unwrap(), registry);
+        assert_eq!(chain.trust_registry().await.unwrap(), registry);
         assert_eq!(served.load(SeqCst), 3, "errors are not kept; the answer is");
         server.await.unwrap();
     }

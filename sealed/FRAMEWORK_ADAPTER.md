@@ -131,10 +131,10 @@ every one of them:
 |---|---|---|---|
 | `SubprocessLogProvider` | `SubprocessLogPath()` | proxy `/log/agent` | log page reports unavailable |
 | `RouteProvider` | `FrameworkRoutes() []Route` | proxy: forwards only the declared prefixes (longest prefix wins; `Route.Endpoints`, when set, narrows a route to its listed requests), never signs them, and lists them by `Kind` on `/hello` (§11 step 11) | every framework path 404s — there is no forward-all fallback |
-| `LegacySettingsSeeder` | `SeededSettings()` | bootstrap, right after round C's `HandleLegacy` calls, only when the stored settings document names no model | an agent whose pin lives only in a chain entry outside `Roles()` keeps none (§5.5) |
+| `LegacySettingsSeeder` | `SeededSettings()`, `SeedFromLegacy(role, read)` | bootstrap, right after round C, only when the stored settings document names no model. In a later boot of the same container round C calls no `HandleLegacy`; `SeedFromLegacy` then recovers the pin alone and leaves the disk as it is | an agent whose pin lives only in a chain entry outside `Roles()` keeps none (§5.5) |
 | `SessionClearer` | `ClearSession(ctx)` | `POST /_seal/clear` (owner-signed) + CLI `/clear`, followed by a process restart | the route answers 501 — history is client-held, nothing server-side to clear |
 | `SessionCompactor` | `CompactSession(ctx) (note string, err error)` | `POST /_seal/compact` (owner-signed, single-flight, replay-refused) + CLI `/compact`: run the framework's OWN compaction now, no restart; the note is shown to the owner. Wrap `framework.ErrCompactRefused` when the framework declines for now (busy, changed) — the owner gets a 409 to retry, not a failure; wrap `framework.ErrCompactUnsupported` when the installed framework version lacks what your adapter uses to trigger compaction — a 501, as without the interface | the route answers 501 — the framework cannot be asked to compact from outside |
-| `UncommittedKeeper` | `KeepsUncommitted(role) bool` | bootstrap round A: a boot of the same container keeps the disk content of a named role that the agent changed after its last commit, as long as the chain still holds what this container last had in sync (`synced.go`); the watcher then commits it. Name only content the agent writes, never platform-owned state | every boot restores the chain version over the disk |
+| `UncommittedKeeper` | `KeepsUncommitted(role) bool` | bootstrap round A: a boot of the same container leaves a named role on the disk as it is, without reading it from the storage, when the chain is at a version this container has read or handed in before (`synced.go`); the watcher then commits what the agent changed. Name only content the agent writes, never platform-owned state | every boot restores the chain version over the disk |
 | `BearerTranslator` | `TranslateBearer(token) (frameworkToken string, ok bool)` | proxy, on routes whose `Auth` is `bearer`: only a request carrying the owner's token is forwarded, with the framework's token in its place, so the framework never sees the owner's. `AuthResponse` then hands out the owner's token, not the framework's | the token `AuthResponse` returns is forwarded as-is |
 | `PlaintextCommitter` | `CommitsPlaintext() bool` | uploader: every entry it uploads carries a salted sha256 commitment to its plaintext in `dataDescription` (`LAYERS.md` §7.1) | no commitments |
 | `ServiceFieldLimiter` | `ServiceFieldLimits() (description, inputExample int)` | proxy, on service registration: a longer description or input example (bytes) is refused | no length caps |
@@ -220,7 +220,9 @@ The uploader enforces a two-way invariant with it:
 On every `Apply`, roles whose current plaintext hashes equal
 `sha256(Defaults(role))` are *omitted* from the wholesale `update` tx —
 so "reset to default" makes the chain entry disappear, and a fresh agent
-with all-default state has a minimal on-chain footprint. Your `Defaults`
+with all-default state has a minimal on-chain footprint. (The contract takes
+no empty list: when every role is at its default, the first directory role
+goes on chain with its default content.) Your `Defaults`
 must therefore be byte-stable forever (it's compared by sha256) and
 `Restore(role, nil)` must produce exactly the disk state whose
 `EvolutionFor` round-trips back to those default bytes — otherwise every
@@ -568,7 +570,10 @@ the `persona` seed's `inference` half (§5.4), or, for 0g-harness, a
 `settings.yaml` entry holding the pin in DSH's settings-file shape. Bootstrap
 hands such an entry to `HandleLegacy` in round C, and the optional
 `SeededSettings() (settings.Doc, bool)` is how the adapter gives what it
-recovered back to the platform. `main.go` consults it **only** when the
+recovered back to the platform. A container that has taken the entry in at an
+earlier boot is not handed it again, or the mint's persona would replace the one the
+agent has since; `SeedFromLegacy(role, read)` recovers the pin alone there. `main.go`
+consults `SeededSettings` **only** when the
 stored document names no model, so a real owner document always outranks a
 recovered one, and persists the result through `report.SeedSettings`
 (`startAgent`, the owner-settings step).
@@ -640,7 +645,8 @@ composition and model resolution can lag the port being open.
 `proxy` handles the whole `/_seal/auth` verification (owner signs
 `0GSealAuth:0x<sealId>:<ts>:<audience>` with EIP-191, the audience being the
 agent's own public URL; proxy checks the recovered address against the
-on-chain owner, ±300s window) and only then calls
+on-chain owner, or the holder of a delegation record listing `session`
+(`ARCHITECTURE.md` §7), ±300s window) and only then calls
 `AuthResponse(ctx)`. You return a JSON-encodable payload granting the
 verified owner control-plane access — 0g-harness returns `{"token": …}`,
 the owner's bearer token, which the proxy swaps for the harness's own on
@@ -654,8 +660,9 @@ auth here; the caller has already done it.
 boot (Phase 3 of main.go):
   Roles()                              enumerate + de-dup check (dup role ⇒ hard fail)
   round A  per declared role on chain:
-    (KeepsUncommitted(role) and the chain still holds what this container
-     last synced ⇒ keep the disk, the watcher commits it; otherwise:)
+    (KeepsUncommitted(role) and the chain is at a version this container has
+     read or handed in, or the disk is what the chain has ⇒ the disk stays,
+     and the watcher commits what differs; otherwise:)
     Restore(role, chainPlaintext)
     RestoreEntry(role, path, pt)…      manifest children, downloaded by sealed
     SeedChainSnapshot(sha256(stripped plaintext))
@@ -663,8 +670,11 @@ boot (Phase 3 of main.go):
     Restore(role, nil)                 land Defaults
     SeedChainSnapshot(sha256(Defaults(role)))
   round C  convertRetiredFramework     LEGACY(framework-migration), §3
-           per chain entry NOT in Roles():
+           per chain entry NOT in Roles(), in a container without a record of
+           its own (its first boot):
     HandleLegacy(role, plaintext)
+           in a later one, when the settings document names no model:
+    SeedFromLegacy(role, read)
   owner settings:
     settings.Parse(/provision blob)    the document attestor stored
     SeededSettings()                   optional; only if the document names no

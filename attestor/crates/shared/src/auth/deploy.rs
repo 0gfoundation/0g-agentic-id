@@ -212,8 +212,42 @@ mod tests {
         let mut req = build(&signer_a, "idem-1", "Sage", "hi", None, Vec::new());
         req.owner = signer_b.address();
         let err = verify_deploy_signature(&req, crypto().as_ref()).unwrap_err();
+        assert!(err.to_string().contains("signer mismatch"), "got: {err}");
+    }
+
+    #[test]
+    fn an_array_form_deploy_canonical_is_refused() {
+        let signer = PrivateKeySigner::random();
+        let bytes = serde_json::to_vec(&serde_json::json!([
+            CanonicalDeploy::DOMAIN,
+            "idem-1",
+            format!("0x{}", hex::encode(signer.address().into_array())),
+            "Sage",
+            "hi",
+        ]))
+        .unwrap();
+        let digest = eip191_digest(&bytes);
+        let sig = signer.sign_hash_sync(&B256::from(digest)).unwrap();
+        let sig_bytes: Vec<u8> = sig.into();
+        let req = DeployRequest {
+            idempotency_key: "idem-1".to_string(),
+            owner: signer.address(),
+            owner_signature: Bytes::from(sig_bytes),
+            owner_signed_message_b64: B64.encode(&bytes),
+            name: "Sage".to_string(),
+            description: "hi".to_string(),
+            image: None,
+            i_data: Vec::new(),
+            sandbox_envelope: Some(SandboxEnvelope {
+                wallet_address: signer.address(),
+                signed_message_b64: String::new(),
+                wallet_signature: Bytes::new(),
+            }),
+            await_credentials: false,
+        };
+        let err = verify_deploy_signature(&req, crypto().as_ref()).unwrap_err();
         assert!(
-            err.to_string().contains("signer mismatch"),
+            err.to_string().contains("JSON object"),
             "got: {err}"
         );
     }

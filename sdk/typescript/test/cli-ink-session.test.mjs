@@ -533,6 +533,30 @@ test('a yes/no question: a typed answer answers it, a paste does not', async () 
   await v.scr.close();
 });
 
+test('a question wider than the terminal breaks between its words, and what is typed follows it', async () => {
+  const Q = 'keep its data on 0G Storage, paid by a card from your 0G account? A monthly limit in dollars, or Enter for no: ';
+  for (const cols of [34, 45, 60, 61]) {
+    const v = await view({ cols, rows: 24 });
+    const p = v.ask(Q);
+    await v.type('12.50');
+    const { shown } = await v.read();
+    const rows = shown.slice(shown.findIndex((r) => r.startsWith('keep its')), shown.findIndex((r) => r.endsWith('12.50')) + 1);
+    assert.ok(rows.length > 1, shown.join('\n'));
+    assert.equal(rows.map((r) => r.trimEnd()).join(' '), `${Q}12.50`, `${cols} columns`);
+    await v.type('\r');
+    assert.equal(await p, '12.50');
+    await v.scr.close();
+  }
+  const v = await view({ cols: 30, rows: 24 });
+  const word = `https://${'a'.repeat(60)}`;
+  v.ask(`open ${word} now: `);
+  await v.type('y');
+  const { shown } = await v.read();
+  const rows = shown.slice(shown.findIndex((r) => r.startsWith('open')), shown.findIndex((r) => r.endsWith('now: y')) + 1);
+  assert.equal(rows.join('').replaceAll(' ', ''), `open${word}now:y`, 'a word longer than a row breaks where the row is full');
+  await v.scr.close();
+});
+
 test('Ctrl-C goes to the shell\'s interrupt; Ctrl-D at an empty prompt closes the queue as at readline\'s', async () => {
   const v = await view();
   const p = v.ask.message(INK_PROMPT);

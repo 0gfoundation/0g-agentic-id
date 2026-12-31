@@ -61,6 +61,10 @@ field keeps its slot and a rollback to 1.3.0 finds 1.3.0's lists as they were.
 The ABI changes (list management leaves, `trustRegistry()` arrives), so it is
 minor.
 
+AgenticID `1.4.0 → 1.5.0` lets a trusted attestor call `update` / `updateAt` on
+an agent with a seal, besides the seal itself: minor, storage and ABI unchanged,
+23 bytes more. Procedure below.
+
 TrustRegistry `1.0.0 → 1.1.0` appends `guardian` to the registry's ERC-7201
 struct (zero until `setGuardian`, no reinitializer) and lets the guardian, as
 well as the owner, call `delist` and `removeTrustedAttestor`: minor. Its
@@ -179,10 +183,9 @@ AgenticID's views (`script/TrustMigration.sol` documents what is copied and
 checked). `FROM_BLOCK` stays 0 or AgenticID's deployment block, never later —
 the script refuses a range that does not hold AgenticID's deployment. It reads
 the events with `eth_getLogs`, the whole range in one call unless `LOG_CHUNK`
-sets the blocks per call: testnet's RPC takes the whole range, mainnet's
-(`https://evmrpc.0g.ai`) refuses a call whose `toBlock - fromBlock` exceeds
-100000 (`query exceeds max block range 100000`, measured 2026-11-24), so every
-mainnet run sets `LOG_CHUNK=100000` or lower (QUIRKS.md). Per
+sets the blocks per call: the public RPCs of both networks refuse a call whose
+`toBlock - fromBlock` exceeds 100000 (`query exceeds max block range 100000`,
+measured 2026-12-25), so every run sets `LOG_CHUNK=100000` or lower (QUIRKS.md). Per
 environment — dev, then test, then mainnet:
 
 0. Choose `IMAGES`, the image hashes the registry keeps: every image a
@@ -265,6 +268,44 @@ FeedbackBatcher v5 with it and advertise the new address (DEPLOYMENT.md §6, the
 attestor's `GET /config`). The release order around the contracts — SDK,
 console and `verify-agent.sh` before the attestor — is sealed/LAYERS.md §8.
 
+### AgenticID 1.5.0: commits sent by the attestor
+
+`update` and `updateAt` take a trusted attestor besides the agent's seal, so the
+attestor can send the agents' commits and pay their gas
+([`attestor/README.md`](../attestor/README.md), Commits of agents). A plain beacon
+upgrade (§2): no registry change, no migration, nothing to hand over.
+
+1. Read who is trusted, before the upgrade: from it on **every address on the
+   registry's list of trusted attestors may write the iData of every agent that
+   has a seal**, where a signer could only mint and set URIs before. Each one
+   must be the environment's attestor or its CloneGate; take any other off first
+   (`removeTrustedAttestor`, by the guardian, at once).
+2. `forge create src/AgenticID.sol:AgenticID --constructor-args <the environment's
+   TrustRegistry proxy>`, then §2 Steps 3–4 with `TRUST_REGISTRY` and
+   `TRUST_REGISTRY_OWNER` exported, as for 1.4.0.
+3. Order: contract and attestor in any order. The attestor reads `VERSION()` and
+   whether it is trusted itself, and takes commits only when both allow it; until
+   then `/provision` says nothing about commits and every agent goes on sending
+   `update` from its own wallet. An agent learns of the change at its next boot.
+4. After the execution: `VERSION()` is 1.5.0, and the attestor's wallet holds what
+   the agents' commits cost from now on (its log says so below 100 commits). Set
+   `ATTESTOR_SAVES_A_DAY` to what the wallet can pay in a day: a commit is about
+   0.55 0G on the testnet and 0.0011 0G on mainnet.
+
+**No way back once an agent's data is on 0G Storage v2.** From then on only the
+attestor can say which files a version consists of, so only its commits keep the
+data paid for, and such an agent does not start (`503 commits_off`) where the
+attestor may not commit. The same holds while the attestor is off the registry's
+list of trusted attestors. Before the first agent moves: the beacon back to the
+1.4.0 implementation. The attestor then answers `409 commits_off`, and an agent
+that was told the attestor sends its commits can save again only after its next
+boot, so roll back only with a restart of the agents in mind.
+
+An older attestor on the same database: containers that were told the attestor
+sends their commits get a 404 for each and can save again only after their next
+boot; commits that are still open stay in the table, and a newer attestor carries
+them out when it returns.
+
 ### TrustRegistry 1.1.0 and the owner move
 
 For an environment whose registry is 1.0.0 (dev): the beacon upgrade adds the
@@ -333,7 +374,7 @@ When storage is incompatible or the protocol is redesigned, a beacon upgrade is
       `test/mocks/TrustRegistryV1_0_0.sol` with `test/mocks/v1_0_0/` — change a
       src base and the fixture must not move)
 - [ ] `forge build --sizes --skip test --skip script`: every deployable passes EIP-170
-      (`Eip170Size.t.sol`; AgenticID's current runtime is 23,788 bytes against
+      (`Eip170Size.t.sol`; AgenticID's current runtime is 23,811 bytes against
       the 24,576-byte limit — rerun rather than assuming this margin)
 - [ ] `forge test` green
 - [ ] On chain: `proxy.VERSION() == new version` and `beacon.implementation() == new impl`

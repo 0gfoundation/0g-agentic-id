@@ -23,6 +23,7 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilte
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     init_tracing();
+    attestor_shared::pinned_tls::install();
 
     let mut cfg = Config::from_env()?;
     tracing::info!(rpc = %cfg.chain_rpc, bind = %cfg.bind, "attestor-api starting");
@@ -44,6 +45,12 @@ async fn main() -> anyhow::Result<()> {
     // goes over local gRPC to tapp-server's GetSecretResource.
     let kms = build_kms_client(&cfg).await?;
     attestor_shared::kms::verify_material_honored(kms.as_ref()).await?;
+    attestor_shared::kms::verify_pq_switches(
+        kms.as_ref(),
+        cfg.pq_keys_enabled,
+        cfg.pq_data_keys_enabled,
+    )
+    .await?;
 
     let crypto = Arc::new(RealCrypto::new(
         kms.clone(),
@@ -73,12 +80,18 @@ async fn main() -> anyhow::Result<()> {
     let jobs = PostgresJobQueue::new(pool.clone());
     let events = PostgresEventBus::connect(pool.clone()).await?;
 
+    let admin_signer = (!cfg.mock_sandbox)
+        .then(|| AdminSigner::from_priv(app_priv).ok())
+        .flatten();
+    let sandbox_grantee = admin_signer
+        .as_ref()
+        .map(|s| format!("{:#x}", s.address()));
+
     // Authenticated discovery is shared with the worker; lifecycle mutations
     // and cleanup belong to the worker. Provision rejection stays read-only.
     let sandbox: Arc<dyn SandboxClient> = if cfg.mock_sandbox {
         Arc::new(MockSandbox)
     } else {
-        let admin_signer = AdminSigner::from_priv(app_priv).ok();
         let client = HttpSandbox::new(
             cfg.sandbox_endpoint.clone(),
             cfg.attestor_public_url.clone(),
@@ -122,16 +135,66 @@ async fn main() -> anyhow::Result<()> {
         cfg.chain_id,
         cfg.agentic_id_addr,
     );
+    let stores = attestor_shared::placements::Stores::over(pool.clone());
+    let broker = match attestor_shared::broker_http::connect(
+        &cfg,
+        app_priv,
+        attestor_identity.clone(),
+    ) {
+        Ok(broker) => broker,
+        Err(error) => {
+            tracing::warn!(%error, "the sandbox broker client could not be built; the deposit way works");
+            None
+        }
+    };
+    let ways = attestor_shared::sandbox_ways::build_router(
+        &cfg,
+        sandbox.clone(),
+        crypto.clone(),
+        attestor_identity.clone(),
+        broker,
+        stores.placements.clone(),
+        stores.spent.clone(),
+        stores.notes.clone(),
+    );
+    let sandbox: Arc<dyn SandboxClient> = ways.clone();
+    let commits = attestor_shared::commits::PostgresCommitStore::with_saves_a_day(
+        pool.clone(),
+        attestor_shared::commits::saves_a_day(std::env::var("ATTESTOR_SAVES_A_DAY").ok().as_deref())?,
+    );
+    let storage = attestor_shared::storage_accounts::from_config(
+        &cfg,
+        kms.clone(),
+        &pool,
+        Arc::new(attestor_shared::commits::FilesOnChain {
+            commits: commits.clone(),
+            chain: chain.clone(),
+            deployments: deployments.clone(),
+        }),
+        Arc::new(attestor_shared::agent_storage::OwnersOnChain {
+            chain: chain.clone(),
+            deployments: deployments.clone(),
+        }),
+    )
+    .await?;
+
     let state = AppState {
         providers,
         cfg: cfg.clone(),
         crypto,
         chain,
+        ways: ways.clone(),
         sandbox,
         deployments,
         credentials: attestor_shared::credentials_repo::PostgresCredentialRepo::new(pool.clone()),
         notify: attestor_shared::notify::OwnerNotify::from_env(),
         idempotency,
+        delegations: attestor_shared::auth::delegation_store::PostgresDelegationRepo::new(
+            pool.clone(),
+        ),
+        sandbox_grantee,
+        storage,
+        commits,
         jobs,
         events,
     };

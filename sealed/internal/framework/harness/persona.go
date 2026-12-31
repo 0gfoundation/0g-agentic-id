@@ -135,6 +135,26 @@ func (a *Adapter) handleLegacyPersona(plaintext []byte) error {
 	return nil
 }
 
+func (a *Adapter) SeedFromLegacy(role string, read func() ([]byte, error)) error {
+	if role != "persona" && role != legacySettingsRole {
+		return nil
+	}
+	plaintext, err := read()
+	if err != nil {
+		return err
+	}
+	if role == legacySettingsRole {
+		return a.handleLegacySettings(plaintext)
+	}
+	var seed personaSeed
+	if err := json.Unmarshal(plaintext, &seed); err != nil {
+		logger.Logf("harness.SeedFromLegacy[persona]: WARN parse failed (%v)", err)
+		return nil
+	}
+	a.seedFromPersona(seed.Inference.Provider, seed.Inference.Model)
+	return nil
+}
+
 // seedFromPersona REPORTS the mint-time pin to the platform
 // (framework.LegacySettingsSeeder → report.SeedSettings), closing the gap the
 // settings migration left: an agent minted before the channel that never committed

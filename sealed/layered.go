@@ -42,6 +42,7 @@ import (
 
 	"seal-verify/internal/chain"
 	"seal-verify/internal/config"
+	"seal-verify/internal/dataplane"
 	"seal-verify/internal/framework"
 	"seal-verify/internal/layers"
 	"seal-verify/internal/logger"
@@ -179,6 +180,14 @@ func transient(err error) error {
 func isTransient(err error) bool {
 	var t transientError
 	return errors.As(err, &t)
+}
+
+func startFailureLevel(cfg *config.Bootstrap, err error) string {
+	var refused *dataplane.Refused
+	if cfg.SealedHash == "" || !isTransient(err) || dataplane.NotThere(err) || errors.As(err, &refused) {
+		return "error"
+	}
+	return "starting"
 }
 
 // ownerSideError marks a boot failure whose cause is what the agent's owner

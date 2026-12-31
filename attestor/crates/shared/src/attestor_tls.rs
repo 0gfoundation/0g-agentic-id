@@ -373,8 +373,12 @@ impl AttestorTlsRelay {
             }
         };
         match self.statement(provider).await {
-            Ok(_) => tracing::info!(%provider, "attestor tls self-check: provider statement verified"),
-            Err(error) => tracing::error!(%provider, ?error, "attestor tls self-check: no valid provider statement; containers cannot reach this attestor (check the provider's GET /api/attestor-tls)"),
+            Ok(_) => {
+                tracing::info!(%provider, "attestor tls self-check: provider statement verified")
+            }
+            Err(error) => {
+                tracing::error!(%provider, ?error, "attestor tls self-check: no valid provider statement; containers cannot reach this attestor (check the provider's GET /api/attestor-tls)")
+            }
         }
     }
 }
@@ -739,7 +743,11 @@ mod tests {
         for _ in 0..2 {
             assert_eq!(relay.statement(provider).await.unwrap().as_ref(), &body[..]);
         }
-        assert_eq!(source.provider_calls.load(Ordering::SeqCst), 2, "backed off");
+        assert_eq!(
+            source.provider_calls.load(Ordering::SeqCst),
+            2,
+            "backed off"
+        );
         assert_eq!(source.fetches.load(Ordering::SeqCst), 1);
 
         // With nothing cached, an outage is a retryable 503.

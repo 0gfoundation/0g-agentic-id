@@ -12,6 +12,22 @@ loses `(unreleased)` when the version ships.
   (`attestor/scripts/release-entry.mjs`; attestor README, "Announcing a
   release").
 
+## 0.7.0
+
+Sign in once from a browser and run your agents with no further wallet prompts, and let a platform act for you on the agents and actions you choose.
+
+- Sign in from a browser: your wallet signs one session record for a key the browser keeps, valid for up to 7 days. With it the browser does the daily work on every agent you own (status, the agent's session, logs, settings, reading credentials and answering their requests, upgrades, start and stop). Deploying, cloning, transfers, credential changes and deposits always ask the wallet. Sign out one browser without the wallet, or all with it: the attestor refuses a signed-out key at once, each agent within a minute or so. SDK: `createSessionLogin`, `AgentDNA.fromAttestor(url, { delegation })`, `delegations.list`, `delegations.revoke`, `delegations.revokeAll` (`docs/delegations.md`).
+- Authorize a platform: your wallet signs one operator record naming the platform's address, the agents it may act on and what it may do there: start, stop, status, its session and tasks, logs, settings, updates from the template. It never gets credentials, and never deploys, clones, transfers or pays. The record may expire; revoke one, or all at once. SDK: `createOperatorRecord`; CLI: `0g-agentdna operator issue`, `operator list`, `operator revoke <id>`, `operator revoke all`.
+- Start and stop from a signed-in browser or a platform: you allow AgentDNA once, with one wallet signature, to start and stop your agents' sandboxes. The provider keeps that permission and bills as before. SDK: `ensureSandboxGrant`, `sandboxGrant.status`, `sandboxGrant.allow`, `sandboxGrant.revoke`; a start or stop without it fails with `SandboxGrantMissingError`.
+- Pay from a 0G account: where the attestor offers it, your wallet's 0G account pays an agent's sandbox by the minute, in USD, with no deposit and nothing to acknowledge. You see the price and sign the highest one; AgentDNA needs your permission once. CLI: `deploy` asks who pays, and sets up and tops up your 0G account where needed; `reset <id> pay=0g-account` moves an agent, `account` shows and manages it. SDK: `payFrom`, `sandboxOffer`, `sandboxAccount`.
+- Saves: AgentDNA sends and pays the on-chain update of every save. Where the attestor offers it, your 0G account can pay for an agent's data too: give the agent a monthly allowance. The data moves to the new storage at the next start and cannot go back to paying in OG. Files that no version kept (the last six) and no clone needs are deleted after a day. CLI: `allowance <id> <usd>`. SDK: `storage.open`, `storage.accept`.
+- Credential sets are signed by your wallet alone. A browser key lists your entries (never values), shows waiting requests and approves or denies them; a change asks the wallet for one signature, the set itself. SDK: the writes of `credentials` (`put`, `remove`, `setAllowReveal`, `setModelKey`, `removeModelKey`) take the owner's `wallet`. An agent still on 0.6 takes a change made this way at its next start, or at once with one more signature (`credentials.apply(sealId, { wallet })`).
+- Sandboxes: a deploy that failed no longer leaves a sandbox that bills (those still running are stopped after the upgrade), and `retry` finishes it under the same identity. When an agent stops answering, its sandbox is stopped, not deleted, so a start brings it back with its files, also when the sandbox itself failed. A new attestor version needs no acknowledgement any more.
+- Post-quantum keys: an agent's data keys can be sealed with ML-KEM-768 beside ECIES. Off until the attestor turns it on. The attestor's own connections offer the hybrid key exchange X25519MLKEM768, and X25519 to a peer that does not know it.
+- Operators appointed with `setOperator` since 0.5.0 work as before.
+
+What to do: `npm install -g @0gfoundation/0g-agentdna@0.7.0`. No reset is needed. A running agent moves to the new runtime by itself within five minutes once the earlier one is delisted, or now when you pick it in its settings (`/settings versions`). Starting and stopping from a browser or a platform needs a sandbox provider that keeps owner grants.
+
 ## 0.6.2
 
 Skills can carry their own checks and tools, the agent proposes skill changes from its hired work, and background tasks take images, keep a plan you can follow, answer you while they work and reopen when you write to them.

@@ -10,7 +10,12 @@
 
 import { formatEther, parseEther } from 'viem';
 import { findViemError } from '../viemErrors';
-import { CliError, cmdStep, lifecycleTo, shellStep, shellTo, type ErrorCode } from './errors';
+import { AccountRefusedError, SandboxSellerError } from '../SandboxSeller';
+import { StorageCardMissingError, StorageRefusedError, StorageCardRefusedError } from '../AgentStorage';
+import { storageCardMissingWords, storageReasonWords } from './storageWords';
+import { SandboxGrantSupersededError } from '../SandboxGrant';
+import { SandboxGrantMissingError } from '../SandboxGrant';
+import { agentRefAtHand, CliError, cmdStep, lifecycleTo, shellStep, shellTo, type ErrorCode } from './errors';
 
 /** An error as the owner reads it. */
 export interface Plain {
@@ -142,7 +147,7 @@ function httpPlain(status: number, what: string, body: string): Plain {
   if (code === 'trust_roots_not_acked') {
     return {
       code: 'PREFLIGHT_ACK',
-      message: "this wallet has not acknowledged the attestor's trust root",
+      message: 'the sandbox provider has a new version that this wallet has not acknowledged',
       remedy: `${shellStep('ack')}, then try again`,
     };
   }
@@ -174,7 +179,45 @@ function httpFields(e: unknown): { status: number; what: string; body: string } 
  * plain; a viem error becomes its one sentence; an SDK error carrying an HTTP
  * answer becomes what the server said, in one line.
  */
-export function explainError(e: unknown): Plain {
+export function explainError(e: unknown, o: { now?: number } = {}): Plain {
+  if (e instanceof StorageCardMissingError) {
+    const words = storageCardMissingWords(e.state, { id: agentRefAtHand() });
+    return { code: 'STORAGE_CARD_MISSING', message: words.lead, remedy: words.helps.join(' · ') || undefined };
+  }
+  if (e instanceof StorageRefusedError) {
+    const words = storageReasonWords(e.reason, { id: agentRefAtHand(), resetsAt: e.resetsAt, whose: e.whose, now: o.now });
+    return { code: 'STORAGE_REFUSED', message: words.lead, remedy: words.helps.join(' · ') || undefined };
+  }
+  if (e instanceof StorageCardRefusedError) {
+    const words = storageReasonWords(e.reason, { id: agentRefAtHand() });
+    return { code: 'STORAGE_CARD_REFUSED', message: words.lead, remedy: words.helps.join(' · ') || undefined };
+  }
+  if (e instanceof AccountRefusedError) {
+    if (e.reason === 'unknown_key') {
+      return { code: 'ACCOUNT_REFUSED', message: 'this wallet has no 0G account', remedy: 'run account: it opens one or adds this wallet to yours' };
+    }
+    if (e.reason === 'no_funds') {
+      return { code: 'ACCOUNT_REFUSED', message: 'this 0G account is empty', remedy: 'account topup' };
+    }
+    return { code: 'ACCOUNT_REFUSED', message: `${e.message}${e.reason ? ` (reason: ${e.reason})` : ''}`, remedy: 'check the 0G account — its service said what it can and cannot pay for' };
+  }
+  if (e instanceof SandboxSellerError) {
+    const remedy = e.code === 'wrong_seller'
+      ? 'a sandbox stays with the way it was bought on; only `reset <id>` moves it — `reset <id> pay=0g-account` or `reset <id> pay=deposit`'
+      : e.code === 'not_the_payer'
+        ? 'the signer is not the payer: only the wallet whose 0G account pays for the sandbox may start it; the owner can reset the agent onto their own account'
+        : 'the attestor cannot reach the sandbox broker right now; try again later';
+    return { code: (e.code === 'wrong_seller' ? 'SELLER_WRONG_SELLER' : e.code === 'not_the_payer' ? 'SELLER_NOT_THE_PAYER' : 'SELLER_SANDBOX_BROKER_UNAVAILABLE') as ErrorCode, message: e.message, remedy };
+  }
+  if (e instanceof SandboxGrantSupersededError) {
+    return { code: 'GRANT_SUPERSEDED', message: 'this wallet has granted or revoked something later; that stays', remedy: 'this wallet has granted or revoked something later; that stays — read `account` for what holds now' };
+  }
+  if (e instanceof SandboxGrantMissingError) {
+    const remedy = (e as { payFrom?: string | null }).payFrom === '0g-account'
+      ? 'allow it again: `account allow <days>`'
+      : 'allow the attestor to act for you: `grant`';
+    return { code: 'SANDBOX_GRANT_MISSING', message: e.message, remedy };
+  }
   if (e instanceof CliError) return { message: e.message, remedy: e.remedy, code: e.code };
   // viem's errors, found by name along the cause chain (viemErrors.ts: not by
   // instanceof — viem ships separate ESM and CommonJS builds).

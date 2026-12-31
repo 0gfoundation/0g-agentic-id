@@ -50,7 +50,7 @@ func isUpstreamRecord(desc string) bool {
 // restart (nil when the framework has none).
 func startMerges(cfg *config.Bootstrap, adapter manager.Adapter, committed framework.Framework, res *chainBootstrapResult,
 	agentSealPriv []byte, upload *uploader.Uploader, w *watcher.Watcher, sealedProxy *proxy.Server,
-	restartHarness func(context.Context) error) {
+	restartHarness func(context.Context) error, stopping <-chan struct{}) {
 	tasks, ok := any(adapter).(framework.TaskRunner)
 	if !ok {
 		return
@@ -61,12 +61,13 @@ func startMerges(cfg *config.Bootstrap, adapter manager.Adapter, committed frame
 	}
 	deps := merge.Deps{
 		Chain:    res.client,
-		Attestor: merge.HTTPAttestor{URL: cfg.AttestorURL, SealID: cfg.Attestation.SealID, Priv: agentSealPriv},
-		Blobs: func(ctx context.Context, root [32]byte, indexer string) ([]byte, error) {
-			return dataplane.Download(ctx, "0x"+hex.EncodeToString(root[:]), indexer)
+		Attestor: merge.HTTPAttestor{URL: cfg.AttestorURL, SealID: cfg.Attestation.SealID, Priv: agentSealPriv, Token: cfg.StatusBinding.Token},
+		Blobs: func(ctx context.Context, root [32]byte, at dataplane.Location) ([]byte, error) {
+			return dataplane.Download(ctx, "0x"+hex.EncodeToString(root[:]), at)
 		},
 		CloneID:         res.agentID,
 		SealPriv:        agentSealPriv,
+		AgentKEM:        res.agentKEM,
 		FallbackIndexer: cfg.FallbackIndexer,
 		Committed:       committed,
 		Files:           files,
@@ -92,7 +93,9 @@ func startMerges(cfg *config.Bootstrap, adapter manager.Adapter, committed frame
 			return f, p, err
 		},
 		Carry:          upload.CarryUpstream,
+		Attested:       upload.ThroughAttestor(),
 		RestartHarness: restartHarness,
+		Stopping:       stopping,
 	}
 	if b, ok := any(adapter).(framework.BusyReporter); ok {
 		deps.Busy = b.Busy

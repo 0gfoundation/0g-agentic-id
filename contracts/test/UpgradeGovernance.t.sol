@@ -252,7 +252,7 @@ contract UpgradeGovernanceTest is AgenticIDTestBase {
         assertEq(address(uint160(uint256(ownerWord))), owner, "owner lives in OZ's Ownable slot");
 
         _upgradeAgenticID();
-        assertEq(agenticId.VERSION(), "1.4.0", "post-upgrade VERSION");
+        assertEq(agenticId.VERSION(), "1.5.0", "post-upgrade VERSION");
 
         // Governance config.
         assertEq(vm.load(address(agenticId), OWNABLE_SLOT), ownerWord, "Ownable slot untouched");

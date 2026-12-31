@@ -156,7 +156,10 @@ mod tests {
     impl reqwest::dns::Resolve for FailingDns {
         fn resolve(&self, _name: reqwest::dns::Name) -> reqwest::dns::Resolving {
             Box::pin(async {
-                Err(std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "test DNS failure").into())
+                Err(
+                    std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "test DNS failure")
+                        .into(),
+                )
             })
         }
     }
@@ -171,7 +174,10 @@ mod tests {
             .get("http://retry.invalid")
             .send()
             .await;
-        assert!(result.as_ref().unwrap_err().is_connect(), "fixture must produce a connect error: {result:?}");
+        assert!(
+            result.as_ref().unwrap_err().is_connect(),
+            "fixture must produce a connect error: {result:?}"
+        );
         result
     }
 

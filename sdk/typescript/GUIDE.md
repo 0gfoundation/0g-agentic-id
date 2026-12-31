@@ -20,7 +20,7 @@ const ag = await AgentDNA.fromAttestor('https://agentdna.0g.ai', {
 // pass `overrides: { agenticID: '0x…', … }` — explicit always wins.
 ```
 
-The trust model already rests on the TEE attestor you acknowledged — its
+The trust model rests on the TEE attestor — its
 /config is as trustworthy as everything else it does, so this is the one
 construction path you need.
 
@@ -86,7 +86,7 @@ Or skip the hand wiring: `AgentDNA.fromAttestor('https://agentdna.0g.ai', …)` 
 | **write to the chain** (deploy, transfer, feedback) | `+ account` | writes need a signature |
 | **manage containers / see deploy status** (stop/start, `deploying`→`running`) | `+ attestorUrl` | that status lives in the attestor's DB, not on chain |
 
-`attestorUrl` also lets the SDK auto-resolve a few values from the attestor's `/config` (sandbox-provider address, trust-root appIds, current sealed image). Without it those methods still work — you just pass those arguments explicitly.
+`attestorUrl` also lets the SDK auto-resolve a few values from the attestor's `/config` (sandbox-provider address, the apps a deposit payer acknowledges, current sealed image). Without it those methods still work — you just pass those arguments explicitly.
 
 `AgentDNAConfig` full shape: `{ addresses, account?, rpcUrl?, attestorUrl?, walletClient?, chain?, componentAppIds? }`.
 
@@ -276,7 +276,7 @@ await ag.agent.setSettings(sealId, { ...(settings ?? {}), model: '0gm-1.0-35b-a3
 
 **Whole-document write.** `setSettings` replaces the document — read it first and spread it to change one field. A `thinking` outside `low|high|max` (case-insensitive, as the container compares it) is refused before signing.
 
-**Version picks (0g-harness).** `versions: { sealed, harness }` pins the layered runtime to a sealed program and an official harness version, each by its sha256 (`"0x"` + 64 hex; anything else is refused before signing). A pick for a layer this SDK does not know is written back as it is, as an unknown top-level field is. `ag.agent.listedVersions()` reads what the trust registry lists — `{ registry, sealed: [...], harness: [...] }` in listing order, the last the newest; `null` on a chain without a trust registry (AgenticID before 1.4.0, whose `trustRegistry()` reverts); any other failed read throws. The agent runs a pick while it is listed; a layer with no pick keeps its running version while that stays listed and otherwise moves to the newest. The container applies a pushed document at once (`pushSettingsToContainer`), every boot, and every five minutes; the other frameworks ignore `versions`.
+**Version picks (0g-harness).** `versions: { sealed, harness }` pins the layered runtime to a sealed program and an official harness version, each by its sha256 (`"0x"` + 64 hex; anything else is refused before signing). A pick for a layer this SDK does not know is written back as it is, as an unknown top-level field is. `ag.agent.listedVersions()` reads what the trust registry lists — `{ registry, sealed: [...], harness: [...] }` in listing order, the last the newest; a failed read throws. The agent runs a pick while it is listed; a layer with no pick keeps its running version while that stays listed and otherwise moves to the newest. The container applies a pushed document at once (`pushSettingsToContainer`), every boot, and every five minutes; the other frameworks ignore `versions`.
 
 **Who may read or write it.** Owner-signed, both directions, against the **live on-chain owner** read at request time — so a seller cannot keep configuring (or reading) an agent they already sold. The SDK signs `AgenticID.Settings.v1:<sealId>:<ts>:<base_version>:<sha256 of the document>` (EIP-191) for a write, and the same message minus the digest for a read (`GET /settings`, no body, base version 0). A rejected call is a clearly-worded HTTP 401. The document is on **no** listing tier and on no public deployment row: `getSettings` is the only way to read it.
 
@@ -483,10 +483,11 @@ await ag.reputation.revokeFeedback(agentId, idx);              // → tx hash "0
 
 ## Top-level ops (not scoped to one agent)
 
-Acknowledging the TEE trust-root set and funding the prepaid sandbox balance aren't agent-specific, so they sit directly on the facade.
+Acknowledging the sandbox provider's version (a deposit payer's one-time signature) and funding the prepaid sandbox balance aren't agent-specific, so they sit directly on the facade.
 
 > **Two different balances — don't confuse them:**
 > - **`ag.deposit()` → the prepaid sandbox balance** (SandboxServing). The agent's **runtime / serving cost**, **pay-as-you-go**: the sandbox provider bills it per-minute while the container runs. Per depositor, not per-agent; `getBalance()` reads it; deploy preflights it (≥ 0.1 OG).
+> - **A 0G account (the account way)** — when the attestor's `/config` names a `sandbox_broker`, a sandbox can instead be paid from the 0G account behind your wallet: the broker places it, the grant you sign (`sandboxGrant.allow({ payFrom: '0g-account', actions, validUntil })`, always ending, ≤ 366 days) names what the attestor may do. `ag.sandboxAccount()` says which account that is and what it has left (`null`: none stands behind this wallet); rows say the way (`payFrom`), and a refusal reaches you as `AccountRefusedError`. Nothing on this way ever tells you to deposit.
 > - **`ag.agent.topUpAgentSeal(agentSeal, …)` → the agentSeal's own gas** — the agent's **operating budget**. The agentSeal is the agent's TEE-held wallet; it pays gas for **everything the agent does on chain as itself**: uploading its evolving state/memory to 0G storage, *and* — when the agent runs this SDK under its own agentSeal ([agents as owners](#agents-as-owners-nested-agents)) — its own actions like deploying sub-agents, transfers, and feedback. It's the agent's activity budget, not just "evolution gas". Funds a specific agent's `agentSeal` address.
 >
 > In short: **deposit = keep it running (compute); topUpAgentSeal = the agent's own on-chain activity budget (evolution + anything it does as itself).** `runtimeCosts(agentId)` reports both (`prepaidBalanceWei` vs `sealGasWei`).
@@ -496,8 +497,8 @@ import { parseEther } from 'viem';
 
 const provider = '0x2222222222222222222222222222222222222222';  // the sandbox provider's address
 
-// trust-root acknowledgment (TappRegistry, spans attestor + kms + sandbox-provider)
-await ag.ackStatus(owner);   // → { allAcked: false, missing: ["0g-kms"] }   what `owner` still needs to ack
+// what a deposit payer acknowledges: the sandbox provider's version (TappRegistry)
+await ag.ackStatus(owner);   // → { allAcked: false, missing: ["0g-sandbox-provider"] }   what `owner` still needs to ack; nothing on the 0G-account way
 await ag.components(owner);  // → per-component detail from TappRegistry: [{ appId, acked, ackVersion, owner, composeHash, imageHashes, nodes }, …] — the "what am I acking" data behind ack()
 const ackTx = await ag.ack();   // → tx hash "0x…", or null if nothing was missing
 if (ackTx) await ag.waitForTransaction(ackTx);   // see the read-after-write note below
@@ -512,9 +513,9 @@ const depositTx = await ag.deposit({ amountWei: parseEther('0.5') }); // → tx 
 await ag.waitForTransaction(depositTx);
 ```
 
-The trust-root component set auto-resolves from the attestor's `GET /config` when `attestorUrl` is set (each environment names its own apps), falling back to `['0g-attestor','0g-kms','0g-sandbox-provider']`; an explicit `componentAppIds` in the config always wins. (Agent-seal gas top-up is on the `agent` namespace above.)
+What a way needs acknowledged comes from the attestor's `GET /config`: with `deposit_ack_app_ids` the deposit way wants those apps and the 0G-account way nothing, without it the attestor's three `*_app_id` fields; an explicit `componentAppIds` in the config always wins. (Agent-seal gas top-up is on the `agent` namespace above.)
 
-`agent.deploy()` / `agent.clone()` **preflight** both prerequisites (all components acked + prepaid balance ≥ 0.1 OG) and throw a synchronous, actionable error naming the missing step — pass `{ preflight: false }` to skip. The attestor enforces the same two checks at accept (HTTP 402, codes `trust_roots_not_acked` / `insufficient_sandbox_balance`).
+`agent.deploy()` / `agent.clone()` **preflight** both prerequisites (what the pay way needs acknowledged + prepaid balance ≥ 0.1 OG) and throw a synchronous, actionable error naming the missing step — pass `{ preflight: false }` to skip. The attestor enforces the same two checks at accept (HTTP 402, codes `trust_roots_not_acked` / `insufficient_sandbox_balance`).
 
 **Read-after-write races the pending tx**: `ack()` / `deposit()` / `topUpAgentSeal()` / `attestFeedback()` are bare `writeContract` calls — they return the hash immediately, not after mining (`giveFeedback()` mines its canonical write internally but returns `attestTx` pending). Reading state right after (`ackStatus()` / `getBalance()` / `readFeedback()`) can see the pre-tx value. Each namespace has its own `waitForTransaction(txHash)` (top-level `ag`, `ag.agent`, `ag.reputation`) — await it before reading:
 
@@ -700,6 +701,78 @@ await ag.agent.runtimeCosts(agentId);    // = estimateCosts + that agent's evolu
 // spend needs provider-side usage records — not on chain yet.
 ```
 
+## Storage paid from a 0G account
+
+On an attestor whose `GET /config` names a `storage` block, an agent's data
+can sit on 0G Storage, paid by a **card**: a sponsorship of product `storage`
+to the agent's own storage account, given by any 0G account. The attestor
+makes the account, whoever pays offers it a card at the 0G account service,
+the attestor accepts in the agent's name; from then on every start needs a
+live card that the present owner brought.
+
+```ts
+let s = await ag.storage.status('0x<seal id>');            // account, state, cap, offers…
+if (!s.account) s = await ag.storage.open('0x<seal id>');  // s.account: what a card is offered to
+s = await ag.storage.accept('0x<seal id>', offerId);       // once somebody has offered it one
+```
+
+The SDK does not sign in at the account service: paying is between an
+application and its users' 0G accounts. The CLI does it for you with
+`allowance <id> <dollars>`; the [README](./README.md) names the call for an
+application of your own.
+
+A container learns at its boot where the data goes, so a card counts from the
+agent's next start. For a new agent to have its data there from the first run,
+deploy it without `sandbox`, give it the card and then start it; the
+[README](./README.md) has the four calls.
+
+The amount is a ceiling per month (20 GiB per 1 USD at the storage service),
+not a cut-off: once it is used up nothing new is written or read, but what is
+stored already goes on costing beyond it, until 30 days after the card has
+ended. When the giver ends the card, what is stored stays on the giver's bill for 30 days more and is then kept for another 30 days that nobody pays for; when the giver's money runs out, only those last 30 days remain. After that it may be erased. `listMyDeployments()` rows carry
+`storage: { state, capMicros, endsAt } | null` for the CLI to list.
+
+To pay for somebody else's agent, the giver offers (in the CLI
+`storage offer <storage account id> <dollars>`) and the owner accepts
+(`storage <id> accept <offer id>`, or `ag.storage.accept`).
+
+AgentDNA pays for nobody itself. An **application** that wants its users' data
+to outlive their cards pays with a card of its own: the owner signs it an
+authorization of kind `operator` that names the agent and holds `settings`
+([docs/delegations.md](../../docs/delegations.md)), and with it the
+application's key reads, offers and accepts without the owner being there:
+
+```ts
+const s = await app.storage.status('0x<seal id>');          // `app` signs with the authorized key
+if (s.state !== 'active') {
+  const { account } = s.account ? s : await app.storage.open('0x<seal id>');
+  await app.storage.accept('0x<seal id>', await offerCard(account!));  // offerCard: from the application's 0G account
+}
+```
+
+Look at least once a day: `keptUntil` says how long data that nobody pays for
+is kept. A card that the owner brought and that is still in force is theirs to
+replace, also when its amount for the month is used up: the application gets
+`AgentStorageError` with the code `wallet_signature_needed`, and what is stored
+is still paid for then. The other way round a card of the owner's takes the
+application's place as soon as their wallet signs for it. The application
+raises, lowers or ends its card at its own 0G account; a second one does not
+replace the first.
+
+A clone reads its source's data at its first start and once more soon after
+it, when it copies the data to its own account. Until then somebody has to pay
+for the source as well: a refusal says so (`StorageRefusedError` with `whose`
+other than `own`; `no_funds` and `sponsor_ending` until a new card, `sponsor_cap`
+until `resetsAt`).
+
+The wallet signs `AgenticID.Storage.v1:<seal id>:<unix>:<read|open|
+accept-<offer id>>` for the attestor's routes; refusals are
+`StorageCardMissingError`, `StorageRefusedError` (`reason`, `resetsAt`,
+`whose`) and `StorageCardRefusedError`, whose message is the attestor's
+sentence. A sign-in at the account service opens the whole 0G account of the
+wallet that signs it: an application signs one only for a service it knows
+itself, never for one that only an attestor's `/config` names.
+
 ## Interacting with a running agent (no console needed)
 
 **You usually don't need the URL** — `ag.agent.client(agentId)` (and
@@ -802,6 +875,21 @@ const [latest] = await ag.agent.releases();   // newest first
   must match the envelope's id when it does, and is bound to the URL on chain
   like a discovered id. An `ag` with a key that still ends up with no agentId
   gets a public handle and a console warning, never a silent downgrade.
+
+  **Opening an agent you already know.** Resolving an agent from its id takes
+  several chain reads one after another. With its URL in hand (a
+  `listMyDeployments` row), pass it: `client(agentId, { known: { url } })`
+  reads the agent's `/hello` and its two on-chain facts at the same time and
+  accepts the URL when `/hello` is signed by the agent's on-chain agentSeal,
+  the signature covers this very answer, and the answer names this address as
+  the agent's `public_url`: a host that passes the agent's `/hello` on is not
+  taken for the agent.
+  The handle's `identity` holds the two facts (`sealId`, `agentSeal`). Pass
+  them back, `{ known: { url, ...identity } }`, and the agent opens and signs
+  the owner in without a chain read; when the `agentSeal` no longer matches,
+  both are read again. When the URL answers but is not signed by the agent, the handle
+  is resolved from the chain as without `known`; when it does not answer,
+  `client` rejects.
 
   **Multi-window clients: the single-driver seat.** The container admits ONE
   driving client at a time (WeChat login semantics — configuration is global,
@@ -1181,7 +1269,7 @@ The CLI checks output files on entry, after replies and every 30 seconds. Automa
 
 | Command | What |
 |---|---|
-| `doctor` | Checks every deploy prerequisite — attestor reachable, RPC, wallet, gas, trust-root ack, sandbox balance ≥ 0.1 OG — and prints a remedy per failing item. Exit 0 when all green, 3 otherwise. |
+| `doctor` | Checks every deploy prerequisite — attestor reachable, RPC, wallet, gas, the sandbox provider's version acknowledged (a deposit payer's), sandbox balance ≥ 0.1 OG — and prints a remedy per failing item. Exit 0 when all green, 3 otherwise. |
 | `status <agent>` | One agent's full picture: phase, all three coordinates (agentId / sealId / agentSeal), failure reason (`--json` also carries the container `url`). `<agent>` is a decimal agentId **or** a `0x…` sealId — the CLI converts between them. When a failed deployment's reason is withheld from the public listing (#64), a configured key makes the CLI fetch it via the owner-signed listing automatically. |
 | `list [--mine] [--phase p]` | Deployment listing; `--mine` (owner-signed, needs the key) adds the owner-only fields. Empty result is `[]` + exit 0. |
 | `settings <agent> [k=v …]` | Show the agent's configuration document; with `key=value` assignments, change it. Keys: `provider`, `model`, `thinking` (`low\|high\|max`), `others` (opaque JSON — quote it: `others='{"a": 1}'`, in the REPL too), and on a 0g-harness agent `sealed` / `harness` (a version's sha256 from the trust registry's lists, which `settings <agent> versions` prints — a bare show says on one line which versions run; refused for an agent of another framework). Assignments **merge** onto the stored document; an empty value (`thinking=`) clears a field. **Both** directions are owner-signed (needs the key). A write is a compare-and-swap against the version just read: a concurrent edit by another client is refused with `SETTINGS_CONFLICT` (exit 3), never overwritten. A merged document with no `model` is refused before signing — that is the one state the container hard-fails on. The chosen model is checked against its provider's configured catalog before signing — an absence is a warning on stderr. Native providers without a catalog accept a manual model ID. A provider change requires a registered matching key and image support, then reports pending reset; execute `reset` with that provider's key. |

@@ -3,7 +3,10 @@
 use anyhow::{Context, Result};
 use std::{
     future::Future,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 use tokio::time::Instant;
@@ -83,6 +86,57 @@ where
         ))?;
         Ok(result)
     }).await
+}
+
+#[derive(Clone)]
+pub enum NonceLock {
+    Postgres {
+        pool: sqlx::PgPool,
+        here: Arc<tokio::sync::Mutex<()>>,
+    },
+    InMemory(Arc<tokio::sync::Mutex<()>>),
+}
+
+impl NonceLock {
+    pub fn postgres(pool: sqlx::PgPool) -> Self {
+        Self::Postgres {
+            pool,
+            here: Arc::default(),
+        }
+    }
+
+    pub fn in_memory() -> Self {
+        Self::InMemory(Arc::default())
+    }
+
+    pub async fn hold<T, F, Fut>(
+        &self,
+        sender: &[u8],
+        operation: &'static str,
+        budget: Duration,
+        work: F,
+    ) -> Result<T>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        let deadline = Instant::now() + budget;
+        let here = match self {
+            Self::Postgres { here, .. } | Self::InMemory(here) => here,
+        };
+        let _first = tokio::time::timeout_at(deadline, here.lock())
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!("{operation} timed out while waiting for signer nonce lock")
+            })?;
+        match self {
+            Self::Postgres { pool, .. } => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                with_nonce_lock(pool, sender, operation, left, work).await
+            }
+            Self::InMemory(_) => bounded(operation, deadline, &AtomicBool::new(true), work()).await,
+        }
+    }
 }
 
 #[cfg(test)]

@@ -25,24 +25,32 @@ import { modelsForProvider, type InferenceProvider } from './Providers';
  */
 
 import { plainText } from './AgentClient';
-import type { Address, Hash, TransactionReceipt, WriteContractReturnType } from 'viem';
+import type { Address, Hash, Hex, TransactionReceipt, WriteContractReturnType } from 'viem';
 import { encodeFunctionData } from 'viem';
 import { RECEIPT_WAIT, ZERO_G_TESTNET, ZERO_G_MAINNET } from './constants';
 import { AgenticIDClient, type IntelligentDataResult } from './AgenticIDClient';
 import { ReputationClient } from './ReputationClient';
 import { SandboxClient } from './SandboxClient';
+import { SandboxGrantMissingError, grantCoversAction } from './SandboxGrant';
 import { AttestorClient, deployProvider, type CloneParams, type DeployParams, type DeployCloneResponse } from './AttestorClient';
-import { CredentialsApi, checkModelKeyInput, type SealedModelKey } from './Credentials';
+import { CredentialsApi, CREDENTIAL_SETS_WALLET_MESSAGE, checkModelKeyInput, type SealedModelKey } from './Credentials';
 import { requestKey, requestOnly, storeAfterMint } from './legacy/modelKey';
 import { sha256Hex, type SettingsDoc } from './Settings';
 import { SecretEnvRefusedError, type SecretEnvMode } from './secretEnv';
 import { assertOperatorComputeOptions, type OperatorOptions, type OperatorState } from './Operators';
-import { ServeSession, captureProof, proofFromResponse, parseServeProofHeader, type TaskExchange } from './ServeSession';
+import { ServeSession, captureProof, proofFromResponse, parseServeProofHeader, taskRevealOf, type TaskExchange } from './ServeSession';
+import { taskHashOf } from './taskHash';
+import { AgentStorage, storageOfRow } from './AgentStorage';
 import { listedHashes, trustRegistryOf } from './TrustRegistry';
 import { mergeStatusOf, mergedRoleHashes, upstreamDigest, upstreamRecordOf, type MergeStatus, type UpstreamInfo } from './UpstreamMerge';
+import { SEALED_TAG_PERMISSIONS, type DelegationRecord, type ListedDelegation } from './Delegations';
+import type { StoredLogin } from './DelegationLogin';
 import { agentMigrationOf, fetchReleases, type AgentMigration, type ReleaseNotice } from './Releases';
-import { buildCtx, requireWallet, type AgenticIDConfig, type Ctx } from './context';
-import { makeAgentClient, type AgentClient, type AgentServiceEntry, type AgentRoute } from './AgentClient';
+import {
+  buildCtx, OwnerWalletRequiredError, holderSigns, recordHeaders, requestOwner, requestSigner, requestSignerAddress, requireDelegatedAgent,
+  requireDelegatedPermission, requireWallet, requireRequestSigner, type AgenticIDConfig, type Ctx,
+} from './context';
+import { makeAgentClient, type AgentClient, type AgentIdentity, type AgentServiceEntry, type AgentRoute } from './AgentClient';
 import type {
   ServeProof, GiveFeedbackParams, GiveFeedbackResult, AppendResponseParams,
   ReadAllFeedbackParams, GetSummaryParams, Feedback, FeedbackSummary, ServeData,
@@ -50,6 +58,20 @@ import type {
 } from './types';
 
 const ZERO = '0x0000000000000000000000000000000000000000';
+
+export interface KnownAgent {
+  url: string;
+  sealId?: Hash;
+  agentSeal?: Address;
+}
+
+class UnprovenHelloError extends Error {}
+
+interface AgentSurface {
+  services: AgentServiceEntry[];
+  routes: AgentRoute[];
+  agentId?: bigint;
+}
 
 /**
  * The agentId for a URL-form handle (`client` / `authenticate`): the one
@@ -109,6 +131,11 @@ export interface ModelKeyLifecycleOpts {
   keepStoredModelKey?: boolean;
   /** Told when the key could not be stored in the credential set (it still goes with the request). */
   onWarn?: (warning: string) => void;
+  /** Who pays for the sandbox this call creates or touches:
+   *  `'0g-account'` or `'deposit'`. See
+   *  {@link import("./context").AgenticIDConfig.payFrom}. */
+  payFrom?: import('./context').SandboxPayFrom;
+  maxHourlyMicros?: number;
 }
 
 /**
@@ -123,6 +150,7 @@ export interface DeployAccepted {
    *  attestor from before sets were taken before the mint; it goes in once
    *  minted (a wait level, or the caller with `credentials.setModelKey`). */
   modelKeyStored?: boolean;
+  stagesBefore?: DeploymentStages;
 }
 /** deploy/clone result once the background mint is awaited (`wait: 'minted'`). */
 type MintedResponse = DeployAccepted & { agentId: bigint };
@@ -160,12 +188,114 @@ function containerStatusOf(raw: unknown): ContainerStatus | null {
   };
 }
 
+export type DeploymentStageRead = { state: string; at?: string; reason?: string };
+export type DeploymentStages = Partial<Record<'storage' | 'mint' | 'container', DeploymentStageRead>> & {
+  sandboxId?: string;
+  lastProvisionError?: string | null;
+  lastProvisionErrorAt?: string | null;
+};
+
+export type LastRefused = { request: 'start' | 'stop' | 'reset'; reason: string; at: string };
+
+function lastRefusedOf(raw: Record<string, unknown>): LastRefused | null {
+  const text = raw.last_provision_error;
+  const errAt = raw.last_provision_error_at;
+  if (typeof text !== 'string' || typeof errAt !== 'string' || !errAt) return null;
+  for (const request of ['start', 'stop', 'reset'] as const) {
+    const tag = `${request} refused: `;
+    if (!text.startsWith(tag)) continue;
+    const stageAt = Date.parse((raw.container_stage as { at?: string } | undefined)?.at ?? '');
+    const refusedAt = Date.parse(errAt);
+    if (Number.isFinite(stageAt) && Number.isFinite(refusedAt) && refusedAt < stageAt) return null;
+    return { request, reason: text.slice(tag.length), at: errAt };
+  }
+  return null;
+}
+
+function freshRefusalOf(stages: DeploymentStages, before: DeploymentStages | undefined, kinds: readonly ('start' | 'reset')[]): { request: 'start' | 'reset'; reason: string } | null {
+  const text = stages.lastProvisionError;
+  const at = stages.lastProvisionErrorAt;
+  if (typeof text !== 'string' || typeof at !== 'string' || !at) return null;
+  if (at === before?.lastProvisionErrorAt) return null;
+  for (const request of kinds) {
+    const tag = `${request} refused: `;
+    if (text.startsWith(tag)) return { request, reason: text.slice(tag.length) };
+  }
+  return null;
+}
+
+/** The placement of a sandbox bought on the account way, as an owner-tier
+ *  row carries it: the paying wallet, the provider app the broker placed it
+ *  with, and the public address of each exposed port. null on the deposit
+ *  way. */
+export interface SandboxPlacement {
+  payer: Address;
+  providerAppId: string;
+  previewUrls: Record<string, string>;
+  hourlyMicros: number | null;
+  stoppedHourlyMicros: number | null;
+}
+
+export class StagesUnreadableError extends Error {
+  readonly code = 'stages_unreadable';
+  constructor() {
+    super("Can't read the agent's state right now — try again.");
+  }
+}
+
+/** How long waitForMint goes on once the container has failed: the mint runs beside it and mostly still lands. */
+const MINT_AFTER_CONTAINER_MS = 60_000;
+
+function freshFailedStage(
+  stages: DeploymentStages, before: DeploymentStages, names: ReadonlyArray<'storage' | 'mint' | 'container'> = ['storage', 'mint', 'container'],
+): string | null {
+  for (const name of names) {
+    const s = stages[name];
+    if (!s || s.state !== 'failed') continue;
+    if (s.at !== before[name]?.at) return s.reason ?? null;
+  }
+  return null;
+}
+
+export class RequestRefusedError extends Error {
+  readonly request: 'start' | 'stop' | 'reset';
+  readonly reason: string;
+  constructor(request: 'start' | 'stop' | 'reset', reason: string) {
+    super(`${request} refused: ${reason}`);
+    this.name = 'RequestRefusedError';
+    this.request = request;
+    this.reason = reason;
+  }
+}
+
+export class StopRefusedError extends RequestRefusedError {
+  constructor(reason: string) {
+    super('stop', reason);
+    this.name = 'StopRefusedError';
+  }
+}
+
+export class StopWaitCancelledError extends Error {
+  constructor() {
+    super('the wait for the stop was ended; the stop itself continues server-side');
+    this.name = 'StopWaitCancelledError';
+  }
+}
+
+export class StopTimedOutError extends Error {
+  constructor(timeoutMs: number) {
+    super(`the agent has not stopped yet: it still runs and is still paid for after ${Math.round(timeoutMs / 1000)}s`);
+    this.name = 'StopTimedOutError';
+  }
+}
+
 export class AgentApi {
   private readonly id: AgenticIDClient;
   private readonly attestor: AttestorClient;
   private readonly infra: SandboxClient;
   private readonly ctx: Ctx;
   private readonly credentials: CredentialsApi;
+  private readonly agentAuth = new Map<string, { token?: string; mint?: Promise<string> }>();
   constructor(ctx: Ctx, initialConfig?: import('./context').AttestorPublicConfig, credentials?: CredentialsApi) {
     this.ctx = ctx;
     this.id = new AgenticIDClient(ctx);
@@ -187,10 +317,11 @@ export class AgentApi {
    * the new container will not have it.
    */
   private async modelKeyPlan(sealId: Hash, opts: ModelKeyLifecycleOpts, ownerResolved = false): Promise<{ keyInCredentials: boolean; beforeWrite?: () => Promise<void> }> {
+    if (holderSigns(this.ctx) && opts.keepStoredModelKey !== true && (opts.apiKey !== undefined || opts.sealedModelKey !== undefined)) {
+      throw new OwnerWalletRequiredError(CREDENTIAL_SETS_WALLET_MESSAGE);
+    }
     if (!ownerResolved && await this.attestor.isRuntimeOperator(sealId)) {
       assertOperatorComputeOptions(opts);
-      // Owner-provisioned credentials reach the runtime through /provision.
-      // The operator neither reads nor writes the owner's credential set.
       return { keyInCredentials: true };
     }
     const sealed = opts.sealedModelKey;
@@ -263,23 +394,30 @@ export class AgentApi {
    * read errors fail open — the attestor re-checks at accept anyway.
    * Opt out per call with `{ preflight: false }`.
    */
-  private async preflightOwnerReady(checkSandboxBalance = true): Promise<void> {
+  private async preflightOwnerReady(opts: { createsSandbox: boolean; checksBalance: boolean; payFrom?: import('./context').SandboxPayFrom; isClone?: boolean }): Promise<void> {
     const who = this.ctx.account?.address;
     if (!who) return; // browser-wallet flows preflight in their own UI
+    const cfg = (await this.ctx.attestorConfig()) ?? {};
+    const withBroker = !!cfg.sandbox_broker;
     if (this.ctx.addresses.tappRegistry !== ZERO) {
       try {
-        const { allAcked, missing } = await this.infra.ackStatus(who);
-        if (!allAcked) {
-          throw new Error(
-            `trust roots not acknowledged for ${who}: ${missing.join(', ')} — call ack() once, then retry`,
-          );
+        const required = await this.infra.requiredApps({ payFrom: opts.payFrom, createsSandbox: opts.createsSandbox, isClone: opts.isClone, withBroker });
+        if (required.length > 0) {
+          const { allAcked, missing } = await this.infra.ackStatusOf(who, required);
+          if (!allAcked) {
+            throw new Error((await this.infra.depositAckAppIds()) !== null
+              ? `the sandbox provider's version is not acknowledged by ${who}: ${missing.join(', ')} — call ack() once, then retry`
+              : `trust roots not acknowledged for ${who}: ${missing.join(', ')} — call ack() once, then retry`,
+            );
+          }
         }
       } catch (e) {
-        if (e instanceof Error && e.message.includes('trust roots')) throw e;
+        if (e instanceof Error && e.message.includes('call ack() once')) throw e;
         // chain read failed — fail open, attestor re-checks at accept
       }
     }
-    if (checkSandboxBalance && this.ctx.addresses.sandboxServing !== ZERO) {
+    const skipBalance = opts.payFrom === '0g-account' || (withBroker && !opts.createsSandbox);
+    if (opts.checksBalance && !skipBalance && this.ctx.addresses.sandboxServing !== ZERO) {
       try {
         // Prefer the provider's EFFECTIVE balance (on-chain minus reservations
         // minus outstanding off-chain debt) — the number its create/start
@@ -305,7 +443,30 @@ export class AgentApi {
         // provider unknown or read failed — fail open (same backstop)
       }
     }
+    if (opts.createsSandbox && opts.payFrom === '0g-account') {
+      await this.requireAccountCreateGrant(who);
+    }
     await this.preflightCanReceiveNfts(who);
+  }
+
+  /** The payer's grant at the broker must name `create` and live, or the
+   *  request is refused here instead of dying in the attestor's worker. An
+   *  answer that cannot be had lets the request through, as today. */
+  private async requireAccountCreateGrant(who: Address): Promise<void> {
+    let status: import('./SandboxGrant').SandboxGrantStatus;
+    try {
+      status = await this.attestor.sandboxGrantStatus(who, { payFrom: '0g-account' });
+    } catch {
+      return;
+    }
+    if (!grantCoversAction(status, 'create', Math.floor(Date.now() / 1000))) {
+      throw new SandboxGrantMissingError(
+        status.grantee ?? '',
+        'create',
+        "this wallet's grant on its 0G account names no create, or has ended — allow it again with ag.sandboxGrant.allow({ payFrom: '0g-account', actions, validUntil })",
+        '0g-account',
+      );
+    }
   }
 
   /**
@@ -382,7 +543,7 @@ export class AgentApi {
         "deploy: wait:'running' needs a sandbox to provision — a mint-only deploy (no sandbox) has no container to wait on; use wait:'minted'",
       );
     }
-    if (opts?.preflight !== false) await this.preflightOwnerReady(!!params.sandbox);
+    if (opts?.preflight !== false) await this.preflightOwnerReady({ createsSandbox: !!params.sandbox, checksBalance: !!params.sandbox, payFrom: params.sandbox?.payFrom ?? this.ctx.payFrom });
     // The key goes into the credential set as the agent is created: the
     // attestor takes the deploying owner's set before the mint, and holds
     // the container until it is stored (`awaitCredentials`), so the first
@@ -392,7 +553,8 @@ export class AgentApi {
     const key = params.sandbox?.apiKey;
     const provider = deployProvider(params);
     if (key) checkModelKeyInput(provider, key);
-    const created = acceptedOf(await this.attestor.deploy(key ? { ...params, awaitCredentials: true } : params));
+    const stagesBefore: DeploymentStages = {};
+    const created = { ...acceptedOf(await this.attestor.deploy(key ? { ...params, awaitCredentials: true } : params)), stagesBefore };
     let sealedTo: Address | undefined;
     const store = (sealId: Hash) =>
       this.storeModelKey(sealId, provider, key as string, { newAgent: true, sealedTo: (address) => { sealedTo = address; } });
@@ -406,11 +568,11 @@ export class AgentApi {
     const left = () => ({ ...opts, timeoutMs: Math.max(0, deadline - Date.now()) });
     let agentId: bigint | undefined;
     if (opts.wait === 'minted' || (key && !accepted.modelKeyStored)) {
-      agentId = await this.waitForMint(accepted.sealId, left());
+      agentId = await this.waitForMint(accepted.sealId, { ...left(), before: stagesBefore });
       if (key) await storeAfterMint(accepted, () => store(accepted.sealId));
     }
     if (opts.wait === 'running') {
-      const running = await this.waitForRunning(accepted.sealId, left());
+      const running = await this.waitForRunning(accepted.sealId, { ...left(), before: stagesBefore });
       await this.checkSealedTo(running.agentId, sealedTo);
       if (key) await this.credentials.resyncModelKey(accepted.sealId, { agentUrl: running.url }).catch(() => undefined);
       return { ...accepted, ...running };
@@ -435,12 +597,13 @@ export class AgentApi {
   clone(params: CloneParams, opts: { wait: 'minted' } & WaitMintOpts): Promise<MintedResponse>;
   clone(params: CloneParams, opts?: { wait?: undefined } & WaitMintOpts): Promise<DeployAccepted>;
   async clone(params: CloneParams, opts?: { wait?: WaitLevel } & WaitMintOpts): Promise<DeployAccepted | MintedResponse | RunningResponse> {
-    if (opts?.preflight !== false) await this.preflightOwnerReady();
+    if (opts?.preflight !== false) await this.preflightOwnerReady({ createsSandbox: false, checksBalance: true, isClone: true });
     assertSealBound(await this.id.getAgentSeal(params.sourceAgentId), 'clone');
-    const accepted = acceptedOf(await this.attestor.clone(params));
+    const stagesBefore: DeploymentStages = {};
+    const accepted = { ...acceptedOf(await this.attestor.clone(params)), stagesBefore };
     if (!opts?.wait) return accepted;
-    if (opts.wait === 'running') return { ...accepted, ...(await this.waitForRunning(accepted.sealId, opts)) };
-    const agentId = await this.waitForMint(accepted.sealId, opts);
+    if (opts.wait === 'running') return { ...accepted, ...(await this.waitForRunning(accepted.sealId, { ...opts, before: stagesBefore })) };
+    const agentId = await this.waitForMint(accepted.sealId, { ...opts, before: stagesBefore });
     return { ...accepted, agentId };
   }
   // ── Policy-mode cloning (issue #133) ──────────────────────────────────────
@@ -637,9 +800,10 @@ export class AgentApi {
    * still ends up with no agentId gets a public handle and a console warning —
    * never a silent downgrade.
    */
-  async client(idOrUrl: bigint | string, opts?: { instanceId?: string; agentId?: bigint }): Promise<AgentClient> {
-    const base = await this.resolveBase(idOrUrl);
-    const disc = await this.discoverSurface(base);
+  async client(idOrUrl: bigint | string, opts?: { instanceId?: string; agentId?: bigint; known?: KnownAgent }): Promise<AgentClient> {
+    const known = typeof idOrUrl === 'bigint' && opts?.known ? await this.openKnown(idOrUrl, opts.known) : undefined;
+    const base = known?.base ?? await this.resolveBase(idOrUrl);
+    const disc: AgentSurface = known ?? await this.discoverSurface(base);
     const fromUrl = typeof idOrUrl === 'string';
     const agentId = fromUrl ? urlAgentId('client', base, disc.agentId, opts?.agentId) : idOrUrl;
     // #62: when the agentId came from the agent's (untrusted) /hello — or from
@@ -656,9 +820,10 @@ export class AgentApi {
       );
     }
     const owner = agentId !== undefined && this.hasAccount();
-    const reauth = owner ? () => this.mintToken(base, agentId!) : undefined;
-    const logAuth = owner ? () => this.signOwner('0GSealLog', base, agentId!) : undefined;
-    return makeAgentClient({ base, services: disc.services, routes: disc.routes, reauth, logAuth, clientAddress: this.ctx.account?.address, instanceId: opts?.instanceId });
+    const sealId = known?.identity.sealId;
+    const auth = owner ? this.agentAuthSession(base, agentId!, sealId) : undefined;
+    const logAuth = owner ? async () => ({ ...(await this.signOwner('0GSealLog', base, agentId!, 'logs', sealId)), headers: recordHeaders(this.ctx) }) : undefined;
+    return makeAgentClient({ base, identity: known?.identity, services: disc.services, routes: disc.routes, reauth: auth?.ensure, dropAuth: auth?.drop, logAuth, clientAddress: requestSignerAddress(this.ctx), instanceId: opts?.instanceId });
   }
 
   /**
@@ -672,7 +837,7 @@ export class AgentApi {
    * chain before anything is signed.
    */
   async authenticate(idOrUrl: bigint | string, opts?: { agentId?: bigint }): Promise<AgentClient> {
-    requireWallet(this.ctx);
+    requireRequestSigner(this.ctx);
     const base = await this.resolveBase(idOrUrl);
     const disc = await this.discoverSurface(base);
     const fromUrl = typeof idOrUrl === 'string';
@@ -685,12 +850,14 @@ export class AgentApi {
     }
     // #62: reject a lying /hello (URL claims someone else's agentId) before signing.
     if (fromUrl) await this.assertAgentIdBoundToUrl(agentId, base);
-    const token = await this.mintToken(base, agentId); // eager → throws if not owner
+    const auth = this.agentAuthSession(base, agentId);
+    const token = await auth.ensure();
     return makeAgentClient({
       base, services: disc.services, routes: disc.routes, token,
-      reauth: () => this.mintToken(base, agentId),
-      logAuth: () => this.signOwner('0GSealLog', base, agentId),
-      clientAddress: this.ctx.account?.address,
+      reauth: auth.ensure,
+      dropAuth: auth.drop,
+      logAuth: async () => ({ ...(await this.signOwner('0GSealLog', base, agentId, 'logs')), headers: recordHeaders(this.ctx) }),
+      clientAddress: requestSignerAddress(this.ctx),
     });
   }
 
@@ -714,9 +881,11 @@ export class AgentApi {
    * happens to share the owner. Shared by {@link mintToken} (tag `0GSealAuth`)
    * and the `/log/agent` reader (tag `0GSealLog`).
    */
-  private async signOwner(tag: string, base: string, agentId: bigint): Promise<{ message: string; signature: string }> {
-    const { walletClient, account } = requireWallet(this.ctx);
-    const sealId = await this.id.getSealId(agentId);
+  private async signOwner(tag: string, base: string, agentId: bigint, what: string, knownSealId?: Hash): Promise<{ message: string; signature: string }> {
+    const { walletClient, account } = requireRequestSigner(this.ctx);
+    const sealId = knownSealId ?? await this.id.getSealId(agentId);
+    requireDelegatedAgent(this.ctx, sealId, what);
+    requireDelegatedPermission(this.ctx, SEALED_TAG_PERMISSIONS[tag] ?? 'session', what);
     // Audience is the origin (scheme://host[:port]) — that's what the runtime
     // composes as its own public URL, so a base carrying a path still matches.
     const audience = new URL(base).origin;
@@ -749,8 +918,10 @@ export class AgentApi {
    * should pass that on rather than reporting a silent success.
    */
   async pushSettingsToContainer(base: string, agentId: bigint, doc: unknown): Promise<{ note?: string }> {
-    const { walletClient, account } = requireWallet(this.ctx);
+    const { walletClient, account } = requireRequestSigner(this.ctx);
     const sealId = await this.id.getSealId(agentId);
+    requireDelegatedAgent(this.ctx, sealId, 'pushSettingsToContainer');
+    requireDelegatedPermission(this.ctx, 'settings', 'pushSettingsToContainer');
     const body = JSON.stringify(doc);
     const digest = await sha256Hex(body);
     const audience = new URL(base).origin;
@@ -767,6 +938,7 @@ export class AgentApi {
       headers: {
         'X-Auth-Message': message,
         'X-Auth-Signature': signature,
+        ...recordHeaders(this.ctx),
         'content-type': 'application/json',
       },
       body,
@@ -785,8 +957,10 @@ export class AgentApi {
    * callers should treat any failure as "no occupancy on this agent".
    */
   async claimAgent(base: string, agentId: bigint, instanceId: string): Promise<{ displaced?: boolean }> {
-    const { walletClient, account } = requireWallet(this.ctx);
+    const { walletClient, account } = requireRequestSigner(this.ctx);
     const sealId = await this.id.getSealId(agentId);
+    requireDelegatedAgent(this.ctx, sealId, 'claimAgent');
+    requireDelegatedPermission(this.ctx, 'session', 'claimAgent');
     const body = JSON.stringify({ instance: instanceId });
     const digest = await sha256Hex(body);
     const audience = new URL(base).origin;
@@ -794,7 +968,12 @@ export class AgentApi {
     const signature = await walletClient.signMessage({ account, message });
     const r = await fetch(`${base}/_seal/claim`, {
       method: 'POST',
-      headers: { 'X-Auth-Message': message, 'X-Auth-Signature': signature, 'content-type': 'application/json' },
+      headers: {
+        'X-Auth-Message': message,
+        'X-Auth-Signature': signature,
+        'content-type': 'application/json',
+        ...recordHeaders(this.ctx),
+      },
       body,
     });
     if (!r.ok) throw new Error(`claimAgent: HTTP ${r.status}: ${plainText(await r.text())}`);
@@ -812,8 +991,10 @@ export class AgentApi {
    * clear is a driving action and is refused (409) from a displaced window.
    */
   async clearConversation(base: string, agentId: bigint, instanceId?: string): Promise<{ note?: string }> {
-    const { walletClient, account } = requireWallet(this.ctx);
+    const { walletClient, account } = requireRequestSigner(this.ctx);
     const sealId = await this.id.getSealId(agentId);
+    requireDelegatedAgent(this.ctx, sealId, 'clearConversation');
+    requireDelegatedPermission(this.ctx, 'session', 'clearConversation');
     const body = '{}';
     const digest = await sha256Hex(body);
     const audience = new URL(base).origin;
@@ -824,6 +1005,7 @@ export class AgentApi {
       headers: {
         'X-Auth-Message': message,
         'X-Auth-Signature': signature,
+        ...recordHeaders(this.ctx),
         'content-type': 'application/json',
         ...(instanceId ? { 'X-Client-Instance': instanceId } : {}),
       },
@@ -855,8 +1037,10 @@ export class AgentApi {
    * LEGACY(framework-migration): the openclaw parts (its ~20K tokens, its 501).
    */
   async compactConversation(base: string, agentId: bigint, instanceId?: string): Promise<{ note?: string }> {
-    const { walletClient, account } = requireWallet(this.ctx);
+    const { walletClient, account } = requireRequestSigner(this.ctx);
     const sealId = await this.id.getSealId(agentId);
+    requireDelegatedAgent(this.ctx, sealId, 'compactConversation');
+    requireDelegatedPermission(this.ctx, 'session', 'compactConversation');
     const body = '{}';
     const digest = await sha256Hex(body);
     const audience = new URL(base).origin;
@@ -867,6 +1051,7 @@ export class AgentApi {
       headers: {
         'X-Auth-Message': message,
         'X-Auth-Signature': signature,
+        ...recordHeaders(this.ctx),
         'content-type': 'application/json',
         ...(instanceId ? { 'X-Client-Instance': instanceId } : {}),
       },
@@ -895,8 +1080,10 @@ export class AgentApi {
     layer: 'harness' | 'sealed',
     instanceId?: string,
   ): Promise<{ note?: string }> {
-    const { walletClient, account } = requireWallet(this.ctx);
+    const { walletClient, account } = requireRequestSigner(this.ctx);
     const sealId = await this.id.getSealId(agentId);
+    requireDelegatedAgent(this.ctx, sealId, 'restartRuntime');
+    requireDelegatedPermission(this.ctx, 'session', 'restartRuntime');
     const body = JSON.stringify({ layer });
     const digest = await sha256Hex(body);
     const audience = new URL(base).origin;
@@ -907,6 +1094,7 @@ export class AgentApi {
       headers: {
         'X-Auth-Message': message,
         'X-Auth-Signature': signature,
+        ...recordHeaders(this.ctx),
         'content-type': 'application/json',
         ...(instanceId ? { 'X-Client-Instance': instanceId } : {}),
       },
@@ -932,8 +1120,10 @@ export class AgentApi {
    * is still starting; 404: a runtime from before upstream merge.
    */
   async mergeUpstream(base: string, agentId: bigint, instanceId?: string): Promise<MergeStatus> {
-    const { walletClient, account } = requireWallet(this.ctx);
+    const { walletClient, account } = requireRequestSigner(this.ctx);
     const sealId = await this.id.getSealId(agentId);
+    requireDelegatedAgent(this.ctx, sealId, 'mergeUpstream');
+    requireDelegatedPermission(this.ctx, 'merge', 'mergeUpstream');
     const body = '{}';
     const digest = await sha256Hex(body);
     const audience = new URL(base).origin;
@@ -944,6 +1134,7 @@ export class AgentApi {
       headers: {
         'X-Auth-Message': message,
         'X-Auth-Signature': signature,
+        ...recordHeaders(this.ctx),
         'content-type': 'application/json',
         ...(instanceId ? { 'X-Client-Instance': instanceId } : {}),
       },
@@ -967,9 +1158,9 @@ export class AgentApi {
    * from before upstream merge.
    */
   async upstreamMergeStatus(base: string, agentId: bigint): Promise<MergeStatus | null> {
-    const { message, signature } = await this.signOwner('0GSealMerge', base, agentId);
+    const { message, signature } = await this.signOwner('0GSealMerge', base, agentId, 'upstreamMergeStatus');
     const r = await fetch(`${base}/_seal/merge`, {
-      headers: { 'X-Auth-Message': message, 'X-Auth-Signature': signature },
+      headers: { 'X-Auth-Message': message, 'X-Auth-Signature': signature, ...recordHeaders(this.ctx) },
       signal: AbortSignal.timeout(20_000),
     });
     if (!r.ok) {
@@ -992,13 +1183,9 @@ export class AgentApi {
    * it is listed — picked through the settings document's `versions` —
    * otherwise keeps its running version while that stays listed, and
    * otherwise moves to the last entry, the newest (sealed/LAYERS.md §10).
-   * LEGACY(pre-1.4.0): null when the chain has no trust registry (AgenticID
-   * before 1.4.0).
    */
-  async listedVersions(): Promise<{ registry: Address; sealed: Hash[]; harness: Hash[] } | null> {
+  async listedVersions(): Promise<{ registry: Address; sealed: Hash[]; harness: Hash[] }> {
     const registry = await trustRegistryOf(this.ctx.publicClient, this.ctx.addresses.agenticID);
-    // LEGACY(pre-1.4.0)
-    if (!registry) return null;
     const [sealed, harness] = await Promise.all([
       listedHashes(this.ctx.publicClient, registry, 'sealed'),
       listedHashes(this.ctx.publicClient, registry, 'harness'),
@@ -1018,10 +1205,10 @@ export class AgentApi {
    * `0GSealSignatures`, the read-only grammar).
    */
   async signatures(base: string, agentId: bigint, opts?: { after?: number }): Promise<SignatureRecord[]> {
-    const { message, signature } = await this.signOwner('0GSealSignatures', base, agentId);
+    const { message, signature } = await this.signOwner('0GSealSignatures', base, agentId, 'signatures');
     const query = opts?.after !== undefined ? `?after=${opts.after}` : '';
     const r = await fetch(`${base}/_seal/signatures${query}`, {
-      headers: { 'X-Auth-Message': message, 'X-Auth-Signature': signature },
+      headers: { 'X-Auth-Message': message, 'X-Auth-Signature': signature, ...recordHeaders(this.ctx) },
       signal: AbortSignal.timeout(20_000),
     });
     if (!r.ok) throw new Error(`signatures: HTTP ${r.status}: ${plainText(await r.text())}`);
@@ -1029,14 +1216,35 @@ export class AgentApi {
   }
 
   /** Sign `0GSealAuth` (audience-bound) and exchange it at `{base}/_seal/auth` for a token. */
-  private async mintToken(base: string, agentId: bigint): Promise<string> {
-    const { message, signature } = await this.signOwner('0GSealAuth', base, agentId);
+  private async mintToken(base: string, agentId: bigint, sealId?: Hash): Promise<string> {
+    const { message, signature } = await this.signOwner('0GSealAuth', base, agentId, 'authenticate', sealId);
     const r = await fetch(`${base}/_seal/auth`, {
       method: 'POST',
-      headers: { 'X-Auth-Message': message, 'X-Auth-Signature': signature },
+      headers: { 'X-Auth-Message': message, 'X-Auth-Signature': signature, ...recordHeaders(this.ctx) },
     });
     if (!r.ok) throw new Error(`authenticate: HTTP ${r.status}: ${plainText(await r.text())}`);
     return ((await r.json()) as { token: string }).token;
+  }
+
+  private agentAuthSession(base: string, agentId: bigint, sealId?: Hash): { ensure: () => Promise<string>; drop: () => void } {
+    const signer = requestSignerAddress(this.ctx)?.toLowerCase() ?? 'anon';
+    const key = `${new URL(base).origin}|${signer}`;
+    let entry = this.agentAuth.get(key);
+    if (!entry) {
+      entry = {};
+      this.agentAuth.set(key, entry);
+    }
+    const ensure = (): Promise<string> => {
+      if (entry.token) return Promise.resolve(entry.token);
+      if (!entry.mint) {
+        entry.mint = this.mintToken(base, agentId, sealId).then(
+          (token) => { entry.token = token; entry.mint = undefined; return token; },
+          (err) => { entry.mint = undefined; throw err; },
+        );
+      }
+      return entry.mint;
+    };
+    return { ensure, drop: () => { entry.token = undefined; } };
   }
 
   /**
@@ -1065,9 +1273,8 @@ export class AgentApi {
     return typeof idOrUrl === 'bigint' ? this.resolveAgentUrl(idOrUrl) : idOrUrl.replace(/\/$/, '');
   }
 
-  /** Whether this `ag` holds a signer — so the clients it builds can do owner ops. */
   private hasAccount(): boolean {
-    return !!(this.ctx.walletClient && this.ctx.account);
+    return requestSigner(this.ctx) !== 'none';
   }
 
   /**
@@ -1084,11 +1291,69 @@ export class AgentApi {
     try {
       card = (await (await fetch(uri)).json()) as Record<string, unknown>;
     } catch (e) {
-      throw new Error(`agent ${agentId}: fetch AgentCard (${uri}) failed: ${(e as Error).message}`);
+      const viaAttestor = await this.provenAttestorUrl(agentId).catch((err: unknown) => (err instanceof Error ? err : new Error(String(err))));
+      if (typeof viaAttestor === 'string') return viaAttestor;
+      throw new Error(`agent ${agentId}: fetch AgentCard (${uri}) failed: ${(e as Error).message}; the attestor's URL did not prove itself either: ${viaAttestor.message}`);
     }
     const cardUrl = typeof card.url === 'string' ? card.url : '';
     if (!cardUrl) throw new Error(`agent ${agentId}: AgentCard has no serve url (not running)`);
     return new URL(cardUrl).origin;
+  }
+
+  private async signedHello(agentId: bigint, url: string): Promise<{ base: string; proof: ServeProof; surface: AgentSurface }> {
+    const base = new URL(url).origin;
+    const res = await fetch(`${base}/hello`, { signal: AbortSignal.timeout(10_000) })
+      .catch((e: unknown) => { throw new Error(`agent ${agentId}: ${base} did not answer: ${e instanceof Error ? e.message : String(e)}`); });
+    const proof = proofFromResponse(res);
+    if (!proof) throw new UnprovenHelloError(`${base}/hello carried no X-Agent-Proof`);
+    if (proof.agentId !== agentId) throw new UnprovenHelloError(`${base}/hello is signed as agent ${proof.agentId}, not ${agentId}`);
+    const responseBytes = new Uint8Array(await res.arrayBuffer());
+    const covered = taskRevealOf({ method: 'GET', url: `${base}/hello`, responseBytes, status: res.status })
+      .some((reveal) => taskHashOf(reveal).toLowerCase() === proof.taskHash.toLowerCase());
+    if (!covered) throw new UnprovenHelloError(`${base}/hello is not the answer its X-Agent-Proof signs`);
+    const hello = JSON.parse(new TextDecoder().decode(responseBytes)) as { public_url?: string; services?: AgentServiceEntry[]; routes?: AgentRoute[] };
+    if (!hello.public_url || new URL(hello.public_url).origin !== base) {
+      throw new UnprovenHelloError(`${base}/hello is signed for ${hello.public_url || 'no address'}, not for ${base}`);
+    }
+    return { base, proof, surface: { services: hello.services ?? [], routes: hello.routes ?? [] } };
+  }
+
+  private async openKnown(agentId: bigint, known: KnownAgent): Promise<(AgentSurface & { base: string; identity: AgentIdentity }) | undefined> {
+    const fromChain = async (): Promise<AgentIdentity> => {
+      const [sealId, agentSeal] = await Promise.all([this.id.getSealId(agentId), this.id.getAgentSeal(agentId)]);
+      return { sealId, agentSeal };
+    };
+    const kept = known.sealId && known.agentSeal ? { sealId: known.sealId, agentSeal: known.agentSeal } : undefined;
+    const [answer, first] = await Promise.all([
+      this.signedHello(agentId, known.url).catch((e: unknown) => { if (e instanceof UnprovenHelloError) return undefined; throw e; }),
+      kept ?? fromChain(),
+    ]);
+    if (!answer) return undefined;
+    const session = new ServeSession(this.ctx);
+    const isSigner = ({ agentSeal }: AgentIdentity) => session.signedBy(answer.proof, agentSeal, BigInt(this.ctx.chain.id));
+    let identity = first;
+    if (!(await isSigner(identity))) {
+      if (!kept) return undefined;
+      identity = await fromChain();
+      if (!(await isSigner(identity))) return undefined;
+    }
+    return { base: answer.base, ...answer.surface, identity };
+  }
+
+  private async provenAttestorUrl(agentId: bigint): Promise<string> {
+    if (!this.ctx.attestorUrl) throw new Error('no attestor configured');
+    const sealId = await this.id.getSealId(agentId);
+    const r = await fetch(`${this.attestorBase()}/deployment/${sealId}`, { signal: AbortSignal.timeout(10_000) });
+    if (!r.ok) throw new Error(`/deployment/${sealId}: HTTP ${r.status}`);
+    const row = (await r.json()) as { url?: string; agent_card?: { url?: string } };
+    const raw = row.url ?? row.agent_card?.url;
+    if (!raw) throw new Error('the attestor lists no serve url (not running)');
+    const { base, proof } = await this.signedHello(agentId, raw);
+    const verdict = await new ServeSession(this.ctx).verifyProof(proof);
+    if (!verdict.signerMatches || !verdict.notExpired) {
+      throw new Error(`${base}/hello is not signed by agent ${agentId}'s on-chain agentSeal: ${verdict.reasons.join('; ')}`);
+    }
+    return base;
   }
 
   /**
@@ -1098,7 +1363,7 @@ export class AgentApi {
    * Absent on pre-route / unprovisioned builds → empty surface + undefined id
    * (fetch/fetchWithProof still work; owner ops just aren't offered).
    */
-  private async discoverSurface(base: string): Promise<{ services: AgentServiceEntry[]; routes: AgentRoute[]; agentId?: bigint }> {
+  private async discoverSurface(base: string): Promise<AgentSurface> {
     try {
       const res = await fetch(`${base}/hello`);
       const hello = (await res.json()) as { services?: AgentServiceEntry[]; routes?: AgentRoute[] };
@@ -1207,6 +1472,10 @@ export class AgentApi {
     createdAt: string | null; lastProvisionError: string | null;
     containerStatus: ContainerStatus | null;
     migrate: AgentMigration | null;
+    payFrom: import('./context').SandboxPayFrom | null;
+    placement: SandboxPlacement | null;
+    lastRefused: LastRefused | null;
+    storage: import('./AgentStorage').StorageRowOfDeployment | null;
   }>> {
     // slim=1 drops the embedded avatar data-URIs (~95% of the payload); servers
     // predating the param ignore it.
@@ -1235,16 +1504,22 @@ export class AgentApi {
    * {@link AgentApi.stop}/{@link AgentApi.start}.
    */
   async listMyDeployments(): Promise<Awaited<ReturnType<AgentApi['listDeployments']>>> {
-    const { walletClient, account } = requireWallet(this.ctx);
-    const owner = account.address;
+    requireDelegatedPermission(this.ctx, 'status', 'listMyDeployments');
+    const { walletClient, account } = requireRequestSigner(this.ctx);
+    const owner = requestOwner(this.ctx);
+    if (!owner) throw new Error('listMyDeployments: a wallet, or a login, is required');
     const message = `0GDeployments:${owner}:${Math.floor(Date.now() / 1000)}`;
     const signature = await walletClient.signMessage({ account, message });
     const res = await fetch(`${this.attestorBase()}/deployments?owner=${owner}&slim=1`, {
-      headers: { 'X-Auth-Message': message, 'X-Auth-Signature': signature },
+      headers: { 'X-Auth-Message': message, 'X-Auth-Signature': signature, ...recordHeaders(this.ctx) },
     });
     if (!res.ok) throw new Error(`listMyDeployments: HTTP ${res.status}: ${await res.text()}`);
     const rows = (await res.json()) as Array<Record<string, unknown>>;
-    return rows.map((r) => this.normalizeDeploymentRow(r));
+    const { delegation } = this.ctx;
+    const agents = delegation && holderSigns(this.ctx) ? delegation.record.agents : [];
+    return rows
+      .filter((r) => agents.length === 0 || agents.some((a) => typeof r.seal_id === 'string' && a.toLowerCase() === r.seal_id.toLowerCase()))
+      .map((r) => this.normalizeDeploymentRow(r));
   }
 
   /** Map one raw attestor deployment row to the normalized SDK shape. Shared
@@ -1261,6 +1536,10 @@ export class AgentApi {
     createdAt: string | null; lastProvisionError: string | null;
     containerStatus: ContainerStatus | null;
     migrate: AgentMigration | null;
+    payFrom: import('./context').SandboxPayFrom | null;
+    placement: SandboxPlacement | null;
+    lastRefused: LastRefused | null;
+    storage: import('./AgentStorage').StorageRowOfDeployment | null;
   } {
     const card = (r.agent_card as Record<string, unknown>) ?? {};
     // The card's url points at the /hello card endpoint; the base (origin)
@@ -1282,6 +1561,15 @@ export class AgentApi {
       return s?.state === 'failed' && s.reason ? s.reason : null;
     };
     const phase = (r.phase as string) ?? 'unknown';
+    const placementPriceOf = (v: unknown): number | null => (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : null);
+    const rawPlacement = (r.placement ?? null) as { payer?: unknown; provider_app_id?: unknown; preview_urls?: unknown; hourly_micros?: unknown; stopped_hourly_micros?: unknown } | null;
+    const placement: SandboxPlacement | null = rawPlacement ? {
+      payer: (rawPlacement.payer as Address) ?? '',
+      providerAppId: (rawPlacement.provider_app_id as string) ?? '',
+      previewUrls: (rawPlacement.preview_urls as Record<string, string>) ?? {},
+      hourlyMicros: placementPriceOf(rawPlacement.hourly_micros),
+      stoppedHourlyMicros: placementPriceOf(rawPlacement.stopped_hourly_micros),
+    } : null;
     const failureReason =
       phase === 'failed'
         ? stageReason(r.storage_stage) ??
@@ -1303,6 +1591,7 @@ export class AgentApi {
       name: (card.name as string) ?? null,
       createdAt: (r.created_at as string) ?? null,
       lastProvisionError: failureReason,
+      lastRefused: lastRefusedOf(r),
       containerStatus: containerStatusOf(r.container_status),
       // Owner tier only: the release that asks this agent to move to a
       // newer image, and by when (GET /releases has the notes).
@@ -1311,15 +1600,25 @@ export class AgentApi {
       // READ as well as write and is served only by {@link getSettings}. No
       // listing tier carries it, so advertising it here would have meant a
       // field that is null even for a configured agent.
+      // A row with a placement was bought on the account way; one with a
+      // sandbox but no placement is the deposit way; no sandbox, no way.
+      payFrom: placement ? '0g-account' : ((r.sandbox_id as string) ? 'deposit' : null),
+      placement,
+      storage: storageOfRow(r.storage),
     };
   }
 
-  /** Public runtime delegation. NFT ownership and private settings are not delegated. */
+  /** The placement an owner-tier row carries for a sandbox bought on the
+   *  account way: who pays for it, the provider app the broker placed it
+   *  with, and the public address of each port. null on the deposit way. */
+  async deployment(sealId: Hash): Promise<{ sealId: Hash; sandboxId: string | null; payFrom: import('./context').SandboxPayFrom | null }> {
+    return this.attestor.deploymentInfo(sealId);
+  }
+
   getOperator(sealId: Hash): Promise<OperatorState> {
     return this.attestor.getOperator(sealId);
   }
 
-  /** Owner-only. Updating a grant retires the current runtime; its controller must provision again. */
   setOperator(sealId: Hash, operator: Address, opts: OperatorOptions = {}): Promise<OperatorState> {
     return this.attestor.setOperator(sealId, operator, opts);
   }
@@ -1329,9 +1628,29 @@ export class AgentApi {
     return this.attestor.revokeOperator(sealId, opts);
   }
 
-  /** Stop a running sandbox with its controller wallet (the owner or appointed, paying operator). */
-  async stop(sealId: Hash, sandboxId?: string): Promise<void> {
-    await this.attestor.lifecycle('stop', { sealId, sandboxId, resolveSandbox: !sandboxId });
+  async stop(sealId: Hash, sandboxId?: string, opts: { payFrom?: import('./context').SandboxPayFrom; wait?: 'stopped'; timeoutMs?: number; pollIntervalMs?: number; signal?: AbortSignal } = {}): Promise<{ phase: string } | void> {
+    let baseline = opts.wait === 'stopped' ? await this.attestor.stopMarkRow(sealId) : null;
+    await this.attestor.lifecycle('stop', { sealId, sandboxId, resolveSandbox: !sandboxId, payFrom: opts.payFrom });
+    if (opts.wait !== 'stopped') return;
+    const interval = opts.pollIntervalMs ?? 2_000;
+    const deadline = Date.now() + (opts.timeoutMs ?? 90_000);
+    for (;;) {
+      if (opts.signal?.aborted) throw new StopWaitCancelledError();
+      await new Promise((r) => setTimeout(r, interval));
+      if (opts.signal?.aborted) throw new StopWaitCancelledError();
+      const row = await this.attestor.stopMarkRow(sealId);
+      if (row) {
+        if (baseline === null) baseline = row;
+        if (row.phase !== null && row.phase !== 'running') return { phase: row.phase };
+        if (row.lastProvisionError !== null
+          && row.lastProvisionError.startsWith('stop refused: ')
+          && row.lastProvisionErrorAt !== null
+          && row.lastProvisionErrorAt !== baseline?.lastProvisionErrorAt) {
+          throw new StopRefusedError(row.lastProvisionError.slice('stop refused: '.length));
+        }
+      }
+      if (Date.now() >= deadline) throw new StopTimedOutError(opts.timeoutMs ?? 90_000);
+    }
   }
   /**
    * Bring an agent online with its owner or appointed operator wallet.
@@ -1364,6 +1683,7 @@ export class AgentApi {
     return this.attestor.lifecycle('start', { sealId, resolveSandbox: true,
       provider: arg?.provider ?? arg?.sealedModelKey?.provider, sealedImage: arg?.sealedImage,
       ...requestKey(arg ?? {}), operatorOptions: arg ?? {},
+      payFrom: arg?.payFrom, maxHourlyMicros: arg?.maxHourlyMicros,
       prepareModelKey: () => this.modelKeyPlan(sealId, arg ?? {}, true) });
   }
   /**
@@ -1393,6 +1713,7 @@ export class AgentApi {
     return this.attestor.lifecycle('reset', { sealId, provider: opts?.provider ?? opts?.sealedModelKey?.provider,
       sealedImage: opts?.sealedImage, ...requestKey(opts ?? {}),
       operatorOptions: opts ?? {},
+      payFrom: opts?.payFrom, maxHourlyMicros: opts?.maxHourlyMicros,
       prepareModelKey: () => this.modelKeyPlan(sealId, opts ?? {}, true) });
   }
 
@@ -1496,29 +1817,80 @@ export class AgentApi {
    */
   async retry(sealId: Hash, opts?: ModelKeyLifecycleOpts): Promise<void> {
     const key = await this.modelKeyPlan(sealId, opts ?? {});
-    return this.attestor.retry({ sealId, provider: opts?.provider ?? opts?.sealedModelKey?.provider, sealedImage: opts?.sealedImage, ...requestKey(opts ?? {}), ...key });
+    return this.attestor.retry({ sealId, provider: opts?.provider ?? opts?.sealedModelKey?.provider, sealedImage: opts?.sealedImage, ...requestKey(opts ?? {}), ...key, payFrom: opts?.payFrom, maxHourlyMicros: opts?.maxHourlyMicros });
+  }
+
+  async deploymentStages(sealId: Hash): Promise<DeploymentStages> {
+    return (await this.readStagesOnce(sealId)) ?? {};
+  }
+
+  private async readStagesOnce(sealId: Hash): Promise<DeploymentStages | null> {
+    try {
+      const res = await fetch(`${this.attestorBase()}/deployment/${sealId}`);
+      if (!res.ok) return null;
+      const d = (await res.json()) as {
+        storage_stage?: DeploymentStageRead;
+        mint_stage?: DeploymentStageRead;
+        container_stage?: DeploymentStageRead;
+        sandbox_id?: string;
+        last_provision_error?: string | null;
+        last_provision_error_at?: string | null;
+      };
+      return {
+        storage: d.storage_stage,
+        mint: d.mint_stage,
+        container: d.container_stage,
+        sandboxId: typeof d.sandbox_id === 'string' ? d.sandbox_id : undefined,
+        lastProvisionError: typeof d.last_provision_error === 'string' ? d.last_provision_error : null,
+        lastProvisionErrorAt: typeof d.last_provision_error_at === 'string' ? d.last_provision_error_at : null,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async readStages(sealId: Hash): Promise<DeploymentStages> {
+    for (let attempt = 0; ; attempt++) {
+      const stages = await this.readStagesOnce(sealId);
+      if (stages !== null) return stages;
+      if (attempt >= 2) throw new StagesUnreadableError();
+      await new Promise((resolve) => setTimeout(resolve, 1_000));
+    }
   }
 
   /**
    * Wait for a deploy OR clone to mint on-chain, returning the new agent's
    * tokenId (agentId). Both are async and return only a `seal_id` up front — the
    * tokenId doesn't exist until the background mint. This polls
-   * `getAgentIdBySealId(sealId)` (0 until minted), no WebSocket. Throws on
-   * `phase: "failed"` — surfacing the owner-scoped failure reason so a pre-mint
-   * failure (e.g. the storage stage) reports why instead of a blank timeout —
-   * or on timeout.
+   * `getAgentIdBySealId(sealId)` (0 until minted), no WebSocket. A stage the
+   * wait already saw before its first poll (written before the request that
+   * started this work, e.g. by an earlier failed attempt that `retry` now
+   * re-runs) cannot fail the wait: only a stage whose `at` moved after the
+   * wait began counts, and `submitted` / `not_started` are not final, so a
+   * retry that turns an old failure into a fresh run keeps polling until the
+   * mint lands or the new stage fails. Throws on such a fresh pre-mint
+   * failure, surfacing its owner-scoped reason — or on timeout.
+   *
+   * Without a `before` the wait reads the stages when it starts and counts
+   * only later moves; that form is only for a request that has not been sent
+   * yet — a request already sent (retry, reset, start) must carry the
+   * reading {@link readStages} took before it, or an earlier failure reads
+   * as this request's.
    *
    * @example
-   * const cl = await ag.agent.clone({ sourceAgentId, targetOwner });
-   * const tokenId = await ag.agent.waitForMint(cl.seal_id);   // → 34n once minted
+   * const before = await ag.agent.readStages(sealId);
+   * await ag.agent.retry(sealId);
+   * const tokenId = await ag.agent.waitForMint(sealId, { before });
    */
   async waitForMint(
     sealId: Hash,
-    opts: { timeoutMs?: number; pollIntervalMs?: number } = {},
+    opts: { timeoutMs?: number; pollIntervalMs?: number; before?: DeploymentStages } = {},
   ): Promise<bigint> {
     const timeoutMs = opts.timeoutMs ?? 180_000;
     const pollIntervalMs = opts.pollIntervalMs ?? 3_000;
     const deadline = Date.now() + timeoutMs;
+    const before = opts.before ?? await this.readStages(sealId);
+    let containerFailedAt: number | null = null;
     for (;;) {
       let agentId = 0n;
       try {
@@ -1527,37 +1899,20 @@ export class AgentApi {
         // transient RPC hiccup — treat as "not ready yet" and keep polling
       }
       if (agentId !== 0n) return agentId;
-      // A pre-mint failure (e.g. the storage stage) never advances agentId, so
-      // without this the loop just times out with no reason. Mirror
-      // waitForRunning: detect phase="failed" and surface the owner-scoped
-      // reason (the public listing withholds it since #64, so fall back to the
-      // signed listMyDeployments once, only on failure).
-      let row: Awaited<ReturnType<AgentApi['listDeployments']>>[number] | undefined;
-      try {
-        row = (await this.listDeployments()).find((r) => r.sealId === sealId);
-      } catch {
-        // transient attestor hiccup — treat as "not ready yet" and keep polling
+      const stages = await this.deploymentStages(sealId);
+      let fresh = freshFailedStage(stages, before, ['storage', 'mint']);
+      if (fresh === null) {
+        // A container that failed (no room for a sandbox) says nothing about the mint, which is on its way beside it.
+        const container = freshFailedStage(stages, before, ['container']);
+        containerFailedAt = container === null ? null : containerFailedAt ?? Date.now();
+        if (containerFailedAt !== null && (Date.now() >= deadline || Date.now() - containerFailedAt >= MINT_AFTER_CONTAINER_MS)) fresh = container;
       }
-      if (row?.phase === 'failed') {
-        let reason = row.lastProvisionError ?? null;
-        if (reason == null) {
-          // Pre-mint failures live in the per-stage reasons of the PUBLIC
-          // detail endpoint (e.g. mint_stage.reason = the revert data), not
-          // in lastProvisionError — read them before giving up on a cause.
-          try {
-            const d = (await (await fetch(
-              `${this.ctx.attestorUrl?.replace(/\/$/, '')}/deployment/${sealId}`,
-            )).json()) as { mint_stage?: { reason?: string }; storage_stage?: { reason?: string }; container_stage?: { reason?: string } };
-            reason = d.mint_stage?.reason ?? d.storage_stage?.reason ?? d.container_stage?.reason ?? null;
-          } catch { /* detail unreachable — try the owner-scoped fallback */ }
-        }
-        if (reason == null) {
-          try {
-            const mine = (await this.listMyDeployments()).find((r) => r.sealId === sealId);
-            reason = mine?.lastProvisionError ?? null;
-          } catch { /* no wallet / auth failed — keep null */ }
-        }
-        throw new Error(`waitForMint: seal ${sealId} failed — ${reason ?? 'unknown'}`);
+      if (fresh !== null) {
+        throw new Error(`waitForMint: seal ${sealId} failed — ${fresh ?? 'unknown'}`);
+      }
+      const refusal = freshRefusalOf(stages, before, ['start', 'reset']);
+      if (refusal) {
+        throw new RequestRefusedError(refusal.request, refusal.reason);
       }
       if (Date.now() >= deadline) {
         throw new Error(`waitForMint: seal ${sealId} not minted within ${timeoutMs}ms`);
@@ -1572,16 +1927,32 @@ export class AgentApi {
    * `wait: 'minted'` only block on the on-chain mint — the agentId exists but
    * the container (and its url) is still 1–2 min out; `wait: 'running'`
    * routes here to also block on provision. Polls {@link listDeployments};
-   * throws on `phase: "failed"` or timeout (default 300s, longer than mint
-   * because provision includes container start).
+   * a container stage the wait already saw before its first poll cannot fail
+   * it (see {@link waitForMint}), `submitted` / `not_started` are not final,
+   * and a freshly failed stage throws with its reason. Throws on timeout
+   * (default 300s, longer than mint because provision includes container start).
+   *
+   * Without a `before` the wait reads the stages when it starts and counts
+   * only later moves; that form is only for a request that has not been sent
+   * yet — a request already sent (retry, reset, start) must carry the
+   * reading {@link readStages} took before it, or an earlier failure reads
+   * as this request's.
+   *
+   * @example
+   * const before = await ag.agent.readStages(sealId);
+   * await ag.agent.start(sealId);
+   * const r = await ag.agent.waitForRunning(sealId, { before });
    */
   async waitForRunning(
     sealId: Hash,
-    opts: { timeoutMs?: number; pollIntervalMs?: number } = {},
+    opts: { timeoutMs?: number; pollIntervalMs?: number; before?: DeploymentStages } = {},
   ): Promise<{ agentId: bigint; url: string }> {
     const timeoutMs = opts.timeoutMs ?? 300_000;
     const pollIntervalMs = opts.pollIntervalMs ?? 5_000;
     const deadline = Date.now() + timeoutMs;
+    const before = opts.before ?? await this.readStages(sealId);
+    const beforeContainer = opts.before?.container;
+    let progressed = !opts.before || !beforeContainer || beforeContainer.at === undefined;
     for (;;) {
       let row: Awaited<ReturnType<AgentApi['listDeployments']>>[number] | undefined;
       try {
@@ -1589,24 +1960,24 @@ export class AgentApi {
       } catch {
         // transient attestor hiccup — treat as "not ready yet" and keep polling
       }
-      if (row?.phase === 'running' && row.url && row.agentId != null) {
+      const stages = await this.deploymentStages(sealId);
+      if (!progressed && stages.container) {
+        const fresh = stages.container.at !== undefined
+          && beforeContainer?.at !== undefined
+          && stages.container.at > beforeContainer.at;
+        progressed = (fresh && !(stages.container.state === 'confirmed' && beforeContainer.state === 'confirmed'))
+          || (stages.sandboxId !== undefined && opts.before?.sandboxId !== undefined && stages.sandboxId !== opts.before.sandboxId);
+      }
+      if (progressed && row?.phase === 'running' && row.url && row.agentId != null) {
         return { agentId: row.agentId, url: row.url };
       }
-      if (row?.phase === 'failed') {
-        // The public listing withholds the failure reason (owner-only since
-        // #64), so `row.lastProvisionError` is null here — which would report
-        // an unhelpful "failed — unknown" to the very owner who deployed. If a
-        // wallet is available, fetch the owner-scoped reason once (only on
-        // failure, not every poll). Best-effort: read-only clients or an auth
-        // failure fall back to 'unknown'.
-        let reason = row.lastProvisionError ?? null;
-        if (reason == null) {
-          try {
-            const mine = (await this.listMyDeployments()).find((r) => r.sealId === sealId);
-            reason = mine?.lastProvisionError ?? null;
-          } catch { /* no wallet / auth failed — keep null */ }
-        }
-        throw new Error(`waitForRunning: seal ${sealId} failed — ${reason ?? 'unknown'}`);
+      const refusal = freshRefusalOf(stages, before, ['start', 'reset']);
+      if (refusal) {
+        throw new RequestRefusedError(refusal.request, refusal.reason);
+      }
+      const fresh = freshFailedStage(stages, before);
+      if (fresh !== null) {
+        throw new Error(`waitForRunning: seal ${sealId} failed — ${fresh ?? 'unknown'}`);
       }
       if (Date.now() >= deadline) {
         throw new Error(`waitForRunning: seal ${sealId} not running within ${timeoutMs}ms (phase=${row?.phase ?? '?'})`);
@@ -1687,10 +2058,32 @@ export class AdminApi {
 
 /** The AgentDNA SDK entry point, exported as `AgentDNA` (`AgenticID` is the
  *  legacy alias). */
+export interface RevokedDelegations {
+  ids: Hash[];
+  sessionCutoff?: number;
+  operatorCutoff?: number;
+  ownerSince?: number | null;
+}
+
+export interface DelegationsApi {
+  domain(): { chainId: number; contract: Address };
+  register(record: DelegationRecord, signature: Hex): Promise<ListedDelegation>;
+  list(owner?: Address): Promise<ListedDelegation[]>;
+  revoked(since?: number, sealId?: Hash): Promise<RevokedDelegations>;
+  revoke(target?: Hash | StoredLogin): Promise<void>;
+  revokeAll(opts: { kind: 'session' | 'operator' }): Promise<void>;
+}
+
 export class AgenticID {
   readonly agent: AgentApi;
   readonly admin: AdminApi;
   readonly reputation: ReputationApi;
+  readonly delegations: DelegationsApi;
+  readonly sandboxGrant: {
+    status(owner?: Address, opts?: { payFrom?: import('./context').SandboxPayFrom }): Promise<import('./SandboxGrant').SandboxGrantStatus>;
+    allow(opts?: { actions?: ('start' | 'stop' | 'create' | 'delete')[]; validUntil?: number; payFrom?: import('./context').SandboxPayFrom }): Promise<void>;
+    revoke(opts?: { payFrom?: import('./context').SandboxPayFrom }): Promise<void>;
+  };
   /** Owner credentials served by the agent's sealed credential proxy. */
   readonly credentials: CredentialsApi;
   private readonly infra: SandboxClient;
@@ -1698,16 +2091,35 @@ export class AgenticID {
    *  endpoint) are paid once per session, not per call. */
   private readonly attestor: AttestorClient;
   private readonly ctx: Ctx;
+  readonly storage: import('./AgentStorage').AgentStorage;
 
   constructor(config: AgenticIDConfig, initialConfig?: import('./context').AttestorPublicConfig) {
     const ctx = buildCtx(config);
     this.ctx = ctx;
     this.attestor = new AttestorClient(ctx, initialConfig);
+    this.storage = new AgentStorage(ctx);
     this.credentials = new CredentialsApi(ctx, this.attestor);
     this.agent = new AgentApi(ctx, initialConfig, this.credentials);
     this.reputation = new ReputationApi(ctx);
     this.infra = new SandboxClient(ctx);
     this.admin = new AdminApi(this.attestor);
+    this.delegations = {
+      domain: () => ({ chainId: this.ctx.chain.id, contract: this.ctx.addresses.agenticID }),
+      register: (record, signature) => this.attestor.registerDelegation(record, signature),
+      list: (owner) => this.attestor.listDelegationRecords(owner),
+      revoked: (since, sealId) => this.attestor.revokedDelegationRecords(undefined, since, sealId),
+      revoke: (target) => this.attestor.revokeDelegation(target),
+      revokeAll: (opts) => this.attestor.revokeDelegationKind(opts.kind),
+    };
+    this.sandboxGrant = {
+      status: (owner, opts) => {
+        const who = owner ?? requestOwner(this.ctx);
+        if (!who) throw new Error('sandboxGrant.status: pass the owner, or construct the client with a wallet or a login');
+        return this.attestor.sandboxGrantStatus(who, opts);
+      },
+      allow: (opts) => this.attestor.allowSandboxGrant(opts),
+      revoke: (opts) => this.attestor.revokeSandboxGrant(opts),
+    };
   }
 
   /**
@@ -1774,13 +2186,11 @@ export class AgenticID {
     return client;
   }
 
-  // — trust-root acknowledgment (spans attestor + kms + sandbox-provider) —
-  /** Acknowledge the TEE trust-root component set in one batched tx; null if already done. */
-  ack(): Promise<WriteContractReturnType | null> { return this.infra.ack(); }
-  /** TappRegistry details for every trust-root component (code hashes, ackVersion, nodes) — the data ack() signs off on. */
+  requiredApps(request?: import('./SandboxClient').RequiredAppsRequest): Promise<string[]> { return this.infra.requiredApps(request); }
+  depositAckAppIds(): Promise<string[] | null> { return this.infra.depositAckAppIds(); }
+  ack(opts?: { payFrom?: import('./context').SandboxPayFrom }): Promise<WriteContractReturnType | null> { return this.infra.ack(opts); }
   components(user?: Address) { return this.infra.components(user); }
-  /** Which configured components `user` (or the connected account) still needs to acknowledge. */
-  ackStatus(user?: Address): Promise<{ allAcked: boolean; missing: string[] }> { return this.infra.ackStatus(user); }
+  ackStatus(user?: Address, opts?: { payFrom?: import('./context').SandboxPayFrom }): Promise<{ allAcked: boolean; missing: string[] }> { return this.infra.ackStatus(user, opts); }
 
   // — prepaid sandbox balance —
   /** Fund a prepaid sandbox balance (payable). Recipient defaults to the caller; provider to the attestor /config's. */
@@ -1807,6 +2217,20 @@ export class AgenticID {
   getBalanceDetail(opts?: { user?: Address; provider?: Address }): Promise<{ balance: bigint; pendingRefund: bigint; refundUnlockAt: bigint }> {
     return this.infra.getBalanceDetail(opts?.user, opts?.provider);
   }
+  attestorConfig(): Promise<import('./context').AttestorPublicConfig> {
+    return this.attestor.readableAttestorConfig();
+  }
+
+  sandboxOffer(opts: { snapshot?: string } = {}): Promise<import('./SandboxOffer').SandboxOffer> {
+    return this.attestor.sandboxOffer(opts);
+  }
+
+  /** Which 0G account stands behind the wallet, and how it stands. Null: the
+   *  wallet has none. The wallet signs the question; nothing is changed. */
+  sandboxAccount(): Promise<import('./SandboxAccount').SandboxAccount | null> {
+    return this.attestor.sandboxAccount();
+  }
+
   /** The caller wallet's NATIVE gas balance (wei) — the funds that pay tx
    *  fees AND back a deposit's principal. A prepaid top-up can't exceed it. */
   async nativeBalance(address?: Address): Promise<bigint> {

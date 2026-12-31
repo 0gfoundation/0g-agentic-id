@@ -1,8 +1,17 @@
 //! Attestor worker. Consumes jobs from Postgres, drives deploy / sandbox
 //! lifecycle actions.
 
+#[cfg(test)]
+mod failed_deploy_tests;
+#[cfg(test)]
+mod stop_tests;
+mod clean_up;
+mod commits;
 mod jobs;
 mod lineage;
+mod lost_creates;
+mod provision_deadline;
+mod storage_pass;
 mod sweep;
 
 use attestor_shared::{
@@ -34,39 +43,10 @@ const JOB_HEARTBEAT: Duration = Duration::from_secs(30);
 /// executing keeps heartbeating.
 const JOB_ABANDONED_AFTER_SECS: i64 = 5 * 60;
 
-/// `VERIFIED_FEEDBACK_ADDR` value for the container env. Unset → the key is
-/// STILL injected, empty: extra_env overrides the deployer-signed payload's
-/// env, so a blank keeps an owner-supplied validator from passing through,
-/// and sealed reads empty as "no validator" (no X-Agent-Proof, never a
-/// fallback to the legacy personal_sign wrap).
-fn validator_env(addr: Option<alloy::primitives::Address>) -> String {
-    addr.map(|a| format!("{a:#x}")).unwrap_or_default()
-}
-
-/// Attestor-injected container env: the container's view of chain / storage /
-/// contract config comes from us, not the deployer's payload. Same trust
-/// boundary as ATTESTOR_URL. Every key is always present (extra_env overrides
-/// the payload env, so an absent key would let a payload value through).
-fn container_extra_env(cfg: &Config) -> Vec<(String, String)> {
-    vec![
-        ("CHAIN_RPC_URL".into(), cfg.chain_rpc.clone()),
-        ("INDEXER_URL".into(), cfg.storage_indexer.clone()),
-        (
-            "AGENTIC_ID_ADDR".into(),
-            format!("{:#x}", cfg.agentic_id_addr),
-        ),
-        // ServeProof validator (VerifiedFeedbackRegistry proxy):
-        // sealed signs keccak256(0x19 ‖ 0x00 ‖ validator ‖ proofHash).
-        (
-            "VERIFIED_FEEDBACK_ADDR".into(),
-            validator_env(cfg.verified_feedback_addr),
-        ),
-    ]
-}
-
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     init_tracing();
+    attestor_shared::pinned_tls::install();
 
     let mut cfg = Config::from_env()?;
     let worker_id = format!("worker-{}", uuid::Uuid::new_v4());
@@ -85,6 +65,12 @@ async fn main() -> anyhow::Result<()> {
     // KMS for per-seal agentSeal derivation (same source as api).
     let kms = build_kms_client(&cfg).await?;
     attestor_shared::kms::verify_material_honored(kms.as_ref()).await?;
+    attestor_shared::kms::verify_pq_switches(
+        kms.as_ref(),
+        cfg.pq_keys_enabled,
+        cfg.pq_data_keys_enabled,
+    )
+    .await?;
 
     let crypto = Arc::new(RealCrypto::new(
         kms.clone(),
@@ -141,7 +127,7 @@ async fn main() -> anyhow::Result<()> {
         let client = HttpSandbox::new(
             cfg.sandbox_endpoint.clone(),
             cfg.attestor_public_url.clone(),
-            container_extra_env(&cfg),
+            attestor_shared::sandbox_ways::container_env(&cfg),
             // Public-port allowlist (ATTESTOR_SANDBOX_PUBLIC_PORTS): when set,
             // create bodies carry `publicPorts` so only the agent-serving
             // port is publicly reachable. Empty = all-ports-public (default).
@@ -172,20 +158,79 @@ async fn main() -> anyhow::Result<()> {
         )
     })?;
 
+    let saved = attestor_shared::commits::PostgresCommitStore::with_saves_a_day(
+        pool.clone(),
+        attestor_shared::commits::saves_a_day(std::env::var("ATTESTOR_SAVES_A_DAY").ok().as_deref())?,
+    );
+    let stores = attestor_shared::placements::Stores::over(pool.clone());
+    let placements = stores.placements.clone();
+    let placement_queries: std::sync::Arc<dyn attestor_shared::placements::PlacementsQuery> =
+        stores.placements.clone();
+    let notes: Arc<dyn attestor_shared::placements::CreateNotes> = stores.notes.clone();
+    let broker = match attestor_shared::broker_http::connect(
+        &cfg,
+        app_priv,
+        attestor_identity.clone(),
+    ) {
+        Ok(broker) => broker,
+        Err(error) => {
+            tracing::warn!(%error, "the sandbox broker client could not be built; the deposit way works");
+            None
+        }
+    };
+    let ways = attestor_shared::sandbox_ways::build_router(
+        &cfg,
+        sandbox.clone(),
+        crypto.clone(),
+        attestor_identity.clone(),
+        broker,
+        placements.clone(),
+        stores.spent.clone(),
+        notes.clone(),
+    );
+    let sandbox: Arc<dyn SandboxClient> = ways.clone();
     let ctx = Ctx {
         cfg: cfg.clone(),
         crypto,
         chain,
         storage,
-        sandbox,
+        sandbox: sandbox.clone(),
         deployments,
         events,
         oss,
         credentials: attestor_shared::credentials_repo::PostgresCredentialRepo::new(pool.clone()),
+        delegations: attestor_shared::auth::delegation_store::PostgresDelegationRepo::new(
+            pool.clone(),
+        ),
         runtime_creates: attestor_shared::runtime_creates::PostgresRuntimeCreateRepo::new(
             pool.clone(),
         ),
+        placements,
+        ways: ways.clone(),
+        notes,
+        placement_queries,
     };
+    tokio::spawn(commits::run(
+        ctx.chain.clone(),
+        saved.clone(),
+        ctx.deployments.clone(),
+        ctx.events.clone(),
+        worker_id.clone(),
+    ));
+    match lost_creates::elsewhere(&ctx).await {
+        Ok(lost_creates::Elsewhere {
+            agents: 0,
+            creates: 0,
+        }) => {}
+        Ok(elsewhere) => tracing::error!(
+            agents = elsewhere.agents,
+            unsettled_creates = elsewhere.creates,
+            configured = ?cfg.sandbox_broker.as_ref().map(|broker| &broker.app_id),
+            "sandboxes were bought at a broker that is not configured any more: those agents cannot be \
+             reached, and nobody deletes the sandboxes of creates that got no answer"
+        ),
+        Err(error) => tracing::warn!(%error, "could not read what was bought at another broker"),
+    }
 
     // Lineage backfill for owner-mode clones without a recorded source
     // (docs/clone-merge.md): at start and then every hour, so a gate
@@ -247,23 +292,38 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
+    let files = Arc::new(attestor_shared::commits::FilesOnChain {
+        commits: saved.clone(),
+        chain: ctx.chain.clone(),
+        deployments: ctx.deployments.clone(),
+    });
+    let storage = attestor_shared::storage_accounts::from_config(
+        &cfg,
+        kms.clone(),
+        &pool,
+        files.clone(),
+        Arc::new(attestor_shared::agent_storage::OwnersOnChain {
+            chain: ctx.chain.clone(),
+            deployments: ctx.deployments.clone(),
+        }),
+    )
+    .await?;
+    storage_pass::spawn(storage.clone(), pool.clone());
+    clean_up::spawn(files, storage, pool.clone());
+
     // background sweep task — four responsibilities, same 60s tick:
     //  (a) job-queue retention (delete done/failed older than threshold)
-    //  (b) job reaper (fail, never requeue, running jobs whose worker
-    //      stopped heartbeating and pending relay jobs whose owner envelope
-    //      expired; settle the stages an abandoned job left in flight)
     //  (c) provision deadline (flip stuck container_stage=Submitted to
     //      Failed once `now > provision_deadline`, publish events)
     //  (d) heartbeat staleness (reconcile running rows whose sealed runtime
     //      has stopped reporting against their sandbox; see sweep.rs)
+    // (b) the job reaper runs as a task of its own, every 15 s: a request
+    //     that was dropped is told without waiting a minute for it.
     {
         let queue = queue.clone();
         let retention = cfg.job_retention_seconds;
         let deployments = ctx.deployments.clone();
         let events = ctx.events.clone();
-        let sandbox = ctx.sandbox.clone();
-        let sandbox_proxy_addr = cfg.sandbox_proxy_addr.clone();
-        let agent_serve_port = cfg.agent_serve_port;
         let reaper_ctx = ctx.clone();
         // sealed reports through the provider-signed attestor TLS statement;
         // the sweep checks that the provider serves one, as the api relay
@@ -279,6 +339,27 @@ async fn main() -> anyhow::Result<()> {
             ),
             _ => sweep::ReportPath::unpinned(),
         };
+        let mut account_paths =
+            sweep::AccountReportPaths::new(ctx.ways.account().map(|way| way.providers.clone()));
+        let placements = ctx.placements.clone();
+        tokio::spawn(lost_creates::run(ctx.clone()));
+        {
+            let queue = queue.clone();
+            let deployments = deployments.clone();
+            let events = events.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(15)).await;
+                    jobs::reap_and_settle(
+                        queue.as_ref(),
+                        deployments.as_ref(),
+                        events.as_ref(),
+                        JOB_ABANDONED_AFTER_SECS,
+                    )
+                    .await;
+                }
+            });
+        }
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(60)).await;
@@ -308,59 +389,44 @@ async fn main() -> anyhow::Result<()> {
                     Err(e) => tracing::warn!(error = %e, "job sweep failed"),
                 }
 
-                // (b) Job reaper.
-                jobs::reap_and_settle(
-                    queue.as_ref(),
+                // (c) Provision deadline.
+                let now = chrono::Utc::now();
+                provision_deadline::wait_for_open_saves(deployments.as_ref(), saved.as_ref(), now)
+                    .await;
+                provision_deadline::reconcile_provision_timeouts(
                     deployments.as_ref(),
+                    reaper_ctx.runtime_creates.as_ref(),
+                    &*reaper_ctx.ways.for_passes(),
                     events.as_ref(),
-                    JOB_ABANDONED_AFTER_SECS,
+                    now,
                 )
                 .await;
 
-                // (c) Provision deadline.
-                let now = chrono::Utc::now();
-                let timeouts = match deployments
-                    .flip_provision_timeouts(now, "provision timeout".to_string())
-                    .await
-                {
-                    Ok(v) => v,
-                    Err(e) => {
-                        tracing::warn!(error = %e, "provision timeout sweep failed");
-                        continue;
+                let healthz_ok = |(
+                    sb,
+                    urls,
+                ): (
+                    String,
+                    Option<std::collections::BTreeMap<u16, String>>,
+                )| {
+                    let ctx = reaper_ctx.clone();
+                    async move {
+                        let url = attestor_shared::agent_card::build_healthz_url(
+                            &ctx.cfg.sandbox_proxy_addr,
+                            urls.as_ref(),
+                            &sb,
+                            ctx.cfg.agent_serve_port,
+                        );
+                        attestor_shared::agent_card::agent_is_healthy(&url).await
                     }
-                };
-                for seal_id in timeouts {
-                    tracing::info!(
-                        ?seal_id,
-                        "provision timeout: container_stage flipped Failed"
-                    );
-                    if let Err(e) = events
-                        .publish(attestor_shared::WsEvent::ContainerFailed {
-                            seal_id,
-                            reason: "provision timeout".to_string(),
-                        })
-                        .await
-                    {
-                        tracing::warn!(?seal_id, error = %e, "publish ContainerFailed failed");
-                    }
-                }
-
-                // (d) Heartbeat staleness. The /healthz probe confirms a
-                // started sandbox is really serving, and is the fallback
-                // liveness signal when get_sandbox itself is unavailable.
-                let healthz_ok = |sb: String| {
-                    let url = attestor_shared::agent_card::build_healthz_url(
-                        &sandbox_proxy_addr,
-                        &sb,
-                        agent_serve_port,
-                    );
-                    async move { attestor_shared::agent_card::agent_is_healthy(&url).await }
                 };
                 sweep::reconcile_stale_runners(
                     deployments.as_ref(),
-                    sandbox.as_ref(),
+                    placements.as_ref(),
+                    &*reaper_ctx.ways.for_passes(),
                     events.as_ref(),
                     &mut reports,
+                    &mut account_paths,
                     healthz_ok,
                     now,
                 )
@@ -369,52 +435,156 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
-    // polling loop
+    {
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            let healthz_ok = |(
+                sb,
+                urls,
+            ): (
+                String,
+                Option<std::collections::BTreeMap<u16, String>>,
+            )| {
+                let ctx = ctx.clone();
+                async move {
+                    let url = attestor_shared::agent_card::build_healthz_url(
+                        &ctx.cfg.sandbox_proxy_addr,
+                        urls.as_ref(),
+                        &sb,
+                        ctx.cfg.agent_serve_port,
+                    );
+                    attestor_shared::agent_card::agent_is_healthy(&url).await
+                }
+            };
+            jobs::stop_unjudged_sandboxes(&ctx, healthz_ok).await
+        });
+    }
+    {
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                jobs::reconcile_with_chain(&ctx).await;
+            }
+        });
+    }
+
+    // Stops run beside every other job, eight at a time: a stop only ends a
+    // cost, while every other lane job can hold its agent behind provider
+    // calls that are not the stop's business. Every other lane runs one job
+    // at a time, as the worker always did.
+    let stop_lane = {
+        let ctx = ctx.clone();
+        let stop_queue = queue.clone();
+        let stop_worker = worker_id.clone();
+        let serve = serve_lane(
+            stop_queue,
+            stop_worker,
+            attestor_shared::Lane::Stops,
+            MAX_STOPS_AT_ONCE,
+            move |payload| {
+                let ctx = ctx.clone();
+                async move { jobs::run(&ctx, payload).await }
+            },
+        );
+        tokio::spawn(serve)
+    };
+    let others = serve_lane(
+        queue,
+        worker_id,
+        attestor_shared::Lane::Others,
+        1,
+        move |payload| {
+            let ctx = ctx.clone();
+            async move { jobs::run(&ctx, payload).await }
+        },
+    );
+    let _ = stop_lane;
+    others.await;
+    Ok(())
+}
+
+/// How many stops this worker runs at once: each ends a cost on its own, and
+/// a provider that hangs on eight of them must not hold up the ninth.
+const MAX_STOPS_AT_ONCE: usize = 8;
+
+async fn finish_claimed(
+    queue: &Arc<dyn attestor_shared::JobQueue>,
+    job_id: attestor_shared::JobId,
+    kind: &'static str,
+    seal_id: attestor_shared::SealId,
+    res: Option<anyhow::Result<()>>,
+) {
+    match res {
+        // Reaped while running (logged by run_heartbeating): the reaper
+        // owns the row.
+        None => {}
+        Some(Ok(())) => {
+            if let Err(e) = queue.complete(job_id).await {
+                tracing::error!(error = %e, %job_id, "failed to mark complete");
+            }
+            tracing::info!(%job_id, kind, ?seal_id, "job done");
+        }
+        Some(Err(e)) if jobs::is_unsettled(&e) => {
+            tracing::error!(error = ?e, %job_id, kind, ?seal_id, "job failed and its stages are still open; left to the reaper");
+        }
+        Some(Err(e)) if jobs::is_revoked_during_create(&e) => {
+            tracing::warn!(
+                %job_id,
+                kind,
+                ?seal_id,
+                "job stopped: the agent was stopped, reset or its grant changed while a sandbox was being created, so the new sandbox was discarded"
+            );
+            let _ = queue.fail(job_id, &e.to_string()).await;
+        }
+        Some(Err(e)) => {
+            tracing::error!(error = ?e, %job_id, kind, ?seal_id, "job failed");
+            let _ = queue.fail(job_id, &e.to_string()).await;
+        }
+    }
+}
+
+/// Claim and run the jobs of one lane, up to `permits` at a time, each with
+/// its own heartbeat. Every claimed job ends with a `job done`, `job failed`
+/// or reaped line, so the worker log alone shows whether the queue is
+/// drained.
+async fn serve_lane<Run, Fut>(
+    queue: Arc<dyn attestor_shared::JobQueue>,
+    worker_id: String,
+    lane: attestor_shared::Lane,
+    permits: usize,
+    run: Run,
+) where
+    Run: Fn(attestor_shared::JobPayload) -> Fut + Clone + Send + 'static,
+    Fut: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
+{
+    let free = Arc::new(tokio::sync::Semaphore::new(permits));
     loop {
-        match queue.claim_next(&worker_id).await {
+        let permit = free
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("the lane's permits are never closed");
+        match queue.claim_next(&worker_id, lane).await {
             Ok(Some((job_id, payload))) => {
-                // Every claimed job ends with a `job done`, `job failed` or
-                // reaped line, so the worker log alone shows whether the
-                // queue is drained.
                 let kind = payload.kind();
                 let seal_id = payload.seal_id();
                 tracing::info!(%job_id, kind, ?seal_id, "claimed job");
-                let res = jobs::run_heartbeating(
-                    queue.clone(),
-                    job_id,
-                    JOB_HEARTBEAT,
-                    jobs::run(&ctx, payload),
-                )
-                .await;
-                match res {
-                    // Reaped while running (logged by run_heartbeating): the
-                    // reaper owns the row.
-                    None => {}
-                    Some(Ok(())) => {
-                        if let Err(e) = queue.complete(job_id).await {
-                            tracing::error!(error = %e, %job_id, "failed to mark complete");
-                        }
-                        tracing::info!(%job_id, kind, ?seal_id, "job done");
-                    }
-                    Some(Err(e)) if jobs::is_revoked_during_create(&e) => {
-                        tracing::warn!(
-                            %job_id,
-                            kind,
-                            ?seal_id,
-                            "job stopped: the agent was stopped, reset or its grant changed while a sandbox was being created, so the new sandbox was discarded"
-                        );
-                        let _ = queue.fail(job_id, &e.to_string()).await;
-                    }
-                    Some(Err(e)) => {
-                        tracing::error!(error = ?e, %job_id, kind, ?seal_id, "job failed");
-                        let _ = queue.fail(job_id, &e.to_string()).await;
-                    }
-                }
+                let queue = queue.clone();
+                let job = run(payload);
+                tokio::spawn(async move {
+                    let res =
+                        jobs::run_heartbeating(queue.clone(), job_id, JOB_HEARTBEAT, job).await;
+                    finish_claimed(&queue, job_id, kind, seal_id, res).await;
+                    drop(permit);
+                });
             }
             Ok(None) => {
+                drop(permit);
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
             Err(e) => {
+                drop(permit);
                 tracing::warn!(error = %e, "claim error; retry in 2s");
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
@@ -461,25 +631,18 @@ async fn build_kms_client(cfg: &Config) -> anyhow::Result<Arc<dyn KmsClient>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{container_extra_env, validator_env};
     use alloy::primitives::Address;
     use attestor_shared::Config;
+    use attestor_shared::sandbox_ways::container_env;
     use std::collections::BTreeMap;
-
-    #[test]
-    fn validator_env_is_lowercase_hex_or_blank() {
-        let vf: alloy::primitives::Address =
-            "0x00000000000000000000000000000000000000B7".parse().unwrap();
-        assert_eq!(validator_env(Some(vf)), "0x00000000000000000000000000000000000000b7");
-        // Blank, not omitted: the key must still override the payload env.
-        assert_eq!(validator_env(None), "");
-    }
 
     fn test_config() -> Config {
         Config {
             chain_rpc: "http://rpc.local:8545".into(),
             chain_id: 16602,
-            agentic_id_addr: "0x00000000000000000000000000000000000000A9".parse().unwrap(),
+            agentic_id_addr: "0x00000000000000000000000000000000000000A9"
+                .parse()
+                .unwrap(),
             canonical_addr: Address::ZERO,
             tapp_registry_addr: Address::ZERO,
             storage_indexer: "http://indexer.local".into(),
@@ -502,6 +665,8 @@ mod tests {
             sandbox_app_id: None,
             sandbox_provider_addr: None,
             sandbox_serving_addr: None,
+            sandbox_broker: None,
+            storage_accounts: None,
             reputation_registry_addr: None,
             verified_feedback_addr: None,
             feedback_batcher_addr: None,
@@ -509,13 +674,19 @@ mod tests {
             standard_clone_authorizer_addr: None,
             tee_data_verifier_addr: None,
             console_enabled: true,
+            console_origins: vec![],
             secret_env_enabled: false,
+            pq_keys_enabled: false,
+            pq_data_keys_enabled: false,
             cli_latest: String::new(),
             cli_notes: String::new(),
             releases_file: String::new(),
             sandbox_snapshot: "0g-test-sealed".into(),
             sandbox_public_ports: vec![],
-            frameworks: vec![attestor_shared::Framework { name: "0g-harness".into(), image: None }],
+            frameworks: vec![attestor_shared::Framework {
+                name: "0g-harness".into(),
+                image: None,
+            }],
             tapp_socket: None,
             chain_priority_fee_gwei: 2,
             chain_max_fee_gwei: 10,
@@ -530,9 +701,13 @@ mod tests {
     }
 
     fn env_map(cfg: &Config) -> BTreeMap<String, String> {
-        let env = container_extra_env(cfg);
+        let env = container_env(cfg);
         let map: BTreeMap<_, _> = env.iter().cloned().collect();
-        assert_eq!(map.len(), env.len(), "duplicate key in container env: {env:?}");
+        assert_eq!(
+            map.len(),
+            env.len(),
+            "duplicate key in container env: {env:?}"
+        );
         map
     }
 
@@ -544,18 +719,255 @@ mod tests {
         let keys: Vec<&str> = env.keys().map(String::as_str).collect();
         assert_eq!(
             keys,
-            ["AGENTIC_ID_ADDR", "CHAIN_RPC_URL", "INDEXER_URL", "VERIFIED_FEEDBACK_ADDR"]
+            [
+                "AGENTIC_ID_ADDR",
+                "CHAIN_RPC_URL",
+                "INDEXER_URL",
+                "VERIFIED_FEEDBACK_ADDR"
+            ]
         );
         assert_eq!(env["VERIFIED_FEEDBACK_ADDR"], "");
-        assert_eq!(env["AGENTIC_ID_ADDR"], "0x00000000000000000000000000000000000000a9");
+        assert_eq!(
+            env["AGENTIC_ID_ADDR"],
+            "0x00000000000000000000000000000000000000a9"
+        );
         assert_eq!(env["CHAIN_RPC_URL"], "http://rpc.local:8545");
         assert_eq!(env["INDEXER_URL"], "http://indexer.local");
 
         // Registry configured: lowercase 0x-hex.
         let mut cfg = test_config();
-        cfg.verified_feedback_addr = Some("0x00000000000000000000000000000000000000B7".parse().unwrap());
+        cfg.verified_feedback_addr = Some(
+            "0x00000000000000000000000000000000000000B7"
+                .parse()
+                .unwrap(),
+        );
         let env = env_map(&cfg);
-        assert_eq!(env["VERIFIED_FEEDBACK_ADDR"], "0x00000000000000000000000000000000000000b7");
+        assert_eq!(
+            env["VERIFIED_FEEDBACK_ADDR"],
+            "0x00000000000000000000000000000000000000b7"
+        );
         assert_eq!(env.len(), 4);
+    }
+}
+
+#[cfg(test)]
+mod lane_tests {
+    use attestor_shared::traits::{JobQueue, Lane};
+    use attestor_shared::types::{JobPayload, SandboxEnvelope};
+    use attestor_shared::{JobId, SealId};
+    use alloy::primitives::{Address, Bytes};
+    use async_trait::async_trait;
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    struct LaneQueue {
+        pending: Mutex<VecDeque<(JobId, JobPayload)>>,
+        done: Mutex<Vec<JobId>>,
+        failed: Mutex<Vec<String>>,
+    }
+
+    impl LaneQueue {
+        fn new(jobs: Vec<JobPayload>) -> Arc<Self> {
+            Arc::new(Self {
+                pending: Mutex::new(jobs.into_iter().map(|p| (JobId::new_v4(), p)).collect()),
+                done: Mutex::new(Vec::new()),
+                failed: Mutex::new(Vec::new()),
+            })
+        }
+
+        async fn done_within_a_second(&self, until: impl Fn(&[JobId]) -> bool) -> bool {
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while !until(&self.done.lock().unwrap()) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .is_ok()
+        }
+    }
+
+    #[async_trait]
+    impl JobQueue for LaneQueue {
+        async fn submit(&self, payload: JobPayload) -> anyhow::Result<JobId> {
+            let id = JobId::new_v4();
+            self.pending.lock().unwrap().push_back((id, payload));
+            Ok(id)
+        }
+
+        async fn claim_next(
+            &self,
+            _worker_id: &str,
+            lane: Lane,
+        ) -> anyhow::Result<Option<(JobId, JobPayload)>> {
+            let mut pending = self.pending.lock().unwrap();
+            let wanted = |kind: &str| match lane {
+                Lane::Stops => kind == "sandbox_stop",
+                Lane::Others => kind != "sandbox_stop",
+            };
+            let at = pending
+                .iter()
+                .position(|(_, payload)| wanted(payload.kind()));
+            Ok(at.map(|at| pending.remove(at).unwrap()))
+        }
+
+        async fn complete(&self, job_id: JobId) -> anyhow::Result<()> {
+            self.done.lock().unwrap().push(job_id);
+            Ok(())
+        }
+
+        async fn fail(&self, _job_id: JobId, error: &str) -> anyhow::Result<()> {
+            self.failed.lock().unwrap().push(error.to_string());
+            Ok(())
+        }
+
+        async fn sweep_expired(&self, _older_than_secs: i64) -> anyhow::Result<u64> {
+            Ok(0)
+        }
+
+        async fn heartbeat(&self, _job_id: JobId) -> anyhow::Result<bool> {
+            Ok(true)
+        }
+
+        async fn reap(
+            &self,
+            _abandoned_after_secs: i64,
+        ) -> anyhow::Result<Vec<attestor_shared::ReapedJob>> {
+            Ok(Vec::new())
+        }
+
+        async fn mark_reap_settled(&self, _job_id: JobId) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn stop(seal: [u8; 32]) -> JobPayload {
+        JobPayload::SandboxStop {
+            seal_id: SealId::from(seal),
+            sandbox_envelope: SandboxEnvelope {
+                wallet_address: Address::ZERO,
+                signed_message_b64: String::new(),
+                wallet_signature: Bytes::new(),
+            },
+            delegation: None,
+        }
+    }
+
+    fn create(seal: [u8; 32]) -> JobPayload {
+        JobPayload::SandboxRecreate {
+            seal_id: SealId::from(seal),
+            sandbox_envelope: SandboxEnvelope {
+                wallet_address: Address::ZERO,
+                signed_message_b64: String::new(),
+                wallet_signature: Bytes::new(),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hanging_create_does_not_hold_up_another_agents_stop() {
+        let queue = LaneQueue::new(vec![create([1; 32]), stop([2; 32])]);
+        let others = tokio::spawn(super::serve_lane(
+            queue.clone(),
+            "worker-others-test".into(),
+            Lane::Others,
+            1,
+            |_payload| async { std::future::pending::<anyhow::Result<()>>().await },
+        ));
+        let stops = tokio::spawn(super::serve_lane(
+            queue.clone(),
+            "worker-stops-test".into(),
+            Lane::Stops,
+            8,
+            |_payload| async { Ok(()) },
+        ));
+        let stop_done = queue.done_within_a_second(|done| !done.is_empty()).await;
+        stops.abort();
+        others.abort();
+        assert!(
+            stop_done,
+            "the stop did not finish within a second behind a hanging create"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stop_that_fails_is_marked_failed_and_the_next_one_runs() {
+        let queue = LaneQueue::new(vec![stop([1; 32]), stop([2; 32])]);
+        let stops = tokio::spawn(super::serve_lane(
+            queue.clone(),
+            "worker-stops-test".into(),
+            Lane::Stops,
+            1,
+            |payload: JobPayload| async move {
+                anyhow::ensure!(payload.seal_id() != SealId::from([1; 32]), "no answer");
+                Ok(())
+            },
+        ));
+        let next_done = queue.done_within_a_second(|done| !done.is_empty()).await;
+        stops.abort();
+        assert!(next_done, "a failed stop holds up the next one");
+        assert_eq!(*queue.failed.lock().unwrap(), ["no answer"]);
+    }
+
+    #[tokio::test]
+    async fn the_ninth_hanging_stop_starts_when_one_ends() {
+        let queue = LaneQueue::new(Vec::new());
+        let gates = Arc::new(tokio::sync::Mutex::new(
+            Vec::<tokio::sync::oneshot::Sender<bool>>::new(),
+        ));
+        for i in 0..9u8 {
+            queue.submit(stop([i; 32])).await.unwrap();
+        }
+        let started = Arc::new(AtomicUsize::new(0));
+        let stops = tokio::spawn(super::serve_lane(
+            queue.clone(),
+            "worker-stops-test".into(),
+            Lane::Stops,
+            super::MAX_STOPS_AT_ONCE,
+            {
+                let started = started.clone();
+                let gates = gates.clone();
+                move |_payload| {
+                    let started = started.clone();
+                    let gates = gates.clone();
+                    async move {
+                        started.fetch_add(1, Ordering::SeqCst);
+                        let (release, answered) = tokio::sync::oneshot::channel::<bool>();
+                        gates.lock().await.push(release);
+                        answered.await.map_err(anyhow::Error::from)?;
+                        Ok(())
+                    }
+                }
+            },
+        ));
+
+        let eight_at_once = tokio::time::timeout(Duration::from_secs(1), async {
+            while started.load(Ordering::SeqCst) < 8 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .is_ok();
+        assert!(eight_at_once, "eight stops must run at once");
+        assert_eq!(started.load(Ordering::SeqCst), 8);
+
+        gates.lock().await.pop().unwrap().send(true).unwrap();
+        let ninth_taken = tokio::time::timeout(Duration::from_secs(1), async {
+            while started.load(Ordering::SeqCst) != 9 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .is_ok();
+        stops.abort();
+        assert!(
+            ninth_taken,
+            "the ninth stop must start when one of the eight ends"
+        );
+        assert!(
+            queue.done_within_a_second(|done| !done.is_empty()).await,
+            "the released stop must be marked done"
+        );
     }
 }
