@@ -13,7 +13,7 @@ import type { SandboxAccount } from '../../SandboxAccount';
 import { shortId } from '../payFrom';
 import type { AccountServiceOnChain } from './cards';
 import { type AccountIo, pageAnswers } from './io';
-import { AccountService, AccountServiceError } from './service';
+import { AccountService, AccountServiceError, SLOW_LINE } from './service';
 
 export type Behind =
   | { kind: 'account'; account: SandboxAccount; session?: string }
@@ -171,7 +171,7 @@ export async function accountBehind(io: AccountIo, opts: { ask: boolean }): Prom
     io.say(`this wallet has no 0G account yet, and ${wordsOf(e)}\n`);
     return NONE;
   }
-  const svc = new AccountService(at.service.url, { wallet: io.wallet });
+  const svc = new AccountService(at.service.url, { wallet: io.wallet, slow: () => io.say(`${SLOW_LINE}\n`) });
   // A terminal asks on one line, so the choices are said before.
   io.say(CHOICES);
   for (;;) {

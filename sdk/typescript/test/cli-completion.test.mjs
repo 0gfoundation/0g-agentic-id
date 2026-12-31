@@ -5,7 +5,7 @@
 // is pinned here.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { completeLine, completeTail } from '../dist/cli/commands/interactive.js';
+import { completeLine, completeTail, L1_ARGS, L1_WORDS } from '../dist/cli/commands/interactive.js';
 
 const MODELS = ['glm-5.2', 'glm-5.3', 'deepseek-v4-pro'];
 const L1 = { completions: ['settings ', 'list'], args: { settings: () => ['436', '405'], list: ['--mine'] }, models: MODELS };
@@ -101,4 +101,21 @@ test('L1: after `cred <agent>` the second word completes the subcommand, not ano
 test('/settings offers subagents (the picker) beside its keys', () => {
   const [hits, word] = completeLine('/settings sub', { completions: [], args: {}, models: [] });
   assert.deepEqual([hits, word], [['subagents'], 'sub']);
+});
+
+test('L1: every command that takes a word after it offers something at Tab', () => {
+  const nothingToOffer = ['deploy'];
+  for (const word of L1_WORDS.filter((w) => w.endsWith(' '))) assert.ok(L1_ARGS[word.trim()] || nothingToOffer.includes(word.trim()), word);
+});
+
+test('L1: account, allowance, storage, start and reset complete what follows them', () => {
+  const at = (line) => completeLine(line, { completions: L1_WORDS, args: L1_ARGS, models: [] });
+  assert.deepEqual(at('allow'), [['allowance '], 'allow']);
+  assert.deepEqual(at('account '), [['topup ', 'allow ', 'revoke'], '']);
+  assert.deepEqual(at('account to'), [['topup '], 'to']);
+  assert.deepEqual(at('storage of'), [['offer '], 'of']);
+  assert.deepEqual(at('storage 823 '), [['open', 'accept '], '']);
+  assert.deepEqual(at('allowance 823 ')[0], [], 'an amount is typed, not another agent');
+  assert.deepEqual(at('start 823 pay=d'), [['pay=deposit'], 'pay=d']);
+  assert.deepEqual(at('reset 823 '), [['pay=0g-account', 'pay=deposit'], '']);
 });

@@ -7,6 +7,7 @@ import {
 } from '../AgentStorage';
 import { giveCard, offerStorageCard, type AccountServiceAt, type CardAgent, type CardStep } from './account/cards';
 import type { AccountServiceWallet } from './account/service';
+import { SLOW_LINE } from './account/service';
 import { MAY_OPEN, OPENED, saysYes } from './account/setup';
 import { CliError } from './errors';
 import { momentWords } from './moment';
@@ -158,6 +159,7 @@ function refuseLine(io: StorageIo, e: unknown, id: string): void {
 const STEP_WORDS: Record<string, string> = {
   read: 'reading the storage account…',
   signin: 'signing in at the 0G account service…',
+  slow: SLOW_LINE,
   opened: OPENED,
   change: 'changing the amount…',
   offer: 'making the offer…',

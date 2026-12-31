@@ -1165,9 +1165,17 @@ function prefetchModelIds(ag: AgenticID): void {
   }).catch(() => { /* only completions; explicit operations refresh strictly */ });
 }
 const CRED_SUBS = ['ls', 'set ', 'rm ', 'connect ', 'disconnect ', 'reveal ', 'pending', 'approve ', 'deny ', 'log', 'presets'];
-const L1_ARGS: Record<string, string[] | (() => string[])> = {
-  storage: () => [...AGENT(), 'offer '],
-  use: AGENT, hello: AGENT, start: AGENT, stop: AGENT, reset: AGENT, status: AGENT,
+/** An agent's id, and after it `words`; nothing after those. */
+const agentThen = (words: string[], alone: string[] = []) => (rest: string): string[] => {
+  const sp = rest.indexOf(' ');
+  return sp === -1 ? [...AGENT(), ...alone] : words.map((w) => `${rest.slice(0, sp)} ${w}`).filter((c) => c.startsWith(rest));
+};
+const PAY_WORDS = ['pay=0g-account', 'pay=deposit'];
+export const L1_ARGS: Record<string, string[] | ((rest: string) => string[])> = {
+  account: ['topup ', 'allow ', 'revoke'],
+  allowance: agentThen([]),
+  storage: agentThen(['open', 'accept '], ['offer ']),
+  use: AGENT, hello: AGENT, start: agentThen(PAY_WORDS), stop: AGENT, reset: agentThen(PAY_WORDS), status: AGENT,
   retry: AGENT, clone: AGENT, transfer: AGENT, call: AGENT, rate: AGENT,
   grant: AGENT, revoke: AGENT, authorizer: AGENT, settings: AGENT,
   cred: () => [...AGENT(), 'pending', 'notify ', 'presets'],
