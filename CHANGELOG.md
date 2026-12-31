@@ -12,7 +12,7 @@ loses `(unreleased)` when the version ships.
   (`attestor/scripts/release-entry.mjs`; attestor README, "Announcing a
   release").
 
-## 0.7.0 (unreleased)
+## 0.7.0
 
 Sign in once from a browser and run your agents with no further wallet prompts, and let a platform act for you on the agents and actions you choose.
 
