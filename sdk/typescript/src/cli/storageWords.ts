@@ -14,8 +14,8 @@ interface ReasonRow {
 const REASON_TABLE: readonly ReasonRow[] = [
   {
     reasons: ['sponsor_cap', 'principal_budget'],
-    text: 'this agent has used up what its card allows for this month',
-    help: (o) => [`storage ${o.id} card <a higher amount>`, ...(o.resetsAt !== null ? [`or wait until ${o.momentOf(o.resetsAt)}`] : [])],
+    text: 'this agent has used up its storage allowance for this month',
+    help: (o) => [`allowance ${o.id} <a higher amount>`, ...(o.resetsAt !== null ? [`or wait until ${o.momentOf(o.resetsAt)}`] : [])],
   },
   {
     reasons: ['no_funds', 'runway', 'account_budget'],
@@ -24,18 +24,18 @@ const REASON_TABLE: readonly ReasonRow[] = [
   },
   {
     reasons: ['sponsor_unfunded'],
-    text: 'the 0G account that gives this card has no money in it',
+    text: 'the 0G account that gives this allowance has no money in it',
     help: () => ['account topup'],
   },
   {
     reasons: ['sponsor_ending'],
-    text: 'the card of this agent has ended',
-    help: (o) => [`storage ${o.id} card`],
+    text: 'the storage allowance of this agent has ended',
+    help: (o) => [`allowance ${o.id} <dollars>`],
   },
   {
     reasons: ['full'],
-    text: 'this agent stores as much as its card pays for',
-    help: (o) => [`storage ${o.id} card <a higher amount>`],
+    text: 'this agent stores as much as its allowance pays for',
+    help: (o) => [`allowance ${o.id} <a higher amount>`],
   },
 ];
 
@@ -46,7 +46,7 @@ export function storageReasonWords(
   const momentOf = (unix: number) => momentWords(unix, o.now ?? Date.now());
   const row = REASON_TABLE.find((r) => r.reasons.includes(reason));
   const lead = row ? row.text : `the storage service refuses this agent (${reason})`;
-  const helps = row ? row.help({ id: o.id, resetsAt: o.resetsAt ?? null, momentOf }).filter((h) => o.id !== null || !h.startsWith('storage ')) : [];
+  const helps = row ? row.help({ id: o.id, resetsAt: o.resetsAt ?? null, momentOf }).filter((h) => o.id !== null || !h.startsWith('allowance ')) : [];
   if (o.whose && o.whose !== 'own') {
     return { lead: `the storage of agent ${o.whose} this one was cloned from: ${lead}`, helps: ['its owner has to help'] };
   }
@@ -54,14 +54,14 @@ export function storageReasonWords(
 }
 
 export function storageCardMissingWords(state: string, o: { id: string | null }): StorageWords {
-  const help = o.id ? [`storage ${o.id} card`] : [];
+  const help = o.id ? [`allowance ${o.id} <dollars>`] : [];
   if (state === 'other') {
-    return { lead: "a former owner's card pays for this agent; it needs one of yours to start", helps: help };
+    return { lead: "a former owner's allowance pays for this agent; it needs one of yours to start", helps: help };
   }
   if (state === 'ending' || state === 'unpaid') {
-    return { lead: 'the card of this agent has ended', helps: help };
+    return { lead: 'the storage allowance of this agent has ended', helps: help };
   }
-  return { lead: "this agent's data is on 0G Storage: it needs a card from your 0G account to start", helps: help };
+  return { lead: "this agent's data is on 0G Storage: it needs an allowance from your 0G account to start", helps: help };
 }
 
 const WARNING_PREFIX = 'storage refused: ';
@@ -80,19 +80,19 @@ export function storageWarningWords(line: string, o: { id: string | null; resets
  *  data is on the new storage the agent's own wallet pays, as ever. */
 export function storageWatchWords(o: { id: string; state: string; endsAt?: number | null; needed?: boolean | null; now?: number }): string | null {
   if (!o.id) return null;
-  const help = ` — storage ${o.id} card`;
+  const help = ` — allowance ${o.id} <dollars>`;
   const until = o.endsAt ? momentWords(o.endsAt, o.now ?? Date.now()) : null;
   if (o.state === 'unpaid') {
     return `${until ? `nobody pays for its storage: its data is kept until ${until}, then deleted` : 'nobody pays for its storage: its data does not stay'}${help}`;
   }
   if (o.state === 'ending') {
-    return `${until ? `its card ends ${until}: after that its data is deleted` : 'its card ends, its data does not stay after'}${help}`;
+    return `${until ? `its allowance ends ${until}: after that its data is deleted` : 'its allowance ends, its data does not stay after'}${help}`;
   }
   if (o.state === 'other') {
-    return `a former owner's card pays for its storage: it needs one of your 0G account's cards to start${help}`;
+    return `a former owner's allowance pays for its storage: it needs one from your 0G account to start${help}`;
   }
   if (o.needed === true && (o.state === 'none' || o.state === 'waiting')) {
-    return `its data is on 0G Storage and no card pays for it: give it one from your 0G account${help}`;
+    return `its data is on 0G Storage and no allowance pays for it: give it one from your 0G account${help}`;
   }
   return null;
 }

@@ -327,3 +327,22 @@ test('a sign-in and a binding end, however slowly the service answers', async ()
   silent.server.closeAllConnections();
   silent.server.close();
 });
+
+test('a service that does not answer is said once while it is tried again, and a quick one is not', async () => {
+  const { AccountService } = await loadOnce();
+  for (const [delay, told] of [[60, 1], [0, 0]]) {
+    let said = 0, asked = 0;
+    const server = createServer((req, res) => {
+      asked += 1;
+      if (asked < 3) { setTimeout(() => res.destroy(), delay); return; }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ accounts: [] }));
+    });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const s = new AccountService(`http://127.0.0.1:${server.address().port}`, { wallet: { account: FIRM_WALLET, signMessage: async () => '0x' }, slow: () => { said += 1; }, slowAfterMs: 30 });
+    assert.deepEqual(await s.accounts('session', { at: Date.now() + 5_000 }), []);
+    assert.equal(asked, 3);
+    assert.equal(said, told, `answered after ${delay} ms`);
+    server.close();
+  }
+});

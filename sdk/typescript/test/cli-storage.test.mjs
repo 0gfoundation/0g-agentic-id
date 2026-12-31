@@ -72,17 +72,17 @@ test('storage, bare: your agents that have a storage account, one line each, fro
   const line = said.join('\n');
   assert.match(line, /812/);
   assert.match(line, /Li bot/);
-  assert.match(line, /card active/);
+  assert.match(line, /allowance active/);
   assert.match(line, /\$1\.00 a month/);
   assert.match(line, /2027-01-01/);
   assert.ok(!/813/.test(line), 'an agent without a storage account is not listed');
   assert.equal(calls.giveCard.length, 0);
-  assert.equal(stateInWords('other'), "a former owner's card");
+  assert.equal(stateInWords('other'), "a former owner's allowance");
   assert.equal(stateInWords('pausing'), 'pausing');
 });
 
 test('storage <id>: what status says, in at most seven lines; without a card the hint', async () => {
-  const { storageOp } = await mod();
+  const { allowanceOp, storageOp } = await mod();
   const full = {
     account: STORAGE_ACCOUNT, state: 'active', capMicros: 1_000_000, usedMicros: 120_000,
     heldBytes: 5_000_000, maxBytes: 21_474_836_480, paidUntil: 1798761600, keptUntil: null,
@@ -101,89 +101,90 @@ test('storage <id>: what status says, in at most seven lines; without a card the
 
   const none = ioOf({ status: { ...full, account: null, state: 'none' } });
   await storageOp(none.io, ['812']);
-  assert.match(none.said.join('\n'), /this agent keeps its data without a card — give it one with: storage 812 card/);
+  assert.match(none.said.join('\n'), /this agent keeps its data without an allowance — give it one with: allowance 812 <dollars>/);
 });
 
-test('storage <id> card: says what it will do, asks once, Enter means no, then gives the card', async () => {
-  const { storageOp } = await mod();
+test('allowance <id> <dollars>: says what it will do, asks once, Enter means no, then gives the card', async () => {
+  const { allowanceOp, storageOp } = await mod();
   const active = { account: STORAGE_ACCOUNT, state: 'none', offers: null, needed: true, capMicros: null, usedMicros: 0, paidUntil: null, keptUntil: null, heldBytes: null, maxBytes: null };
   const give = ioOf({ replies: [''], status: active, rows: [] });
-  await storageOp(give.io, ['812', 'card']);
+  await allowanceOp(give.io, ['812', '1']);
   assert.equal(give.asked.length, 1, 'asked once');
-  assert.equal(give.asked[0], 'your 0G account pays at most $1.00 a month for the storage of agent 812 — sign in and give it the card? [y/N]: ');
+  assert.equal(give.asked[0], 'your 0G account pays at most $1.00 a month for the storage of agent 812 — sign in and give it this allowance? [y/N]: ');
   assert.equal(give.calls.giveCard.length, 0, 'Enter means no: nothing given');
 
   const yes = ioOf({ replies: ['y'], status: active });
-  await storageOp(yes.io, ['812', 'card']);
+  await allowanceOp(yes.io, ['812', '1']);
   assert.equal(yes.calls.giveCard.length, 1);
   assert.equal(yes.calls.giveCard[0].sealId, SEAL);
-  assert.equal(yes.calls.giveCard[0].opts.capMicros, 1_000_000, 'the amount comes from /config card_micros');
+  assert.equal(yes.calls.giveCard[0].opts.capMicros, 1_000_000, 'the amount typed');
   assert.deepEqual(yes.calls.giveCard[0].giver, { wallet: WALLET, service: ACCOUNT_SERVICE });
 
   const amount = ioOf({ replies: ['y'], status: active });
-  await storageOp(amount.io, ['812', 'card', '2.00']);
+  await allowanceOp(amount.io, ['812', '2.00']);
   assert.equal(amount.calls.giveCard[0].opts.capMicros, 2_000_000);
   const from = ioOf({ replies: ['y'], status: active });
-  await storageOp(from.io, ['812', 'card', '2.00', 'from=01a2ad12-bb94-7d0f-ada6-ff350a67d8e4']);
+  await allowanceOp(from.io, ['812', '2.00', 'from=01a2ad12-bb94-7d0f-ada6-ff350a67d8e4']);
   assert.equal(from.calls.giveCard[0].giver.from, '01a2ad12-bb94-7d0f-ada6-ff350a67d8e4');
   void amount;
 
   for (const bad of ['0', '-1', '1.005', 'abc']) {
     const wrong = ioOf({ replies: ['y'], status: active });
-    await storageOp(wrong.io, ['812', 'card', bad]);
+    await allowanceOp(wrong.io, ['812', bad]);
     assert.equal(wrong.calls.giveCard.length, 0, `${bad} gives nothing`);
     assert.ok(wrong.asked.length === 0, 'a wrong amount is refused before the question');
   }
 });
 
 test('a card comes from an account that is there, or the question says that signing in may open one', async () => {
-  const { storageOp } = await mod();
+  const { allowanceOp, storageOp } = await mod();
   const status = { account: STORAGE_ACCOUNT, state: 'none', offers: null, needed: true, capMicros: null };
   const ways = [
-    [['812', 'card'], 'no card given\n', (note) => `your 0G account pays at most $1.00 a month for the storage of agent 812${note} — sign in and give it the card? [y/N]: `],
-    [['offer', STORAGE_ACCOUNT], 'no offer made\n', (note) => `your 0G account offers the storage account ${STORAGE_ACCOUNT} a card of at most $1.00 a month${note} — sign in and offer it? [y/N]: `],
+    [['812', '1'], 'no allowance given\n', (note) => `your 0G account pays at most $1.00 a month for the storage of agent 812${note} — sign in and give it this allowance? [y/N]: `],
+    [['offer', STORAGE_ACCOUNT], 'no offer made\n', (note) => `your 0G account offers the storage account ${STORAGE_ACCOUNT} an allowance of at most $1.00 a month${note} — sign in and offer it? [y/N]: `],
   ];
   for (const [args, declined, question] of ways) {
+    const op = args[0] === 'offer' ? storageOp : allowanceOp;
     const none = ioOf({ replies: ['y'], status, signsIn: null });
     none.io.offerStorageCard = async () => assert.fail('offered');
-    await storageOp(none.io, args);
+    await op(none.io, args);
     assert.deepEqual([none.asked, none.calls.giveCard, none.said], [[], [], [declined]]);
 
     const unsure = ioOf({ replies: ['n'], status, signsIn: 'unsure' });
-    await storageOp(unsure.io, args);
+    await op(unsure.io, args);
     assert.deepEqual([unsure.asked, unsure.said], [[question(' (if this wallet has no 0G account yet, signing in opens one)')], [declined]]);
 
     const opened = ioOf({ replies: ['y'], status, signsIn: 'unsure' });
     opened.io.giveCard = async (ag, sealId, giver, opts) => { opts.onStep('opened'); return status; };
     opened.io.offerStorageCard = async (ag, p) => { p.onStep('opened'); return { offerId: 'off-9' }; };
-    await storageOp(opened.io, args);
+    await op(opened.io, args);
     assert.equal(opened.said[0], 'this wallet had no 0G account: one is open now\n');
   }
 });
 
 test('an account without money gives no card: what helps is money', async () => {
-  const { storageOp } = await mod();
+  const { allowanceOp, storageOp } = await mod();
   const { StorageCardRefusedError } = await import('../dist/index.js');
   const t = ioOf({ replies: ['y'], status: { account: STORAGE_ACCOUNT, state: 'none', offers: null, needed: true } });
   t.io.giveCard = async () => { throw new StorageCardRefusedError('sponsor_unfunded', null, 'nothing spendable'); };
-  await storageOp(t.io, ['812', 'card']);
-  assert.deepEqual(t.said, ['the 0G account that gives this card has no money in it — account topup\n']);
+  await allowanceOp(t.io, ['812', '1']);
+  assert.deepEqual(t.said, ['the 0G account that gives this allowance has no money in it — account topup\n']);
 });
 
-test('storage <id> card: the amount on a live card that changes is said', async () => {
-  const { storageOp } = await mod();
+test('allowance <id> <dollars>: the amount on a live card that changes is said', async () => {
+  const { allowanceOp, storageOp } = await mod();
   const live = { account: STORAGE_ACCOUNT, state: 'active', capMicros: 1_000_000, offers: null, needed: true, usedMicros: 0, paidUntil: null, keptUntil: null, heldBytes: null, maxBytes: null };
   const change = ioOf({ replies: ['y'], status: live });
   change.io.giveCard = async (ag, sealId, giver, opts) => {
     opts.onStep?.('change', { fromMicros: 1_000_000, toMicros: 2_000_000 });
     return live;
   };
-  await storageOp(change.io, ['812', 'card', '2.00']);
+  await allowanceOp(change.io, ['812', '2.00']);
   assert.ok(change.said.some((l) => l.includes('changes the amount from $1.00 to $2.00')), change.said.join('\n'));
 });
 
-test('storage <id> card: while it waits it says which of the four steps it is at', async () => {
-  const { storageOp } = await mod();
+test('allowance <id> <dollars>: while it waits it says which of the four steps it is at', async () => {
+  const { allowanceOp, storageOp } = await mod();
   const none = { account: STORAGE_ACCOUNT, state: 'none', offers: null, needed: true, capMicros: null, usedMicros: 0, paidUntil: null, keptUntil: null, heldBytes: null, maxBytes: null };
   const run = ioOf({ replies: ['y'], status: none });
   const steps = [];
@@ -192,7 +193,7 @@ test('storage <id> card: while it waits it says which of the four steps it is at
     return none;
   };
   for (const s of ['read', 'signin', 'offer', 'accept']) steps.push(s);
-  await storageOp(run.io, ['812', 'card']);
+  await allowanceOp(run.io, ['812', '1']);
   const text = run.said.join('\n');
   assert.match(text, /storage account/);
   assert.match(text, /signing in/);
@@ -201,14 +202,14 @@ test('storage <id> card: while it waits it says which of the four steps it is at
 });
 
 test('storage offer <account> and storage <id> accept: both ask once', async () => {
-  const { storageOp } = await mod();
+  const { allowanceOp, storageOp } = await mod();
   const signed = [];
   const wallet = { account: { address: '0x094b970A09912f2988C3085cb5c3EDcBE7E42Fad' }, signMessage: async ({ message }) => { signed.push(message); return '0x'; } };
   const offer = ioOf({ replies: ['y'], wallet });
   offer.io.offerStorageCard = async (ag, p) => { offer.calls.offers.push(p); return { offerId: 'off-9' }; };
   await storageOp(offer.io, ['offer', STORAGE_ACCOUNT]);
   assert.equal(offer.asked.length, 1);
-  assert.equal(offer.asked[0], `your 0G account offers the storage account ${STORAGE_ACCOUNT} a card of at most $1.00 a month — sign in and offer it? [y/N]: `);
+  assert.equal(offer.asked[0], `your 0G account offers the storage account ${STORAGE_ACCOUNT} an allowance of at most $1.00 a month — sign in and offer it? [y/N]: `);
   assert.equal(offer.calls.offers.length, 1);
   assert.equal(offer.calls.offers[0].capMicros, 1_000_000);
   assert.match(offer.said.join('\n'), /off-9/);
@@ -221,21 +222,21 @@ test('storage offer <account> and storage <id> accept: both ask once', async () 
   assert.equal(accepted.asked.length, 1);
 });
 
-test('an attestor without storage: this attestor does not take cards for storage', async () => {
-  const { storageOp } = await mod();
+test('an attestor without storage: this attestor does not take storage allowances', async () => {
+  const { allowanceOp, storageOp } = await mod();
   const list = ioOf({ cfg: {}, rows: [{ agentId: 812n, sealId: SEAL, name: 'Li bot', phase: 'running', storage: null }] });
   await storageOp(list.io, []);
   const said = list.said.join('\n');
-  assert.match(said, /this attestor does not take cards for storage/);
+  assert.match(said, /this attestor does not take storage allowances/);
   const card = ioOf({ cfg: {} });
-  await storageOp(card.io, ['812', 'card']);
-  assert.match(card.said.join('\n'), /this attestor does not take cards for storage/);
+  await allowanceOp(card.io, ['812', '1']);
+  assert.match(card.said.join('\n'), /this attestor does not take storage allowances/);
   assert.equal(card.calls.giveCard.length, 0);
   assert.equal(card.asked.length, 0);
 });
 
 test('--json where the other commands have it', async () => {
-  const { storageOp } = await mod();
+  const { allowanceOp, storageOp } = await mod();
   const rows = [{ agentId: 812n, sealId: SEAL, name: 'Li bot', phase: 'running', storage: { state: 'active', capMicros: 1_000_000, endsAt: 1798761600 } }];
   const list = ioOf({ rows });
   await storageOp(list.io, ['--json']);
@@ -263,7 +264,7 @@ test('the deploy wizard: the question after pay-from, Enter for no, and the one-
   const cap = await askStorageCardAtDeploy(no.io);
   assert.equal(cap, null, 'Enter for no');
   assert.equal(no.asked.length, 1, 'asked once');
-  assert.equal(no.asked[0], 'keep its data on 0G Storage, paid by a card from your 0G account? It then needs no OG of its own to save. A monthly limit in dollars, or Enter for no (its own wallet then pays each upload in OG): ');
+  assert.equal(no.asked[0], 'pay for this agent\'s storage from your 0G account? Type a monthly allowance in dollars, e.g. 1. It cannot go back to paying in OG later, and data that nobody pays for is deleted after a while. Enter: no, its own wallet pays its uploads in OG: ');
 
   const one = io(['1.00']);
   assert.equal(await askStorageCardAtDeploy(one.io), 1_000_000);
@@ -272,7 +273,7 @@ test('the deploy wizard: the question after pay-from, Enter for no, and the one-
 
   const mayOpen = io(['']);
   await askStorageCardAtDeploy({ ...mayOpen.io, mayOpen: true });
-  assert.equal(mayOpen.asked[0], 'keep its data on 0G Storage, paid by a card from your 0G account? It then needs no OG of its own to save. If this wallet has no 0G account yet, signing in opens one. A monthly limit in dollars, or Enter for no (its own wallet then pays each upload in OG): ');
+  assert.equal(mayOpen.asked[0], 'pay for this agent\'s storage from your 0G account? If this wallet has no 0G account yet, signing in opens one. Type a monthly allowance in dollars, e.g. 1. It cannot go back to paying in OG later, and data that nobody pays for is deleted after a while. Enter: no, its own wallet pays its uploads in OG: ');
 
   const none = io([], false);
   assert.equal(await askStorageCardAtDeploy(none.io), null, 'no question when /config has no storage');
@@ -290,17 +291,17 @@ test('the deploy end line: given (and the data moves at the next start), or why 
   const given = made();
   await deployCardEnd(given.io, Promise.resolve({ account: STORAGE_ACCOUNT, state: 'active', needed: false, capMicros: 1_000_000, usedMicros: 0, heldBytes: null, maxBytes: null, paidUntil: null, keptUntil: null, offers: null }), { agentId: '812', capMicros: 1_000_000, sealId: SEAL });
   const text = given.said.join('\n');
-  assert.match(text, /card given/);
+  assert.match(text, /allowance given/);
   assert.match(text, /data moves there at the agent's next start/);
 
   const refused = made();
   await deployCardEnd(refused.io, Promise.reject(new StorageCardRefusedError('runway', null, 'no money for seven days')), { agentId: '812', capMicros: null, sealId: SEAL });
-  assert.match(refused.said.join('\n'), RegExp(/storage 812 card/));
+  assert.match(refused.said.join('\n'), RegExp(/allowance 812 <dollars>/));
 
   const missing = made();
   await deployCardEnd(missing.io, Promise.reject(new StorageCardMissingError('other', 'this agent needs a card')), { agentId: '812', capMicros: null, sealId: SEAL });
-  assert.match(missing.said.join('\n'), /a former owner's card pays/);
-  assert.match(missing.said.join('\n'), /storage 812 card/);
+  assert.match(missing.said.join('\n'), /a former owner's allowance pays/);
+  assert.match(missing.said.join('\n'), /allowance 812 <dollars>/);
 });
 
 const deployOf = async (over = {}) => {
@@ -424,16 +425,16 @@ test('before the first start: how the card stands, and what a run without it cos
     await cardBeforeStart({ say: (t) => said.push(t) }, outcome, { agentId: '812', sealId: SEAL, capMicros: 1_000_000, card });
     return said;
   };
-  assert.deepEqual(await told(Promise.resolve(active), 'given'), ['storage card given — its data is on 0G Storage from its first run (agent 812)\n']);
+  assert.deepEqual(await told(Promise.resolve(active), 'given'), ['storage allowance given — its data is on 0G Storage from its first run (agent 812)\n']);
   const refused = await told(Promise.reject(new StorageCardRefusedError('sponsor_unfunded', null, 'nothing spendable')), 'refused');
-  assert.equal(refused[0], 'no storage card — the 0G account that gives this card has no money in it (account topup) — give one later with: storage 812 card\n');
-  assert.deepEqual(refused.slice(1), ['without a card its saves need OG in its own wallet: /topup\n']);
+  assert.equal(refused[0], 'no storage allowance — the 0G account that gives this allowance has no money in it (account topup) — give one later with: allowance 812 <dollars>\n');
+  assert.deepEqual(refused.slice(1), ['without an allowance its saves need OG in its own wallet: /topup\n']);
 
   let comes; const late = await told(new Promise((resolve) => { comes = resolve; }), 'late');
-  assert.deepEqual(late, ['the storage card is not through yet — the agent starts without it; without a card its saves need OG in its own wallet: /topup\n']);
+  assert.deepEqual(late, ['the storage allowance is not through yet — the agent starts without it; without an allowance its saves need OG in its own wallet: /topup\n']);
   comes(active);
   await settled();
-  assert.deepEqual(late.slice(1), ["storage card given — the data moves there at the agent's next start (agent 812)\n"]);
+  assert.deepEqual(late.slice(1), ["storage allowance given — the data moves there at the agent's next start (agent 812)\n"]);
 });
 
 test("the agent's own wallet pays its saves until a card does", async () => {
@@ -501,10 +502,10 @@ test('an agent whose card pays is not sent to its own wallet', async () => {
   assert.deepEqual(alerts({ walletPaysSaves: false }), []);
   assert.deepEqual(alerts({ walletPaysSaves: false, warning: 'disk almost full' }), ['disk almost full']);
   const warn = "agent data not committed to chain: the agent's wallet 0x19d1 has 0 OG, about 0.76 OG is needed for its next transaction";
-  assert.equal(commitAlert(warn, false, true), 'changes not saved on chain: the agent wallet has 0 OG, its next commit needs about 0.76 OG — /stop, then /start: from then on its card pays');
+  assert.equal(commitAlert(warn, false, true), 'changes not saved on chain: the agent wallet has 0 OG, its next commit needs about 0.76 OG — /stop, then /start: from then on its allowance pays');
   assert.deepEqual(alerts({ walletPaysSaves: false, warning: warn }), [commitAlert(warn, false, true)], 'a run that began before the card');
   const gas = (walletPaysSaves) => sessionCardFields({ agentId: '812', sealId: SEAL, phase: 'running', connected: true, gasWei: 0n, warning: null, walletPaysSaves }).find((l) => l.startsWith('gas'));
-  assert.equal(gas(false), 'gas      0.000000 OG (agentSeal — its card pays its saves)');
+  assert.equal(gas(false), 'gas      0.000000 OG (agentSeal — its allowance pays its saves)');
   assert.equal(gas(undefined), 'gas      0.000000 OG (agentSeal — fund with /topup)');
 });
 
@@ -515,11 +516,11 @@ test('a refused start reads the words table: the agent at hand fills the command
   try {
     setAgentAtHand('812');
     const missing = explainError(new StorageCardMissingError('other', 'this agent needs a card from your 0G account'));
-    assert.match(missing.message, /a former owner's card pays for this agent; it needs one of yours to start/);
-    assert.match(missing.remedy ?? '', /storage 812 card/);
+    assert.match(missing.message, /a former owner's allowance pays for this agent; it needs one of yours to start/);
+    assert.match(missing.remedy ?? '', /allowance 812 <dollars>/);
     const refused = explainError(new StorageRefusedError('sponsor_cap', 1798761600, 'own', 'used up'), { now: NOW });
-    assert.match(refused.message, /used up what its card allows/);
-    assert.match(refused.remedy ?? '', /storage 812 card <a higher amount>/);
+    assert.match(refused.message, /used up its storage allowance/);
+    assert.match(refused.remedy ?? '', /allowance 812 <a higher amount>/);
     assert.match(refused.remedy ?? '', /2027-01-01/);
   } finally {
     setAgentAtHand(null);
@@ -530,7 +531,7 @@ test('a refused start reads the words table: the agent at hand fills the command
 
 test('the container warning reads the words table', async () => {
   const { warningOf } = await import('../dist/cli/commands/interactive.js');
-  assert.equal(warningOf({ level: 'warning', reason: 'storage refused: sponsor_cap' }), 'this agent has used up what its card allows for this month');
+  assert.equal(warningOf({ level: 'warning', reason: 'storage refused: sponsor_cap' }), 'this agent has used up its storage allowance for this month');
   assert.equal(warningOf({ level: 'warning', reason: 'storage refused: no_funds' }), "the 0G account that pays for this agent's storage is empty");
   assert.equal(warningOf({ level: 'warning', reason: 'storage refused: something_new' }), 'the storage service refuses this agent (something_new)');
   assert.equal(warningOf({ level: 'warning', reason: 'gas too low' }), 'gas too low', 'other warnings stay as they are');
@@ -543,7 +544,8 @@ test('the manager help knows storage, and completion offers it', async () => {
   const help = managerHelpFor('storage', 200);
   assert.ok(help, 'help storage');
   assert.match(help, /storage \[id\]/);
-  assert.match(help, /card \[dollars\]/);
+  assert.match(managerHelpFor('allowance', 200) ?? '', /allowance \[id\] \[dollars\]/);
+  assert.ok(L1_WORDS.some((w) => w.startsWith('allowance')));
   assert.ok(L1_WORDS.some((w) => w.startsWith('storage')));
 });
 
@@ -566,7 +568,7 @@ test('AGENTDNA_ACCOUNT_URL and AGENTDNA_ACCOUNT_DOMAIN: both or neither', async 
 });
 
 test('storage offer goes to the account service the user set; a network without one signs nothing', async () => {
-  const { storageOp } = await mod();
+  const { allowanceOp, storageOp } = await mod();
   const wallet = { account: { address: '0x094b970A09912f2988C3085cb5c3EDcBE7E42Fad' }, signMessage: async () => assert.fail('signed') };
   const offer = async (chain, more) => {
     const said = [];
@@ -587,21 +589,21 @@ test('storage offer goes to the account service the user set; a network without 
 });
 
 test('an attestor that cannot be read is not an attestor without cards', async () => {
-  const { storageOp } = await mod();
+  const { allowanceOp, storageOp } = await mod();
   const sayingOf = async (attestorConfig, args = ['812']) => {
     const said = [];
-    await storageOp({ ag: { attestorConfig }, say: (t) => said.push(t), ask: async () => { throw new Error('asked'); }, findRow: async () => null, accountServiceFromEnv: () => null }, args);
+    await (args[0] === 'allowance' ? allowanceOp : storageOp)({ ag: { attestorConfig }, say: (t) => said.push(t), ask: async () => { throw new Error('asked'); }, findRow: async () => null, accountServiceFromEnv: () => null }, args[0] === 'allowance' ? args.slice(1) : args);
     return said.join('\n');
   };
   const down = async () => { throw new Error('GET /config could not be read'); };
-  for (const args of [[], ['812'], ['812', 'card'], ['812', 'accept', 'offer-1'], ['offer', STORAGE_ACCOUNT]]) {
+  for (const args of [[], ['812'], ['allowance', '812', '1'], ['812', 'accept', 'offer-1'], ['offer', STORAGE_ACCOUNT]]) {
     assert.match(await sayingOf(down, args), /the attestor could not be reached/, JSON.stringify(args));
-    assert.match(await sayingOf(async () => ({}), args), /this attestor does not take cards for storage/, JSON.stringify(args));
+    assert.match(await sayingOf(async () => ({}), args), /this attestor does not take storage allowances/, JSON.stringify(args));
   }
 });
 
 test('the card line begins with the state in words, the amounts only when known', async () => {
-  const { storageOp } = await mod();
+  const { allowanceOp, storageOp } = await mod();
   const run = (state, cap, used) => {
     const said = [];
     const status = { account: STORAGE_ACCOUNT, state, capMicros: cap, usedMicros: used, paidUntil: null, keptUntil: null, heldBytes: null, maxBytes: null, offers: [], needed: true };
@@ -613,25 +615,27 @@ test('the card line begins with the state in words, the amounts only when known'
     };
     return storageOp(io, ['812']).then(() => said.join('\n'));
   };
-  const cardLine = async (state, cap, used) => (await run(state, cap, used)).split('\n').find((l) => l.startsWith('card '));
-  assert.equal(await cardLine('waiting', null, null), 'card     offer waiting');
-  assert.equal(await cardLine('ending', 1000000, 120000), 'card     card ending, at most $1.00 a month; $0.12 used this month');
-  assert.equal(await cardLine('unpaid', null, null), 'card     unpaid');
-  assert.equal(await cardLine('other', null, null), "card     a former owner's card");
-  assert.equal(await cardLine('active', 1000000, 120000), 'card     card active, at most $1.00 a month; $0.12 used this month');
+  const cardLine = async (state, cap, used) => (await run(state, cap, used)).split('\n').find((l) => l.startsWith('allowance '));
+  assert.equal(await cardLine('none', null, null), 'allowance none');
+  assert.equal(await cardLine('waiting', null, null), 'allowance offer waiting');
+  assert.equal(await cardLine('ending', 1000000, 120000), 'allowance ending, at most $1.00 a month; $0.12 used this month');
+  assert.equal(await cardLine('unpaid', null, null), 'allowance unpaid');
+  assert.equal(await cardLine('other', null, null), "allowance a former owner's");
+  assert.equal(await cardLine('active', 1000000, 120000), 'allowance active, at most $1.00 a month; $0.12 used this month');
 });
 
 const agent812 = async (args, status, phase) => {
-  const { storageOp } = await mod();
+  const { allowanceOp, storageOp } = await mod();
   const said = [];
   const whole = { account: STORAGE_ACCOUNT, state: 'active', capMicros: 1000000, usedMicros: 0, paidUntil: null, keptUntil: null, heldBytes: 0, maxBytes: 0, offers: [], needed: true, ...status };
-  await storageOp({
+  const isAllowance = args[0] === 'allowance';
+  await (isAllowance ? allowanceOp : storageOp)({
     ag: { attestorConfig: async () => CFG, agent: { listMyDeployments: async () => [] }, storage: { status: async () => whole, open: async () => whole, accept: async () => whole } },
     say: (t) => said.push(t), ask: async () => 'y',
     findRow: async () => ({ sealId: SEAL, agentId: 812n, name: 'x', phase }),
-    wallet: WALLET, signsIn: async () => 'yes', giveCard: async () => whole,
+    wallet: WALLET, signsIn: async () => 'yes', giveCard: async () => whole, run: (lines) => said.push(`runs ${lines.join(', ')}`),
     accountServiceFromEnv: () => null,
-  }, ['812', ...args]);
+  }, ['812', ...(isAllowance ? args.slice(1) : args)]);
   return said.join('');
 };
 
@@ -639,34 +643,33 @@ test("an agent's page names the next step as long as no card of its owner's pays
   const next = async (status) => (await agent812([], status)).split('\n').filter((l) => l.startsWith('next '));
   const offers = [{ id: 'offer-1', sponsorId: 'acc-2', capMicros: 1000000, expiresAt: 0 }];
   for (const state of ['none', 'other', 'ending', 'unpaid']) {
-    assert.deepEqual(await next({ state }), ['next     give it a card of yours: storage 812 card'], state);
+    assert.deepEqual(await next({ state }), ['next      give it an allowance from your 0G account: allowance 812 <dollars>'], state);
   }
-  assert.deepEqual(await next({ state: 'unpaid', offers }), ['next     give it a card of yours: storage 812 card; or take an offer: storage 812 accept <offer id>']);
-  assert.deepEqual(await next({ state: 'waiting', offers }), ['next     take an offer: storage 812 accept <offer id>']);
+  assert.deepEqual(await next({ state: 'unpaid', offers }), ['next      give it an allowance from your 0G account: allowance 812 <dollars>; or take an offer: storage 812 accept <offer id>']);
+  assert.deepEqual(await next({ state: 'waiting', offers }), ['next      take an offer: storage 812 accept <offer id>']);
   assert.deepEqual(await next({ state: 'waiting', offers: null }), []);
   assert.deepEqual(await next({ state: 'active', offers }), []);
 });
 
 test('a card for an agent on the old storage says when its data moves', async () => {
-  assert.match(await agent812(['card', '1'], { needed: false }), /card given — agent 812 moves its data to 0G Storage at its next start, paid by your 0G account \(at most \$1\.00 a month\)/);
-  assert.match(await agent812(['accept', 'offer-1'], { needed: false }), /card taken — agent 812 is paid by a card of at most \$1\.00 a month; its data moves to 0G Storage at its next start/);
+  assert.match(await agent812(['allowance', '1'], { needed: false }), /allowance given — agent 812 moves its data to 0G Storage at its next start, paid by your 0G account \(at most \$1\.00 a month\)/);
+  assert.match(await agent812(['accept', 'offer-1'], { needed: false }), /allowance taken — agent 812 has an allowance of at most \$1\.00 a month; its data moves to 0G Storage at its next start/);
   for (const needed of [true, null]) {
-    assert.match(await agent812(['card', '1'], { needed }), /card given — agent 812 stores its data on 0G Storage, paid by your 0G account \(at most \$1\.00 a month\)/);
-    assert.match(await agent812(['accept', 'offer-1'], { needed }), /card taken — agent 812 is paid by a card of at most \$1\.00 a month\n/);
+    assert.match(await agent812(['allowance', '1'], { needed }), /allowance given — agent 812 stores its data on 0G Storage, paid by your 0G account \(at most \$1\.00 a month\)/);
+    assert.match(await agent812(['accept', 'offer-1'], { needed }), /allowance taken — agent 812 has an allowance of at most \$1\.00 a month\n/);
   }
 });
 
-test('a running agent on the old storage: what holds until its next start', async () => {
-  const until = /; until then its saves need OG in its own wallet — stop 812, then start 812 moves it now\n$/;
-  for (const words of [['card', '1'], ['accept', 'offer-1']]) {
-    assert.match(await agent812(words, { needed: false }, 'running'), until);
-    assert.doesNotMatch(await agent812(words, { needed: false }, 'stopped'), /until then/);
-    assert.doesNotMatch(await agent812(words, { needed: true }, 'running'), /until then/);
+test('data on the old storage: an allowance and an offer taken both lead to the move', async () => {
+  for (const words of [['allowance', '1'], ['accept', 'offer-1']]) {
+    assert.match(await agent812(words, { needed: false }, 'running'), /runs stop 812, start 812$/);
+    assert.match(await agent812(words, { needed: false }, 'stopped'), /runs start 812$/);
+    assert.doesNotMatch(await agent812(words, { needed: true }, 'running'), /runs /);
   }
 });
 
 test('one amount and one from=, in either order; anything else is the usage line and sends nothing', async () => {
-  const { storageOp } = await mod();
+  const { allowanceOp, storageOp } = await mod();
   const gives = [];
   const active = { account: STORAGE_ACCOUNT, state: 'none', capMicros: null, usedMicros: 0, offers: null, needed: true, heldBytes: null, maxBytes: null, paidUntil: null, keptUntil: null };
   const ioOf = () => ({
@@ -677,12 +680,12 @@ test('one amount and one from=, in either order; anything else is the usage line
     accountServiceFromEnv: () => null,
   });
   const order1 = ioOf();
-  await storageOp(order1, ['812', 'card', 'from=acc-1', '2.00']);
+  await allowanceOp(order1, ['812', 'from=acc-1', '2.00']);
   assert.equal(gives.length, 1, 'from before the amount works');
   assert.equal(gives[0].capMicros, 2000000);
   assert.equal(gives[0].from, 'acc-1');
   const order2 = ioOf();
-  await storageOp(order2, ['812', 'card', '2.00', 'from=acc-1']);
+  await allowanceOp(order2, ['812', '2.00', 'from=acc-1']);
   assert.equal(gives.length, 2, 'amount before from works');
   const said2 = [];
   const misuse = {
@@ -694,23 +697,23 @@ test('one amount and one from=, in either order; anything else is the usage line
   };
   for (const args of [['2.00', '3.00'], ['from=a', 'from=b'], ['2.00', 'what'], ['what']]) {
     said2.length = 0;
-    await storageOp(misuse, ['812', 'card', ...args]);
+    await allowanceOp(misuse, ['812', ...args]);
     assert.ok(said2.join('\n').startsWith('usage:'), `${JSON.stringify(args)} is the usage line`);
   }
 });
 
 test('a card looks for the wallet that pays before asking anything', async () => {
-  const { storageOp } = await mod();
+  const { allowanceOp, storageOp } = await mod();
   const status = { account: STORAGE_ACCOUNT, state: 'none', offers: null, needed: true };
   const none = ioOf({ replies: ['y'], status });
   none.io.wallet = undefined;
-  await storageOp(none.io, ['812', 'card']);
+  await allowanceOp(none.io, ['812', '1']);
   assert.deepEqual([none.asked.length, none.calls.giveCard.length], [0, 0]);
-  assert.match(none.said.join('\n'), /a wallet is needed to give a card/);
+  assert.match(none.said.join('\n'), /a wallet is needed to give an allowance/);
 });
 
 test('storage offer looks for the wallet before asking anything', async () => {
-  const { storageOp } = await mod();
+  const { allowanceOp, storageOp } = await mod();
   const askedQ = [];
   const saidQ = [];
   const io = {

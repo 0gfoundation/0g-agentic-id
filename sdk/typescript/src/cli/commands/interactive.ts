@@ -67,7 +67,7 @@ import { accountBehind, OPENED, signsInToAccount } from '../account/setup';
 import { addedMicros, topUp } from '../account/topup';
 import { accountWaySteps } from '../account/wizard';
 import type { AccountServiceWallet } from '../account/service';
-import { storageOp, askStorageCardAtDeploy, cardBeforeStart, dataMovedOf, walletPaysSaves, whereDecides } from '../storage';
+import { allowanceOp, inSessionWords, storageOp, askStorageCardAtDeploy, cardBeforeStart, dataMovedOf, walletPaysSaves, whereDecides } from '../storage';
 import { accountServiceFromEnv } from '../storage';
 import { storageWarningWords, storageWatchWords } from '../storageWords';
 import { momentWords } from '../moment';
@@ -76,8 +76,8 @@ import { grantCoversAction } from '../../SandboxGrant';
 
 // Tab-completion candidates for the active REPL level (canonical names only —
 // aliases like link//unuse still work typed out but don't clutter the list).
-export const L1_WORDS = ['list', 'use ', 'hello ', 'call ', 'rate ', 'deploy', 'start ', 'stop ', 'reset ', 'retry ', 'settings ', 'cred ', 'clone ', 'transfer ', 'authorizer ', 'grant ', 'revoke ', 'account', 'storage ', 'balance', 'deposit', 'withdraw', 'ack', 'login', 'whoami', 'status ', 'doctor', 'providers', 'releases', 'help', 'quit'];
-const L2_WORDS = ['/hello', '/balance', '/topup', '/start', '/stop', '/reset', '/settings', '/cred', '/think', '/clear', '/compact', '/restart', '/merge', '/sessions', '/activities', '/tasks', '/answer', '/proposals', '/result', '/steps', '/output', '/cancel', '/inbox', '/notices', '/schedules', '/attach', '/files', '/download', '/agentlog', '/startuplog', '/signatures', '/use', '/back', '/help', '/quit'];
+export const L1_WORDS = ['list', 'use ', 'hello ', 'call ', 'rate ', 'deploy', 'start ', 'stop ', 'reset ', 'retry ', 'settings ', 'cred ', 'clone ', 'transfer ', 'authorizer ', 'grant ', 'revoke ', 'account', 'allowance ', 'storage ', 'balance', 'deposit', 'withdraw', 'ack', 'login', 'whoami', 'status ', 'doctor', 'providers', 'releases', 'help', 'quit'];
+export const L2_WORDS = ['/hello', '/balance', '/allowance', '/storage', '/topup', '/start', '/stop', '/reset', '/settings', '/cred', '/think', '/clear', '/compact', '/restart', '/merge', '/sessions', '/activities', '/tasks', '/answer', '/proposals', '/result', '/steps', '/output', '/cancel', '/inbox', '/notices', '/schedules', '/attach', '/files', '/download', '/agentlog', '/startuplog', '/signatures', '/use', '/back', '/help', '/quit'];
 let activeCompletions: string[] = L1_WORDS;
 // First-argument completion per command (Tab after the command word).
 // Static lists inline; AGENT resolves to the ids seen in the latest
@@ -866,7 +866,7 @@ export function commitAlert(warning: string, topped: boolean, card = false): str
   if (!m) return null;
   if (topped) return 'changes not saved on chain yet: topped up since — they go on chain at its next try';
   const w = /wallet \S+ has (\S+) OG, about (\S+) OG is needed/.exec(m[2]);
-  if (w && card) return `changes not saved on chain: the agent wallet has ${w[1]} OG, its next commit needs about ${w[2]} OG — /stop, then /start: from then on its card pays`;
+  if (w && card) return `changes not saved on chain: the agent wallet has ${w[1]} OG, its next commit needs about ${w[2]} OG — /stop, then /start: from then on its allowance pays`;
   if (w) return `changes not saved on chain: the agent wallet has ${w[1]} OG, its next commit needs about ${w[2]} OG — /topup (it commits again by itself)`;
   return `changes not saved on chain${m[1] ? ` (${m[1]} tries)` : ''}: ${m[2]} — it keeps trying`;
 }
@@ -879,7 +879,7 @@ export const shortAddress = (a: string): string => (a.length > 12 ? `${a.slice(0
  *  commits to chain). Exported for the tests. */
 export function walletPaysLine(walletPaysSaves: boolean | undefined): string {
   return walletPaysSaves === false
-    ? 'agent — its own wallet; from its first start with a card on, its saves need none of it: the card pays the storage, AgentDNA the chain\n'
+    ? 'agent — its own wallet; from its first start with an allowance, its saves need none of it: the allowance pays the storage, AgentDNA the chain\n'
     : 'agent — its own wallet, pays only the uploads to 0G Storage\n';
 }
 
@@ -1147,6 +1147,18 @@ export function spentAlert(prepaidWei: bigint | undefined, available: bigint): s
 }
 // The session's agent, for `/cred …` completion.
 let sessionSealId: string | null = null;
+
+/** Ctrl-C at an empty prompt: what to say at the first press, and at a second within two seconds the way out of this
+ *  layer. The count starts again after it, so one press too many never leaves two layers. Exported for the tests. */
+export function ctrlCSteps(): (inSession: boolean, now: number) => 'back' | 'exit' | string {
+  let last: { at: number; inSession: boolean } | null = null;
+  return (inSession, now) => {
+    const again = last !== null && last.inSession === inSession && now - last.at < 2000;
+    last = again ? null : { at: now, inSession };
+    if (again) return inSession ? 'back' : 'exit';
+    return inSession ? '(press Ctrl-C again to go back to your agents)' : '(press Ctrl-C again to exit)';
+  };
+}
 /** Entry names for completion: of `agent` (L1), or of the session's agent. */
 const credNamesFor = (agent?: string): string[] => {
   const seal = agent === undefined ? sessionSealId : (agent.startsWith('0x') ? agent : knownSeals.get(agent));
@@ -1179,16 +1191,25 @@ function prefetchModelIds(ag: AgenticID): void {
   }).catch(() => { /* only completions; explicit operations refresh strictly */ });
 }
 const CRED_SUBS = ['ls', 'set ', 'rm ', 'connect ', 'disconnect ', 'reveal ', 'pending', 'approve ', 'deny ', 'log', 'presets'];
-const L1_ARGS: Record<string, string[] | (() => string[])> = {
-  storage: () => [...AGENT(), 'offer '],
-  use: AGENT, hello: AGENT, start: AGENT, stop: AGENT, reset: AGENT, status: AGENT,
+/** An agent's id, and after it `words`; nothing after those. */
+const agentThen = (words: string[], alone: string[] = []) => (rest: string): string[] => {
+  const sp = rest.indexOf(' ');
+  return sp === -1 ? [...AGENT(), ...alone] : words.map((w) => `${rest.slice(0, sp)} ${w}`).filter((c) => c.startsWith(rest));
+};
+const PAY_WORDS = ['pay=0g-account', 'pay=deposit'];
+export const L1_ARGS: Record<string, string[] | ((rest: string) => string[])> = {
+  account: ['topup ', 'allow ', 'revoke'],
+  allowance: agentThen([]),
+  storage: agentThen(['open', 'accept '], ['offer ']),
+  use: AGENT, hello: AGENT, start: agentThen(PAY_WORDS), stop: AGENT, reset: agentThen(PAY_WORDS), status: AGENT,
   retry: AGENT, clone: AGENT, transfer: AGENT, call: AGENT, rate: AGENT,
   grant: AGENT, revoke: AGENT, authorizer: AGENT, settings: AGENT,
   cred: () => [...AGENT(), 'pending', 'notify ', 'presets'],
   list: ['--all', '--running', '--all --running'],
   help: () => ['all', ...L1_WORDS.map((w) => w.trim())],
 };
-const L2_ARGS: Record<string, string[] | ((rest: string) => string[])> = {
+export const L2_ARGS: Record<string, string[] | ((rest: string) => string[])> = {
+  '/storage': ['open', 'accept '],
   '/use': () => AGENT(),
   '/help': () => ['all', ...L2_WORDS],
   '/hello': ['full'],
@@ -2354,7 +2375,7 @@ export function changeWith(items: readonly string[], width: number): string[] {
 /** On a terminal, text broken between words at its width (wrapProse); as it
  *  is when the output is piped or captured. */
 function termWrap(s: string): string {
-  if (!process.stdout.isTTY || outRedirect) return s;
+  if (!process.stdout.isTTY || outRedirect || activeInk) return s; // the framed view wraps to its own, narrower rows
   return wrapText(s, Math.max(20, (process.stdout.columns || 80) - 1));
 }
 
@@ -4367,19 +4388,20 @@ export async function run(ctx: CommandContext): Promise<void> {
     else out('\n');
     return true;
   };
-  let lastSigint = 0;
+  const leaving = ctrlCSteps();
   const onInterrupt = (): void => {
     if (cancelQuestion()) return;
     if (irq.streaming) { irq.streaming.abort(); return; } // interrupt the turn, stay in the REPL
     // Text in the box: Ctrl-C clears it (its earlier lines too) first.
     if ((activeAsk ?? ask).clearBox?.()) return;
-    const now = Date.now();
-    if (now - lastSigint < 2000) { if (!activeInk && rl.terminal) term('\n'); void quitShell(0, true); return; }
-    lastSigint = now;
-    if (activeInk) { out('(press Ctrl-C again to exit)\n'); return; }
+    // One layer at a time: a session goes back to the manager, the manager exits.
+    const step = leaving(sessionSealId !== null, Date.now());
+    if (step === 'back') { if (activeInk) activeInk.submit('/back'); else rl.write('/back\n'); return; }
+    if (step === 'exit') { if (!activeInk && rl.terminal) term('\n'); void quitShell(0, true); return; }
+    if (activeInk) { out(`${step}\n`); return; }
     // Above the prompt: written below it, readline's redraw of a prompt that
     // starts with a newline would erase it.
-    printAbovePrompt('(press Ctrl-C again to exit)', rl);
+    printAbovePrompt(step, rl);
   };
   const onEscape = (): void => {
     if (cancelQuestion()) return;
@@ -4503,7 +4525,7 @@ function sealPrefixOf(sealId: string): string {
 // ── L1: manager REPL ─────────────────────────────────────────────────────────
 
 const L1_HELP =
-  'commands: list [--all] [--running] · use [id] · hello <id> [full] · call <id> · rate <id> · deploy · start/stop/reset <id> [pay=0g-account|deposit] · settings <id> · cred <id> · status <id> · account [topup [dollars]|allow <days>|revoke] · storage [id] [card [dollars]] · balance · deposit · withdraw · ack · login · whoami · doctor · providers · releases · help [command] · quit';
+  'commands: list [--all] [--running] · use [id] · hello <id> [full] · call <id> · rate <id> · deploy · start/stop/reset <id> [pay=0g-account|deposit] · settings <id> · cred <id> · status <id> · account [topup [dollars]|allow <days>|revoke] · allowance [id] [dollars] · storage [id] · balance · deposit · withdraw · ack · login · whoami · doctor · providers · releases · help [command] · quit';
 
 /** A `·`-separated list wrapped to `width` between items, never inside one. */
 export function fitItems(text: string, width: number | undefined): string {
@@ -4592,17 +4614,18 @@ const L1_HELP_FULL = `manager commands
                           topup adds money by card; allow <days> (1 to 366)
                           permits create, start, stop and delete; revoke
                           ends that — what runs goes on until it is stopped
-  storage [id] [open | card [dollars] [from=…]]
-                          your agents whose data sits on 0G Storage, paid by
-                          a card from a 0G account; storage <id> shows one
-                          agent's card and offers; storage <id> open makes
-                          its storage account when it has none and prints
-                          the line to send to whoever pays; storage <id>
-                          card [dollars] gives the card or changes its
-                          amount (a question first; Enter gives nothing);
-                          storage offer <storage account id> [dollars]
-                          [from=…] offers a card for somebody else's agent,
-                          storage <id> accept <offer id> takes one
+  allowance [id] [dollars] [from=…]
+                          what your agents may spend a month from a 0G
+                          account, today on their storage; allowance <id>
+                          shows one agent's; allowance <id> <dollars> sets
+                          it (a question first; Enter gives nothing)
+  storage [id] [open]     where your agents' data is kept, how much and until
+                          when; storage <id> open makes an agent's storage
+                          account when it has none and prints the line to
+                          send to whoever pays; storage offer <storage
+                          account id> [dollars] [from=…] offers an allowance
+                          for somebody else's agent, storage <id> accept
+                          <offer id> takes one
   balance                 prepaid sandbox balance, burn rate, runway
   deposit [og]            fund the prepaid balance (bare: asks how much;
                           Enter cancels)
@@ -4625,7 +4648,8 @@ const L1_HELP_FULL = `manager commands
                           key on this machine / ack status
   help [command|all]      the commands by group; one command's entry; all of
                           them
-  quit                    exit (Ctrl-C twice also works)
+  quit                    exit (Ctrl-C twice also works; in an agent's
+                          session that goes back here first)
 At a question a command asks (a value, an amount, a confirmation), Ctrl-C or
 Esc cancels it and the command.`;
 
@@ -4639,7 +4663,7 @@ export function managerHelp(width?: number): string {
 const L1_HELP_GROUPS: ReadonlyArray<readonly [string, string]> = [
   ['agents', 'list [--all] [--running] · use [id] · status <id> · deploy · start/stop/reset <id> · retry <id> · settings <id> · cred <id> · clone <id> · transfer <id> <to>'],
   ['others', 'hello <id> · call <id> · rate <id> · authorizer <id> · grant/revoke <id> <buyer>'],
-  ['money', 'account [topup [dollars]|allow <days>|revoke] · storage [id] [card [dollars]] · balance · deposit · withdraw'],
+  ['money', 'account [topup [dollars]|allow <days>|revoke] · allowance [id] [dollars] · storage [id] · balance · deposit · withdraw'],
   ['setup', 'login · whoami · ack · doctor · providers · releases · quit'],
 ];
 
@@ -4678,7 +4702,7 @@ export function managerHelpFor(cmd: string, width?: number): string | null {
 const L2_HELP_GROUPS: ReadonlyArray<readonly [string, string]> = [
   ['work', '/tasks · /answer · /proposals · /sessions · /cancel · /steps · /result · /output · /activities · /schedules · /inbox'],
   ['session', '/think · /clear · /compact · /attach · /files · /download'],
-  ['agent', '/settings · /cred · /merge · /topup · /balance · /hello  (its identity, data, settings and wallet)'],
+  ['agent', '/settings · /cred · /merge · /allowance · /storage · /topup · /balance · /hello  (its identity, data, settings and wallet)'],
   ['runtime', '/start · /stop · /reset · /restart  (its sandbox: these touch every task on it)'],
   ['logs', '/agentlog · /startuplog · /signatures'],
   ['move', '/use [id] · /back · /quit'],
@@ -4993,6 +5017,13 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
   // takes keys as usual. Given back before each prompt.
   let keysBackAtPrompt: (() => void) | null = null;
   const baseAsk = ask;
+  /** Commands that one before them asked for (an allowance: stop, then start); one that fails drops the rest. */
+  let follow: string[] = [];
+  /** An agent that a start or a reset brought up: its session opens, as after a deploy. Lines that come from a pipe were
+   *  written for the manager, so there it is only said. */
+  const runs = (agentId: string): void => {
+    if (process.stdin.isTTY) { out('running\n'); follow = [`use ${agentId}`]; } else out(`running — enter with: use ${agentId}\n`);
+  };
   for (;;) {
     keysBackAtPrompt?.();
     keysBackAtPrompt = null;
@@ -5008,8 +5039,11 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
     // The card after a command (a deposit, a start): read again.
     if (managerInk && Date.now() - mine.readAt > 3000) void readMine();
     let line: string;
+    const next = follow.shift();
     try {
-      if (managerInk) {
+      if (next !== undefined) {
+        line = next;
+      } else if (managerInk) {
         const scr = managerInk;
         onCtrlO = () => { void pickAgent().then((id) => { if (id && managerInk === scr) scr.submit(`use ${id}`); }); };
         scr.endRun();
@@ -5175,15 +5209,16 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         continue;
       }
 
-      if (cmd === 'storage') {
+      if (cmd === 'storage' || cmd === 'allowance') {
         const ag = await withWallet(ctx);
         const wallet = await payingWallet(ctx.env.privateKey);
-        await storageOp({
+        await (cmd === 'allowance' ? allowanceOp : storageOp)({
           ag, ask, say,
           findRow: async (ref) => (await findAgentRow(ag, ref)) ?? null,
           ...(wallet ? { wallet } : {}),
           signsIn: async () => signsInToAccount(await accountIoOf(ag, ctx, ask, irq)),
           accountServiceFromEnv,
+          run: (lines) => { follow = lines; },
         }, args);
         continue;
       }
@@ -5527,7 +5562,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
       }
 
       if (cmd === 'stop' || cmd === 'start' || cmd === 'reset') {
-        // Manager-level lifecycle: act and stay at L1 (enter with `use` to chat).
+        // Manager-level lifecycle: a start and a reset end in the agent's session, a stop stays here.
         if (!args[0]) { say(`usage: ${cmd} <agentId|sealId>${cmd === 'reset' ? ' [pay=0g-account|deposit]' : ''}\n`); continue; }
         const ag = await withWallet(ctx);
         const attestorUrl = requireAttestorUrl(ctx.env);
@@ -5551,10 +5586,12 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
           say(`stopping agent ${row.agentId}…\n`);
           try {
             const r = await waitStopInterruptible(irq, (signal) => ag.agent.stop(row.sealId, row.sandboxId, { wait: 'stopped', signal }));
+            if (r?.phase !== 'stopped') follow = [];
             if (r == null) continue;
             say(`${stopEndedText(row.agentId, r.phase)}\n`);
             continue;
           } catch (e) {
+            follow = [];
             if (e instanceof StopRefusedError) { say(stopRefusedText(row.agentId, e.reason, `run \`stop ${row.agentId}\` again`)); continue; }
             if (e instanceof StopTimedOutError) { say(stopRefusedText(row.agentId, null, '`list` shows when it is through')); continue; }
             throw e;
@@ -5579,7 +5616,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
             say(`starting agent ${row.agentId}…\n`);
             await ag.agent.start(row.sealId, row.sandboxId);
             const r = await waitRunningInterruptible(irq, attestorUrl, row.sealId, row.agentId, baseline, 'start');
-            if (r) out(`running — enter with: use ${row.agentId}\n`);
+            if (r) runs(row.agentId);
             continue;
           }
           const way = await resetPayFrom({ ag, ask, given: pay, row: { sandboxId: undefined, payFrom: row.payFrom ?? null } });
@@ -5594,7 +5631,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
           say(`starting agent ${row.agentId}…\n`);
           await ag.agent.start(row.sealId, { payFrom: way, ...(typeof startMax === 'object' ? { maxHourlyMicros: startMax.limit, sealedImage: startMax.image } : {}) });
           const r = await waitRunningInterruptible(irq, attestorUrl, row.sealId, row.agentId, baseline, 'start');
-          if (r) out(`running — enter with: use ${row.agentId}\n`);
+          if (r) runs(row.agentId);
           continue;
         }
         // reset — every agent runs on 0g-harness; one on a retired framework
@@ -5621,7 +5658,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         const r = await waitRunningInterruptible(irq, attestorUrl, row.sealId, row.agentId, baseline, 'reset');
         if (r) {
           void ag.credentials.resyncModelKey(row.sealId, { agentUrl: r.url }).catch(() => undefined);
-          out(`running — enter with: use ${row.agentId}\n`);
+          runs(row.agentId);
         }
         continue;
       }
@@ -5644,7 +5681,11 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         }
         if (!row) throw agentNotFound(args[0]);
         const label = row.agentId != null ? String(row.agentId) : sealPrefixOf(row.sealId);
-        if (row.phase !== 'failed') { say(`agent ${label} is ${row.phase} — retry only applies to a deploy that failed\n`); continue; }
+        if (row.phase !== 'failed') {
+          const next = row.agentId == null ? '' : row.phase === 'offline' ? `; it is minted, bring it up with: reset ${label}` : row.phase === 'stopped' ? `; bring it up with: start ${label}` : '';
+          say(`agent ${label} is ${row.phase} — retry only applies to a deploy that failed${next}\n`);
+          continue;
+        }
         const way = await resetPayFrom({ ag, ask, given: parsePayArg(args[1]), row: { sandboxId: row.sandboxId ?? undefined, payFrom: row.payFrom } });
         if (way === '0g-account' && !(await ensureAccountPermission({ ag, ask, say }))) { say('retry cancelled — nothing was signed\n'); continue; }
         let retryMax: { limit: number; image: string } | 'none' | undefined;
@@ -7045,10 +7086,10 @@ export function sessionCardFields(c: {
     `phase    ${c.phase}`,
     `sealId   ${c.sealId.slice(0, 10)}…${c.sealId.slice(-6)}`,
   ];
-  if (c.gasWei != null) fields.push(`gas      ${og(c.gasWei)} (agentSeal — ${c.walletPaysSaves === false ? 'its card pays its saves' : 'fund with /topup'})`);
+  if (c.gasWei != null) fields.push(`gas      ${og(c.gasWei)} (agentSeal — ${c.walletPaysSaves === false ? 'its allowance pays its saves' : 'fund with /topup'})`);
   if (c.storage) {
     const watch = storageWatchWords({ id: c.agentId, state: c.storage.state, endsAt: c.storage.endsAt, needed: c.walletPaysSaves === false, now: c.now });
-    if (watch) fields.push(`warning  ⚠ ${watch}`);
+    if (watch) fields.push(`warning  ⚠ ${inSessionWords(watch, c.agentId)}`);
   }
   if (c.warning) {
     // The container's last report, which can be older than the gas above:
@@ -7317,6 +7358,13 @@ export const L2_HELP_FULL = `session commands
                           per line, owner routes on one line by kind; full
                           prints every field of every service and route
   /balance                this agent's agentSeal gas + the account prepaid
+  /allowance [dollars] [from=…]
+                          what this agent may spend a month from a 0G
+                          account, today on its storage; bare: how it stands
+  /storage [open]         where this agent's data is kept, how much and until
+                          when; open makes its storage account and prints the
+                          line to send to whoever pays; /storage accept
+                          <offer id> takes an allowance that was offered
   /topup [og]             fund this agent's agentSeal gas (bare: asks how
                           much; Enter cancels)
   /start                  start (only from stopped)
@@ -8090,6 +8138,8 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
   // prompt; what the owner decided goes to the agent as the next message.
   const credLater = new Set<string>();
   const queued: string[] = [];
+  /** The /stop that comes next was agreed to with an allowance, and /start follows it. */
+  let restarts = false;
   /**
    * One entry as the session's command: 'next' once a command ran, 'back'
    * for /back, 'chat' when it goes to the agent (`message`: a multiline document or ordinary
@@ -8184,6 +8234,22 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         out('account-level details: `balance` in the manager\n');
         continue;
       }
+      if (/^\/(allowance|storage)(\s|$)/.test(line)) {
+        if (await operatorRuns(s)) continue;
+        const wallet = await payingWallet(ctx.env.privateKey);
+        await (line.startsWith('/allowance') ? allowanceOp : storageOp)({
+          ag: s.ag, ask, say: (t) => out(inSessionWords(t, s.agentId)),
+          findRow: async (ref) => (await findAgentRow(s.ag, ref)) ?? null,
+          ...(wallet ? { wallet } : {}),
+          signsIn: async () => signsInToAccount(await accountIoOf(s.ag, ctx, ask, irq)),
+          accountServiceFromEnv,
+          run: (lines) => {
+            restarts = lines.length > 1;
+            queued.unshift(restarts ? '/stop' : '/start');
+          },
+        }, [String(s.agentId), ...line.split(/\s+/).slice(1)]);
+        continue;
+      }
       if (line === '/topup' || line.startsWith('/topup ')) {
         if (!s.agentSeal) {
           // Not learned from deploy//hello yet — the chain has it regardless
@@ -8219,9 +8285,11 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         continue;
       }
       if (line === '/stop') {
+        const thenStart = restarts;
+        restarts = false;
         if (s.phase !== 'running' || !s.sandboxId) { out(`agent is ${s.phase} — nothing to stop\n`); continue; }
         if (await operatorRuns(s)) continue;
-        if (!(await confirmImpact([`stop agent ${s.agentId}'s sandbox: ${runningText(await workRunning())}; /start brings it back with its data`]))) { out('not stopped\n'); continue; }
+        if (!thenStart && !(await confirmImpact([`stop agent ${s.agentId}'s sandbox: ${runningText(await workRunning())}; /start brings it back with its data`]))) { out('not stopped\n'); continue; }
         out(`stopping agent ${s.agentId}…\n`);
         try {
           const r = await waitStopInterruptible(irq, (signal) => s.ag.agent.stop(s.sealId, s.sandboxId, { wait: 'stopped', signal }));
@@ -8229,7 +8297,8 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
           s.phase = r.phase || 'stopped';
           s.url = undefined;
           s.client = undefined;
-          out(r.phase === 'stopped' ? `agent ${s.agentId} stopped. /start brings it back.\n` : `${stopEndedText(s.agentId, r.phase)}\n`);
+          if (thenStart && r.phase === 'stopped') queued.unshift('/start');
+          out(r.phase === 'stopped' ? `agent ${s.agentId} stopped.${thenStart ? '' : ' /start brings it back.'}\n` : `${stopEndedText(s.agentId, r.phase)}\n`);
         } catch (e) {
           if (e instanceof StopRefusedError) { out(stopRefusedText(s.agentId, e.reason, 'run `/stop` again')); continue; }
           if (e instanceof StopTimedOutError) { out(stopRefusedText(s.agentId, null, '`list` in the manager shows when it is through')); continue; }
@@ -8272,7 +8341,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         const unsaved = !!(s.card?.warning && /not committed to chain/.test(s.card.warning));
         if (!(await confirmImpact([
           `reset agent ${s.agentId}: its sandbox is made again from what is on chain`,
-          `- ${unsaved ? `its latest changes are NOT on chain yet and are lost (${s.card?.walletPaysSaves === false ? '/stop, then /start first: its card then pays for them' : '/topup first and let it commit'})` : 'changes not yet committed on chain are lost'}`,
+          `- ${unsaved ? `its latest changes are NOT on chain yet and are lost (${s.card?.walletPaysSaves === false ? '/stop, then /start first: its allowance then pays for them' : '/topup first and let it commit'})` : 'changes not yet committed on chain are lost'}`,
           `- ${runningText(await workRunning())}`,
           '- it may ask for the model key, and clears this window\'s chat history',
         ]))) { out('not reset\n'); continue; }

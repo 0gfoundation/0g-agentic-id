@@ -140,3 +140,22 @@ test('a stage freshly failed while waiting still fails the wait', async () => {
     s.server.close();
   }
 });
+
+test('waitForMint: a container that failed first does not end it, the mint beside it does; a mint that failed still does', async () => {
+  const NO_ROOM = 'the sandbox provider has no room for another sandbox right now';
+  const row = (mint) => ({ phase: 'failed', mint_stage: mint, storage_stage: { state: 'submitted', at: T1 }, container_stage: { state: 'failed', at: T1, reason: NO_ROOM } });
+  const none = stageDocFactory([[]]);
+  const before = { storage: { state: 'not_started' }, mint: { state: 'not_started' }, container: { state: 'not_started' } };
+  let polls = 0;
+  const detail = { next: () => { polls += 1; return row({ state: polls > 2 ? 'submitted' : 'not_started' }); } };
+  const s = await fakeAttestor({ detail, deployments: none, minted: () => polls >= 4 });
+  const f = await fakeAttestor({ detail: stageDocFactory([row({ state: 'failed', at: T1, reason: 'insufficient funds' })]), deployments: none, minted: () => false });
+  try {
+    assert.equal(await s.agent.waitForMint(SEAL_ID, { before, pollIntervalMs: 5, timeoutMs: 5_000 }), 42n);
+    assert.ok(polls >= 4);
+    await assert.rejects(f.agent.waitForMint(SEAL_ID, { before, pollIntervalMs: 5, timeoutMs: 5_000 }), /failed — insufficient funds/);
+  } finally {
+    s.server.close();
+    f.server.close();
+  }
+});

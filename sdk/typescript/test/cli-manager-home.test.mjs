@@ -68,7 +68,7 @@ test('help: by group, wrapped under each group; one command\'s entry; none for a
   assert.ok(h.split('\n').every((l) => [...l].length <= 80), h);
   assert.match(h, /^ {2}agents {2}list \[--all\] \[--running\] · use \[id\]/m);
   assert.match(managerHelpFor('list', 80), /^ {2}list \[--all\] \[--running\]\n {26}your agents on this attestor[^]*with --running only the running ones/);
-  assert.match(h, /^ {2}money {3}account \[topup \[dollars\]\|allow <days>\|revoke\] ·\n {10}storage \[id\] \[card \[dollars\]\] · balance · deposit · withdraw$/m);
+  assert.match(h, /^ {2}money {3}account \[topup \[dollars\]\|allow <days>\|revoke\] ·\n {10}allowance \[id\] \[dollars\] · storage \[id\] · balance · deposit ·\n {10}withdraw$/m);
   assert.match(h, /help <command>: what one does · help all: every command/);
   assert.match(managerHelpFor('use', 80), /^ {2}use \[agentId\|sealId\] +enter YOUR agent's session/);
   assert.match(managerHelpFor('stop', 80), /stop a running agent/, 'start/stop/reset each its own');
@@ -113,4 +113,19 @@ test('a running agent gone quiet (no report past its 5-min heartbeat and 2 more)
   const card = agentCardView({ agentId: '636', phase: 'running', card: { warningAt: '2026-12-03T06:56:55Z' }, now });
   assert.deepEqual([card.status, card.tone], ['running · no report for 19 min', 'warn']);
   assert.deepEqual([agentCardView({ agentId: '636', phase: 'running', card: { warningAt: '2026-12-03T07:14:00Z' }, now }).status], ['running']);
+});
+
+test('Ctrl-C twice leaves one layer at a time, and one press too many never two', async () => {
+  const { ctrlCSteps } = await import('../dist/cli/commands/interactive.js');
+  const press = ctrlCSteps();
+  assert.match(press(true, 1_000), /again to go back to your agents/);
+  assert.equal(press(true, 1_500), 'back');
+  assert.match(press(false, 1_700), /again to exit/, 'a third press only says how to exit');
+  assert.equal(press(false, 1_900), 'exit');
+  const slow = ctrlCSteps();
+  slow(true, 0);
+  assert.match(slow(true, 2_000), /again to go back/, 'two seconds later it counts anew');
+  const between = ctrlCSteps();
+  between(true, 0);
+  assert.match(between(false, 100), /again to exit/, 'a press in the session does not count for the manager');
 });

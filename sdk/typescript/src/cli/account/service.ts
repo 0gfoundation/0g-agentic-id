@@ -91,9 +91,17 @@ export interface AccountServiceOpts {
   now?: () => number;
   /** How long a sign-in or a binding may take in all, the wallet's own time not counted. */
   signInLimitMs?: number;
+  /** Told once, when a request has gone `slowAfterMs` (4 s) without an answer. */
+  slow?: () => void;
+  slowAfterMs?: number;
 }
 
+/** What to say while the service does not answer. */
+export const SLOW_LINE = 'no answer from the 0G account service yet — can this network reach it, or does it need a proxy? still trying…';
+
 export class AccountService {
+  private saidSlow = false;
+
   constructor(private readonly base: string, private readonly opts: AccountServiceOpts) {}
 
   private url(path: string): string {
@@ -125,6 +133,7 @@ export class AccountService {
         await new Promise((r) => setTimeout(r, waitMs));
       }
       let res: Response;
+      const slow = setTimeout(() => { if (!this.saidSlow) { this.saidSlow = true; this.opts.slow?.(); } }, this.opts.slowAfterMs ?? 4_000);
       try {
         res = await fetch(this.url(path), {
           method,
@@ -142,6 +151,8 @@ export class AccountService {
       } catch (e) {
         lastErr = e;
         continue;
+      } finally {
+        clearTimeout(slow);
       }
       let text: string;
       try {

@@ -8,7 +8,7 @@ import type { SandboxAccount } from '../../SandboxAccount';
 import { dollars, lastsWords, shortId } from '../payFrom';
 import type { AccountServiceOnChain } from './cards';
 import { type AccountIo, pageAnswers } from './io';
-import { AccountService, AccountServiceError } from './service';
+import { AccountService, AccountServiceError, SLOW_LINE } from './service';
 import { OPENED, saysYes } from './setup';
 
 export interface TopUpOpts {
@@ -78,7 +78,7 @@ export async function topUp(io: AccountIo, o: TopUpOpts): Promise<SandboxAccount
   if (before.sponsored) io.say('another account pays for this one: money that you add is used once that has ended\n');
   const amountMicros = o.amountMicros ?? await askDollars(io, 'Enter cancels');
   if (amountMicros === null) return 'cancelled';
-  const svc = new AccountService(at.service.url, { wallet: io.wallet });
+  const svc = new AccountService(at.service.url, { wallet: io.wallet, slow: () => io.say(`${SLOW_LINE}\n`) });
   let session: string;
   try {
     const signedIn = o.session !== undefined ? { session: o.session, created: false } : await svc.signIn(at.service.signinDomain, at.chainId);

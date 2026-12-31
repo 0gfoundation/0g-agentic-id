@@ -718,7 +718,7 @@ s = await ag.storage.accept('0x<seal id>', offerId);       // once somebody has 
 
 The SDK does not sign in at the account service: paying is between an
 application and its users' 0G accounts. The CLI does it for you with
-`storage <id> card <dollars>`; the [README](./README.md) names the call for an
+`allowance <id> <dollars>`; the [README](./README.md) names the call for an
 application of your own.
 
 A container learns at its boot where the data goes, so a card counts from the

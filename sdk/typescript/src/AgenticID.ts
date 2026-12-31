@@ -262,7 +262,12 @@ export class StagesUnreadableError extends Error {
   }
 }
 
-function freshFailedStage(stages: DeploymentStages, before: DeploymentStages, names: readonly ('storage' | 'mint' | 'container')[] = ['storage', 'mint', 'container']): string | null {
+/** How long waitForMint goes on once the container has failed: the mint runs beside it and mostly still lands. */
+const MINT_AFTER_CONTAINER_MS = 60_000;
+
+function freshFailedStage(
+  stages: DeploymentStages, before: DeploymentStages, names: ReadonlyArray<'storage' | 'mint' | 'container'> = ['storage', 'mint', 'container'],
+): string | null {
   for (const name of names) {
     const s = stages[name];
     if (!s || s.state !== 'failed') continue;
@@ -1948,6 +1953,7 @@ export class AgentApi {
     const pollIntervalMs = opts.pollIntervalMs ?? LOOK_MS;
     const deadline = Date.now() + timeoutMs;
     const before = opts.before ?? await this.readStages(sealId);
+    let containerFailedAt: number | null = null;
     for (;;) {
       const next = Date.now() + pollIntervalMs;
       const [agentId, stages] = await Promise.all([
@@ -1957,7 +1963,13 @@ export class AgentApi {
       ]);
       if (agentId !== 0n) return agentId;
       const mintIsOut = ['submitted', 'confirmed'].includes(stages.mint?.state ?? '');
-      const fresh = freshFailedStage(stages, before, mintIsOut ? ['storage', 'mint'] : undefined);
+      let fresh = freshFailedStage(stages, before, ['storage', 'mint']);
+      if (fresh === null && !mintIsOut) {
+        // A container that failed (no room for a sandbox) says nothing about the mint, which is on its way beside it.
+        const container = freshFailedStage(stages, before, ['container']);
+        containerFailedAt = container === null ? null : containerFailedAt ?? Date.now();
+        if (containerFailedAt !== null && (Date.now() >= deadline || Date.now() - containerFailedAt >= MINT_AFTER_CONTAINER_MS)) fresh = container;
+      }
       if (fresh !== null) {
         throw new Error(`waitForMint: seal ${sealId} failed — ${fresh ?? 'unknown'}`);
       }

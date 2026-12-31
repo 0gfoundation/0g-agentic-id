@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { privateKeyToAccount } from 'viem/accounts';
-import { toFunctionSelector } from 'viem';
+import { encodeAbiParameters, toFunctionSelector } from 'viem';
 import { accountStandIn } from './standins/account.mjs';
 
 const MAIN = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist', 'cli', 'main.js');
@@ -26,12 +26,13 @@ const word = (hex) => `0x${hex.replace(/^0x/, '').toLowerCase().padStart(64, '0'
 /** An attestor, its chain and an account service. The broker's word about the wallet is what the account service knows:
  *  no login, no account; the money is what was paid in, or `p.account` whatever happens there.
  *  p: account ('down': the broker does not say; 'slow': it takes six seconds), standin, noBroker, native and deposit in wei,
- *  grant (false: none yet, 'down': nobody says), agent (one that is offline), noCard (its start lacks a storage card). */
+ *  grant (false: none yet, 'down': nobody says), agent (one that is offline), noCard (its start lacks a storage card),
+ *  old (it runs, its data on the old storage; 'stays': it does not stop). */
 async function world(t, p = {}) {
   const acc = await accountStandIn({ logins: { [`email:${EMAIL}`]: 'u-dao' }, ...p.standin });
   const asked = [];
   let minted = false;
-  let started = false;
+  let started = !!p.old;
   const row = (o) => ({ account_id: ID, key_id: '', serve: false, reason: 'no_funds', sponsored: false, balance_micros: 0, left_micros: 0, resets_at: null, running_hourly_micros: 0,
     spent: { today_micros: 0, month_micros: 0 }, sandboxes: [], ...o });
   const accountNow = () => {
@@ -45,6 +46,8 @@ async function world(t, p = {}) {
     req.on('data', (c) => chunks.push(c));
     req.on('end', () => {
       const base = `http://127.0.0.1:${server.address().port}`;
+      // A sandbox's address names it, and its session reads it there.
+      const agentAt = p.old ? base.replace('127.0.0.1', '8080-sb-1.localhost') : `${base}/agent`;
       const at = `${req.method} ${new URL(req.url, base).pathname}`;
       const body = chunks.length ? JSON.parse(Buffer.concat(chunks)) : null;
       const json = (status, o) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(o)); };
@@ -54,16 +57,16 @@ async function world(t, p = {}) {
           const result = method === 'eth_chainId' ? '0x7a69' : method === 'eth_getBalance' ? p.native ?? TEN_OG : method === 'eth_getCode' ? '0x'
             : method !== 'eth_call' ? word('0')
               : to('isAcknowledged(address,string)') ? word('1') : to('getAgentIdBySealId(bytes32)') ? word(minted ? '2b' : '0')
-                : to('ownerOf(uint256)') ? word(ME) : to('getSealId(uint256)') ? SEAL : word('0');
+                : to('ownerOf(uint256)') ? word(ME) : to('getSealId(uint256)') ? SEAL : to('tokenURI(uint256)') ? encodeAbiParameters([{ type: 'string' }], [`data:application/json;base64,${btoa(JSON.stringify({ name: 'st', url: agentAt, services: [{ name: 'web', endpoint: agentAt }] }))}`]) : word('0');
           return { jsonrpc: '2.0', id, result };
         };
         return json(200, Array.isArray(body) ? body.map(one) : one(body));
       }
       asked.push(at);
       const agent = () => ({
-        seal_id: SEAL, agent_id: minted || p.agent ? 43 : null, owner: ME, framework: '0g-harness', phase: started ? 'running' : 'offline',
-        agent_card: { name: 'st', url: `${base}/agent` }, created_at: '2026-12-29T00:00:00Z', settings_version: 1,
-        ...(started ? { sandbox_id: 'sb-1', container_stage: { state: 'running', at: new Date().toISOString() } } : {}),
+        seal_id: SEAL, agent_id: minted || p.agent ? 43 : null, owner: ME, framework: '0g-harness', phase: started ? 'running' : p.old ? 'stopped' : 'offline',
+        agent_card: { name: 'st', url: agentAt }, created_at: '2026-12-29T00:00:00Z', settings_version: 1,
+        ...(started || p.old ? { sandbox_id: 'sb-1', container_stage: { state: 'running', at: new Date().toISOString() } } : {}),
         storage: { state: 'none', cap_micros: null, ends_at: null },
       });
       if (at === 'POST /sandbox-account' && p.account === 'down') return json(503, { error: 'account_unavailable' });
@@ -75,6 +78,7 @@ async function world(t, p = {}) {
       if (at === 'POST /settings') return json(200, { version: 1 });
       if (at === 'POST /deploy') { minted = true; started = !!body.sandbox_envelope; return json(200, { seal_id: SEAL, agent_seal_addr: `0x${'33'.repeat(20)}` }); }
       if (at === 'POST /start') { started = true; return json(200, {}); }
+      if (at === 'POST /stop') { if (p.old === 'stays') return json(409, { error: { code: 'busy', message: 'not now' } }); started = false; return json(200, {}); }
       const answers = {
         'GET /config': () => ({
           chain_id: 31337, chain_rpc: `${base}/rpc`, frameworks: [{ name: '0g-harness' }],
@@ -88,9 +92,9 @@ async function world(t, p = {}) {
         'GET /sandbox-grant': () => ({ grantee: 'g', grant: p.grant === false ? null : { actions: ['create', 'start', 'stop', 'delete'], valid_until: 1893456000 } }),
         'GET /deployments': () => (minted || p.agent ? [agent()] : []),
         [`GET /deployment/${SEAL}`]: agent,
-        'GET /storage/account': () => STORAGE,
-        'POST /storage/account': () => ({ ...STORAGE, account: 'sa-1' }),
-        'POST /storage/account/accept': () => ({ ...STORAGE, account: 'sa-1', state: 'active', cap_micros: 1_000_000 }),
+        'GET /storage/account': () => ({ ...STORAGE, needed: !p.old }),
+        'POST /storage/account': () => ({ ...STORAGE, needed: !p.old, account: 'sa-1' }),
+        'POST /storage/account/accept': () => ({ ...STORAGE, needed: !p.old, account: 'sa-1', state: 'active', cap_micros: 1_000_000 }),
       };
       return answers[at] ? json(200, answers[at]()) : json(404, { error: 'not found' });
     });
@@ -101,8 +105,8 @@ async function world(t, p = {}) {
 }
 
 /** Types `lines` into the shell, and answers what stood on the screen. */
-const shell = (w, lines, home = mkdtempSync(join(tmpdir(), 'deploy-whopays-'))) => new Promise((resolve, reject) => {
-  const child = spawn(process.execPath, ['--import', MODEL_LIST, MAIN], {
+const shell = (w, lines, home = mkdtempSync(join(tmpdir(), 'deploy-whopays-')), imports = []) => new Promise((resolve, reject) => {
+  const child = spawn(process.execPath, ['--import', MODEL_LIST, ...imports.flatMap((m) => ['--import', m]), MAIN], {
     env: { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(home, '.config'), NO_COLOR: '1', AGENTIC_ATTESTOR_URL: w.url, AGENTIC_PRIVATE_KEY: KEY,
       AGENTDNA_ACCOUNT_URL: w.acc.at, AGENTDNA_ACCOUNT_DOMAIN: 'account.example' },
   });
@@ -180,7 +184,7 @@ test('an empty wallet with a deposit that can pay deploys, with a broker and wit
     const said = await shell(w, deploy(...(noBroker ? [NO_CARD] : ['2']), NO_KEY));
     assert.match(said, /— paid from the sandbox deposit/, said);
     assert.equal(w.minted(), true);
-    if (!noBroker) assert.doesNotMatch(said, /keep its data on 0G Storage/, 'no account, no card: nobody is asked about one');
+    if (!noBroker) assert.doesNotMatch(said, /pay for this agent's storage/, 'no account, no card: nobody is asked about one');
   }
 });
 
@@ -202,7 +206,7 @@ test('an account with too little to start: said before anything is minted, and E
 
 test('a storage card of somebody without a 0G account: the choices come first, and Enter signs nothing', async (t) => {
   const w = await world(t, { agent: true });
-  for (const [command, declined] of [['storage 43 card', 'no card given'], [`storage offer ${ID}`, 'no offer made']]) {
+  for (const [command, declined] of [['allowance 43 1', 'no allowance given'], [`storage offer ${ID}`, 'no offer made']]) {
     const said = await shell(w, [command, '']);
     assert.match(said, new RegExp(`this wallet has no 0G account yet\\..*1, 2 or 3\\? \\[Enter cancels\\]: \\n?${declined}\n`, 's'), said);
     assert.doesNotMatch(said, /sign in and/);
@@ -213,7 +217,7 @@ test('a storage card of somebody without a 0G account: the choices come first, a
 test('where nobody can say whether the wallet has an account, the question about a card says that signing in may open one', async (t) => {
   const MAY_OPEN = 'if this wallet has no 0G account yet, signing in opens one';
   const none = await world(t, { noBroker: true, agent: true });
-  assert.match(await shell(none, ['storage 43 card', '']), new RegExp(`\\(${MAY_OPEN}\\) — sign in and give it the card\\?`));
+  assert.match(await shell(none, ['allowance 43 1', '']), new RegExp(`\\(${MAY_OPEN}\\) — sign in and give it this allowance\\?`));
   for (const [p, way, says] of [
     [{ noBroker: true }, [], true],
     [{ account: { ...RICH, key_id: 'key-7' } }, ['1'], true],
@@ -222,7 +226,7 @@ test('where nobody can say whether the wallet has an account, the question about
     [{ account: RICH }, ['2'], false],
   ]) {
     const said = await shell(await world(t, p), deploy(...way, NO_CARD, NO_KEY));
-    assert.match(said, /keep its data on 0G Storage/);
+    assert.match(said, /pay for this agent's storage/);
     assert.equal(said.includes(`I${MAY_OPEN.slice(1)}.`), says, JSON.stringify([p, way]));
   }
 });
@@ -230,7 +234,7 @@ test('where nobody can say whether the wallet has an account, the question about
 test('a card that opens an account says so, and none is opened for a deploy that ends before the mint', async (t) => {
   const w = await world(t, { noBroker: true });
   const said = await shell(w, deploy('1.00', NO_KEY));
-  assert.match(said, /this wallet had no 0G account: one is open now\nstorage card given/);
+  assert.match(said, /this wallet had no 0G account: one is open now\nstorage allowance given/);
   assert.equal(signIns(w), 1);
   const ended = await world(t, { noBroker: true, deposit: '0x0' });
   assert.match(await shell(ended, deploy('1.00', NO_KEY, '')), /deposit how much OG now\? \[Enter cancels\]: /);
@@ -257,7 +261,7 @@ test('an attestor without a broker: the questions and the requests of before, an
   const w = await world(t, { noBroker: true });
   const said = await shell(w, deploy(NO_CARD, NO_KEY));
   assert.doesNotMatch(said, /who pays|0G account  /);
-  assert.match(said, /keep its data on 0G Storage, paid by a card from your 0G account\?/);
+  assert.match(said, /pay for this agent's storage from your 0G account\?/);
   assert.match(said, /— paid from the sandbox deposit/);
   assert.match(said, /minted agentId 43/);
   assert.ok(!w.asked.some((r) => /sandbox-(account|offer|grant)/.test(r)), w.asked.join('\n'));
@@ -284,7 +288,7 @@ test('a start whose account cannot be asked for goes on: the broker has the last
 test('a start that lacks a storage card names the command that gives one', async (t) => {
   const w = await world(t, { agent: true, noCard: true, account: RICH });
   const said = await shell(w, ['start 43', '1']);
-  assert.match(said, /it needs a card from your 0G account to start\n.*storage 43 card/, said);
+  assert.match(said, /it needs an allowance from your 0G account to start\n.*allowance 43 <dollars>/, said);
 });
 
 test('a permission that could not be read is not told as none', async (t) => {
@@ -328,4 +332,50 @@ test('login tells the account\'s money where a broker knows it, and asks nobody 
     assert.deepEqual(w.acc.requests(), [], 'it only looks');
   }
   assert.equal(new Set(configReads).size, 1, `without a broker the settings are not read again in search of one: ${configReads}`);
+});
+
+test('an allowance for a running agent on the old storage: Enter stops it and starts it again, and one that does not stop is not started', async (t) => {
+  const lifecycle = (w) => w.asked.filter((at) => at === 'POST /stop' || at === 'POST /start');
+  const moves = await world(t, { agent: true, old: true, account: RICH });
+  const said = await shell(moves, ['allowance 43 1', 'y', '']);
+  assert.match(said, /allowance given — agent 43 moves its data[^]*move its data now\? Recommended[^]*stopping agent 43[^]*agent 43 stopped[^]*starting agent 43/, said);
+  assert.deepEqual(lifecycle(moves), ['POST /stop', 'POST /start']);
+  const later = await world(t, { agent: true, old: true, account: RICH });
+  assert.match(await shell(later, ['allowance 43 1', 'y', 'n']), /not now — it moves at its next start: stop 43, then start 43/);
+  assert.deepEqual(lifecycle(later), []);
+  const stays = await world(t, { agent: true, old: 'stays', account: RICH });
+  assert.doesNotMatch(await shell(stays, ['allowance 43 1', 'y', '']), /starting agent 43/);
+  assert.deepEqual(lifecycle(stays), ['POST /stop']);
+});
+
+test('/allowance in an agent\'s session: the same questions, then it stops and starts without asking again', async (t) => {
+  const lifecycle = (w) => w.asked.filter((at) => at === 'POST /stop' || at === 'POST /start');
+  const moves = await world(t, { agent: true, old: true, account: RICH });
+  const said = await shell(moves, ['use 43', '/allowance', '/allowance 1', 'y', '', '/quit']);
+  assert.match(said, /give it one with: \/allowance <dollars>/, said);
+  assert.match(said, /allowance given — agent 43 moves its data[^]*move its data now\? Recommended[^]*\/storage in its session shows how much[^]*stopping agent 43[^]*agent 43 stopped\.\n[^]*starting…/, said);
+  assert.doesNotMatch(said, /not stopped|allowance 43 /);
+  assert.deepEqual(lifecycle(moves), ['POST /stop', 'POST /start']);
+  const later = await world(t, { agent: true, old: true, account: RICH });
+  assert.match(await shell(later, ['use 43', '/allowance 1', 'y', 'n', '/quit']), /not now — it moves at its next start: \/stop, then \/start/);
+  assert.deepEqual(lifecycle(later), []);
+  const stays = await world(t, { agent: true, old: 'stays', account: RICH });
+  await shell(stays, ['use 43', '/allowance 1', 'y', '', '/quit']);
+  assert.deepEqual(lifecycle(stays), ['POST /stop']);
+});
+
+/** From the first "starting" or "resetting" on, the input counts as a terminal. */
+const TERMINAL = `data:text/javascript,${encodeURIComponent(`for (const o of [process.stdout, process.stderr]) {
+  const write = o.write.bind(o);
+  o.write = (t, ...more) => { if (/^(start|resett)ing agent/m.test(String(t))) process.stdin.isTTY = true; return write(t, ...more); };
+}`)}`;
+
+test('start opens the session of the agent that it brought up, as deploy does; lines from a pipe stay in the manager', async (t) => {
+  const stopped = async () => { const w = await world(t, { agent: true, old: true, account: RICH }); await shell(w, ['stop 43']); return w; };
+  const HOME = undefined;
+  const entered = await shell(await stopped(), ['start 43', '/quit'], HOME, [TERMINAL]);
+  assert.match(entered, /starting agent 43…[^]*running\n[^]*agent 43 session — running/, entered);
+  const piped = await shell(await stopped(), ['start 43', 'whoami']);
+  assert.match(piped, /running — enter with: use 43/);
+  assert.doesNotMatch(piped, /agent 43 session/);
 });

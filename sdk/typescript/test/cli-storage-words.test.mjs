@@ -18,9 +18,9 @@ const mod = () => import('../dist/cli/storageWords.js').catch((e) => {
 test('every reason of the table has its words and its help (the wait is a moment of the passed clock, once a UTC day)', async () => {
   const { storageReasonWords } = await mod();
   const cap = storageReasonWords('sponsor_cap', { id: '812', resetsAt: RESETS, now: NOW });
-  assert.equal(cap.lead, 'this agent has used up what its card allows for this month');
-  assert.deepEqual(cap.helps, ['storage 812 card <a higher amount>', 'or wait until 2027-01-01']);
-  assert.deepEqual(storageReasonWords('principal_budget', { id: '812', resetsAt: null, now: NOW }).helps, ['storage 812 card <a higher amount>']);
+  assert.equal(cap.lead, 'this agent has used up its storage allowance for this month');
+  assert.deepEqual(cap.helps, ['allowance 812 <a higher amount>', 'or wait until 2027-01-01']);
+  assert.deepEqual(storageReasonWords('principal_budget', { id: '812', resetsAt: null, now: NOW }).helps, ['allowance 812 <a higher amount>']);
 
   const empty = storageReasonWords('runway', { id: '812' });
   assert.equal(empty.lead, "the 0G account that pays for this agent's storage is empty");
@@ -30,12 +30,12 @@ test('every reason of the table has its words and its help (the wait is a moment
   }
 
   const ending = storageReasonWords('sponsor_ending', { id: '812' });
-  assert.equal(ending.lead, 'the card of this agent has ended');
-  assert.deepEqual(ending.helps, ['storage 812 card']);
+  assert.equal(ending.lead, 'the storage allowance of this agent has ended');
+  assert.deepEqual(ending.helps, ['allowance 812 <dollars>']);
 
   const full = storageReasonWords('full', { id: '812' });
-  assert.equal(full.lead, 'this agent stores as much as its card pays for');
-  assert.deepEqual(full.helps, ['storage 812 card <a higher amount>']);
+  assert.equal(full.lead, 'this agent stores as much as its allowance pays for');
+  assert.deepEqual(full.helps, ['allowance 812 <a higher amount>']);
 
   const other = storageReasonWords('key_unknown', { id: '812' });
   assert.equal(other.lead, 'the storage service refuses this agent (key_unknown)');
@@ -50,13 +50,13 @@ test('every reason of the table has its words and its help (the wait is a moment
 test('storage_card_missing by state, and the help is always the card command', async () => {
   const { storageCardMissingWords } = await mod();
   const none = storageCardMissingWords('none', { id: '812' });
-  assert.equal(none.lead, "this agent's data is on 0G Storage: it needs a card from your 0G account to start");
-  assert.deepEqual(none.helps, ['storage 812 card']);
+  assert.equal(none.lead, "this agent's data is on 0G Storage: it needs an allowance from your 0G account to start");
+  assert.deepEqual(none.helps, ['allowance 812 <dollars>']);
   assert.equal(storageCardMissingWords('waiting', { id: '812' }).lead, storageCardMissingWords('none', { id: '812' }).lead);
-  assert.equal(storageCardMissingWords('other', { id: '812' }).lead, "a former owner's card pays for this agent; it needs one of yours to start");
+  assert.equal(storageCardMissingWords('other', { id: '812' }).lead, "a former owner's allowance pays for this agent; it needs one of yours to start");
   for (const state of ['ending', 'unpaid']) {
-    assert.equal(storageCardMissingWords(state, { id: '812' }).lead, 'the card of this agent has ended');
-    assert.deepEqual(storageCardMissingWords(state, { id: '812' }).helps, ['storage 812 card']);
+    assert.equal(storageCardMissingWords(state, { id: '812' }).lead, 'the storage allowance of this agent has ended');
+    assert.deepEqual(storageCardMissingWords(state, { id: '812' }).helps, ['allowance 812 <dollars>']);
   }
 });
 
