@@ -175,6 +175,16 @@ sealed and a harness package that run on it are published and listed (§8).
 Nor does it carry a launcher for hosted programs: that is part of the sealed
 program, so it changes with the sealed version.
 
+**A ready image** (`images/harness/ready.Dockerfile`) is such an image plus one
+sealed program, one harness package, and node's compiled code of that package.
+Its containers download and unpack nothing, and all of them on a machine share
+one copy of these files, which is not part of what the provider backs up. The
+build fetches both from the artifacts release by their hashes. That a version is
+in the image decides nothing: the loader and sealed read the lists and check what
+they run as in any other image, and a version that is not listed is passed over.
+Both look on the disk before they download, so the loaders and the sealed versions
+of before use what is there, too.
+
 The loader (`sealed/cmd/loader`) does four things:
 1. Hardens itself first: non-dumpable and `no_new_privs`, like sealed.
 2. Keeps the container key, the certificate and the rest of the create-time
@@ -440,7 +450,8 @@ boundaries.
    modify (root's; the agent can only read and run it). It stays on disk for
    later restarts; after a recreate the disk is empty and it is installed
    again. Versions nothing here runs any more (not the running one, the last
-   two this container ran, or the owner's pick) are removed, and a
+   two this container ran, or the owner's pick) are removed, except the one the
+   image brought (§3), and a
    download that does not hash to its name is not fetched again in this
    container. sealed starts the harness from there as the agent user, with no model
    key, owner token or other secret in its environment: the inference proxy

@@ -17,7 +17,7 @@ use crate::traits::{
     Update, MAX_OPERATOR_CHECKPOINT_SPAN, OPERATOR_TRANSFER_LOG_CHUNK,
 };
 use crate::types::*;
-use crate::wallet::{PostgresBook, Wallet, WalletBook};
+use crate::wallet::{PostgresBook, Wallet, WalletBook, MOST_OPEN_ENTRIES};
 use alloy::eips::{BlockId, BlockNumberOrTag, RpcBlockHash};
 use alloy::network::{Ethereum, EthereumWallet, TransactionBuilder};
 use alloy::primitives::B256;
@@ -33,6 +33,9 @@ use async_trait::async_trait;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+const SOON: std::time::Duration = std::time::Duration::from_secs(10);
+const SOON_POLL: std::time::Duration = std::time::Duration::from_millis(300);
+const LATER_POLL: std::time::Duration = std::time::Duration::from_secs(1);
 const RECEIPT_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
 const RECEIPT_POLL: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -125,6 +128,17 @@ sol!(
 pub fn trust_kind(name: &str) -> B256 {
     alloy::primitives::keccak256(name.as_bytes())
 }
+
+sol!(
+    #[sol(rpc)]
+    interface IMulticall3 {
+        struct Question { address target; bytes callData; }
+        struct Answer { bool success; bytes returnData; }
+        function tryBlockAndAggregate(bool requireSuccess, Question[] calldata calls) external payable returns (uint256 blockNumber, bytes32 blockHash, Answer[] memory returnData);
+    }
+);
+
+pub(crate) const MULTICALL3: Address = alloy::primitives::address!("cA11bde05977b3631167028862bE2a173976CA11");
 
 // VerifiedFeedbackRegistry — only the anchor read the startup check makes
 // (`check_verified_feedback_anchor`). The attestor never writes to it.
@@ -318,7 +332,42 @@ where
     /// AgenticID's `trustRegistry()` answer (`TRUST_REGISTRY_TTL`).
     trust_registry_answer: AnswerCache<Address>,
     may_update_answer: AnswerCache<bool>,
+    owners: RecentAnswers<AgentId, Address>,
     _t: PhantomData<T>,
+}
+
+const OWNER_STANDS: std::time::Duration = std::time::Duration::from_secs(5);
+const RECENT_ANSWERS_MAX: usize = 4096;
+
+struct RecentAnswers<K, V> {
+    ttl: std::time::Duration,
+    slots: std::sync::Mutex<std::collections::HashMap<K, (std::time::Instant, V)>>,
+}
+
+impl<K: std::hash::Hash + Eq, V: Clone> RecentAnswers<K, V> {
+    fn new(ttl: std::time::Duration) -> Self {
+        Self {
+            ttl,
+            slots: Default::default(),
+        }
+    }
+
+    fn get(&self, key: &K, now: std::time::Instant) -> Option<V> {
+        let slots = self.slots.lock().unwrap();
+        let (at, answer) = slots.get(key)?;
+        (now.saturating_duration_since(*at) < self.ttl).then(|| answer.clone())
+    }
+
+    fn put(&self, key: K, asked: std::time::Instant, answer: V) {
+        let mut slots = self.slots.lock().unwrap();
+        if slots.len() >= RECENT_ANSWERS_MAX {
+            slots.retain(|_, (at, _)| asked.saturating_duration_since(*at) < self.ttl);
+        }
+        let newer = slots.get(&key).is_none_or(|(at, _)| *at <= asked);
+        if newer && (slots.len() < RECENT_ANSWERS_MAX || slots.contains_key(&key)) {
+            slots.insert(key, (asked, answer));
+        }
+    }
 }
 
 /// How long `trust_registry` keeps the chain's answer. The address is fixed
@@ -326,7 +375,7 @@ where
 /// so the claims of the boots within a minute share one read.
 const TRUST_REGISTRY_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// One chain answer, kept for `ttl` after it was read. A read that failed is
+/// One chain answer, kept for `ttl` after it was asked for. A read that failed is
 /// never kept, so the next caller asks the chain again.
 struct AnswerCache<V> {
     ttl: std::time::Duration,
@@ -351,8 +400,11 @@ impl<V: Clone> AnswerCache<V> {
         }
     }
 
-    fn put(&self, now: std::time::Instant, answer: V) {
-        *self.slot.lock().unwrap() = Some((now, answer));
+    fn put(&self, asked: std::time::Instant, answer: V) {
+        let mut slot = self.slot.lock().unwrap();
+        if slot.as_ref().is_none_or(|(at, _)| *at <= asked) {
+            *slot = Some((asked, answer));
+        }
     }
 }
 
@@ -384,11 +436,50 @@ pub fn is_execution_revert_answer(error: &anyhow::Error) -> bool {
     }
 }
 
+fn entries_of(raw: Vec<AgenticID::IntelligentData>) -> Vec<IntelligentData> {
+    raw.into_iter()
+        .map(|d| IntelligentData {
+            description: d.dataDescription,
+            data_hash: d.dataHash,
+        })
+        .collect()
+}
+
 impl<T, P> AlloyChain<T, P>
 where
     T: Transport + Clone + Send + Sync + 'static,
     P: Provider<T> + Clone + Send + Sync + 'static,
 {
+    async fn entries_and_block(
+        &self,
+        agent_id: AgentId,
+    ) -> anyhow::Result<Option<(Vec<IntelligentData>, u64)>> {
+        let c = AgenticID::new(self.contract_addr, self.provider.clone());
+        let question = IMulticall3::Question {
+            target: self.contract_addr,
+            callData: c.intelligentDatasOf(agent_id).calldata().clone(),
+        };
+        let told = IMulticall3::new(MULTICALL3, self.provider.clone())
+            .tryBlockAndAggregate(false, vec![question])
+            .call()
+            .await;
+        let told = match told {
+            Ok(told) => told,
+            Err(alloy::contract::Error::TransportError(away)) if away.as_error_resp().is_none() => {
+                return Err(away.into())
+            }
+            Err(_) => return Ok(None),
+        };
+        let Some(answer) = told.returnData.first().filter(|answer| answer.success) else {
+            return Ok(None);
+        };
+        let raw = c
+            .intelligentDatasOf(agent_id)
+            .decode_output(answer.returnData.clone(), true)
+            .map(|raw| entries_of(raw._0));
+        Ok(raw.ok().zip(told.blockNumber.try_into().ok()))
+    }
+
     fn call_of(&self, update: &Update) -> TransactionRequest {
         let data = |d: &IntelligentData| AgenticID::IntelligentData {
             dataDescription: d.description.clone(),
@@ -405,13 +496,21 @@ where
             .with_input(call.abi_encode())
     }
 
-    async fn ask_whether_attestors_may_update(&self) -> anyhow::Result<bool> {
+    async fn ask_for_the_trust_registry(&self) -> anyhow::Result<Address> {
+        let asked = std::time::Instant::now();
         let c = AgenticID::new(self.contract_addr, self.provider.clone());
-        let version = c.VERSION().call().await?._0;
-        let answer = agentic_id_lets_attestors_update(&version)
-            && c.isTrustedAttestor(self.wallet.address()).call().await?._0;
-        self.may_update_answer
-            .put(std::time::Instant::now(), answer);
+        let answer = c.trustRegistry().call().await?._0;
+        self.trust_registry_answer.put(asked, answer);
+        Ok(answer)
+    }
+
+    async fn ask_whether_attestors_may_update(&self) -> anyhow::Result<bool> {
+        let asked = std::time::Instant::now();
+        let c = AgenticID::new(self.contract_addr, self.provider.clone());
+        let (version, trusted) = (c.VERSION(), c.isTrustedAttestor(self.wallet.address()));
+        let (version, trusted) = tokio::join!(version.call(), trusted.call());
+        let answer = agentic_id_lets_attestors_update(&version?._0) && trusted?._0;
+        self.may_update_answer.put(asked, answer);
         Ok(answer)
     }
 
@@ -428,6 +527,7 @@ where
             wallet,
             trust_registry_answer: AnswerCache::new(TRUST_REGISTRY_TTL),
             may_update_answer: AnswerCache::new(TRUST_REGISTRY_TTL),
+            owners: RecentAnswers::new(OWNER_STANDS),
             _t: PhantomData,
         })
     }
@@ -555,7 +655,8 @@ where
 
     async fn wait_receipt(&self, tx_hash: TxHash) -> anyhow::Result<ReceiptSummary> {
         let mut last_error = None;
-        let until = tokio::time::Instant::now() + RECEIPT_WAIT;
+        let began = tokio::time::Instant::now();
+        let until = began + RECEIPT_WAIT;
         while tokio::time::Instant::now() < until {
             match tokio::time::timeout(RECEIPT_POLL, self.transaction_outcome(tx_hash)).await {
                 Ok(Ok(TransactionOutcome::Mined(receipt))) => return Ok(receipt),
@@ -569,7 +670,8 @@ where
                     last_error = Some("no answer from the chain".to_string());
                 }
             }
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            let pause = if began.elapsed() < SOON { SOON_POLL } else { LATER_POLL };
+            tokio::time::sleep(pause).await;
         }
         match last_error {
             Some(e) => anyhow::bail!("timeout waiting for tx receipt: {tx_hash:?} (last poll error: {e})"),
@@ -600,8 +702,18 @@ where
     }
 
     async fn owner_of(&self, agent_id: AgentId) -> anyhow::Result<Address> {
+        let asked = std::time::Instant::now();
         let c = AgenticID::new(self.contract_addr, self.provider.clone());
-        Ok(c.ownerOf(agent_id).call().await?._0)
+        let owner = c.ownerOf(agent_id).call().await?._0;
+        self.owners.put(agent_id, asked, owner);
+        Ok(owner)
+    }
+
+    async fn owner_lately(&self, agent_id: AgentId) -> anyhow::Result<Address> {
+        match self.owners.get(&agent_id, std::time::Instant::now()) {
+            Some(owner) => Ok(owner),
+            None => self.owner_of(agent_id).await,
+        }
     }
 
     async fn block_timestamp(&self, block: u64) -> anyhow::Result<i64> {
@@ -957,14 +1069,17 @@ where
     }
 
     async fn trust_registry(&self) -> anyhow::Result<Address> {
-        if let Some(answer) = self.trust_registry_answer.get(std::time::Instant::now()) {
-            return Ok(answer);
+        match self.trust_registry_answer.get(std::time::Instant::now()) {
+            Some(answer) => Ok(answer),
+            None => self.ask_for_the_trust_registry().await,
         }
-        let c = AgenticID::new(self.contract_addr, self.provider.clone());
-        let answer = c.trustRegistry().call().await?._0;
-        self.trust_registry_answer
-            .put(std::time::Instant::now(), answer);
-        Ok(answer)
+    }
+
+    async fn renew_answers(&self) {
+        let _ = tokio::join!(
+            self.ask_for_the_trust_registry(),
+            self.ask_whether_attestors_may_update(),
+        );
     }
 
     async fn is_listed(&self, registry: Address, kind: B256, hash: B256) -> anyhow::Result<bool> {
@@ -1041,14 +1156,7 @@ where
         agent_id: AgentId,
     ) -> anyhow::Result<Vec<IntelligentData>> {
         let c = AgenticID::new(self.contract_addr, self.provider.clone());
-        let raw = c.intelligentDatasOf(agent_id).call().await?._0;
-        Ok(raw
-            .into_iter()
-            .map(|d| IntelligentData {
-                description: d.dataDescription,
-                data_hash: d.dataHash,
-            })
-            .collect())
+        Ok(entries_of(c.intelligentDatasOf(agent_id).call().await?._0))
     }
 
     async fn sealed_keys_of(&self, agent_id: AgentId) -> anyhow::Result<Vec<Bytes>> {
@@ -1083,6 +1191,19 @@ where
         Ok(tx_hash)
     }
 
+    async fn register_entry(&self, call: EntryCall) -> anyhow::Result<TxHash> {
+        let mut tx = TransactionRequest::default()
+            .with_from(self.wallet.address())
+            .with_to(call.to)
+            .with_value(call.value)
+            .with_input(call.input);
+        let gas = self.provider.estimate_gas(&tx).await.map_err(decode_err)? as u128;
+        tx.set_gas_limit((gas * GAS_LIMIT_BUFFER_NUMERATOR) / GAS_LIMIT_BUFFER_DENOMINATOR);
+        let tx_hash = self.wallet.send_beside("storage entry", tx, MOST_OPEN_ENTRIES).await?;
+        tracing::info!(?tx_hash, value = %call.value, "alloy: storage entry submitted");
+        Ok(tx_hash)
+    }
+
     async fn attestor_may_update(&self) -> anyhow::Result<bool> {
         match self.may_update_answer.get(std::time::Instant::now()) {
             Some(answer) => Ok(answer),
@@ -1111,11 +1232,19 @@ where
         agent_id: AgentId,
         not_before: u64,
     ) -> anyhow::Result<(Vec<IntelligentData>, u64)> {
+        let in_time = |head: u64| {
+            anyhow::ensure!(
+                head >= not_before,
+                "the chain node is behind: at block {head}, and the agent's last save is in block {not_before}"
+            );
+            Ok(())
+        };
+        if let Some((entries, head)) = self.entries_and_block(agent_id).await? {
+            in_time(head)?;
+            return Ok((entries, head));
+        }
         let head = self.provider.get_block_number().await?;
-        anyhow::ensure!(
-            head >= not_before,
-            "the chain node is behind: at block {head}, and the agent's last save is in block {not_before}"
-        );
+        in_time(head)?;
         let c = AgenticID::new(self.contract_addr, self.provider.clone());
         let raw = c
             .intelligentDatasOf(agent_id)
@@ -1123,15 +1252,7 @@ where
             .call()
             .await?
             ._0;
-        Ok((
-            raw.into_iter()
-                .map(|d| IntelligentData {
-                    description: d.dataDescription,
-                    data_hash: d.dataHash,
-                })
-                .collect(),
-            head,
-        ))
+        Ok((entries_of(raw), head))
     }
 
     async fn update_out(&self, update: &Update) -> anyhow::Result<Option<SentUpdate>> {
@@ -1408,6 +1529,70 @@ mod tests {
         assert_eq!(cache.get(read_at + Duration::from_secs(60)), None);
     }
 
+    #[test]
+    fn recent_answers_age_one_by_one_and_an_older_one_never_wins() {
+        use std::time::Duration;
+        let recent = RecentAnswers::new(Duration::from_secs(5));
+        let asked = std::time::Instant::now();
+        assert_eq!(recent.get(&1, asked), None::<u8>);
+        recent.put(1, asked, 7);
+        recent.put(2, asked + Duration::from_secs(3), 8);
+        assert_eq!(recent.get(&1, asked + Duration::from_millis(4999)), Some(7));
+        assert_eq!(recent.get(&1, asked + Duration::from_secs(5)), None);
+        assert_eq!(recent.get(&2, asked + Duration::from_secs(5)), Some(8));
+        recent.put(2, asked + Duration::from_secs(1), 9);
+        assert_eq!(recent.get(&2, asked + Duration::from_secs(5)), Some(8));
+    }
+
+    #[test]
+    fn recent_answers_are_bounded_and_make_room_when_they_have_aged() {
+        use std::time::Duration;
+        let recent = RecentAnswers::new(Duration::from_secs(5));
+        let asked = std::time::Instant::now();
+        for key in 0..RECENT_ANSWERS_MAX {
+            recent.put(key, asked, 1);
+        }
+        recent.put(RECENT_ANSWERS_MAX, asked, 1);
+        assert_eq!(recent.slots.lock().unwrap().len(), RECENT_ANSWERS_MAX);
+        assert_eq!(recent.get(&RECENT_ANSWERS_MAX, asked), None);
+        recent.put(0, asked + Duration::from_secs(1), 2);
+        assert_eq!(recent.get(&0, asked + Duration::from_secs(1)), Some(2));
+        recent.put(RECENT_ANSWERS_MAX, asked + Duration::from_secs(5), 3);
+        assert_eq!(recent.slots.lock().unwrap().len(), 2);
+        assert_eq!(recent.get(&RECENT_ANSWERS_MAX, asked + Duration::from_secs(5)), Some(3));
+    }
+
+    #[tokio::test]
+    async fn an_owner_read_a_moment_ago_is_handed_out_only_to_who_asks_for_it() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let answer = |owner: Address| serde_json::json!({"result": format!("0x{}", hex::encode(owner.into_word()))});
+        let (first, second, other) = (
+            Address::repeat_byte(0x11),
+            Address::repeat_byte(0x22),
+            Address::repeat_byte(0x33),
+        );
+        let (url, served, server) = jsonrpc_peer(vec![
+            answer(first),
+            answer(second),
+            serde_json::json!({"error": {"code": -32000, "message": "header not found"}}),
+            answer(other),
+        ])
+        .await;
+        let chain = chain_at(url);
+        let (agent, another) = (U256::from(7), U256::from(8));
+        assert_eq!(chain.owner_of(agent).await.unwrap(), first);
+        assert_eq!(chain.owner_lately(agent).await.unwrap(), first);
+        assert_eq!(served.load(SeqCst), 1);
+        assert_eq!(chain.owner_of(agent).await.unwrap(), second);
+        assert_eq!(chain.owner_lately(agent).await.unwrap(), second);
+        assert_eq!(served.load(SeqCst), 2);
+        assert!(chain.owner_lately(another).await.is_err());
+        assert_eq!(chain.owner_lately(another).await.unwrap(), other);
+        assert_eq!(chain.owner_lately(another).await.unwrap(), other);
+        assert_eq!(served.load(SeqCst), 4);
+        server.await.unwrap();
+    }
+
     /// A JSON-RPC endpoint that answers request n with `answers[n]` (its
     /// `result` or `error` member) under the request's id; the URL, and how
     /// many requests it served.
@@ -1483,7 +1668,11 @@ mod tests {
     }
 
     fn chain_at(url: reqwest::Url) -> Arc<impl ChainClient> {
-        let transport = rpc_http_transport(url, std::time::Duration::from_secs(5)).unwrap();
+        chain_within(url, std::time::Duration::from_secs(5))
+    }
+
+    fn chain_within(url: reqwest::Url, limit: std::time::Duration) -> Arc<impl ChainClient> {
+        let transport = rpc_http_transport(url, limit).unwrap();
         let provider = alloy::providers::RootProvider::<_, Ethereum>::new(
             alloy::rpc::client::RpcClient::new(transport, true),
         );
@@ -1543,6 +1732,83 @@ mod tests {
             requests[2]["params"][1],
             serde_json::json!({"blockHash":checkpoint.hash,"requireCanonical":true})
         );
+    }
+
+    fn told_at_once(block: u64, success: bool, entries: &[(&str, u8)]) -> serde_json::Value {
+        use alloy::sol_types::SolValue;
+        let entries: Vec<_> = entries
+            .iter()
+            .map(|(description, hash)| (description.to_string(), B256::repeat_byte(*hash)))
+            .collect();
+        let answer = (U256::from(block), B256::ZERO, vec![(success, Bytes::from((entries,).abi_encode_params()))]);
+        serde_json::json!({"result": format!("0x{}", hex::encode(answer.abi_encode_params()))})
+    }
+
+    #[tokio::test]
+    async fn an_agents_entries_and_their_block_come_with_one_question() {
+        let (url, served, requests, server) = jsonrpc_peer_with_requests(vec![
+            told_at_once(77, true, &[("persona", 1), ("memory", 2)]),
+            told_at_once(76, true, &[("persona", 1)]),
+        ])
+        .await;
+        let chain = chain_at(url);
+        let (entries, block) = chain.entries_since(U256::from(7), 77).await.unwrap();
+        assert_eq!(block, 77);
+        let told: Vec<_> = entries.iter().map(|e| (e.description.as_str(), e.data_hash[0])).collect();
+        assert_eq!(told, [("persona", 1), ("memory", 2)]);
+        let behind = chain.entries_since(U256::from(7), 77).await.unwrap_err();
+        assert!(behind.to_string().contains("behind"), "{behind}");
+        server.await.unwrap();
+        assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(requests.lock().unwrap()[0]["params"][0]["to"], serde_json::json!(MULTICALL3));
+    }
+
+    #[tokio::test]
+    async fn a_silent_node_is_not_asked_for_the_entries_a_second_time() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap()).parse().unwrap();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        let server = tokio::spawn(async move {
+            let mut open = Vec::new();
+            loop {
+                open.push(listener.accept().await.unwrap());
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let chain = chain_within(url, std::time::Duration::from_millis(300));
+        chain.entries_since(U256::from(7), 70).await.unwrap_err();
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn entries_are_asked_for_one_by_one_where_one_question_has_no_answer() {
+        use alloy::sol_types::SolValue;
+        let one = vec![("persona".to_string(), B256::repeat_byte(1))];
+        let entries = serde_json::json!({"result": format!("0x{}", hex::encode((one,).abi_encode_params()))});
+        let head = serde_json::json!({"result": "0x4d"});
+        for no_answer in [
+            serde_json::json!({"result": "0x"}),
+            serde_json::json!({"error": {"code": -32000, "message": "not now"}}),
+            told_at_once(77, false, &[]),
+        ] {
+            let (url, served, server) = jsonrpc_peer(vec![no_answer, head.clone(), entries.clone()]).await;
+            let (told, block) = chain_at(url).entries_since(U256::from(7), 70).await.unwrap();
+            assert_eq!((told.len(), block), (1, 77));
+            server.await.unwrap();
+            assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 3);
+        }
+        let (url, _, server) = jsonrpc_peer(vec![
+            told_at_once(77, false, &[]),
+            head,
+            serde_json::json!({"error": {"code": 3, "message": "execution reverted", "data": "0x7e273289"}}),
+        ])
+        .await;
+        let refused = chain_at(url).entries_since(U256::from(7), 70).await.unwrap_err();
+        assert!(is_execution_revert_answer(&refused), "{refused:#}");
+        server.await.unwrap();
     }
 
     #[tokio::test]
@@ -1670,6 +1936,63 @@ mod tests {
         assert_eq!(chain.trust_registry().await.unwrap(), registry);
         assert_eq!(served.load(SeqCst), 3, "errors are not kept; the answer is");
         server.await.unwrap();
+    }
+
+    #[test]
+    fn an_answer_asked_for_earlier_does_not_replace_a_newer_one() {
+        let kept = AnswerCache::new(TRUST_REGISTRY_TTL);
+        let renewed = std::time::Instant::now();
+        let claimed = renewed + std::time::Duration::from_secs(10);
+        kept.put(claimed, false);
+        kept.put(renewed, true);
+        assert_eq!(kept.get(claimed), Some(false), "the slow renewal knew less");
+        let again = claimed + std::time::Duration::from_secs(30);
+        kept.put(again, true);
+        assert_eq!(kept.get(again), Some(true));
+        assert_eq!(kept.get(again + TRUST_REGISTRY_TTL), None);
+    }
+
+    #[tokio::test]
+    async fn answers_renewed_ahead_are_there_when_a_boot_asks() {
+        use crate::broker_http::standin::{Reaction, Standin};
+        use alloy::sol_types::{SolCall, SolValue};
+        let registry = Address::repeat_byte(0x77);
+        let takes = std::time::Duration::from_millis(400);
+        let peer = Standin::start(Arc::new(move |request| {
+            let asked: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            let call = &asked["params"][0];
+            let data = call.get("input").or(call.get("data")).unwrap();
+            let data = hex::decode(data.as_str().unwrap().trim_start_matches("0x")).unwrap();
+            let answer = match <[u8; 4]>::try_from(&data[..4]).unwrap() {
+                AgenticID::VERSIONCall::SELECTOR => ("1.5.0".to_string(),).abi_encode_params(),
+                AgenticID::isTrustedAttestorCall::SELECTOR => true.abi_encode(),
+                AgenticID::trustRegistryCall::SELECTOR => registry.abi_encode(),
+                other => panic!("nobody asks for {other:?}"),
+            };
+            let answer = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": asked["id"],
+                "result": format!("0x{}", hex::encode(answer)),
+            });
+            Reaction::Late {
+                after: takes,
+                body: answer.to_string().into_bytes(),
+            }
+        }))
+        .await;
+        let chain = chain_at(peer.url.parse().unwrap());
+
+        let began = std::time::Instant::now();
+        chain.renew_answers().await;
+        assert!(began.elapsed() < takes * 2, "all at the same time: {:?}", began.elapsed());
+        assert_eq!(peer.requests.lock().unwrap().len(), 3);
+
+        assert_eq!(chain.trust_registry().await.unwrap(), registry);
+        assert!(chain.attestor_may_update().await.unwrap());
+        assert_eq!(peer.requests.lock().unwrap().len(), 3, "both were there");
+
+        chain.renew_answers().await;
+        assert_eq!(peer.requests.lock().unwrap().len(), 6, "asked again although they still stand");
     }
 
     fn continuity_answers(

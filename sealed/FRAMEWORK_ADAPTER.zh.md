@@ -119,6 +119,7 @@ sealed 之外的:
 | `LegacySettingsSeeder` | `SeededSettings()`、`SeedFromLegacy(role, read)` | bootstrap,紧跟 C 轮之后,且仅当已存的 settings 文档没有 model 时。同一容器再次启动时 C 轮不调 `HandleLegacy`,由 `SeedFromLegacy` 只找回 pin,不动磁盘 | pin 只存在于 `Roles()` 之外某条链上条目里的 agent 拿不回 pin(§5.5) |
 | `SessionClearer` | `ClearSession(ctx)` | `POST /_seal/clear`(owner 签名)+ CLI `/clear`,随后进程重启 | 该路由答 501——历史在客户端侧,服务端无可清 |
 | `SessionCompactor` | `CompactSession(ctx) (note string, err error)` | `POST /_seal/compact`(owner 签名、同一时间只跑一个、拒绝重放)+ CLI `/compact`:立刻运行框架**自己的**压缩,不重启;note 展示给 owner。框架暂时拒绝(忙、会话已变)时包装 `framework.ErrCompactRefused`——owner 收到可重试的 409,而不是失败;已安装的框架版本缺少你的 adapter 用来触发压缩的东西时,包装 `framework.ErrCompactUnsupported`——答 501,和没实现这个接口一样 | 该路由答 501——无法从外部让该框架压缩 |
+| `Preparer` | `Prepared(ctx) error` | bootstrap,`Start` 之后:它返回 nil 才上报"运行中"(§6)。已安装的框架版本说不出来时返回 `framework.ErrNoReadySignal` | `Start` 之后固定等 5 秒 |
 | `UncommittedKeeper` | `KeepsUncommitted(role) bool` | bootstrap A 轮:同一容器再次启动时,只要链上是这个容器读过或交过的版本(`synced.go`),列出的 role 就保持盘上的样子,也不去存储里读;随后 watcher 提交 agent 改过的。只列 agent 自己写的内容,不列平台自有的状态 | 每次启动都用链上版本覆盖盘上内容 |
 | `BearerTranslator` | `TranslateBearer(token) (frameworkToken string, ok bool)` | proxy,在 `Auth` 为 `bearer` 的路由上:只转发带 owner token 的请求,并把它换成框架自己的 token,框架看不到 owner 的 token。`AuthResponse` 这时交给 owner 的是 owner 的 token,不是框架的 | `AuthResponse` 返回的 token 原样转发 |
 | `PlaintextCommitter` | `CommitsPlaintext() bool` | uploader:上传的每个条目都在 `dataDescription` 里带一个对明文的加盐 sha256 承诺(`LAYERS.zh.md` §7.1) | 没有承诺 |
@@ -582,8 +583,9 @@ harness 自己的(`BearerTranslator`)。Start 还没准备好凭据时返回错�
     Start(ctx, RuntimeContext)         spawn;上游监听后才返回
     MonitorExit(cb)                    布置死亡监视
     Liveness(ctx) 每 5s                探针循环开始
-  sleep 5s                             settle:让框架写完自己的默认值
-  播种 #2:对所有 role 跑 EvolutionFor  → currentSnapshot(settle 后基线)
+  Prepared(ctx)                        可选;框架能接消息时返回
+    没有它:sleep 5s,然后
+    播种 #2:对所有 role 跑 EvolutionFor → currentSnapshot(settle 后基线)
 
 稳态:
   每 30s      watcher:对所有 role 跑 EvolutionFor;漂移 ⇒ OnDrift
@@ -603,9 +605,10 @@ harness 自己的(`BearerTranslator`)。Start 还没准备好凭据时返回错�
   /_seal/auth(验证通过) AuthResponse(ctx)
 ```
 
-settle 延迟(`main.go` 的 `settleDelay`,固定 5 秒)的存在是因为框架可能在首次
-启动时写一遍自己的默认值。基线在那 *之后* 采集,框架自己补的默认值才不会被报成
-漂移。
+`Prepared`(`framework.Preparer`)会一直问到它返回 nil;到那时才上报"运行中"。
+`ErrNoReadySignal` 表示这个版本的框架没有这种信号。这时,以及 adapter 没有
+`Prepared` 时,由 `main.go` 的 `settleDelay`(从第一次询问起 5 秒)代替,之后再读一遍各个 role,
+让 `/hello` 显示框架启动时写下的内容。
 
 ## 7. `RuntimeContext`:sealed 交给你 `Start` 的东西
 

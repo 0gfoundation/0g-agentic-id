@@ -50,7 +50,11 @@ struct FlatRefusal {
     retry: bool,
 }
 
-fn digest(payouts: Address, chain_id: u64, statement: &impl SolStruct) -> [u8; 32] {
+pub(super) fn digest(
+    payouts: Address,
+    chain_id: u64,
+    statement: &impl SolStruct,
+) -> [u8; 32] {
     let domain: alloy::sol_types::Eip712Domain = alloy::sol_types::eip712_domain! {
         name: "0G Storage",
         version: "1",
@@ -100,7 +104,7 @@ pub(crate) fn standing_signature(key: &[u8; 32], digest: &[u8; 32]) -> String {
 }
 
 /// What the storage service said to a signed request.
-enum Told {
+pub(super) enum Told {
     Answer(Vec<u8>),
     /// It does nothing for this account or this key now, in the account
     /// service's word.
@@ -120,7 +124,7 @@ impl Inner {
     ) -> Result<StandingAnswer, AccountError> {
         const OP: &str = "standing";
         let told = self
-            .signed(OP, "GET", "/v1/standing", private_key, |signed_at| {
+            .signed(OP, "GET", "/v1/standing", None, private_key, |signed_at| {
                 standing_digest(self.settings.payouts, self.chain_id, signed_at)
             })
             .await?;
@@ -157,6 +161,7 @@ impl Inner {
                 OP,
                 "DELETE",
                 &format!("/v1/files/{}", hex::encode(hash)),
+                None,
                 private_key,
                 |signed_at| delete_digest(self.settings.payouts, self.chain_id, hash, signed_at),
             )
@@ -172,11 +177,12 @@ impl Inner {
 
     /// One request to the storage service, signed with a key of the account it
     /// is about. When our clock is off it is signed once more by theirs.
-    async fn signed(
+    pub(super) async fn signed(
         &self,
         op: &'static str,
         method: &str,
         path: &str,
+        body: Option<&serde_json::Value>,
         private_key: &[u8; 32],
         digest_at: impl Fn(u64) -> [u8; 32],
     ) -> Result<Told, AccountError> {
@@ -190,7 +196,7 @@ impl Inner {
                     path,
                     None,
                     None,
-                    None,
+                    body,
                     &[
                         ("X-0G-Signature", signature),
                         ("X-0G-Signed-At", signed_at.to_string()),

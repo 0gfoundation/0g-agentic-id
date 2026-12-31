@@ -55,9 +55,12 @@ pub async fn handle(
     // context — otherwise the failure surfaces minutes later as an async
     // worker 402 nobody can attribute. A mint without a sandbox needs nothing:
     // whoever brings the agent online later is asked then.
+    let laps = attestor_shared::laps::Laps::begin();
     if let Some(env) = &req.sandbox_envelope {
         let way = super::ways::way_named(&state, env).await?;
+        laps.lap("way");
         super::preflight::check_payer_ready(&state, req.owner, way).await?;
+        laps.lap("payer");
     }
 
     tracing::info!(owner = %req.owner, key = %req.idempotency_key, n_idata = req.i_data.len(), framework = %framework, "deploy request");
@@ -78,11 +81,13 @@ pub async fn handle(
             .check_create(env, &signed)
             .await
             .map_err(super::ways::refused)?;
+        laps.lap("envelope");
     }
 
     // generate sealId + agentSeal
     let seal_id = state.crypto.generate_seal_id();
     let seal_kp = state.crypto.derive_agent_seal(seal_id).await?;
+    laps.lap("seal-key");
     tracing::info!(?seal_id, agent_seal = %seal_kp.address, "generated seal");
 
     // reserve idempotency key
@@ -149,9 +154,13 @@ pub async fn handle(
             sandbox_envelope: req.sandbox_envelope.clone(),
             // Waiting for a set only matters to a container about to boot.
             await_credentials: req.await_credentials && req.sandbox_envelope.is_some(),
+            await_storage_card: req.await_storage_card
+                && req.sandbox_envelope.is_some()
+                && state.cfg.storage_accounts.is_some(),
         })
         .await?;
-    tracing::info!(?seal_id, "DeployJob enqueued");
+    laps.lap("rows");
+    tracing::info!(?seal_id, ms = %laps, "DeployJob enqueued");
 
     // publish accepted event (+ phase pending)
     state
@@ -310,6 +319,7 @@ mod tests {
                 i_data: vec![entry.clone(); entries],
                 sandbox_envelope: None,
                 await_credentials: false,
+                await_storage_card: false,
             };
             let state = crate::state::state_for_tests();
             let err = handle(axum::extract::State(state), axum::Json(req))
@@ -336,6 +346,7 @@ mod tests {
             i_data: vec![],
             sandbox_envelope: None,
             await_credentials: false,
+            await_storage_card: false,
         };
         let err = handle(
             axum::extract::State(state),

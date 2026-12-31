@@ -561,6 +561,8 @@ test('explainError: a deploy that stopped before the mint, without SDK names, wi
   const late = explainError(new Error(`waitForMint: seal ${seal} not minted within 180000ms`));
   assert.equal(late.code, 'TIMEOUT');
   assert.match(late.message, /^agent 0x6224b71b9a is not minted after 180 s$/);
+  const refused = explainError(new Error(`waitForMint: seal ${seal} not minted within 180000ms; its sandbox was refused: insufficient balance`));
+  assert.match(refused.message, /^agent 0x6224b71b9a is not minted after 180 s, and its sandbox was refused: insufficient balance$/);
   assert.equal(explainError(new Error('claimAgent: the seat is taken')).message, 'the seat is taken');
 });
 

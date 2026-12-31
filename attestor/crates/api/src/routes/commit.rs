@@ -96,14 +96,12 @@ async fn owner_of_the_boot(
     boot: [u8; 32],
     last: bool,
 ) -> ApiResult<Address> {
-    let owner = match agent.agent_id {
-        Some(id) => state
-            .chain
-            .owner_of(id)
-            .await
-            .map_err(|e| ApiError::unavailable(format!("AgenticID could not be asked: {e}")))?,
-        None => return Err(another_boot()),
-    };
+    if agent.agent_id.is_none() {
+        return Err(another_boot());
+    }
+    let owner = attestor_shared::auth::operator::live_owner(state.chain.as_ref(), agent)
+        .await
+        .map_err(|e| ApiError::unavailable(format!("AgenticID could not be asked: {e}")))?;
     if state
         .deployments
         .status_token_is_current(agent.seal_id, boot)
@@ -601,6 +599,17 @@ mod tests {
         );
         let again = w.hand_in(payload("a", &[("own", "f", 60)])).await;
         assert_eq!((again.status, &again.body["commit"]), (StatusCode::ACCEPTED, &json!(2)), "looked at anew");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_node_that_has_not_heard_of_the_new_agent_refuses_no_save() {
+        for reverts in 1..4 {
+            let w = world();
+            w.repo.by_seal.lock().unwrap().get_mut(&SEAL).unwrap().mint_stage =
+                StageStatus::Confirmed { at: attestor_shared::clock::now() };
+            w.chain.owner_of_reverts_first.store(reverts, Ordering::SeqCst);
+            assert_eq!(w.hand_in(payload("a", &[])).await.status, StatusCode::ACCEPTED);
+        }
     }
 
     #[tokio::test(start_paused = true)]

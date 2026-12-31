@@ -6,7 +6,7 @@
 pub use super::address_of;
 use super::{
     AccountError, AccountService, AddedKey, Card, CardState, Deletion, KeyRole, NewKey, Standing,
-    StorageMoney,
+    StorageMoney, StoredFile,
 };
 use crate::types::SealId;
 use alloy::primitives::{Address, B256};
@@ -37,6 +37,7 @@ pub enum AccountCall {
     Money(String),
     Standing(Address),
     DeleteFile(Address, B256),
+    ReadFile(Address, B256),
     NoticesReady,
     SendNoticesCode(String),
     BindNotices(String),
@@ -69,6 +70,7 @@ struct State {
     poor: BTreeSet<String>,
     /// What lies in each storage account.
     files: BTreeMap<String, BTreeSet<B256>>,
+    contents: BTreeMap<B256, StoredFile>,
     refusals: HashMap<&'static str, AccountError>,
     takes: HashMap<&'static str, Duration>,
     notices: Option<String>,
@@ -250,6 +252,15 @@ impl MockAccountService {
     pub fn stores(&self, account_id: &str, hash: B256) {
         let mut state = self.state.lock().unwrap();
         state.files.entry(account_id.into()).or_default().insert(hash);
+    }
+
+    pub fn stores_bytes(&self, account_id: &str, hash: B256, bytes: &[u8]) {
+        self.stores(account_id, hash);
+        let file = StoredFile {
+            bytes: bytes::Bytes::copy_from_slice(bytes),
+            chunk_size: 1 << 20,
+        };
+        self.state.lock().unwrap().contents.insert(hash, file);
     }
 
     pub fn files_in(&self, account_id: &str) -> Vec<B256> {
@@ -536,6 +547,36 @@ impl AccountService for MockAccountService {
             reason: reason.into(),
             resets_at: None,
         })
+    }
+
+    async fn read_file(
+        &self,
+        private_key: &[u8; 32],
+        hash: B256,
+        most_bytes: u64,
+    ) -> Result<Option<StoredFile>, AccountError> {
+        let address = address_of(private_key);
+        self.take("read_file", AccountCall::ReadFile(address, hash))
+            .await?;
+        let now = self.at();
+        let state = self.state.lock().unwrap();
+        let reason = state.verdict(address, now);
+        if !reason.is_empty() {
+            return Err(refused("read_file", reason));
+        }
+        let key = state.keys.values().find(|k| k.address == address);
+        let account = &key.expect("it is served").account_id;
+        if !state.files.get(account).is_some_and(|f| f.contains(&hash)) {
+            return Ok(None);
+        }
+        let file = state.contents.get(&hash).expect("its bytes are here").clone();
+        if file.bytes.len() as u64 > most_bytes {
+            return Err(AccountError::Unavailable {
+                op: "read_file",
+                why: "too large".into(),
+            });
+        }
+        Ok(Some(file))
     }
 
     async fn delete_file(

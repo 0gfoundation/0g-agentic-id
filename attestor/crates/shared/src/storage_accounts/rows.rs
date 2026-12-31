@@ -79,6 +79,17 @@ pub struct StorageRow {
 }
 
 impl StorageRow {
+    pub(crate) fn pays_and_opens(&self) -> impl PartialEq + '_ {
+        (
+            &self.account_id,
+            &self.key_id,
+            self.key_number,
+            self.key_owner,
+            &self.card_id,
+            self.card_owner,
+        )
+    }
+
     pub(crate) fn fresh(agent: SealId) -> Self {
         Self {
             agent,

@@ -13,6 +13,7 @@ mod lost_creates;
 mod provision_deadline;
 mod storage_pass;
 mod sweep;
+mod uploads;
 
 use attestor_shared::{
     chain::connect_http as chain_connect_http,
@@ -61,6 +62,12 @@ async fn main() -> anyhow::Result<()> {
     let app_priv = identities.app_private_key;
     let attestor_identity = identities.attestor;
     let discovery = identities.sandbox;
+    if let Some(attestor) = &attestor_identity {
+        tokio::spawn(attestor.clone().keep_ready());
+    }
+    if let Some(discovery) = &discovery {
+        tokio::spawn(discovery.clone().keep_ready());
+    }
 
     // KMS for per-seal agentSeal derivation (same source as api).
     let kms = build_kms_client(&cfg).await?;
@@ -96,16 +103,16 @@ async fn main() -> anyhow::Result<()> {
     .await?;
     let storage: Arc<dyn StorageClient> = if cfg.mock_storage {
         tracing::info!("storage: using MockStorage (MOCK_STORAGE=true)");
-        Arc::new(MockStorage::new(&cfg.storage_indexer))
+        Arc::new(MockStorage)
     } else {
         tracing::info!(indexer = %cfg.storage_indexer, "storage: using ZgStorage");
         Arc::new(
             ZgStorage::connect(
                 &cfg.chain_rpc,
                 cfg.chain_id,
-                app_priv,
+                alloy::signers::local::PrivateKeySigner::from_slice(&app_priv)?.address(),
                 cfg.storage_indexer.clone(),
-                pool.clone(),
+                attestor_shared::config::storage_flow_addr(cfg.chain_id)?,
             )
             .await?,
         )
@@ -194,6 +201,7 @@ async fn main() -> anyhow::Result<()> {
         crypto,
         chain,
         storage,
+        first_data: attestor_shared::first_data::PostgresFirstData::new(pool.clone()),
         sandbox: sandbox.clone(),
         deployments,
         events,
@@ -210,6 +218,7 @@ async fn main() -> anyhow::Result<()> {
         notes,
         placement_queries,
     };
+    tokio::spawn(uploads::run(ctx.clone()));
     tokio::spawn(commits::run(
         ctx.chain.clone(),
         saved.clone(),
@@ -469,38 +478,26 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
-    // Stops run beside every other job, eight at a time: a stop only ends a
-    // cost, while every other lane job can hold its agent behind provider
-    // calls that are not the stop's business. Every other lane runs one job
-    // at a time, as the worker always did.
-    let stop_lane = {
+    let closing = when_told_to_stop()?;
+    let lane = |lane, at_once| {
         let ctx = ctx.clone();
-        let stop_queue = queue.clone();
-        let stop_worker = worker_id.clone();
-        let serve = serve_lane(
-            stop_queue,
-            stop_worker,
-            attestor_shared::Lane::Stops,
-            MAX_STOPS_AT_ONCE,
+        tokio::spawn(serve_lane(
+            queue.clone(),
+            worker_id.clone(),
+            lane,
+            at_once,
+            closing.clone(),
             move |payload| {
                 let ctx = ctx.clone();
                 async move { jobs::run(&ctx, payload).await }
             },
-        );
-        tokio::spawn(serve)
+        ))
     };
-    let others = serve_lane(
-        queue,
-        worker_id,
-        attestor_shared::Lane::Others,
-        1,
-        move |payload| {
-            let ctx = ctx.clone();
-            async move { jobs::run(&ctx, payload).await }
-        },
-    );
-    let _ = stop_lane;
-    others.await;
+    tokio::try_join!(
+        lane(attestor_shared::Lane::Stops, MAX_STOPS_AT_ONCE),
+        lane(attestor_shared::Lane::Others, MAX_OTHERS_AT_ONCE),
+    )?;
+    tracing::info!("every job is done; the worker ends");
     Ok(())
 }
 
@@ -508,13 +505,32 @@ async fn main() -> anyhow::Result<()> {
 /// a provider that hangs on eight of them must not hold up the ninth.
 const MAX_STOPS_AT_ONCE: usize = 8;
 
+const MAX_OTHERS_AT_ONCE: usize = 16;
+
+fn when_told_to_stop() -> anyhow::Result<tokio::sync::watch::Receiver<bool>> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let (tell, told) = tokio::sync::watch::channel(false);
+    let (mut term, mut int) = (signal(SignalKind::terminate())?, signal(SignalKind::interrupt())?);
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = int.recv() => {}
+        }
+        tracing::info!("told to stop: no new jobs, the ones that run are finished");
+        tell.send_replace(true);
+    });
+    Ok(told)
+}
+
 async fn finish_claimed(
     queue: &Arc<dyn attestor_shared::JobQueue>,
     job_id: attestor_shared::JobId,
     kind: &'static str,
     seal_id: attestor_shared::SealId,
     res: Option<anyhow::Result<()>>,
+    took: Duration,
 ) {
+    let took_ms = took.as_millis() as u64;
     match res {
         // Reaped while running (logged by run_heartbeating): the reaper
         // owns the row.
@@ -523,7 +539,7 @@ async fn finish_claimed(
             if let Err(e) = queue.complete(job_id).await {
                 tracing::error!(error = %e, %job_id, "failed to mark complete");
             }
-            tracing::info!(%job_id, kind, ?seal_id, "job done");
+            tracing::info!(%job_id, kind, ?seal_id, took_ms, "job done");
         }
         Some(Err(e)) if jobs::is_unsettled(&e) => {
             tracing::error!(error = ?e, %job_id, kind, ?seal_id, "job failed and its stages are still open; left to the reaper");
@@ -538,7 +554,7 @@ async fn finish_claimed(
             let _ = queue.fail(job_id, &e.to_string()).await;
         }
         Some(Err(e)) => {
-            tracing::error!(error = ?e, %job_id, kind, ?seal_id, "job failed");
+            tracing::error!(error = ?e, %job_id, kind, ?seal_id, took_ms, "job failed");
             let _ = queue.fail(job_id, &e.to_string()).await;
         }
     }
@@ -553,18 +569,18 @@ async fn serve_lane<Run, Fut>(
     worker_id: String,
     lane: attestor_shared::Lane,
     permits: usize,
+    mut closing: tokio::sync::watch::Receiver<bool>,
     run: Run,
 ) where
     Run: Fn(attestor_shared::JobPayload) -> Fut + Clone + Send + 'static,
     Fut: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
 {
     let free = Arc::new(tokio::sync::Semaphore::new(permits));
-    loop {
-        let permit = free
-            .clone()
-            .acquire_owned()
-            .await
-            .expect("the lane's permits are never closed");
+    while !*closing.borrow() {
+        let permit = tokio::select! {
+            permit = free.clone().acquire_owned() => permit.expect("the lane's permits are never closed"),
+            Ok(_) = closing.wait_for(|told| *told) => break,
+        };
         match queue.claim_next(&worker_id, lane).await {
             Ok(Some((job_id, payload))) => {
                 let kind = payload.kind();
@@ -573,15 +589,16 @@ async fn serve_lane<Run, Fut>(
                 let queue = queue.clone();
                 let job = run(payload);
                 tokio::spawn(async move {
+                    let began = tokio::time::Instant::now();
                     let res =
                         jobs::run_heartbeating(queue.clone(), job_id, JOB_HEARTBEAT, job).await;
-                    finish_claimed(&queue, job_id, kind, seal_id, res).await;
+                    finish_claimed(&queue, job_id, kind, seal_id, res, began.elapsed()).await;
                     drop(permit);
                 });
             }
             Ok(None) => {
                 drop(permit);
-                tokio::time::sleep(Duration::from_millis(200)).await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
             Err(e) => {
                 drop(permit);
@@ -590,6 +607,7 @@ async fn serve_lane<Run, Fut>(
             }
         }
     }
+    let _ = free.acquire_many(permits as u32).await;
 }
 
 fn init_tracing() {
@@ -865,6 +883,39 @@ mod lane_tests {
         }
     }
 
+    fn never() -> tokio::sync::watch::Receiver<bool> {
+        tokio::sync::watch::channel(false).1
+    }
+
+    #[tokio::test]
+    async fn a_worker_told_to_stop_takes_no_new_job_and_finishes_the_ones_it_has() {
+        let queue = LaneQueue::new(vec![create([1; 32]), create([2; 32])]);
+        let (tell, told) = tokio::sync::watch::channel(false);
+        let (began, mut has_begun) = tokio::sync::mpsc::unbounded_channel();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let lane = tokio::spawn(super::serve_lane(queue.clone(), "worker-test".into(), Lane::Others, 2, told, {
+            let release = release.clone();
+            move |_payload| {
+                let (began, release) = (began.clone(), release.clone());
+                async move {
+                    began.send(()).unwrap();
+                    release.notified().await;
+                    Ok(())
+                }
+            }
+        }));
+        has_begun.recv().await.unwrap();
+        has_begun.recv().await.unwrap();
+        tell.send_replace(true);
+        queue.submit(create([3; 32])).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!lane.is_finished(), "it left two jobs behind");
+        release.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(1), lane).await.unwrap().unwrap();
+        assert_eq!(queue.done.lock().unwrap().len(), 2);
+        assert_eq!(queue.pending.lock().unwrap().len(), 1, "the third is left to the next worker");
+    }
+
     #[tokio::test]
     async fn a_hanging_create_does_not_hold_up_another_agents_stop() {
         let queue = LaneQueue::new(vec![create([1; 32]), stop([2; 32])]);
@@ -873,6 +924,7 @@ mod lane_tests {
             "worker-others-test".into(),
             Lane::Others,
             1,
+            never(),
             |_payload| async { std::future::pending::<anyhow::Result<()>>().await },
         ));
         let stops = tokio::spawn(super::serve_lane(
@@ -880,6 +932,7 @@ mod lane_tests {
             "worker-stops-test".into(),
             Lane::Stops,
             8,
+            never(),
             |_payload| async { Ok(()) },
         ));
         let stop_done = queue.done_within_a_second(|done| !done.is_empty()).await;
@@ -899,6 +952,7 @@ mod lane_tests {
             "worker-stops-test".into(),
             Lane::Stops,
             1,
+            never(),
             |payload: JobPayload| async move {
                 anyhow::ensure!(payload.seal_id() != SealId::from([1; 32]), "no answer");
                 Ok(())
@@ -925,6 +979,7 @@ mod lane_tests {
             "worker-stops-test".into(),
             Lane::Stops,
             super::MAX_STOPS_AT_ONCE,
+            never(),
             {
                 let started = started.clone();
                 let gates = gates.clone();

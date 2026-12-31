@@ -4,7 +4,9 @@ An agent's files can be paid by a **card**: a monthly sponsorship somebody's 0G 
 
 The card's **amount a month** (default 1 USD, `ATTESTOR_STORAGE_CARD_MICROS`) is what the agent may *use*: once it is spent this month nothing new is written or read, but what is stored goes on costing until 30 days after the card has ended. The amount also caps what the agent may *hold*: `max_bytes`, what the amount pays for a whole month (20 GiB for 1 USD at 50,000 micro-USD a GiB).
 
-Storage from 0G accounts is on only when the attestor has the settings `ATTESTOR_ACCOUNT_URL`, `ATTESTOR_ACCOUNT_SIGNIN_DOMAIN`, `ATTESTOR_STORAGE_V2_RELAYER` and `ATTESTOR_STORAGE_V2_PAYOUTS` (all four or none). `GET /config` says they are on as `"storage": {"relayer","chain_id","account_url","signin_domain","card_micros","confirm_url":null}`.
+Storage from 0G accounts is on only when the attestor has the settings `ATTESTOR_ACCOUNT_URL`, `ATTESTOR_ACCOUNT_SIGNIN_DOMAIN`, `ATTESTOR_STORAGE_V2_RELAYER` and `ATTESTOR_STORAGE_V2_PAYOUTS` (all four or none). `GET /config` says they are on as `"storage": {"relayer","chain_id","account_url","signin_domain","card_micros","confirm_url":null,"deploy_awaits_card":true}`.
+
+**A new agent's card.** A container learns at its boot where the agent's data goes. A deploy with `await_storage_card: true` says that the card follows: the container is created with the mint, and its first `/provision` waits until the card is in force (its key made), 20 seconds from the start of the deploy's job at most. Then it boots without: that run keeps the data as before, and the data moves at the next start.
 
 ## The owner's routes
 
@@ -45,6 +47,8 @@ The operator's 0G account pays for nobody's storage, also when a card is over. A
 ## What changes for a start
 
 For an agent whose data is on this storage (`needed`), every create and start asks for a **live card its present owner brought**, whatever way the sandbox is paid and whoever pays for it: the operator's card is no answer to that. The check runs inside `POST /start`, `POST /reset` and a `POST /retry` that makes a sandbox, beside the payer's own check, and a refusal leaves no job and no framework written. A key that the storage service does not serve is asked again for up to 3 seconds before the start is refused: a card taken, an amount raised or money paid in shows there a moment later. A clone that has not saved yet reads from the account of the agent it was cloned from, so a new container asks about that one too; a container that is there already has the files on its disk and is asked about the agent's own account only. The keys it reads other accounts with are made at the start; one that is missing or has ended by the time it boots is made at the boot, while the present owner's own card is live. Whether an agent's data is on this storage its newest list of files says; when that cannot be read within 5 seconds, the answer is `503 storage_unavailable` for every agent. Deploy, clone, stop and a retry that only resumes ask nothing. On the deposit way `sandbox` billing is unchanged.
+
+The attestor speaks HTTP/2 to the account service and to the storage's relayer over one connection each, and asks both for `/healthz` every 30 seconds. So the connections stay open, and the questions of a start wait for no new one. A connection that went silent is replaced within 10 seconds.
 
 ## The operator's route
 

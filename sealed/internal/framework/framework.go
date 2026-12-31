@@ -13,6 +13,7 @@ package framework
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -212,6 +213,12 @@ type Framework interface {
 // "not available".
 type SubprocessLogProvider interface {
 	SubprocessLogPath() string
+}
+
+var ErrNoReadySignal = errors.New("the framework has no signal for being ready")
+
+type Preparer interface {
+	Prepared(ctx context.Context) error
 }
 
 // UncommittedKeeper is implemented by adapters whose roles keep, at boot,

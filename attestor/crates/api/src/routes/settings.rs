@@ -397,14 +397,9 @@ pub(crate) struct OwnerSigner {
 /// owner, so the deployer recorded at `/deploy` is the only known authority.
 /// Fails closed on an RPC error.
 async fn live_owner(state: &AppState, d: &Deployment) -> Result<Address, String> {
-    match d.agent_id {
-        Some(agent_id) => state
-            .chain
-            .owner_of(agent_id)
-            .await
-            .map_err(|e| e.to_string()),
-        None => Ok(d.owner),
-    }
+    attestor_shared::auth::operator::live_owner(state.chain.as_ref(), d)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// True when `digest_hex` is the sha256 of the document.
@@ -599,6 +594,7 @@ mod tests {
             sandbox_grantee: None,
             storage: Arc::new(attestor_shared::agent_storage::NoStorage),
             commits: attestor_shared::commits::InMemoryCommitStore::new(),
+            first_data: attestor_shared::first_data::InMemoryFirstData::new(),
             };
         Setup {
             state,
@@ -608,6 +604,23 @@ mod tests {
             repo,
             chain,
         }
+    }
+
+    fn minted_just_now(repo: &InMemoryDeploymentRepo, seal: SealId) {
+        let mut rows = repo.by_seal.lock().unwrap();
+        let row = rows.get_mut(&seal).unwrap();
+        row.agent_id = Some(alloy::primitives::U256::from(7u64));
+        row.mint_stage = StageStatus::Confirmed { at: attestor_shared::clock::now() };
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_owner_of_an_agent_minted_a_moment_ago_is_known() {
+        let s = make_setup();
+        minted_just_now(&s.repo, s.seal_id);
+        s.chain.set_owner_of(s.owner.address());
+        s.chain.owner_of_reverts_first.store(2, std::sync::atomic::Ordering::SeqCst);
+        let d = s.repo.get(s.seal_id).await.unwrap().unwrap();
+        assert_eq!(live_owner(&s.state, &d).await, Ok(s.owner.address()));
     }
 
     /// Owner-signed headers over `msg`.

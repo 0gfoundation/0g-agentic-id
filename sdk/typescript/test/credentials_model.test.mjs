@@ -387,6 +387,19 @@ test('cli: a reset asks nothing when the set and this machine hold the key; with
   await assert.rejects(resetModelKey(none, SEAL_ID, 'anthropic', keys({ interactive: true }).keyPrompt), (e) => e.code === 'INFERENCE_KEY_REQUIRED');
 });
 
+test('cli: a reset asks for no key when the images read the set; a pipe still gets to answer', async () => {
+  const inSet = { get: async () => ({ definitions: [{ name: 'model.0g-compute' }] }) };
+  let k = keys({ interactive: true, typed: 'sk-again' });
+  assert.deepEqual(await resetModelKey(inSet, SEAL_ID, '0g-compute', k.keyPrompt, true), { keepStoredModelKey: true });
+  assert.deepEqual(k.asked, []);
+  k = keys({ interactive: true, typed: 'sk-again' });
+  assert.deepEqual(await resetModelKey(inSet, SEAL_ID, '0g-compute', { ...k.keyPrompt, piped: true }, true), { apiKey: 'sk-again', keepStoredModelKey: false });
+  assert.deepEqual(k.asked.map((x) => x[0]), ['secret'], 'its next line is the key, not a command');
+  k = keys({ draft: { '0g-compute': 'sk-here' }, interactive: true });
+  assert.deepEqual(await resetModelKey(inSet, SEAL_ID, '0g-compute', { ...k.keyPrompt, piped: true }, true), { keepStoredModelKey: true });
+  assert.deepEqual(k.asked, []);
+});
+
 test('cli: a piped value that is not one line never replaces the key on this machine', async () => {
   const k = keys({ draft: { anthropic: 'sk-real' }, typed: '7\n8' });
   await assert.rejects(pickModelKey('anthropic', k.keyPrompt), /one line of printable characters/);

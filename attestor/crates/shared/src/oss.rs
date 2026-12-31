@@ -31,9 +31,14 @@ pub struct OssClient {
     /// request — lets unit tests exercise code paths that traverse
     /// OSS without needing real credentials or network. None in prod.
     test_stub_url: Option<String>,
+    written: std::sync::Mutex<Vec<(String, Vec<u8>)>>,
 }
 
 impl OssClient {
+    pub fn written_in_test(&self) -> Vec<(String, Vec<u8>)> {
+        self.written.lock().unwrap().clone()
+    }
+
     /// Returns `None` when any of the three credential env vars are
     /// missing. Logs a warning — same behaviour as the JS reference.
     /// Optional vars have defaults (`oss-cn-beijing`).
@@ -69,6 +74,7 @@ impl OssClient {
             public_url_base,
             http: reqwest::Client::new(),
             test_stub_url: None,
+            written: Default::default(),
         }))
     }
 
@@ -84,6 +90,7 @@ impl OssClient {
             public_url_base: "https://oss.test".into(),
             http: reqwest::Client::new(),
             test_stub_url: Some("https://oss.test".into()),
+            written: Default::default(),
         })
     }
 
@@ -105,6 +112,7 @@ impl OssClient {
     async fn put(&self, key: &str, content_type: &str, body: Vec<u8>) -> anyhow::Result<String> {
         if let Some(base) = &self.test_stub_url {
             tracing::debug!(%key, bytes = body.len(), %content_type, "oss test stub: skipping HTTP");
+            self.written.lock().unwrap().push((key.to_string(), body));
             return Ok(format!("{}/{}", base.trim_end_matches('/'), key));
         }
         let url = format!("https://{}.{}/{}", self.bucket, self.endpoint_host, key);

@@ -81,9 +81,9 @@ Phase 1  provision        GET /provision（generation、certificate_required）�
                           从未转移过则为 0；§7）
                           然后 scrub SEAL_BOOT_TICKET / SANDBOX_SEAL_KEY / SANDBOX_SEAL_ATTESTATION / API_KEY
                           ↓
-Phase 2  chain bootstrap  WaitForMint(sealId) → agentId
-                          IntelligentDatasOf(agentId) → []IntelligentData
-                          SealedKeysOf(agentId) → map[dataHash][]sealedKey
+Phase 2  chain bootstrap  按 sealId 查 agentId、iData 和它的 sealedKeys、owner、
+                            sealed 和 harness 两份名单：都取自同一个区块
+                            （`internal/chain/view.go`）；Phase 1 还没结束就已开始，见下
                           逐条打开 datakey；内容等 Phase 3 用到时才下载（0G Storage，§5）
                             并解密（`restore.go`；克隆的 `upstream` 记录从不下载：
                              upstream 合并时才读它，不交给任何 restore —— §5）
@@ -98,8 +98,7 @@ Phase 3  framework        Restore (A→B→C 三轮；A 轮不动这个容器磁
                           mgr.Start → PreStart → adapter.RenderSettings → adapter.Start
                             (从版本包 spawn harness，带上 agent doc 和
                              渲染出的环境变量) →
-                          sleep settleDelay（5s）→
-                          seedCurrentSnapshots (phase 2 baseline) →
+                          等 harness 说它能接消息（`GET /readyz`）→
                           watcher.New + Run
                           ↓
 Phase 4  status report    通知 attestor /status 整条流水线成功（level="running"）
@@ -109,9 +108,35 @@ Phase 4  status report    通知 attestor /status 整条流水线成功（level=
                           currentStatus（severity 单点真源）回报给 attestor
 ```
 
-只在 Phase 4 之后才有"agent 在线"。Phase 3 的 phase 1 seed 是
-pre-Start 快照、phase 2 seed 是 framework 启动稳定后的 baseline ——
-这是 watcher 比对的真起点（详见 §4）。
+只在 Phase 4 之后才有"agent 在线"。Phase 3 的 seed 是 watcher 比对的起点（详见 §4）。
+
+**提前开始的事**（`headstart.go`）。Phase 1 等 attestor 的时候，sealed 已经在读链、取模型
+目录，并下载、解开这个容器上次跑的 harness 包；新容器则是名单里最新的那个。这些都不会未经
+核对就使用：
+- 链上读到的内容，要同时满足：不早于最后一次提交所在的区块；owner 与 attestor 这次核对过的
+  相同（回答里的 `owner`）；发问到现在不超过 10 秒。attestor 没有说出 owner 时，只认在它回答
+  之后才发问的。否则重读，最多两分钟，之后这次启动以版本之外的原因结束。还没铸造的 agent 每半秒
+  看一次。此后，落后于这次读取的节点说的 owner 也不算数。
+- 包只有在读到 harness 名单、并且名单里有它之后才运行。
+
+读链分两次问完，用 Multicall3（`0xcA11bde05977b3631167028862bE2a173976CA11`，
+`tryBlockAndAggregate`）；不支持它的节点或链，改为逐个询问。
+
+**数据一起读**（`readahead.go`）：这个磁盘上还没有的文件按需要的先后提前取，0G Storage v2
+同时 16 个，v1 同时 8 个，最多 32 MB 在等。写入和哈希核对照旧逐个进行。新容器在
+`encrypted_storage` 里会被告知 agent 最新版本由哪些文件组成（`files`），一拿到钥匙就开始取，
+最多同时 32 个，这时链还在读（`internal/dataplane/early.go`）。回答里带 `files_ahead: true` 时，
+attestor 在容器起来之前就已经开始读这些文件，用一个流交过来（`POST /agent/files`，`filesahead.go`），
+由 agentSeal 签名去取；每个文件都要对得上自己的哈希，没来的、对不上的去存储读。
+两边都取不到的，照其余文件的办法读。
+这份清单不决定任何事：有哪些文件，以链上为准。新 agent 和它的克隆，
+第一份数据在存储还没有它的时候由 attestor 提供（回答里的 `first_data`，`firstdata.go`）；
+它的根哈希必须与链上写的一致。attestor 给不出来就去存储读，两边轮流问，直到有一边给出来。
+
+**harness 自己说什么时候能接消息。** 在那之前不上报"运行中"。一分钟后它还没说，就带着警告
+上报"运行中"，并继续询问。没有 `/readyz` 的 harness 包，改问它的会话列表
+（`GET /v1/sessions`），它能接消息了才会回答；5 秒内没有答上来，照样上报"运行中"，并再读
+一遍它的各个 role。试运行的 sealed 在上报 5 秒之后才告诉加载器自己起来了。
 
 **绑定在退役框架上的 agent**（LEGACY(framework-migration)）。Phase C 先读 agent 的
 `framework` role 里的名字（`legacy_migration.go`）。没有这个 role、是 `0g-harness`
@@ -273,7 +298,7 @@ sealed/
 
 ### 各包职责一句话
 
-- **chain**：所有 AgenticID 链 view / tx 在这里收口，外面拿不到 `*ethclient.Client`，只能拿语义 API（`WaitForMint` / `IntelligentDatasOf` / `Update` 等）。唯一在别处发出的交易是 0G Storage v1 的 flow 提交，由 `dataplane.Upload` 通过存储 SDK 发出；v2 上传不发交易
+- **chain**：所有 AgenticID 链 view / tx 在这里收口，外面拿不到 `*ethclient.Client`，只能拿语义 API（`Open` / `Look` / `IntelligentDatasOf` / `Update` 等）。唯一在别处发出的交易是 0G Storage v1 的 flow 提交，由 `dataplane.Upload` 通过存储 SDK 发出；v2 上传不发交易
 - **dataplane**：iData 加解密 + 0g-storage 传输；不调用 AgenticID。`UnsealDataKey(sealed, priv) → dataKey`、`Decrypt(ct, key)`、`Encrypt(pt, key)`；`ParseStorage` 读出存储账户的钥匙；`Download(root, location)` 按 §5（0G Storage v1 与 v2）读；`UploadV2` 经 v2 relayer 上传，用存储账户的钥匙签名，每个 blob 上限 90s；v1 的 `Download` 经 `privsep.RootCommand` 跑 `0g-storage-client download`（只在仅 root 可写的 `PATH` 目录中解析；由 `images/harness/Dockerfile` 按 `go.mod` 里钉住的 SDK 版本安装到 `/usr/local/bin`），输出写进仅 root 可访问的临时目录；`Upload` 通过同一 client 的 Go SDK 在进程内上传，并自己提交 0G 存储的 flow 交易（SDK 连 `CHAIN_RPC_URL`），用 sealed 持有的 agent_seal 密钥签名 —— 不起子进程、不写临时文件 —— 每个 blob 上限 90s。上传与 sealed 共用进程，因此没有隔离：SDK 自己起的 goroutine 里一旦 panic，或上传期间内存耗尽，结束的是 sealed（见 `QUIRKS.md`）
 - **framework**：定义 `Framework` 接口（adapter 协议）+ `RuntimeContext` + `RoleSpec{Name, Shape}` + 共享类型如 `StartParams`、`StartResult`。**不依赖具体框架**
 - **settings**：`Doc`（provider / model / thinking / 不透明的 `others` 段 / 版本选择）是 owner 的 document，也是唯一被持久化的那一半；`Resolved` 再加上平台在 Start 时算出来的部分 —— endpoint、输出预算、模型吃不吃 reasoning bound —— 哪儿都不存，因为存下来的副本会过期、然后跟算出来的值打架（`settings.go:10-15`）
@@ -495,8 +520,8 @@ pushManifest(role, plaintext, dataKey, oldChainEntry):
 
 agent 写哪种存储由 `/provision` 决定，每次启动都给一遍。答复里有 `encrypted_storage`
 就用 v2，内容是 `{"version": 1, "relayer", "chain_id", "payouts", "write": {"account",
-"key", "max_bytes", "held_bytes"}, "read": [{"account", "key"}]}`，用容器密钥加密；没有
-就用 v1。sealed 不再问别处，自己也没有开关。钥匙是 attestor 为这个 agent 和它的存储账户
+"key", "max_bytes", "held_bytes"}, "read": [{"account", "key"}], "files": [{"account", "hash", "size"}]}`
+（`files` 只给新容器），用容器密钥加密；没有就用 v1。sealed 不再问别处，自己也没有开关。钥匙是 attestor 为这个 agent 和它的存储账户
 生成的：`write` 能上传和读，`read` 里的只能读，都不能公开文件、不能删除。agentSeal 不为
 存储账户签任何东西，签名 socket 会拒绝（`internal/proxy/signrules.go`）。
 

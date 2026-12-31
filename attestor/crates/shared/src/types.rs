@@ -234,6 +234,14 @@ pub struct DeployRequest {
     /// boot. Signed with the rest (`CanonicalDeploy`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub await_credentials: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub await_storage_card: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AwaitedFromOwner {
+    pub credentials_until: Option<DateTime<Utc>>,
+    pub storage_card_until: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -830,6 +838,7 @@ mod tests {
             image: None,
             sandbox_envelope: Some(env),
             await_credentials: false,
+            await_storage_card: false,
         };
         let out = format!("{job:?}");
         assert!(
@@ -851,6 +860,7 @@ mod tests {
                 image: None,
                 sandbox_envelope: None,
                 await_credentials: false,
+                await_storage_card: false,
             },
             JobPayload::SandboxStart {
                 seal_id: seal,
@@ -1043,6 +1053,7 @@ mod tests {
                     image: None,
                     sandbox_envelope: Some(env.clone()),
                     await_credentials: false,
+                    await_storage_card: false,
                 },
                 None,
             ),
@@ -1562,6 +1573,12 @@ pub struct ProvisionResponse {
     pub lost: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_word: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<Address>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub first_data: Vec<B256>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub files_ahead: bool,
     /// ECIES-encrypted `{"token":"<64 lowercase hex>"}`: the opaque per-boot
     /// status token. The attestor stores only its SHA-256.
     pub encrypted_status_binding: Bytes,
@@ -1707,13 +1724,11 @@ pub struct AgentSealKeyPair {
     pub priv_key: [u8; 32],
 }
 
-// ── Storage upload result ───────────────────────────────────────────────
-#[derive(Debug, Clone)]
-pub struct StorageUploadResult {
-    pub root_hash: B256,
-    pub submit_tx_hash: TxHash,
-    pub size: u64,
-    pub indexer: String,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryCall {
+    pub to: Address,
+    pub value: U256,
+    pub input: Bytes,
 }
 
 // ── Chain: mint params + receipt ────────────────────────────────────────
@@ -1863,6 +1878,8 @@ pub enum JobPayload {
         /// created (`DeployRequest::await_credentials`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         await_credentials: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        await_storage_card: bool,
     },
     /// Resume a previously stopped sandbox. Worker calls
     /// `SandboxClient::start(seal_id, envelope)` which relays to

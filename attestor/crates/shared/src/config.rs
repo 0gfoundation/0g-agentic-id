@@ -275,6 +275,25 @@ pub struct Config {
     pub agent_dashboard_path: String,
 }
 
+const STORAGE_FLOWS: [(u64, Address); 2] = [
+    (16602, alloy::primitives::address!("22e03a6a89b950f1c82ec5e74f8eca321a105296")),
+    (16661, alloy::primitives::address!("62d4144db0f0a6fbbaeb6296c785c71b3d57c526")),
+];
+
+pub fn storage_flow_addr(chain_id: u64) -> anyhow::Result<Option<Address>> {
+    storage_flow(chain_id, std::env::var("ATTESTOR_STORAGE_FLOW_ADDR").ok().as_deref())
+}
+
+fn storage_flow(chain_id: u64, named: Option<&str>) -> anyhow::Result<Option<Address>> {
+    match named.map(str::trim) {
+        Some(named) if !named.is_empty() => named
+            .parse()
+            .map(Some)
+            .map_err(|e| anyhow::anyhow!("ATTESTOR_STORAGE_FLOW_ADDR: {e}")),
+        _ => Ok(STORAGE_FLOWS.iter().find(|(id, _)| *id == chain_id).map(|(_, flow)| *flow)),
+    }
+}
+
 impl Config {
     /// Supported framework names only — the deploy edge validates the
     /// binding's name against this (images are the SDK's concern at signing).
@@ -732,6 +751,24 @@ fn parse_framework_entries(raw: Option<String>) -> Vec<Framework> {
         }]
     } else {
         parsed
+    }
+}
+
+#[cfg(test)]
+mod storage_flow_tests {
+    use super::*;
+
+    #[test]
+    fn each_network_pays_its_own_contract_unless_another_is_named() {
+        let of = |chain, named| storage_flow(chain, named).unwrap().map(|a| format!("{a:#x}"));
+        let testnet = Some("0x22e03a6a89b950f1c82ec5e74f8eca321a105296".to_string());
+        assert_eq!(of(16602, None), testnet);
+        assert_eq!(of(16602, Some("  ")), testnet);
+        assert_eq!(of(16661, None).as_deref(), Some("0x62d4144db0f0a6fbbaeb6296c785c71b3d57c526"));
+        assert_eq!(of(31337, None), None);
+        let other = "0x00000000000000000000000000000000000000aa";
+        assert_eq!(of(16661, Some(other)).as_deref(), Some(other));
+        assert!(storage_flow(16661, Some("the flow")).is_err());
     }
 }
 

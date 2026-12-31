@@ -16,6 +16,7 @@ use alloy::rpc::types::Filter;
 use alloy::sol_types::SolEvent;
 use alloy::transports::http::{Client, Http};
 use attestor_shared::{
+    agent_card::is_the_attestors_card,
     chain::AgenticID,
     commits::{is_on_v2, version_of},
     repo::{load_checkpoint, save_checkpoint},
@@ -817,7 +818,8 @@ impl Watcher {
         };
 
         let uri = ev.newURI.clone();
-        if d.agent_uri != uri {
+        let is_still_to_come = d.agent_uri.is_empty() && is_the_attestors_card(&uri, d.seal_id);
+        if d.agent_uri != uri && !is_still_to_come {
             let agent_card = if !uri.is_empty() {
                 match self.http.get(&uri).send().await {
                     Ok(resp) => resp

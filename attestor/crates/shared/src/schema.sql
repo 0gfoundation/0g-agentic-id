@@ -329,6 +329,7 @@ ALTER TABLE container_status_bindings ADD COLUMN IF NOT EXISTS served_settings_d
 ALTER TABLE container_status_bindings ADD COLUMN IF NOT EXISTS closed_hash BYTEA;
 ALTER TABLE container_status_bindings ADD COLUMN IF NOT EXISTS closed_at TIMESTAMPTZ;
 ALTER TABLE container_status_bindings ADD COLUMN IF NOT EXISTS closed_ticket BYTEA;
+ALTER TABLE container_status_bindings ADD COLUMN IF NOT EXISTS own_closed_at TIMESTAMPTZ;
 ALTER TABLE container_status_bindings ADD COLUMN IF NOT EXISTS over_hash BYTEA;
 ALTER TABLE container_status_bindings ADD COLUMN IF NOT EXISTS saving_hash BYTEA;
 ALTER TABLE container_status_bindings ADD COLUMN IF NOT EXISTS ran_hash BYTEA;
@@ -653,3 +654,21 @@ CREATE TABLE IF NOT EXISTS storage_guests (
     expires_at bigint not null, month_micros bigint not null,
     primary key (account_id, seal_id)
 );
+
+CREATE TABLE IF NOT EXISTS first_data (
+    root       BYTEA PRIMARY KEY,
+    seal_id    BYTEA NOT NULL REFERENCES deployments(seal_id) ON DELETE CASCADE,
+    content    BYTEA NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    next_try   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    tries      INT NOT NULL DEFAULT 0,
+    last_error TEXT,
+    sent_at    TIMESTAMPTZ,
+    tx_hash    BYTEA,
+    stored_at  TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS first_data_of ON first_data (seal_id);
+CREATE INDEX IF NOT EXISTS first_data_due ON first_data (next_try) WHERE stored_at IS NULL;
+CREATE INDEX IF NOT EXISTS first_data_stored ON first_data (stored_at) WHERE stored_at IS NOT NULL;
+ALTER TABLE deployments ADD COLUMN IF NOT EXISTS credentials_awaited_until TIMESTAMPTZ;
+ALTER TABLE deployments ADD COLUMN IF NOT EXISTS storage_card_awaited_until TIMESTAMPTZ;

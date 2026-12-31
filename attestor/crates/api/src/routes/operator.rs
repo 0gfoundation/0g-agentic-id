@@ -589,6 +589,7 @@ mod tests {
             sandbox_grantee: None,
             storage: Arc::new(attestor_shared::agent_storage::NoStorage),
             commits: attestor_shared::commits::InMemoryCommitStore::new(),
+            first_data: attestor_shared::first_data::InMemoryFirstData::new(),
             jobs: jobs.clone(),
             events: Arc::new(InMemoryEventBus::new()),
         };
@@ -1753,6 +1754,7 @@ mod tests {
             i_data,
             sandbox_envelope: None,
             await_credentials: false,
+            await_storage_card: false,
         };
         let response = super::super::deploy::handle(State(s.state.clone()), Json(request))
             .await

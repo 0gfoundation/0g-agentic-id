@@ -26,6 +26,7 @@ pub const AT_ONCE: usize = 32;
 pub const TIMES_THE_USUAL: u128 = 3;
 pub const MOST_OPEN: usize = 16;
 pub const MOST_OPEN_SAVES: usize = 12;
+pub const MOST_OPEN_ENTRIES: usize = 8;
 pub const ROOM_WAIT: Duration = Duration::from_secs(5 * 60);
 const LOOK_FOR_ROOM: Duration = Duration::from_secs(2);
 const BETWEEN_TWO_LOOKS: Duration = Duration::from_secs(2 * 60);
@@ -212,20 +213,34 @@ where
         self.address
     }
 
-    pub async fn send(&self, what: &'static str, tx: TransactionRequest) -> anyhow::Result<TxHash> {
-        let until = tokio::time::Instant::now() + ROOM_WAIT;
-        let mut full = self.ledger().await?.open.len() >= MOST_OPEN;
-        while full && tokio::time::Instant::now() < until {
-            tokio::time::sleep(LOOK_FOR_ROOM).await;
-            full = self.ledger().await.map_or(true, |l| l.open.len() >= MOST_OPEN);
-        }
+    pub async fn send_beside(
+        &self,
+        what: &'static str,
+        tx: TransactionRequest,
+        most_open: usize,
+    ) -> anyhow::Result<TxHash> {
         let sent = self
             .lock
             .hold(self.address.as_slice(), what, SUBMIT_TIMEOUT, || {
-                self.send_next(what, tx, MOST_OPEN)
+                self.send_next(what, tx, most_open)
             })
             .await?;
         Ok(sent?)
+    }
+
+    pub async fn send(&self, what: &'static str, tx: TransactionRequest) -> anyhow::Result<TxHash> {
+        let until = tokio::time::Instant::now() + ROOM_WAIT;
+        let mut full = self.book.open().await?.len() >= MOST_OPEN;
+        loop {
+            while full && tokio::time::Instant::now() < until {
+                tokio::time::sleep(LOOK_FOR_ROOM).await;
+                full = self.ledger().await.map_or(true, |l| l.open.len() >= MOST_OPEN);
+            }
+            match self.send_beside(what, tx.clone(), MOST_OPEN).await {
+                Err(error) if error.is::<NoRoom>() && tokio::time::Instant::now() < until => full = true,
+                sent => return sent,
+            }
+        }
     }
 
     pub async fn is_out(&self, what: &str, tx: &TransactionRequest) -> anyhow::Result<Option<(TxHash, u128)>> {
@@ -271,12 +286,11 @@ where
     }
 
     async fn ledger(&self) -> anyhow::Result<Ledger> {
-        let mined = self.provider.get_transaction_count(self.address).await?;
-        let given = self
-            .provider
-            .get_transaction_count(self.address)
-            .pending()
-            .await?;
+        let (mined, given) = tokio::join!(
+            async { self.provider.get_transaction_count(self.address).await },
+            async { self.provider.get_transaction_count(self.address).pending().await },
+        );
+        let (mined, given) = (mined?, given?);
         let mut open = self.book.known(mined).await?;
         let mined = open
             .iter()
@@ -694,7 +708,7 @@ enum Raised {
 }
 
 fn cost_of(tx: &TransactionRequest, price: Price) -> U256 {
-    U256::from(price.1) * U256::from(tx.gas.unwrap_or_default())
+    U256::from(price.1) * U256::from(tx.gas.unwrap_or_default()) + tx.value.unwrap_or_default()
 }
 
 fn first_argument(tx: &TransactionRequest) -> Option<U256> {

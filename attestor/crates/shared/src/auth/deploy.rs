@@ -26,6 +26,8 @@ pub struct CanonicalDeploy {
     /// See `DeployRequest::await_credentials`; absent means false.
     #[serde(default)]
     pub await_credentials: bool,
+    #[serde(default)]
+    pub await_storage_card: bool,
 }
 
 impl Canonical for CanonicalDeploy {
@@ -75,6 +77,9 @@ pub fn verify_deploy_signature(
     }
     if canon.await_credentials != req.await_credentials {
         anyhow::bail!("owner envelope: await_credentials mismatch");
+    }
+    if canon.await_storage_card != req.await_storage_card {
+        anyhow::bail!("owner envelope: await_storage_card mismatch");
     }
     Ok(())
 }
@@ -147,6 +152,7 @@ mod tests {
                 wallet_signature: Bytes::new(),
             }),
             await_credentials: await_credentials.unwrap_or(false),
+            await_storage_card: false,
         }
     }
 
@@ -244,6 +250,7 @@ mod tests {
                 wallet_signature: Bytes::new(),
             }),
             await_credentials: false,
+            await_storage_card: false,
         };
         let err = verify_deploy_signature(&req, crypto().as_ref()).unwrap_err();
         assert!(
@@ -283,6 +290,7 @@ mod tests {
                 wallet_signature: Bytes::new(),
             }),
             await_credentials: false,
+            await_storage_card: false,
         };
         let err = verify_deploy_signature(&req, crypto().as_ref()).unwrap_err();
         assert!(err.to_string().contains("domain"), "got: {err}");

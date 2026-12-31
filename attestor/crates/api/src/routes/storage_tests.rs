@@ -9,10 +9,11 @@ use alloy::signers::local::PrivateKeySigner;
 use alloy::signers::SignerSync;
 use attestor_shared::agent_storage::mocks::{MockAgentStorage, StorageCall};
 use attestor_shared::agent_storage::{
-    AgentStorage, CardStanding, Offer, StorageError, StorageView, Whose,
+    AgentStorage, CardStanding, FileAhead, FileToRead, Offer, StorageAccess, StorageError,
+    StorageView, StoredFile, Whose,
 };
 use attestor_shared::auth::delegation::{route, DelegationWire, SESSION_PRESET};
-use attestor_shared::auth::status::BootAuthorization;
+use attestor_shared::auth::status::{binding_hash, BootAuthorization};
 use attestor_shared::auth::storage::{storage_message, StorageAct};
 use attestor_shared::broker_mocks::{
     account_way, BrokerCall, MockBroker, MockProviders, BROKER_APP, BROKER_SIGNER,
@@ -192,6 +193,7 @@ fn make_setup(storage: Arc<dyn AgentStorage>) -> Setup {
         sandbox_grantee: None,
         storage: storage.clone(),
         commits: attestor_shared::commits::InMemoryCommitStore::new(),
+        first_data: attestor_shared::first_data::InMemoryFirstData::new(),
     };
     Setup {
         state,
@@ -1609,4 +1611,143 @@ async fn without_storage_from_0g_accounts_the_operator_cannot_bind_an_address() 
     let (status, body) = post_notices(&state, &admin, &notices_document(MAILBOX, None)).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     assert_eq!(body["error"]["code"], "storage_off", "{body}");
+}
+
+fn with_a_file(hash: B256) -> StorageAccess {
+    StorageAccess {
+        version: 1,
+        relayer: "https://storage.test".into(),
+        chain_id: 1,
+        payouts: "0x".into(),
+        write: None,
+        read: vec![],
+        files: vec![FileToRead {
+            account: "one".into(),
+            hash,
+            size: 12,
+        }],
+    }
+}
+
+async fn asked_after_a_moment(storage: &MockAgentStorage, from: usize) -> Vec<StorageCall> {
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    storage.calls().split_off(from)
+}
+
+#[tokio::test]
+async fn the_files_are_read_while_the_sandbox_is_made() {
+    let hash = B256::repeat_byte(3);
+    for (route, action) in [
+        ("/reset", "create"),
+        ("/start", "create"),
+        ("/start", "start"),
+    ] {
+        for known in [true, false] {
+            let storage = MockAgentStorage::new();
+            if known {
+                *storage.boot.lock().unwrap() = Some(with_a_file(hash));
+            } else {
+                storage.refuse("for_boot", StorageError::Busy);
+            }
+            let s = make_setup(storage.clone());
+            seed_boot(&s);
+            let resource = if action == "create" { "" } else { "sb-1" };
+            let request = lifecycle_body(s.seal_id, &s.owner, action, resource, None);
+            let (status, body) =
+                call(&s.state, Method::POST, route, Some(request), HeaderMap::new()).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{route} {action}: {body}");
+            let owner = s.owner.address();
+            let mut wanted = Vec::new();
+            if action == "create" {
+                wanted.push(StorageCall::ForBoot(s.seal_id, owner));
+                if known {
+                    wanted.push(StorageCall::ReadAhead(s.seal_id, vec![hash]));
+                }
+            }
+            assert_eq!(
+                asked_after_a_moment(&storage, 1).await,
+                wanted,
+                "{route} {action}, known: {known}"
+            );
+        }
+    }
+}
+
+const BOOT: &str = "b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0";
+
+fn asks_for_files(seal: SealId, signer: &PrivateKeySigner, boot: &str) -> String {
+    let text = attestor_shared::auth::files::canonical_message(seal, boot);
+    let digest = alloy::primitives::keccak256(text.as_bytes());
+    let signature: Vec<u8> = signer.sign_hash_sync(&digest).unwrap().into();
+    serde_json::json!({
+        "seal_id": seal,
+        "status_binding": boot,
+        "agent_seal_signature": format!("0x{}", hex::encode(signature)),
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn the_running_boot_gets_the_files_and_nobody_else() {
+    let storage = MockAgentStorage::new();
+    let s = make_setup(storage.clone());
+    let (agent, stranger) = (PrivateKeySigner::random(), PrivateKeySigner::random());
+    let seal = s.seal_id;
+    s.repo.by_seal.lock().unwrap().get_mut(&seal).unwrap().agent_seal_addr = agent.address();
+    s.repo
+        .status_bindings
+        .lock()
+        .unwrap()
+        .insert(seal, binding_hash(BOOT));
+    let ahead = |n: u8, content: &'static [u8]| FileAhead {
+        account: format!("account-{n}"),
+        hash: B256::repeat_byte(n),
+        file: StoredFile {
+            bytes: content.into(),
+            chunk_size: 1 << 20,
+        },
+    };
+    let files = vec![ahead(1, b"sealed\nbytes"), ahead(2, b"")];
+    storage.ahead.lock().unwrap().insert(seal, files);
+    let other_boot = "a0".repeat(32);
+    let unknown = B256::repeat_byte(9);
+    for (request, status) in [
+        (asks_for_files(seal, &stranger, BOOT), StatusCode::UNAUTHORIZED),
+        (asks_for_files(seal, &agent, &other_boot), StatusCode::FORBIDDEN),
+        (asks_for_files(seal, &agent, "a boot"), StatusCode::BAD_REQUEST),
+        (asks_for_files(unknown, &agent, BOOT), StatusCode::NOT_FOUND),
+    ] {
+        let (said, body) =
+            call(&s.state, Method::POST, "/agent/files", Some(request), HeaderMap::new()).await;
+        assert_eq!(said, status, "{body}");
+    }
+    assert!(storage.calls().is_empty());
+
+    let request = Request::post("/agent/files")
+        .header("content-type", "application/json")
+        .body(Body::from(asks_for_files(seal, &agent, BOOT)))
+        .unwrap();
+    let response = router(s.state.clone()).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "application/octet-stream");
+    assert_eq!(response.headers()["x-accel-buffering"], "no");
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let head = |n: &str, size: usize| {
+        format!(
+            r#"{{"account":"account-{}","chunk_size":1048576,"hash":"0x{}","size":{size}}}"#,
+            n.trim_start_matches('0'),
+            n.repeat(32)
+        )
+    };
+    assert_eq!(
+        String::from_utf8(body.to_vec()).unwrap(),
+        format!("{}\nsealed\nbytes{}\n", head("01", 12), head("02", 0))
+    );
+
+    let again = asks_for_files(seal, &agent, BOOT);
+    let (status, _) =
+        call(&s.state, Method::POST, "/agent/files", Some(again), HeaderMap::new()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "nothing was read ahead");
 }

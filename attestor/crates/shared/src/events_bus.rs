@@ -85,17 +85,71 @@ impl EventBus for PostgresEventBus {
     }
 
     async fn subscribe(&self, seal_id: SealId) -> anyhow::Result<EventSubscription> {
-        let mut rx = self.tx.subscribe();
-        let (mpsc_tx, mpsc_rx) = mpsc::channel(SUBSCRIBER_CAP);
-        tokio::spawn(async move {
-            while let Ok(event) = rx.recv().await {
-                if event.seal_id() == seal_id {
-                    if mpsc_tx.send(event).await.is_err() {
-                        break;
-                    }
+        let (to, listener) = mpsc::channel(SUBSCRIBER_CAP);
+        tokio::spawn(forward(self.tx.subscribe(), to, seal_id));
+        Ok(listener)
+    }
+}
+
+async fn forward(
+    mut from: broadcast::Receiver<WsEvent>,
+    to: mpsc::Sender<WsEvent>,
+    seal_id: SealId,
+) {
+    loop {
+        let event = tokio::select! {
+            _ = to.closed() => return,
+            event = from.recv() => event,
+        };
+        match event {
+            Ok(event) if event.seal_id() == seal_id => {
+                if to.send(event).await.is_err() {
+                    return;
                 }
             }
-        });
-        Ok(mpsc_rx)
+            Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+            Err(broadcast::error::RecvError::Closed) => return,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn running(seal: u8) -> WsEvent {
+        WsEvent::ContainerRunning {
+            seal_id: SealId::from([seal; 32]),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_listener_that_left_is_forgotten_without_an_event() {
+        let (tx, _) = broadcast::channel(4);
+        let (to, listener) = mpsc::channel(4);
+        let task = tokio::spawn(forward(tx.subscribe(), to, SealId::from([1; 32])));
+        drop(listener);
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the task ends")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn events_that_were_missed_do_not_end_the_listening() {
+        let (tx, _) = broadcast::channel(2);
+        let from = tx.subscribe();
+        for _ in 0..5 {
+            tx.send(running(2)).unwrap();
+        }
+        tx.send(running(1)).unwrap();
+        let (to, mut listener) = mpsc::channel(4);
+        tokio::spawn(forward(from, to, SealId::from([1; 32])));
+        let event = tokio::time::timeout(Duration::from_secs(5), listener.recv())
+            .await
+            .expect("an event comes")
+            .unwrap();
+        assert_eq!(event.seal_id(), SealId::from([1; 32]));
     }
 }

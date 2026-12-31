@@ -49,9 +49,6 @@ const AgenticIDABI = `[
 // RPC rejects spans larger than 1000 with "query set is too large".
 const transferScanChunk = 1000
 
-// mintPollEvery is the polling interval for waitForMint.
-const mintPollEvery = 5 * time.Second
-
 // IntelligentData mirrors the on-chain struct returned by intelligentDatasOf.
 type IntelligentData struct {
 	DataDescription string
@@ -72,7 +69,6 @@ type Client struct {
 	contract common.Address
 	chainID  *big.Int
 	floor    atomic.Uint64
-	patient  atomic.Bool
 
 	mu   sync.Mutex
 	seen map[string][32]byte
@@ -88,17 +84,12 @@ type mayLand struct{ error }
 func (mayLand) Is(target error) bool { return target == ErrMayLand }
 func (m mayLand) Unwrap() error      { return m.error }
 
-const (
-	readTries  = 4
-	patientFor = 60
-)
+const readTries = 4
 
 var (
 	ReadPause = time.Second
 	oneCall   = time.Minute
 )
-
-func (c *Client) BePatient(on bool) { c.patient.Store(on) }
 
 func (c *Client) NotBefore(block uint64) {
 	for {
@@ -110,24 +101,6 @@ func (c *Client) NotBefore(block uint64) {
 }
 
 func (c *Client) Floor() uint64 { return c.floor.Load() }
-
-func (c *Client) WaitForFloor(ctx context.Context) error {
-	for told := false; ; {
-		head, err := c.eth.BlockNumber(ctx)
-		if err == nil && head >= c.floor.Load() {
-			return nil
-		}
-		if !told {
-			told = true
-			logger.Logf("waiting for the chain node: it is at block %d (%v), and the agent's last save is in block %d", head, err, c.floor.Load())
-		}
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("%w: at block %d, and the agent's last save is in block %d", ErrBehind, head, c.floor.Load())
-		case <-time.After(ReadPause):
-		}
-	}
-}
 
 func (c *Client) note(agentID, block *big.Int, entries []IntelligentData) {
 	all := make([]byte, 0, 32*len(entries))
@@ -149,11 +122,7 @@ func (c *Client) note(agentID, block *big.Int, entries []IntelligentData) {
 
 func (c *Client) atHead(ctx context.Context, read func(block *big.Int) error) error {
 	var err error
-	tries := readTries
-	if c.patient.Load() {
-		tries = patientFor
-	}
-	for i := range tries {
+	for i := range readTries {
 		if i > 0 {
 			select {
 			case <-ctx.Done():
@@ -175,20 +144,6 @@ func (c *Client) atHead(ctx context.Context, read func(block *big.Int) error) er
 		}
 	}
 	return err
-}
-
-func DialPatiently(ctx context.Context, rpcURL, contractHex string) (c *Client, err error) {
-	for range patientFor {
-		if c, err = Dial(ctx, rpcURL, contractHex); err == nil {
-			return c, nil
-		}
-		select {
-		case <-ctx.Done():
-			return nil, err
-		case <-time.After(ReadPause):
-		}
-	}
-	return nil, err
 }
 
 // Dial connects to rpcURL and binds the AgenticID ABI at contractHex.
@@ -230,27 +185,6 @@ func (c *Client) ContractAddr() common.Address { return c.contract }
 func (c *Client) Close() {
 	if c.eth != nil {
 		c.eth.Close()
-	}
-}
-
-// WaitForMint polls getAgentIdBySealId(sealId) until non-zero or ctx is done.
-// Returns the minted agentId.
-func (c *Client) WaitForMint(ctx context.Context, sealID32 [32]byte) (*big.Int, error) {
-	if id, err := c.GetAgentIdBySealId(ctx, sealID32); err == nil && id.Sign() > 0 {
-		return id, nil
-	}
-	logger.Logf("waiting for mint (poll every %s)...", mintPollEvery)
-	ticker := time.NewTicker(mintPollEvery)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-ticker.C:
-		}
-		if id, err := c.GetAgentIdBySealId(ctx, sealID32); err == nil && id.Sign() > 0 {
-			return id, nil
-		}
 	}
 }
 
@@ -302,17 +236,48 @@ func (c *Client) IntelligentDatasOfAt(ctx context.Context, agentID, block *big.I
 	return arr, nil
 }
 
-// OwnerOf returns the ERC-721 NFT owner of agentID.
+// OwnerOf returns the ERC-721 NFT owner of agentID, never from a block before
+// the one NotBefore names.
 func (c *Client) OwnerOf(ctx context.Context, agentID *big.Int) (common.Address, error) {
-	return c.ownerAt(ctx, agentID, nil)
+	data, err := c.abi.Pack("ownerOf", agentID)
+	if err != nil {
+		return common.Address{}, err
+	}
+	for try := 1; ; try++ {
+		owner, err := c.ownerNow(ctx, agentID, data)
+		if !errors.Is(err, ErrBehind) || try == readTries {
+			return owner, err
+		}
+		select {
+		case <-ctx.Done():
+			return owner, err
+		case <-time.After(ReadPause):
+		}
+	}
 }
 
-func (c *Client) OwnerAtHead(ctx context.Context, agentID *big.Int) (owner common.Address, err error) {
-	err = c.atHead(ctx, func(block *big.Int) (err error) {
-		owner, err = c.ownerAt(ctx, agentID, block)
-		return err
-	})
-	return owner, err
+func (c *Client) ownerNow(ctx context.Context, agentID *big.Int, data []byte) (common.Address, error) {
+	floor := c.floor.Load()
+	behind := func(block uint64) error {
+		return fmt.Errorf("%w: at block %d, and the agent was read at block %d", ErrBehind, block, floor)
+	}
+	if block, replies, err := c.askAtOnce(ctx, []question{{Target: c.contract, CallData: data}}); err == nil && replies[0].Success {
+		if block < floor {
+			return common.Address{}, behind(block)
+		}
+		return addressIn(replies[0].ReturnData, "ownerOf")
+	}
+	if floor == 0 {
+		return c.ownerAt(ctx, agentID, nil)
+	}
+	head, err := c.eth.BlockNumber(ctx)
+	if err != nil {
+		return common.Address{}, fmt.Errorf("block number: %w", err)
+	}
+	if head < floor {
+		return common.Address{}, behind(head)
+	}
+	return c.ownerAt(ctx, agentID, new(big.Int).SetUint64(head))
 }
 
 func (c *Client) ownerAt(ctx context.Context, agentID, block *big.Int) (common.Address, error) {

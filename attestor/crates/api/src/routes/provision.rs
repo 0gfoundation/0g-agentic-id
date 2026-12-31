@@ -27,8 +27,9 @@
 
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
+use attestor_shared::agent_storage::StorageAccess;
 use attestor_shared::auth::status::{self, ServedSettings};
-use attestor_shared::commits::Loss;
+use attestor_shared::commits::{Loss, LAST_SAVE_WITHIN_SECS, OWN_LAST_SAVE_WITHIN_SECS};
 use attestor_shared::{
     hybrid_kem, image_attestation, ContainerRecord, ProvisionRequest, ProvisionResponse, SealId, WsEvent,
 };
@@ -202,60 +203,67 @@ async fn provision(
 
     // Owner-authorized boot: generation, ticket, a strictly newer attempt,
     // the persisted sandbox and the live on-chain owner.
-    let d = state
-        .deployments
-        .get(req.seal_id)
-        .await?
-        .ok_or_else(|| ApiError::forbidden("no authorized boot; reset required"))?;
-    let auth = state
-        .deployments
-        .boot_authorization(req.seal_id)
-        .await?
-        .filter(|a| a.enabled)
-        .ok_or_else(|| ApiError::forbidden("no authorized boot; reset required"))?;
-    if auth.generation != claim.generation
-        || auth.ticket_hash != claim.ticket_hash
-        || auth.started_at >= claim.started_at
-    {
-        return Err(ApiError::forbidden("stale or unauthorized boot"));
-    }
-    if d.sandbox_id.as_deref().unwrap_or("").is_empty()
-        || matches!(
-            d.container_stage,
-            attestor_shared::StageStatus::Stopped { .. }
-        )
-        || auth.sandbox_id.is_none()
-        || auth.sandbox_id != d.sandbox_id
-    {
-        return Err(ApiError::conflict(
-            "authorized sandbox ID is not persisted yet",
+    let laps = attestor_shared::laps::Laps::begin();
+    let (d, auth) = authorized_boot(state, req.seal_id, &claim).await?;
+    laps.lap("boot");
+    let image_hash = match (&certificate, &d.container_record) {
+        (_, Some(record)) => Some(record.image_hash),
+        (Some(certificate), None) => Some(certificate.image_hash),
+        (None, None) => None,
+    };
+    let sandbox_id = d.sandbox_id.as_deref().unwrap_or_default();
+    let wants_pq_root = state.cfg.pq_keys_enabled && req.kem_key().is_some();
+    let checked_at = tokio::time::Instant::now();
+    let (live_owner, operator, identity, image, listed, commits, seal_kp, pq_root, ahead) = tokio::join!(
+        laps.beside("owner", attestor_shared::auth::operator::live_owner(state.chain.as_ref(), &d)),
+        laps.beside("operator", async {
+            match auth.operator {
+                Some(_) => attestor_shared::auth::operator::validate_boot_operator(
+                    state.chain.as_ref(),
+                    state.crypto.as_ref(),
+                    state.deployments.as_ref(),
+                    state.cfg.chain_id,
+                    state.cfg.agentic_id_addr,
+                    &d,
+                    &auth,
+                )
+                .await
+                .map(|_| ())
+                .map_err(super::lifecycle_auth::boot_authorization_error),
+                None => Ok(()),
+            }
+        }),
+        laps.beside("provider", state.sandbox.authenticated_service_identity(sandbox_id)),
+        laps.beside("image", async {
+            match image_hash {
+                Some(hash) => allowed_image(state, hash).await,
+                None => Ok(false),
+            }
+        }),
+        laps.beside("sealed", async {
+            match req.sealed_hash {
+                Some(sealed) => is_listed_sealed(state, sealed).await,
+                None => Ok(false),
+            }
+        }),
+        laps.beside("may-save", state.chain.attestor_may_update()),
+        laps.beside("seal-key", state.crypto.derive_agent_seal(req.seal_id)),
+        laps.beside("pq-root", async {
+            match wants_pq_root {
+                true => state.crypto.derive_pq_root(req.seal_id).await.map(Some),
+                false => Ok(None),
+            }
+        }),
+        laps.beside("storage", storage_ahead(state, &d, &auth)),
+    );
+    laps.lap("checks");
+    let owner = live_owner?;
+    if d.agent_id.is_some() && auth.owner != Some(owner) {
+        return Err(ApiError::forbidden(
+            "boot authorization belongs to a previous owner",
         ));
     }
-    let owner = match d.agent_id {
-        Some(agent) => {
-            let owner = state.chain.owner_of(agent).await?;
-            if auth.owner != Some(owner) {
-                return Err(ApiError::forbidden(
-                    "boot authorization belongs to a previous owner",
-                ));
-            }
-            owner
-        }
-        None => d.owner,
-    };
-    if auth.operator.is_some() {
-        attestor_shared::auth::operator::validate_boot_operator(
-            state.chain.as_ref(),
-            state.crypto.as_ref(),
-            state.deployments.as_ref(),
-            state.cfg.chain_id,
-            state.cfg.agentic_id_addr,
-            &d,
-            &auth,
-        )
-        .await
-        .map_err(super::lifecycle_auth::boot_authorization_error)?;
-    }
+    operator?;
     if matches!(d.storage_stage, attestor_shared::StageStatus::Failed { .. })
         || matches!(d.mint_stage, attestor_shared::StageStatus::Failed { .. })
     {
@@ -278,12 +286,7 @@ async fn provision(
         (None, None) => return Err(ApiError::conflict("certificate_required")),
     };
 
-    let sandbox_id = d.sandbox_id.as_deref().unwrap_or_default();
-    let identity = match state
-        .sandbox
-        .authenticated_service_identity(sandbox_id)
-        .await
-    {
+    let identity = match identity {
         Ok(Some(identity)) if identity.expires_at > Utc::now().timestamp() => identity,
         Ok(_) => {
             return Err(ApiError::unavailable(
@@ -339,7 +342,7 @@ async fn provision(
                     "certificate issued outside its boot ticket window",
                 ));
             }
-            if !allowed_image(state, certificate.image_hash).await? {
+            if !image.clone()? {
                 // Permanent: the image is baked into the container.
                 return Err(ApiError::unauthorized(
                     "image_hash not in validFrameworkHashes",
@@ -362,20 +365,7 @@ async fn provision(
     // list. A claim without one comes from an image without the loader.
     if let Some(sealed) = req.sealed_hash {
         // A chain that cannot be read is a 503, which sealed retries.
-        let registry = state
-            .chain
-            .trust_registry()
-            .await
-            .map_err(|e| ApiError::unavailable(format!("trust registry lookup failed: {e}")))?;
-        let listed = state
-            .chain
-            .is_listed(
-                registry,
-                attestor_shared::chain::trust_kind("sealed"),
-                sealed,
-            )
-            .await
-            .map_err(|e| ApiError::unavailable(format!("sealed list lookup failed: {e}")))?;
+        let listed = listed?;
         if !listed {
             let reason = format!(
                 "sealed 0x{} is not on the trust registry's sealed list; the container moves to the newest listed version",
@@ -404,22 +394,26 @@ async fn provision(
                 "provider instance no longer trusted; reset required",
             ));
         }
-        if !allowed_image(state, record.image_hash).await? {
+        if !image? {
             return Err(ApiError::unauthorized(
                 "recorded image_hash not in validFrameworkHashes: the image was retired; reset required",
             ));
         }
     }
 
-    let commits = state
-        .chain
-        .attestor_may_update()
-        .await
-        .map_err(|e| ApiError::unavailable(format!("AgenticID could not be asked: {e}")))?;
+    let commits =
+        commits.map_err(|e| ApiError::unavailable(format!("AgenticID could not be asked: {e}")))?;
     if !commits {
         refuse_an_agent_on_v2(state, &d).await?;
     }
-    wait_for_saves(state, req.seal_id, claim.ticket_hash, commits).await?;
+    wait_for_saves(state, req.seal_id, claim.ticket_hash, Some(commits)).await?;
+    laps.lap("last-save");
+    let d = wait_for_the_owner(state, d, commits.then_some(owner)).await?;
+    laps.lap("owner-sends");
+    if checked_at.elapsed() > CHECKS_STAND {
+        still_allowed(state, &d, owner, record.image_hash, req.sealed_hash).await?;
+        laps.lap("checks-again");
+    }
 
     let sealer = Sealer {
         crypto: state.crypto.as_ref(),
@@ -427,32 +421,22 @@ async fn provision(
         kem: req.kem_key(),
     };
 
-    // Derive agentSeal_priv and encrypt it to the container.
-    let seal_kp = state
-        .crypto
-        .derive_agent_seal(req.seal_id)
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
+    // Encrypt agentSeal_priv to the container.
+    let seal_kp = seal_kp.map_err(|e| ApiError::internal(e.to_string()))?;
     let encrypted = sealer
         .seal(hybrid_kem::CONTEXT_PROVISION_AGENT_SEAL, &seal_kp.priv_key)
         .map_err(|e| ApiError::internal(e.to_string()))?;
     // The post-quantum root, never under ECIES alone. A KMS failure fails the
     // provision (sealed retries a 5xx) rather than booting an agent that
     // cannot open the data keys sealed to it.
-    let encrypted_pq_root = if state.cfg.pq_keys_enabled && sealer.kem.is_some() {
-        let root = state
-            .crypto
-            .derive_pq_root(req.seal_id)
-            .await
-            .map_err(|e| ApiError::internal(e.to_string()))?;
-        Some(
+    let encrypted_pq_root = pq_root
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        .map(|root| {
             sealer
                 .seal(hybrid_kem::CONTEXT_PROVISION_PQ_ROOT, &root)
-                .map_err(|e| ApiError::internal(e.to_string()))?,
-        )
-    } else {
-        None
-    };
+                .map_err(|e| ApiError::internal(e.to_string()))
+        })
+        .transpose()?;
 
     // Attach the owner's settings document, sealed to the same key. Opaque
     // bytes in, opaque bytes out; no failure here may take down the boot — a
@@ -507,6 +491,13 @@ async fn provision(
     let encrypted_status_binding = sealer
         .seal(hybrid_kem::CONTEXT_PROVISION_STATUS, &token_packet)
         .map_err(|e| ApiError::internal(e.to_string()))?;
+    let own_save_may_land = state
+        .commits
+        .own_last_save_expected(
+            req.seal_id,
+            chrono::Duration::seconds(OWN_SAVES_LAND_WITHIN_SECS),
+        )
+        .await?;
     // Last check before the commit: a rejected request writes nothing, so
     // the previous token and record stay as they were.
     if identity.expires_at <= Utc::now().timestamp() {
@@ -532,15 +523,21 @@ async fn provision(
             "boot authorization changed during provisioning",
         ));
     }
+    laps.lap("answer");
     // The former container's last save may have come in up to this binding;
     // from here on no other boot can save. What it holds counts from now on.
-    wait_for_saves(state, req.seal_id, claim.ticket_hash, false).await?;
-    let encrypted_storage = if commits {
-        storage_for_boot(state, req.seal_id, owner, &sealer).await?
+    wait_for_saves(state, req.seal_id, claim.ticket_hash, None).await?;
+    let (encrypted_storage, files_ahead) = if commits {
+        let ahead = match ahead.filter(|_| !own_save_may_land && checked_at.elapsed() < CHECKS_STAND) {
+            Some(ahead) if state.commits.last_block(req.seal_id).await? == ahead.saved => Some(ahead.access),
+            _ => None,
+        };
+        storage_for_boot(state, req.seal_id, owner, ahead, later, &sealer).await?
     } else {
-        None
+        (None, false)
     };
-    let commit_block = state.commits.last_block(req.seal_id).await?;
+    let commit_block = last_save_is_in(state, req.seal_id, own_save_may_land).await?;
+    let first_data = first_data_kept_for(state, &d).await;
     let loss = state.commits.lost_before(req.seal_id, claim.ticket_hash).await?;
     if commits && req.kem_key().is_some() {
         state.commits.may_save(req.seal_id, bound).await?;
@@ -549,6 +546,8 @@ async fn provision(
         tracing::warn!(seal_id = ?req.seal_id, %words, "provision: the container before did not get everything saved");
     }
     let (lost, last_word) = loss.map_or((None, None), |loss| (Some(loss.words), loss.last_word));
+    laps.lap("storage");
+    tracing::info!(seal_id = ?req.seal_id, generation = claim.generation, ms = %laps, "provisioned");
     if !state
         .deployments
         .status_token_is_current(req.seal_id, bound)
@@ -568,6 +567,9 @@ async fn provision(
         commit_block: (commit_block > 0).then_some(commit_block),
         lost,
         last_word,
+        owner: d.agent_id.is_some().then_some(owner),
+        first_data,
+        files_ahead,
         encrypted_status_binding,
         hybrid_data_keys: state.cfg.pq_data_keys_enabled && encrypted_pq_root.is_some(),
         encrypted_pq_root,
@@ -590,21 +592,37 @@ async fn provision(
 }
 
 const SAVES_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
-const SAVES_LOOK: std::time::Duration = std::time::Duration::from_millis(500);
+const SAVES_LOOK: std::time::Duration = std::time::Duration::from_millis(250);
+const BINDING_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+const BINDING_LOOK: std::time::Duration = std::time::Duration::from_millis(100);
+const OWNER_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+const CHECKS_STAND: std::time::Duration = std::time::Duration::from_secs(5);
+const OWN_SAVES_LAND_WITHIN_SECS: i64 = 5 * 60;
+const CLONES_OF_CLONES: usize = 16;
 
 async fn wait_for_saves(
     state: &AppState,
     seal_id: SealId,
     ticket: [u8; 32],
-    one_may_come: bool,
+    one_may_come: Option<bool>,
 ) -> ApiResult<()> {
+    let within = chrono::Duration::seconds;
     let until = tokio::time::Instant::now() + SAVES_WAIT;
     loop {
-        let expected = one_may_come
-            && state
-                .commits
-                .last_save_expected(seal_id, chrono::Duration::seconds(attestor_shared::commits::LAST_SAVE_WITHIN_SECS))
-                .await?;
+        let expected = match one_may_come {
+            Some(by_the_attestor) => {
+                by_the_attestor
+                    && state
+                        .commits
+                        .last_save_expected(seal_id, within(LAST_SAVE_WITHIN_SECS))
+                        .await?
+                    || state
+                        .commits
+                        .own_last_save_expected(seal_id, within(OWN_LAST_SAVE_WITHIN_SECS))
+                        .await?
+            }
+            None => false,
+        };
         let open = state.commits.holds_up_a_start(seal_id, ticket, None).await?;
         if !expected && !open {
             return Ok(());
@@ -620,6 +638,197 @@ async fn wait_for_saves(
     }
 }
 
+async fn still_allowed(
+    state: &AppState,
+    d: &attestor_shared::Deployment,
+    owner: alloy::primitives::Address,
+    image_hash: alloy::primitives::B256,
+    sealed: Option<alloy::primitives::B256>,
+) -> ApiResult<()> {
+    let (owner_now, image, listed) = tokio::join!(
+        attestor_shared::auth::operator::live_owner(state.chain.as_ref(), d),
+        allowed_image(state, image_hash),
+        async {
+            match sealed {
+                Some(sealed) => is_listed_sealed(state, sealed).await,
+                None => Ok(true),
+            }
+        },
+    );
+    let changed = if owner_now? != owner {
+        "the agent's owner"
+    } else if !image? {
+        "the image list"
+    } else if !listed? {
+        "the sealed list"
+    } else {
+        return Ok(());
+    };
+    Err(ApiError::unavailable(format!(
+        "{changed} has changed while this boot waited; retry"
+    )))
+}
+
+async fn last_save_is_in(
+    state: &AppState,
+    seal_id: SealId,
+    own_save_may_land: bool,
+) -> ApiResult<u64> {
+    let known = state.commits.last_block(seal_id).await?;
+    if !own_save_may_land {
+        return Ok(known);
+    }
+    let head = state
+        .chain
+        .head()
+        .await
+        .map_err(|e| ApiError::unavailable(format!("the newest block could not be read: {e}")))?;
+    Ok(known.max(head.block))
+}
+
+async fn authorized_boot(
+    state: &AppState,
+    seal_id: SealId,
+    claim: &status::BootClaim,
+) -> ApiResult<(attestor_shared::Deployment, status::BootAuthorization)> {
+    let unknown = || ApiError::forbidden("no authorized boot; reset required");
+    let until = tokio::time::Instant::now() + BINDING_WAIT;
+    let mut has_looked = false;
+    loop {
+        let auth = state
+            .deployments
+            .boot_authorization(seal_id)
+            .await?
+            .filter(|a| a.enabled)
+            .ok_or_else(unknown)?;
+        if auth.generation != claim.generation
+            || auth.ticket_hash != claim.ticket_hash
+            || auth.started_at >= claim.started_at
+        {
+            return Err(ApiError::forbidden("stale or unauthorized boot"));
+        }
+        let is_late = tokio::time::Instant::now() >= until;
+        if auth.sandbox_id.is_some() || is_late || !has_looked {
+            has_looked = true;
+            let d = state.deployments.get(seal_id).await?.ok_or_else(unknown)?;
+            let is_stopped = matches!(
+                d.container_stage,
+                attestor_shared::StageStatus::Stopped { .. }
+            );
+            let is_bound = d.sandbox_id.as_deref().is_some_and(|s| !s.is_empty())
+                && auth.sandbox_id == d.sandbox_id;
+            if is_bound && !is_stopped {
+                return Ok((d, auth));
+            }
+            if is_stopped || is_late {
+                return Err(ApiError::conflict(
+                    "authorized sandbox ID is not persisted yet",
+                ));
+            }
+        }
+        tokio::time::sleep(BINDING_LOOK).await;
+    }
+}
+
+async fn is_listed_sealed(state: &AppState, sealed: alloy::primitives::B256) -> ApiResult<bool> {
+    let registry = state
+        .chain
+        .trust_registry()
+        .await
+        .map_err(|e| ApiError::unavailable(format!("trust registry lookup failed: {e}")))?;
+    state
+        .chain
+        .is_listed(
+            registry,
+            attestor_shared::chain::trust_kind("sealed"),
+            sealed,
+        )
+        .await
+        .map_err(|e| ApiError::unavailable(format!("sealed list lookup failed: {e}")))
+}
+
+async fn wait_for_the_owner(
+    state: &AppState,
+    d: attestor_shared::Deployment,
+    stores_for: Option<alloy::primitives::Address>,
+) -> ApiResult<attestor_shared::Deployment> {
+    let awaited = state.deployments.awaited_from_owner(d.seal_id).await?;
+    let is_awaited = |until: Option<chrono::DateTime<Utc>>| {
+        until.is_some_and(|until| attestor_shared::clock::now() < until)
+    };
+    let until = tokio::time::Instant::now() + OWNER_WAIT;
+    let mut has_waited = false;
+    loop {
+        let (code, words, look) = if is_awaited(awaited.credentials_until)
+            && credentials_for_boot(state, d.seal_id).await.is_none()
+        {
+            (
+                "credentials_awaited",
+                "the agent starts when its owner has stored its model key",
+                BINDING_LOOK,
+            )
+        } else if is_awaited(awaited.storage_card_until)
+            && !stores_with_a_card(state, d.seal_id, stores_for).await
+        {
+            (
+                "storage_card_awaited",
+                "the agent starts when its storage card is in force",
+                SAVES_LOOK,
+            )
+        } else {
+            break;
+        };
+        if tokio::time::Instant::now() >= until {
+            return Err(ApiError::with_code(
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                code,
+                words,
+            ));
+        }
+        has_waited = true;
+        tokio::time::sleep(look).await;
+    }
+    if !has_waited {
+        return Ok(d);
+    }
+    state
+        .deployments
+        .get(d.seal_id)
+        .await?
+        .ok_or_else(|| ApiError::forbidden("no authorized boot; reset required"))
+}
+
+async fn stores_with_a_card(
+    state: &AppState,
+    seal_id: SealId,
+    owner: Option<alloy::primitives::Address>,
+) -> bool {
+    match owner {
+        Some(owner) => matches!(state.storage.for_boot(seal_id, owner).await, Ok(Some(_))),
+        None => true,
+    }
+}
+
+async fn first_data_kept_for(
+    state: &AppState,
+    d: &attestor_shared::Deployment,
+) -> Vec<alloy::primitives::B256> {
+    let mut agents = vec![d.seal_id];
+    let mut source = d.clone_params.as_ref().map(|clone| clone.source_seal_id);
+    while let Some(seal_id) = source.filter(|s| agents.len() <= CLONES_OF_CLONES && !agents.contains(s)) {
+        agents.push(seal_id);
+        let row = state.deployments.get(seal_id).await.ok().flatten();
+        source = row.and_then(|d| d.clone_params).map(|clone| clone.source_seal_id);
+    }
+    match state.first_data.kept_for(&agents).await {
+        Ok(roots) => roots,
+        Err(error) => {
+            tracing::warn!(seal_id = ?d.seal_id, %error, "the first data kept for this boot could not be read; it is read from the storage");
+            Vec::new()
+        }
+    }
+}
+
 async fn refuse_an_agent_on_v2(
     state: &AppState,
     d: &attestor_shared::Deployment,
@@ -627,11 +836,11 @@ async fn refuse_an_agent_on_v2(
     let Some(agent) = d.agent_id else {
         return Ok(());
     };
-    let entries = state
-        .chain
-        .intelligent_datas_of(agent)
-        .await
-        .map_err(|e| ApiError::unavailable(format!("AgenticID could not be asked: {e}")))?;
+    let entries = attestor_shared::auth::operator::once_known(d, || {
+        state.chain.intelligent_datas_of(agent)
+    })
+    .await
+    .map_err(|e| ApiError::unavailable(format!("AgenticID could not be asked: {e}")))?;
     if entries
         .iter()
         .any(|e| attestor_shared::commits::is_on_v2(&e.description))
@@ -645,31 +854,56 @@ async fn refuse_an_agent_on_v2(
     Ok(())
 }
 
+struct StorageAhead {
+    saved: u64,
+    access: StorageAccess,
+}
+
+async fn storage_ahead(
+    state: &AppState,
+    d: &attestor_shared::Deployment,
+    auth: &status::BootAuthorization,
+) -> Option<StorageAhead> {
+    let owner = auth.owner.filter(|_| d.agent_id.is_some())?;
+    let saved = state.commits.last_block(d.seal_id).await.ok()?;
+    let access = state.storage.for_boot(d.seal_id, owner).await.ok()??;
+    Some(StorageAhead { saved, access })
+}
+
 async fn storage_for_boot(
     state: &AppState,
     seal_id: SealId,
     owner: alloy::primitives::Address,
+    ahead: Option<StorageAccess>,
+    has_a_disk: bool,
     sealer: &Sealer<'_>,
-) -> ApiResult<Option<alloy::primitives::Bytes>> {
-    let access = state
-        .storage
-        .for_boot(seal_id, owner)
-        .await
-        .map_err(|e| {
-            ApiError::with_code(
-                axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                "storage_unavailable",
-                e.to_string(),
-            )
-        })?;
-    let Some(access) = access else {
-        return Ok(None);
+) -> ApiResult<(Option<alloy::primitives::Bytes>, bool)> {
+    let access = match ahead {
+        Some(access) => Some(access),
+        None => state
+            .storage
+            .for_boot(seal_id, owner)
+            .await
+            .map_err(|e| {
+                ApiError::with_code(
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    "storage_unavailable",
+                    e.to_string(),
+                )
+            })?,
     };
+    let Some(mut access) = access else {
+        return Ok((None, false));
+    };
+    if has_a_disk {
+        access.files.clear();
+    }
     let document = serde_json::to_vec(&access).map_err(|e| ApiError::internal(e.to_string()))?;
-    sealer
+    let sealed = sealer
         .seal(hybrid_kem::CONTEXT_PROVISION_STORAGE, &document)
-        .map(Some)
-        .map_err(|e| ApiError::internal(e.to_string()))
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let files_ahead = !has_a_disk && state.storage.offer_files(seal_id, &access);
+    Ok((Some(sealed), files_ahead))
 }
 
 async fn credentials_for_boot(state: &AppState, seal_id: SealId) -> Option<Vec<u8>> {
@@ -801,7 +1035,6 @@ pub(crate) mod tests {
     use alloy::signers::SignerSync;
     use attestor_shared::auth::status::{binding_hash, boot_signing_message};
     use attestor_shared::agent_storage::mocks::MockAgentStorage;
-    use attestor_shared::agent_storage::StorageAccess;
     use attestor_shared::broker::{InMemoryPlacementRepo, Placement, PlacementRepo};
     use attestor_shared::broker_mocks::{account_way, MockBroker, MockProviders, BROKER_APP};
     use attestor_shared::commits::{AgentCommit, CommitStore, InMemoryCommitStore, KnownBoot, Outcome};
@@ -1096,6 +1329,7 @@ pub(crate) mod tests {
             sandbox_grantee: None,
             storage: Arc::new(attestor_shared::agent_storage::NoStorage),
             commits: attestor_shared::commits::InMemoryCommitStore::new(),
+            first_data: attestor_shared::first_data::InMemoryFirstData::new(),
         };
         set_identity(&mut state, identity());
         (state, repo, seal_id)
@@ -1138,7 +1372,29 @@ pub(crate) mod tests {
             payouts: "0x".into(),
             write: None,
             read: vec![],
+            files: vec![],
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_new_disk_is_told_which_files_to_read() {
+        use attestor_shared::agent_storage::{mocks::StorageCall, FileToRead};
+        let (mut state, repo, seal) = setup(None).await;
+        let (chain, storage) = (Arc::new(MockChain::new()), MockAgentStorage::new());
+        chain.updates.allowed.store(true, std::sync::atomic::Ordering::SeqCst);
+        (state.chain, state.storage) = (chain, storage.clone());
+        let files = vec![FileToRead { account: "one".into(), hash: B256::repeat_byte(3), size: 700 }];
+        *storage.boot.lock().unwrap() = Some(StorageAccess { files: files.clone(), ..some_storage() });
+        for (req, told) in [(first(&repo, seal).await, Some(files)), (later(&repo, seal).await, None)] {
+            let resp = call(&state, req).await.unwrap();
+            assert_eq!(resp.files_ahead, told.is_some(), "only then does it ask for them here");
+            let sealed = decrypt(&state, &resp.encrypted_storage.unwrap(), CONTAINER_PRIV);
+            let access: serde_json::Value = serde_json::from_slice(&sealed).unwrap();
+            assert_eq!(access.get("files"), told.map(|files| serde_json::json!(files)).as_ref());
+        }
+        let offers = |call: &StorageCall| matches!(call, StorageCall::OfferFiles(..));
+        let offers: Vec<_> = storage.calls().into_iter().filter(offers).collect();
+        assert_eq!(offers, [StorageCall::OfferFiles(seal, vec![B256::repeat_byte(3)])]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1264,6 +1520,42 @@ pub(crate) mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn the_storage_got_beside_the_checks_counts_while_nothing_was_saved_since() {
+        use attestor_shared::agent_storage::{mocks::StorageCall, FileToRead};
+        use futures::FutureExt;
+        for saves_meanwhile in [false, true] {
+            let (mut state, repo, seal) = setup(None).await;
+            repo.set_agent_id(seal, alloy::primitives::U256::from(7u64)).await.unwrap();
+            let s = saving(&mut state, seal);
+            let with = |size| StorageAccess {
+                files: vec![FileToRead { account: "one".into(), hash: B256::repeat_byte(3), size }],
+                ..some_storage()
+            };
+            *s.storage.boot.lock().unwrap() = Some(with(1));
+            if saves_meanwhile {
+                let (commits, storage, then) = (s.commits.clone(), s.storage.clone(), with(2));
+                *repo.on_bind.lock().unwrap() = Some(Box::new(move |seal| {
+                    let save = async {
+                        commits.submit(&a_commit(seal), THEN, Address::ZERO, Utc::now()).await.unwrap();
+                        let open = commits.claim("w", Utc::now()).await.unwrap().unwrap();
+                        let done = commit_done(90);
+                        commits.settle(seal, open.number, &open.claim, &done, false, Utc::now()).await.unwrap();
+                    };
+                    save.now_or_never().unwrap();
+                    *storage.boot.lock().unwrap() = Some(then.clone());
+                }));
+            }
+            let resp = call(&state, first(&repo, seal).await).await.unwrap();
+            let sealed = decrypt(&state, &resp.encrypted_storage.unwrap(), CONTAINER_PRIV);
+            let access: serde_json::Value = serde_json::from_slice(&sealed).unwrap();
+            assert_eq!(access["files"][0]["size"], 1 + u64::from(saves_meanwhile));
+            let calls = s.storage.calls();
+            let asked = calls.iter().filter(|c| matches!(c, StorageCall::ForBoot(..))).count();
+            assert_eq!(asked, 1 + usize::from(saves_meanwhile));
+        }
+    }
+
     fn commit_done(block: u64) -> Outcome {
         Outcome::Done { tx_hash: None, block }
     }
@@ -1378,8 +1670,30 @@ pub(crate) mod tests {
         let before = s.commits.known(seal).unwrap();
         s.commits.know(seal, KnownBoot { saving: None, ..before });
         let started = tokio::time::Instant::now();
-        call(&state, first(&repo, seal).await).await.unwrap();
-        assert_eq!(started.elapsed(), Duration::ZERO, "it did not know of saves");
+        let mut request = first(&repo, seal).await;
+        while let Err(e) = call(&state, request).await {
+            assert_eq!(e.code, "commit_running");
+            request = first(&repo, seal).await;
+        }
+        let took = started.elapsed();
+        assert!(
+            took >= Duration::from_secs(13) && took <= Duration::from_secs(15),
+            "it saves by itself, and nobody hears when: {took:?}"
+        );
+        for (boots_ago, block) in [(30, Some(71)), (400, None)] {
+            let (mut state, repo, seal) = setup(None).await;
+            let s = saving(&mut state, seal);
+            s.boots(other_disk, boots_ago);
+            let before = s.commits.known(seal).unwrap();
+            s.commits.know(seal, KnownBoot { saving: None, ..before });
+            s.chain.updates.head.store(71, std::sync::atomic::Ordering::SeqCst);
+            let store = s.commits.clone();
+            *repo.on_bind.lock().unwrap() = Some(Box::new(move |seal| store.is_bound(seal, [1; 32])));
+            for claim in ["the first", "one whose answer before was lost"] {
+                let resp = call(&state, first(&repo, seal).await).await.unwrap();
+                assert_eq!(resp.commit_block, block, "its own save may be in any block up to now, {boots_ago} s after its end: {claim}");
+            }
+        }
 
         let (mut state, repo, seal) = setup(None).await;
         let s = saving(&mut state, seal);
@@ -2489,7 +2803,253 @@ pub(crate) mod tests {
         call(&state, fresh).await.unwrap();
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_boot_waits_in_its_request_for_what_is_about_to_be_there() {
+        use std::time::Duration;
+        let (state, repo, seal) = setup(None).await;
+        repo.prepare_status_boot(seal, Some(binding_hash(&ticket())), Address::ZERO)
+            .await
+            .unwrap();
+        let started = tokio::time::Instant::now();
+        let ((), answer) = tokio::join!(
+            async {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                repo.set_sandbox_id(seal, "sb-2".into(), Some(pubkey(CONTAINER_PRIV))).await.unwrap();
+            },
+            async { call(&state, first(&repo, seal).await).await }
+        );
+        answer.unwrap();
+        assert!(started.elapsed() < Duration::from_millis(2_300), "{:?}", started.elapsed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_node_that_has_not_heard_of_a_new_agent_is_asked_again() {
+        use std::sync::atomic::Ordering;
+        for (minted_ago, answer) in [(5, StatusCode::OK), (90, StatusCode::INTERNAL_SERVER_ERROR)] {
+            let (mut state, repo, seal) = setup(None).await;
+            repo.set_agent_id(seal, alloy::primitives::U256::from(7u64)).await.unwrap();
+            repo.by_seal.lock().unwrap().get_mut(&seal).unwrap().mint_stage = StageStatus::Confirmed {
+                at: Utc::now() - chrono::Duration::seconds(minted_ago),
+            };
+            let chain = Arc::new(MockChain::new());
+            chain.owner_of_reverts_first.store(3, Ordering::SeqCst);
+            state.chain = chain;
+            let said = call(&state, first(&repo, seal).await).await;
+            assert_eq!(said.map_or_else(|e| e.status, |_| StatusCode::OK), answer);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_boot_waits_for_the_model_key_it_was_told_of() {
+        use std::time::Duration;
+        async fn store_a_set(state: &AppState, seal: B256) {
+            let (set, none) = (serde_json::json!({"set": {}}), serde_json::json!({}));
+            state.credentials.put(seal, Address::from([0x44; 20]), 0, 0, set, none).await.unwrap();
+        }
+        let announce = |repo: Arc<InMemoryDeploymentRepo>, seal| async move {
+            let until = attestor_shared::clock::now() + chrono::Duration::seconds(60);
+            let awaited = attestor_shared::AwaitedFromOwner { credentials_until: Some(until), ..Default::default() };
+            repo.await_from_owner(seal, awaited).await.unwrap();
+        };
+
+        let (state, repo, seal) = setup(None).await;
+        announce(repo.clone(), seal).await;
+        let settings = serde_json::json!({"model": "chosen meanwhile"});
+        let started = tokio::time::Instant::now();
+        let ((), resp) = tokio::join!(
+            async {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                repo.set_settings(seal, settings.clone(), 0).await.unwrap();
+                store_a_set(&state, seal).await;
+            },
+            async { call(&state, first(&repo, seal).await).await.unwrap() }
+        );
+        assert!(started.elapsed() < Duration::from_millis(3_300), "{:?}", started.elapsed());
+        assert!(resp.encrypted_credentials.is_some());
+        assert_eq!(opened(&state, &resp), settings, "what the owner wrote while the boot waited");
+
+        let (state, repo, seal) = setup(None).await;
+        announce(repo.clone(), seal).await;
+        let started = tokio::time::Instant::now();
+        let mut request = first(&repo, seal).await;
+        let resp = loop {
+            match call(&state, request).await {
+                Ok(resp) => break resp,
+                Err(e) => assert_eq!((e.status, e.code), (StatusCode::SERVICE_UNAVAILABLE, "credentials_awaited")),
+            }
+            request = first(&repo, seal).await;
+        };
+        assert!(resp.encrypted_credentials.is_none());
+        let took = started.elapsed();
+        assert!(took > Duration::from_secs(55) && took < Duration::from_secs(65), "it starts without: {took:?}");
+
+        let (state, repo, seal) = setup(None).await;
+        store_a_set(&state, seal).await;
+        announce(repo.clone(), seal).await;
+        let started = tokio::time::Instant::now();
+        assert!(call(&state, first(&repo, seal).await).await.unwrap().encrypted_credentials.is_some());
+        assert_eq!(started.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_boot_waits_for_the_storage_card_it_was_told_of() {
+        use std::time::Duration;
+        let announce = |repo: Arc<InMemoryDeploymentRepo>, seal| async move {
+            let until = attestor_shared::clock::now() + chrono::Duration::seconds(20);
+            let awaited = attestor_shared::AwaitedFromOwner { storage_card_until: Some(until), ..Default::default() };
+            repo.await_from_owner(seal, awaited).await.unwrap();
+        };
+        let may_store = |state: &mut AppState, may: bool| {
+            let chain = MockChain::new();
+            chain.updates.allowed.store(may, std::sync::atomic::Ordering::SeqCst);
+            state.chain = Arc::new(chain);
+            let storage = MockAgentStorage::new();
+            state.storage = storage.clone();
+            storage
+        };
+
+        let (mut state, repo, seal) = setup(None).await;
+        let storage = may_store(&mut state, true);
+        announce(repo.clone(), seal).await;
+        let started = tokio::time::Instant::now();
+        let ((), resp) = tokio::join!(
+            async {
+                tokio::time::sleep(Duration::from_secs(4)).await;
+                *storage.boot.lock().unwrap() = Some(some_storage());
+            },
+            async { call(&state, first(&repo, seal).await).await.unwrap() }
+        );
+        assert!(started.elapsed() < Duration::from_millis(4_600), "{:?}", started.elapsed());
+        assert!(resp.encrypted_storage.is_some(), "its first run stores where the card pays");
+
+        let (mut state, repo, seal) = setup(None).await;
+        may_store(&mut state, true);
+        announce(repo.clone(), seal).await;
+        let started = tokio::time::Instant::now();
+        let mut request = first(&repo, seal).await;
+        let resp = loop {
+            match call(&state, request).await {
+                Ok(resp) => break resp,
+                Err(e) => assert_eq!((e.status, e.code), (StatusCode::SERVICE_UNAVAILABLE, "storage_card_awaited")),
+            }
+            request = first(&repo, seal).await;
+        };
+        assert!(resp.encrypted_storage.is_none(), "a card that never comes keeps nobody from starting");
+        let took = started.elapsed();
+        assert!(took > Duration::from_secs(18) && took < Duration::from_secs(23), "{took:?}");
+
+        let (mut state, repo, seal) = setup(None).await;
+        may_store(&mut state, false);
+        announce(repo.clone(), seal).await;
+        let started = tokio::time::Instant::now();
+        call(&state, first(&repo, seal).await).await.unwrap();
+        assert_eq!(started.elapsed(), Duration::ZERO, "nothing is stored there by an attestor that may not save");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_was_checked_before_a_long_wait_is_checked_again() {
+        use std::time::Duration;
+        type Change = fn(&MockChain);
+        let retry = StatusCode::SERVICE_UNAVAILABLE;
+        let changes: [(u64, Change, StatusCode); 6] = [
+            (8, |_| (), StatusCode::OK),
+            (8, |chain| chain.set_owner_of(Address::repeat_byte(0x99)), retry),
+            (8, |chain| chain.set_valid_framework(false), retry),
+            (8, |chain| chain.set_listed("sealed", SEALED, false), retry),
+            (1, |_| (), StatusCode::OK),
+            (0, |_| (), StatusCode::OK),
+        ];
+        for (after, change, answer) in changes {
+            let (mut state, repo, seal) = setup(None).await;
+            repo.set_agent_id(seal, alloy::primitives::U256::from(7u64)).await.unwrap();
+            let chain = layered_chain(&mut state, &[SEALED]);
+            let until = attestor_shared::clock::now() + chrono::Duration::seconds(60);
+            let awaited = attestor_shared::AwaitedFromOwner { credentials_until: Some(until), ..Default::default() };
+            repo.await_from_owner(seal, awaited).await.unwrap();
+            let req = first_layered(&repo, seal, SEALED).await;
+            let ((), said) = tokio::join!(
+                async {
+                    tokio::time::sleep(Duration::from_secs(after)).await;
+                    change(&chain);
+                    let (set, none) = (serde_json::json!({"set": {}}), serde_json::json!({}));
+                    state.credentials.put(seal, Address::from([0x44; 20]), 0, 0, set, none).await.unwrap();
+                },
+                async { call(&state, req).await }
+            );
+            assert_eq!(said.map_or_else(|e| e.status, |_| StatusCode::OK), answer);
+            assert_eq!(repo.status_bindings.lock().unwrap().contains_key(&seal), answer == StatusCode::OK);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_chain_is_asked_everything_at_once() {
+        use std::time::Duration;
+        let (mut state, repo, seal) = setup(None).await;
+        repo.set_agent_id(seal, alloy::primitives::U256::from(7u64)).await.unwrap();
+        let chain = layered_chain(&mut state, &[SEALED]);
+        *chain.answers_after.lock().unwrap() = Duration::from_millis(200);
+        let req = first_layered(&repo, seal, SEALED).await;
+        let started = tokio::time::Instant::now();
+        call(&state, req).await.unwrap();
+        assert!(started.elapsed() <= Duration::from_millis(400), "{:?}", started.elapsed());
+    }
+
     #[tokio::test]
+    async fn a_boot_is_told_its_owner_and_what_the_attestor_keeps_for_it() {
+        use attestor_shared::first_data::{FirstData, FirstFile};
+        let (state, repo, seal) = setup(None).await;
+        let resp = call(&state, first(&repo, seal).await).await.unwrap();
+        assert_eq!((resp.owner, resp.first_data), (None, vec![]), "nobody owns it on chain yet");
+        let source = B256::repeat_byte(0x5c);
+        let file = |byte: u8| FirstFile {
+            root: B256::repeat_byte(byte),
+            content: vec![byte; 3].into(),
+        };
+        state.first_data.keep(source, &[file(1)]).await.unwrap();
+        state.first_data.keep(seal, &[file(2)]).await.unwrap();
+        state.first_data.keep(B256::repeat_byte(0x99), &[file(3)]).await.unwrap();
+        repo.set_agent_id(seal, alloy::primitives::U256::from(7u64)).await.unwrap();
+        let resp = call(&state, later(&repo, seal).await).await.unwrap();
+        assert_eq!((resp.owner, resp.first_data), (Some(Address::ZERO), vec![file(2).root]));
+        repo.by_seal.lock().unwrap().get_mut(&seal).unwrap().clone_params = Some(attestor_shared::CloneRetryParams {
+            source_seal_id: source,
+            name: "a clone".into(),
+            description: String::new(),
+            image: None,
+            authorization: attestor_shared::JobCloneAuth::Owner,
+            owner_signer: None,
+        });
+        let mut kept = call(&state, later(&repo, seal).await).await.unwrap().first_data;
+        kept.sort();
+        assert_eq!(kept, [file(1).root, file(2).root]);
+        let of_the_source = B256::repeat_byte(0x99);
+        let mut row = attestor_shared::mocks::deployment_fixture(source);
+        row.clone_params = Some(attestor_shared::CloneRetryParams {
+            source_seal_id: of_the_source,
+            name: "the source is a clone too".into(),
+            description: String::new(),
+            image: None,
+            authorization: attestor_shared::JobCloneAuth::Owner,
+            owner_signer: None,
+        });
+        repo.seed(row);
+        let mut kept = call(&state, later(&repo, seal).await).await.unwrap().first_data;
+        kept.sort();
+        assert_eq!(kept, [file(1).root, file(2).root, file(3).root]);
+
+        use super::super::first_data::handle as get;
+        use axum::extract::Path;
+        use axum::response::IntoResponse;
+        let answer = get(State(state.clone()), Path(format!("{:#x}", file(1).root))).await.unwrap().into_response();
+        let body = axum::body::to_bytes(answer.into_body(), 100).await.unwrap();
+        assert_eq!(body.as_ref(), [1, 1, 1]);
+        for (root, status) in [(format!("{:#x}", B256::ZERO), StatusCode::NOT_FOUND), ("x".into(), StatusCode::BAD_REQUEST)] {
+            let refused = get(State(state.clone()), Path(root)).await.map(|_| ()).unwrap_err();
+            assert_eq!(refused.status, status);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn provision_waits_for_sandbox_bookkeeping() {
         let (state, repo, seal) = setup(None).await;
         repo.prepare_status_boot(seal, Some(binding_hash(&ticket())), Address::ZERO)

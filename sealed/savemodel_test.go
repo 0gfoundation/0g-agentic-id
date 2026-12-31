@@ -39,6 +39,7 @@ import (
 
 	"seal-verify/internal/attestorhttp"
 	"seal-verify/internal/chain"
+	"seal-verify/internal/chain/chaintest"
 	"seal-verify/internal/commit"
 	"seal-verify/internal/config"
 	"seal-verify/internal/dataplane"
@@ -122,12 +123,27 @@ func (c *modelChain) mine() {
 }
 
 func (c *modelChain) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
+	w.Header().Set("Content-Type", "application/json")
+	var many []json.RawMessage
+	if json.Unmarshal(body, &many) != nil {
+		_ = json.NewEncoder(w).Encode(c.reply(body))
+		return
+	}
+	said := make([]any, len(many))
+	for i, one := range many {
+		said[i] = c.reply(one)
+	}
+	_ = json.NewEncoder(w).Encode(said)
+}
+
+func (c *modelChain) reply(body []byte) any {
 	var req struct {
 		ID     json.RawMessage   `json:"id"`
 		Method string            `json:"method"`
 		Params []json.RawMessage `json:"params"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&req)
+	_ = json.Unmarshal(body, &req)
 	c.mu.Lock()
 	if hangs := c.hangs; hangs != nil && req.Method == "eth_call" {
 		c.hangs = nil
@@ -141,8 +157,7 @@ func (c *modelChain) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if fail != "" {
 		out = map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32000, "message": fail}}
 	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(out)
+	return out
 }
 
 func quantity(n uint64) string { return "0x" + strconv.FormatUint(n, 16) }
@@ -217,7 +232,10 @@ func (c *modelChain) send(params []json.RawMessage) (any, string) {
 }
 
 func (c *modelChain) call(params []json.RawMessage, head uint64) (any, string) {
-	var call struct{ Input, Data string }
+	var call struct {
+		To          common.Address
+		Input, Data string
+	}
 	_ = json.Unmarshal(params[0], &call)
 	var tag string
 	_ = json.Unmarshal(params[1], &tag)
@@ -233,12 +251,33 @@ func (c *modelChain) call(params []json.RawMessage, head uint64) (any, string) {
 		in = call.Data
 	}
 	raw, _ := hex.DecodeString(strings.TrimPrefix(in, "0x"))
+	if call.To != chaintest.Multicall {
+		out, fail := c.one(raw, block)
+		return "0x" + hex.EncodeToString(out), fail
+	}
+	fails := ""
+	out, ok := chaintest.Answer(raw, block, func(_ common.Address, data []byte) ([]byte, bool) {
+		out, fail := c.one(data, block)
+		if fail == nodeFails {
+			fails = fail
+		}
+		return out, fail == ""
+	})
+	if !ok && fails == "" {
+		fails = "execution reverted"
+	}
+	return "0x" + hex.EncodeToString(out), fails
+}
+
+const nodeFails = "upstream request timeout"
+
+func (c *modelChain) one(raw []byte, block uint64) ([]byte, string) {
 	m, err := c.abi.MethodById(raw[:4])
 	if err != nil {
-		return nil, err.Error()
+		return nil, "execution reverted"
 	}
 	if c.failsNow(m.Name) {
-		return nil, "upstream request timeout"
+		return nil, nodeFails
 	}
 	v := c.at(block)
 	var out []byte
@@ -255,7 +294,7 @@ func (c *modelChain) call(params []json.RawMessage, head uint64) (any, string) {
 	if err != nil {
 		return nil, err.Error()
 	}
-	return "0x" + hex.EncodeToString(out), ""
+	return out, ""
 }
 
 type modelRow struct {
@@ -1197,6 +1236,10 @@ type modelWorld struct {
 	moved   bool
 	late    []modelTx
 	erased  bool
+	early   bool
+
+	readsMu sync.Mutex
+	reads   []*readAhead
 
 	changed bool
 }
@@ -1224,6 +1267,7 @@ func inAHurry(t *testing.T) {
 	oldDir, oldAgain, oldPause, oldBackoff, oldNoNode, oldWrite := framework.StateDir, lastAgain, chain.ReadPause, dataplane.ReadBackoff, dataplane.NoNodeWait, writeState
 	lastAgain, chain.ReadPause, dataplane.ReadBackoff, dataplane.NoNodeWait = 2*time.Millisecond, time.Millisecond, time.Millisecond, time.Millisecond
 	t.Cleanup(func() {
+		dataplane.DropEarly()
 		framework.StateDir, lastAgain, chain.ReadPause, dataplane.ReadBackoff, dataplane.NoNodeWait, writeState = oldDir, oldAgain, oldPause, oldBackoff, oldNoNode, oldWrite
 		dataplane.UseV2(nil)
 	})
@@ -1248,6 +1292,7 @@ func anyModelWorld(t *testing.T, seed int64) *modelWorld {
 			t.Fatal(err)
 		}
 	}
+	w.early = seed%2 == 0
 	return w
 }
 
@@ -1461,6 +1506,22 @@ func (w *modelWorld) newBox() {
 	_ = os.MkdirAll(w.stateDir, 0o700)
 }
 
+func (w *modelWorld) noReadGoesOn() {
+	w.readsMu.Lock()
+	defer w.readsMu.Unlock()
+	for _, a := range w.reads {
+		a.close()
+		for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(time.Millisecond) {
+			a.mu.Lock()
+			busy := a.busy
+			a.mu.Unlock()
+			if busy == 0 {
+				break
+			}
+		}
+	}
+}
+
 func (w *modelWorld) run(gate *modelGate, f func()) bool {
 	done := make(chan struct{})
 	go func() {
@@ -1520,7 +1581,21 @@ func (w *modelWorld) storage(relayer string) *dataplane.V2 {
 	if w.clone {
 		v2.Read = []dataplane.StorageKey{w.keys["source"]}
 	}
+	if w.early {
+		v2.Files = append(w.rel.named(), dataplane.NamedFile{Hash: [32]byte{1}, Size: 1})
+	}
 	return v2
+}
+
+func (f *modelRelayer) named() (files []dataplane.NamedFile) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, account := range f.files {
+		for hash, content := range account {
+			files = append(files, dataplane.NamedFile{Hash: hash, Size: int64(len(content))})
+		}
+	}
+	return files
 }
 
 func (w *modelWorld) boot(crash int, after bool) {
@@ -1564,11 +1639,20 @@ func (w *modelWorld) boot(crash int, after bool) {
 	var err error
 	disk := w.disk
 	ended := w.run(gate, func() {
+		if rec, known := loadSynced(); !known || rec.SealID != w.sealID {
+			dataplane.ReadEarly(nil)
+			defer dataplane.DropEarly()
+		}
 		var res *chainBootstrapResult
 		if res, err = chainBootstrap(p.srv[0].URL, modelContract, w.sealID, w.seal, w.kem, "http://indexer", max(block, lastSeenBlock(w.sealID)), nil); err != nil {
 			return
 		}
 		res.hybridDataKeys = w.kem != nil
+		reads := readsFor(disk, res, w.sealID)
+		defer reads.close()
+		w.readsMu.Lock()
+		w.reads = append(w.reads, reads)
+		w.readsMu.Unlock()
 		known, own, rerr := restoreRoles(w.ctx, disk, disk, p.agent, res, w.sealID)
 		if err = rerr; err != nil {
 			return
@@ -2464,6 +2548,7 @@ func (w *modelWorld) close() {
 		s.CloseClientConnections()
 		s.Close()
 	}
+	w.noReadGoesOn()
 }
 
 func TestSaveModel(t *testing.T) { runModelWorlds(t, *modelWorlds, false) }

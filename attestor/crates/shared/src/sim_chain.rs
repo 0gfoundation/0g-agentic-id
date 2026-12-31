@@ -1,4 +1,4 @@
-use crate::chain::{connect_over, AgenticID, ICloneGate};
+use crate::chain::{connect_over, AgenticID, ICloneGate, IMulticall3, MULTICALL3};
 use crate::nonce_submit::NonceLock;
 use crate::traits::ChainClient;
 use crate::wallet::InMemoryBook;
@@ -95,6 +95,7 @@ pub struct World {
     pub refuses: Option<Arc<dyn Fn(&PoolTx) -> Option<String> + Send + Sync>>,
     pub reverts: usize,
     pub slots: Option<usize>,
+    pub most_in_a_block: Option<usize>,
     pub answers_only: Vec<bool>,
     on_the_way: Vec<(Duration, usize, PoolTx)>,
     start: tokio::time::Instant,
@@ -127,7 +128,7 @@ impl World {
         let number = self.blocks.len() as u64;
         let at = self.since();
         let mut state: Option<State> = None;
-        loop {
+        for _ in 0..self.most_in_a_block.unwrap_or(usize::MAX) {
             let nonce = state.as_ref().map_or(self.state().nonce, |s| s.nonce);
             let best = self
                 .pools
@@ -299,6 +300,21 @@ impl World {
     }
 
     fn call(&self, node: usize, to: Address, data: &[u8], at: &Value) -> Result<Vec<u8>, String> {
+        if to == MULTICALL3 {
+            let asked = IMulticall3::tryBlockAndAggregateCall::abi_decode(data, true).unwrap();
+            let answers: Vec<_> = asked
+                .calls
+                .iter()
+                .map(|question| {
+                    let said = self.call(node, question.target, &question.callData, at);
+                    IMulticall3::Answer {
+                        success: said.is_ok(),
+                        returnData: said.unwrap_or_default().into(),
+                    }
+                })
+                .collect();
+            return Ok((U256::from(self.head(node)), B256::ZERO, answers).abi_encode_params());
+        }
         let state = self.state_at(node, at)?;
         assert_eq!(to, CONTRACT);
         let selector: [u8; 4] = data[..4].try_into().unwrap();
@@ -543,6 +559,7 @@ impl Sim {
             refuses: None,
             reverts: 0,
             slots: None,
+            most_in_a_block: None,
             answers_only: vec![false; nodes],
             on_the_way: vec![],
             start: tokio::time::Instant::now(),

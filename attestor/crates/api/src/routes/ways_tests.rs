@@ -1744,6 +1744,8 @@ async fn whoever_reads_one_agent_learns_whom_to_sign_for_and_no_more() {
     assert_eq!(account["sandbox_way"], "account");
     let mut same = account.clone();
     same["sandbox_way"] = json!("deposit");
+    assert_ne!(same["stamp"], deposit["stamp"], "what is shown has changed");
+    same["stamp"] = deposit["stamp"].clone();
     assert_eq!(
         same.as_object_mut().unwrap().remove("preview_urls"),
         Some(json!({ "8080": format!("https://8080-{SANDBOX}.provider.test") })),

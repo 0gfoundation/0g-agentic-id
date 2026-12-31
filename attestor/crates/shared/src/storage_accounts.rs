@@ -10,12 +10,15 @@ use alloy::primitives::Address;
 use sqlx::PgPool;
 use std::sync::Arc;
 
+mod ahead;
 mod checks;
 mod clean;
 mod rows;
 mod settle;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod ahead_tests;
 #[cfg(test)]
 mod clean_tests;
 #[cfg(test)]
@@ -97,6 +100,9 @@ pub async fn from_config(
         Err(_) if cfg.storage_accounts.is_none() => None,
         Err(error) => return Err(error),
     };
+    if let Some(service) = service.clone() {
+        tokio::spawn(async move { service.keep_ready().await });
+    }
     build(
         cfg.storage_accounts.clone(),
         cfg.chain_id,

@@ -95,14 +95,9 @@ pub(super) async fn authorize_lifecycle(
 ) -> ApiResult<Address> {
     verify_envelope(envelope, state.crypto.as_ref())
         .map_err(|e| ApiError::unauthorized(format!("envelope: {e}")))?;
-    let owner = match d.agent_id {
-        Some(agent_id) => state
-            .chain
-            .owner_of(agent_id)
-            .await
-            .map_err(|e| ApiError::internal(format!("owner_of: {e}")))?,
-        None => d.owner,
-    };
+    let owner = attestor_shared::auth::operator::live_owner(state.chain.as_ref(), d)
+        .await
+        .map_err(|e| ApiError::internal(format!("owner_of: {e}")))?;
     if envelope.wallet_address != owner {
         return Err(ApiError::unauthorized(
             "envelope signer is not the current owner",
@@ -375,14 +370,9 @@ pub(super) async fn authorize_runtime_lifecycle(
 ) -> ApiResult<RuntimePrincipal> {
     attestor_shared::sandbox::verify_envelope(envelope, state.crypto.as_ref())
         .map_err(|e| ApiError::unauthorized(format!("envelope: {e}")))?;
-    let live = match d.agent_id {
-        Some(agent_id) => state
-            .chain
-            .owner_of(agent_id)
-            .await
-            .map_err(|e| ApiError::unavailable(format!("owner_of: {e}")))?,
-        None => d.owner,
-    };
+    let live = attestor_shared::auth::operator::live_owner(state.chain.as_ref(), d)
+        .await
+        .map_err(|e| ApiError::unavailable(format!("owner_of: {e}")))?;
     let presented = if envelope.wallet_address == live {
         None
     } else {
@@ -559,6 +549,27 @@ mod tests {
             anyhow::anyhow!("operator authorization expired"),
         ));
         assert_eq!(denied.status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_owner_of_an_agent_minted_a_moment_ago_may_stop_and_reset_it() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let key = [0x21; 32];
+        let chain = std::sync::Arc::new(attestor_shared::mocks::MockChain::new());
+        let mut state = crate::state::state_for_tests();
+        state.chain = chain.clone();
+        let mut d = attestor_shared::mocks::deployment_fixture(alloy::primitives::B256::repeat_byte(1));
+        d.agent_id = Some(alloy::primitives::U256::from(7u64));
+        d.sandbox_id = Some("sb-1".into());
+        d.mint_stage = attestor_shared::StageStatus::Confirmed { at: attestor_shared::clock::now() };
+        let stop = attestor_shared::mocks::signed_envelope_for(&key, "stop", "sb-1");
+        chain.set_owner_of(stop.wallet_address);
+        chain.owner_of_reverts_first.store(2, SeqCst);
+        assert_eq!(authorize_lifecycle(&state, &d, &stop).await.unwrap(), stop.wallet_address);
+        chain.owner_of_reverts_first.store(2, SeqCst);
+        let headers = HeaderMap::new();
+        let who = authorize_runtime_lifecycle(&state, &d, &stop, LifecyclePermission::Stop, &headers);
+        assert_eq!(who.await.unwrap().owner, stop.wallet_address);
     }
 
     fn presented_headers(record_json: &str, signature_header: &str) -> HeaderMap {

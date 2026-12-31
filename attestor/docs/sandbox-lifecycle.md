@@ -55,7 +55,8 @@ The start states are `starting`, `restoring`, `creating`, `pulling_snapshot`, `p
 - StartPending has no limit: the provider is working on the start, and the owner can stop it.
 
 ## The queue
-- **Stops have a lane of their own.** The worker takes up to eight stops at once beside the one job it runs of every other kind, so a provider slow at someone's create holds up nobody's stop. Eight stops that hang hold up neither a create nor the ninth stop for longer than one of them takes to its limit.
+- **Stops have a lane of their own.** The worker takes up to eight stops at once beside the up to sixteen jobs it runs of every other kind, so a provider slow at someone's create holds up nobody's stop. Eight stops that hang hold up neither a create nor the ninth stop for longer than one of them takes to its limit.
+- **A worker that is told to stop finishes what it has.** After SIGTERM it takes no new job and ends once those that run are done; `docker-compose.yml` gives it a minute. A job that takes longer is cut off and left to the reaper.
 - **One agent's requests keep their order.** A job is taken only when no older job of the same agent is waiting and still able to run, or running with a sign of life in the last 60 seconds; a running job without one counts as dead and is left to the reaper. A stop that is taken on voids the waiting starts, resets and retries of the same agent (error `superseded by a later stop`): the stop was the last word of the ones before it.
 - **A request that ran out is not taken on.** A start or stop whose signature has ended when it arrives is answered 400 `the signed request has expired; sign again`, on the deposit way as on the account way. It voids nothing.
 - **One signed stop is one stop.** A second copy that arrives while the first one still waits gets the first one's job and voids nothing that was signed in between. A copy of a stop that was used already is refused.
@@ -106,10 +107,11 @@ The start states are `starting`, `restoring`, `creating`, `pulling_snapshot`, `p
 - **A Submitted row past its deadline without a sandbox** means that its worker stopped during the create. While a created sandbox is still waiting to be recorded, the deadline moves 5 minutes ahead. Otherwise the row becomes Failed "no sandbox was created for it" and its boot ends, so a sandbox that turns up later is deleted.
 - **A created sandbox that is recorded after the deadline ended its row** is kept: the row becomes Submitted again with a deadline 5 minutes ahead.
 - **A start of an existing sandbox** (resume, or start after a stop) arms `provision_timeout_reason = resume_not_started` with its deadline. A new deploy arms it empty. Every write of a deadline sets both values.
+- **A start waits for the stop before it.** The provider refuses to start a sandbox that is still stopping. When the row was stopped less than 20 seconds ago, or still says that the agent runs, the start looks at the sandbox first: while it is stopping, every 250 ms, for 12 seconds at the most. Only then does the boot get checked, the row become Submitted and the start go out, so a boot that ended meanwhile is refused, and an attestor that stops during the wait leaves a row that can be started again. A sandbox that is not stopping, that is missing or that cannot be read is not waited for. The start itself has 60 seconds for its answer.
 - **A stopped row whose container reports later** is accepted only through an owner start. A Submitted row accepts a container that reports, as today.
 - **A row whose container cannot report** (no `container_pubkey`, a boot from before tickets) is not judged by the heartbeat sweep. The deadline and the owner's stop apply to it as to any row.
 - **The re-read leaves a short window** between the re-read and the stop call. A heartbeat that lands in it still has its sandbox stopped. The write after the stop then misses, and the next pass sees Down and records Stopped "stopped by the provider".
-- **A reset or retry that replaces the sandbox** reads the provider first. It stops the old sandbox only when the view is Running, StartPending, StartStuck or Unknown. If that stop fails, the reset fails with the reason and keeps the row. For Draining, Down, Missing, Crashed and Broken it goes on without a stop call. Onto the account way, the reset looks before it stops: the request must still fit and be unspent, be valid for at least 45 more seconds, and a ready provider must be able to host the agent among those the payer named — otherwise nothing is stopped, no new ticket is minted, and the row keeps its stage and sandbox besides the reason (`reset refused: …` in the row's warning), and a start still works. After the stop, when the create certainly made nothing (a broker refusal below 500; 503 `create_failed`, `account_unavailable` or `registry_unavailable`; or a request that was not sent), and the old sandbox itself held the agent's boot ticket, for the same owner, and is still at its provider, that ticket counts again, whoever of owner and operators had started it: the row becomes Stopped `reset refused: <the refusal>` and an owner start brings the old sandbox back to Submitted. When the outcome is not known (504, another 5xx, no answer), everything stays as before: failed, and only a new reset helps.
+- **A reset or retry that replaces the sandbox** reads the provider first. It stops the old sandbox only when the view is Running, StartPending, StartStuck or Unknown. If that stop fails, the reset fails with the reason and keeps the row. For Draining, Down, Missing, Crashed and Broken it goes on without a stop call. Onto the account way, the reset looks before it stops: the request must still fit and be unspent, be valid for at least 45 more seconds, and a ready provider must be able to host the agent among those the payer named — otherwise nothing is stopped, no new ticket is minted, and the row keeps its stage and sandbox besides the reason (`reset refused: …` in the row's warning), and a start still works. After the stop, when the create certainly made nothing (a broker refusal below 500; 503 `create_failed`, `account_unavailable` or `registry_unavailable`; on the deposit way the provider's 503 that it has no room or that its disk is nearly full; or a request that was not sent), and the old sandbox itself held the agent's boot ticket, for the same owner, and is still at its provider, that ticket counts again, whoever of owner and operators had started it: the row becomes Stopped `reset refused: <the refusal>` and an owner start brings the old sandbox back to Submitted. When the outcome is not known (504, another 5xx, no answer), everything stays as before: failed, and only a new reset helps.
 
 ## The other paths
 - **A container's `error` report.** sealed sends it when the agent cannot run (bootstrap, harness choice, the supervisor out of retries); a failed data commit is a `warning`, never an `error`. The report starts the sweep's stop: stop, then Stopped "the agent reported an error: <detail>", so a plain start can try again with its data. If the stop fails, the row keeps its stage with the detail as its warning, and the next report or sweep pass tries again.
@@ -122,7 +124,7 @@ The start states are `starting`, `restoring`, `creating`, `pulling_snapshot`, `p
 - **The reaper** deletes every sandbox on the teardown list, each minute until the provider confirms it. While the provider refuses the delete, it stops the sandbox. It never deletes a sandbox that a row still holds. The list is filled by a failed deploy, a reset or retry that replaced a sandbox, a transfer, and an operator change, each in the transaction that takes the sandbox off its row (a replaced sandbox: right after its successor is recorded).
 
 ## The identity
-An agent's identity is complete when its data is stored and its mint is confirmed.
+An agent's identity is complete when its data is stored and its mint is confirmed. Its first data counts as stored once the attestor keeps it ("First data", below).
 - **What the row itself proves counts more than what a step reported.**
   - An agent id is read only from chain, so a row that has one is minted.
   - A container reports that it runs only after it has read the mint and every data entry. So the data of a running agent is stored, whatever its upload reported, and it is minted; while its id is not recorded, the mint is open and is looked up on chain.
@@ -139,8 +141,23 @@ An agent's identity is complete when its data is stored and its mint is confirme
   - the chain no longer knows the transaction: Failed, and a retry sends it again.
 
   An owner's try within those 10 minutes waits up to a minute for the receipt and does not send a second mint. A verdict is written only while the row still holds the transaction it is about. A mint that reverts because an earlier one landed after all counts as minted.
-- **An agent that runs without a published card** (its deploy ended between the mint and the card) gets its card 10 minutes after its identity was confirmed.
+- **An agent that runs without a published card** (its deploy ended between the mint and the card) gets its card 2 minutes after its identity was confirmed; one that does not run gets it too, within a day of its mint. The mint names the card, so a first one (name, description and picture, no agent number yet) is written beside it: whoever reads the address when the mint appears finds a card.
 - **Each minute** the attestor applies these rules to every row, so rows of earlier releases are corrected too. The lookups on chain run apart from the passes over sandboxes, so a chain that does not answer holds up neither a stop nor a delete.
+
+## First data
+What an owner gives an agent at the deploy (persona, skills) is encrypted and written into the table `first_data`. The deploy goes on at once: the mint is sent, and as soon as it is sent the sandbox is created. The storage gets the data afterwards.
+- **`crates/worker/src/uploads.rs` brings it there**, apart from the jobs, four files at a time and only once the agent is minted. For each file it asks the storage index and the storage nodes first. If neither has the file, it registers it with one transaction of the attestor's wallet, waits until the nodes know of it, uploads the content, and waits until the index serves it.
+- **A file is paid for once.** The transaction is noted in the row before it is sent. One that waits for its block is waited for; one whose fate nobody knows is looked for during two minutes before another is sent.
+- **It is tried until it works:** after 5 seconds, then 15, 45, up to every 10 minutes. The row has the last reason (`last_error`). After an hour the worker logs an error at every try: until the file is in the storage, only the attestor's database has it.
+- **Meanwhile the attestor serves it.** `/provision` names the files (`first_data`) and `GET /first-data/<root>` hands them out, to the agent and to its clones. So a start, a reset and a clone do not wait for the storage. sealed checks what it gets against the hash on chain.
+- **A row goes** a day after the storage has the file, and after 30 days when no agent came of the deploy. A later try of that deploy keeps the data again.
+
+## Files read ahead
+The files of an agent with a storage account of its own are in 0G Storage v2, and a new container needs all of them. The attestor reads them for the container. It keeps them in memory, encrypted to the agent as they are in the storage.
+- **When it begins:** when it accepts a reset, or a start that makes a new sandbox. In two cases it waits until the container asks: no container has fetched its files since the attestor started, or this agent's last one did not (its sealed version reads the storage itself). Both are kept in memory only.
+- **The container asks for them in one request.** `/provision` says `files_ahead: true`, and `POST /agent/files` hands the files out in the order in which they are ready. Only the container of the current boot gets them: it signs with its agentSeal over the status token of that boot.
+- **It only saves time.** The container checks each file against its hash. A file that is missing or wrong, and every file after a restart of the attestor, it reads from the storage itself.
+- **The limits:** 128 MiB for all agents together, 32 files of one agent at a time, 3 minutes. An agent that does not fit is not read ahead.
 
 ## Known limits
 - A create that the provider accepted, but whose answer never reached the attestor, leaves a sandbox nobody knows. The window is the time between the provider's answer and the record of it. Its container never gets the agent's key. Ending it needs a list of sandboxes by agent from the provider.
@@ -226,10 +243,13 @@ agent 算作睡着，所有者看到的是启动。只有 provider 以 400 拒�
 
 ## 队列
 
-- **停止有自己的一条车道。** worker 在其余每类作业一次一条之外，
-  同时最多取走八个停止，因此 provider 在别人的创建上慢，挡不住任何人
-  的停止。挂起的八个停止既挡不住创建，也挡不住第九个停止超过其中一个
-  到达自身上限所用的时间。
+- **停止有自己的一条车道。** worker 在同时执行的其他作业（最多十六个）
+  之外，同时最多取走八个停止，因此 provider 在别人的创建上慢，挡不住
+  任何人的停止。挂起的八个停止既挡不住创建，也挡不住第九个停止超过其中
+  一个到达自身上限所用的时间。
+- **收到停机信号的 worker 把手里的做完。** SIGTERM 之后它不再领新作业，
+  正在执行的都结束后退出；`docker-compose.yml` 给它一分钟。更久的作业被
+  中断，交给回收器。
 - **同一 agent 的请求保持先后。** 一个作业只有在同一 agent 没有更早
   的作业仍在等待且尚可运行、或正带着最近 60 秒内的存活信号运行时才会
   被取走；运行中却没有存活信号的作业视为已死，交给回收器。被取走的
@@ -325,6 +345,12 @@ agent 算作睡着，所有者看到的是启动。只有 provider 以 400 拒�
 - **对已有沙箱的启动**（恢复，或停止后的再启动）连同其截止期设置
   `provision_timeout_reason = resume_not_started`。新部署设置为空。截止
   期的每次写入都同时写入这两个值。
+- **启动会等它前面的停止。** 沙箱还在停的时候，provider 拒绝启动它。该行是
+  不到 20 秒前停止的，或仍写着 agent 在运行，启动就先看一眼沙箱：还在停就每
+  250 ms 看一次，最多 12 秒。之后才核对启动资格、把该行改为 Submitted 并发出
+  启动：所以等待期间作废的资格会被拒绝，attestor 若在等待中停掉，该行仍可
+  再次启动。沙箱没有在停、不存在或读不到时不等。启动请求本身最多等 60 秒
+  的回答。
 - **已停止行之后才上报的容器**只有通过所有者的启动才会被接受。Submitted
   的行像现在一样接受上报的容器。
 - **无法上报的容器所在的行**（没有 `container_pubkey`，启动票据出现之前的
@@ -340,8 +366,8 @@ agent 算作睡着，所有者看到的是启动。只有 provider 以 400 拒�
   能托管该 agent——否则什么也不停止，不铸造新票据，该行除了原因
   （行警告里的 `reset refused: …`）之外保持原阶段与原沙箱，启动仍然有
   效。停止之后，若创建确实什么都没做成（broker 回了 500 以下的拒绝，
-  503 `create_failed`、`account_unavailable`、`registry_unavailable`，
-  或请求根本没发出），而旧沙箱自己持有该 agent 的启动票据、所有者没
+  503 `create_failed`、`account_unavailable`、`registry_unavailable`；押金路径上
+  provider 回 503 说没有位置或磁盘快满；或请求根本没发出），而旧沙箱自己持有该 agent 的启动票据、所有者没
   变、也仍在它的 provider 那里，那么不管当初是所有者还是运营者启动的，
   那张票据都重新算数：行变为
   Stopped `reset refused: <拒绝原因>`，所有者的一次启动把旧沙箱带回
@@ -376,7 +402,8 @@ agent 算作睡着，所有者看到的是启动。只有 provider 以 400 拒�
 
 ## 身份
 
-数据已存好、铸造已确认，agent 的身份才算完整。
+数据已存好、铸造已确认，agent 的身份才算完整。它的第一份数据，认证器保管起来就算存好（见下面的
+"第一份数据"）。
 
 - **行本身能证明的，优先于某一步的报告。**
   - agent id 只从链上读取，所以有 id 的行就是已铸造。
@@ -409,10 +436,37 @@ agent 算作睡着，所有者看到的是启动。只有 provider 以 400 拒�
 
   在这 10 分钟之内，所有者的重试最多等一分钟回执，不发第二笔铸造。只有当该行仍记着那笔
   交易时，才写入对它的结论。因为前一笔其实已经上链而被回滚的铸造，算作已铸造。
-- **正在运行、却没有发布名片的 agent**（部署在铸造与名片之间结束），在身份确认 10 分钟
-  之后补发名片。
+- **正在运行、却没有发布名片的 agent**（部署在铸造与名片之间结束），在身份确认 2 分钟
+  之后补发名片；没在运行的，铸造后一天之内也补发。铸造时就写明了名片的地址，所以同时先写一张（名字、
+  描述和头像，还没有 agent 编号）：看到铸造就去读地址的人，读得到名片。
 - **每分钟**都对所有行应用这些规则，因此早先版本留下的行也会被纠正。链上查询与沙箱的各
   次经过分开运行，链没有回答时，既不耽误停止，也不耽误删除。
+
+## 第一份数据
+
+所有者在部署时交给 agent 的内容（人设、技能）加密后写进表 `first_data`，部署随即继续：发出铸造，
+铸造一发出就创建沙箱。数据之后再送进存储。
+- **由 `crates/worker/src/uploads.rs` 送去**，与作业分开，同时四个文件，而且只在 agent 铸造之后。
+  每个文件先问存储索引和存储节点；都没有时，用认证器钱包的一笔交易登记它，等节点知道它，上传内容，
+  再等到索引能提供它。
+- **一个文件只付一次钱。** 交易发出之前先记在行里。还没进区块的就等着；不知道结果的，先找两分钟，
+  然后才发另一笔。
+- **一直试到成功：** 隔 5 秒，再隔 15、45 秒，最长每 10 分钟一次。行里有最近一次的原因
+  （`last_error`）。一小时后 worker 每试一次记一条错误：文件进入存储之前，只有认证器的数据库里有它。
+- **这期间由认证器提供。** `/provision` 列出这些文件（`first_data`），`GET /first-data/<root>` 把它们
+  交给这个 agent 和它的克隆。所以启动、重置和克隆都不等存储。sealed 按链上的哈希核对拿到的内容。
+- **行的去留：** 存储能提供这个文件一天后删除；部署最终没有产生 agent 的，30 天后删除，之后再重试那次部署会重新保管。
+
+## 提前读好的文件
+
+有自己存储账户的 agent，文件都在 0G Storage v2 里，新容器需要其中的每一个。认证器替容器读这些文件，
+放在内存里；内容和存储里一样，是加密给这个 agent 的。
+- **什么时候开始读：** 一接受重置（或会新建沙箱的启动）就开始。两种情况等容器来要才读：认证器启动之后还没有
+  任何容器来取过；或者这个 agent 上一次的容器没有来取（那个版本的 sealed 自己去存储读）。这两样只记在内存里。
+- **容器用一次请求取走。** `/provision` 回答 `files_ahead: true`，`POST /agent/files` 按读好的先后
+  交出文件。只有当前这次启动的容器拿得到：它用 agentSeal 对这次启动的状态令牌签名。
+- **它只省时间。** 容器按哈希核对每个文件。缺的、不对的，以及认证器重启之后的全部文件，容器自己去存储读。
+- **上限：** 所有 agent 合计 128 MiB，一个 agent 同时读 32 个，保留 3 分钟。放不下的 agent 不提前读。
 
 ## 已知局限
 

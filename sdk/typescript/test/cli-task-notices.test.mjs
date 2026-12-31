@@ -177,6 +177,34 @@ const fullNotice = (reason, how) => [`The whole browser is on your owner's stand
 const stillWith = (link, open) => `Still with your owner.\nStandby link: ${link} (${open ? 'open' : 'not open'} on your owner's side now).\nThe whole-browser hand-off on platform.lakera.ai is with your owner now (they have not touched it yet); 4 min left. Call browser_wait to wait for it.`;
 const handedBack = (link) => `Standby link: ${link} (open on your owner's side now).\nThe whole-browser hand-off on platform.lakera.ai was handed back by your owner (Done) 12 s ago; the browser is yours. Take a snapshot to see where the page is.`;
 
+test('a message that waits for the owner\'s tool servers says so in the window that sent it', async () => {
+  const notes = [];
+  const f = fakeClient();
+  const work = makeWorkWatch({
+    notify: (text, urgent) => notes.push([text, urgent]),
+    ownSession: () => 'owner-chat',
+    agentUrl: () => AGENT,
+    handoffs: { saw: () => {}, settle: () => {} },
+  });
+  makeInboxFeed(() => {}, work).follow(f.client);
+  await tick();
+  const waits = (seq, more, time = Date.now()) => f.push({ type: 'turn.waiting', seq, time, data: { id: `resp_${seq}`, type: 'turn', status: 'queued', session: 'owner-chat', trigger: 'user', waits_for: ['mail'], ...more } });
+  waits(21, {});
+  await tick();
+  assert.deepEqual(notes, [['\n… waiting for your tool server mail to start (a minute at most; after that the agent answers without it)\n', true]], 'said while the turn runs');
+  waits(22, { waits_for: ['mail', 'no\u001b[2Jtes'] });
+  await tick();
+  assert.equal(notes.length, 2);
+  assert.match(notes[1][0], /your tool servers mail, no[^\u001b]*tes to start \(a minute at most; after that the agent answers without them\)/);
+  waits(23, { session: 'task-6f1c2d3e-0000-4000-8000-000000000662' });
+  waits(24, { trigger: 'job' });
+  waits(25, { waits_for: [] });
+  waits(26, { waits_for: 'mail' });
+  waits(27, {}, Date.now() - 600_000);
+  await tick();
+  assert.equal(notes.length, 2, 'another session, the agent\'s own turns, nobody to wait for, and one long past say nothing');
+});
+
 test('a hand-off in a task\'s turn is said, named for the task, and opens its standby page; the screen\'s own turns are left to it', async () => {
   const opened = [];
   const notes = [];

@@ -207,16 +207,16 @@ test('/start: a row that cannot be read stops the start with the sentence; nothi
   } finally { att.close(); }
 });
 
-test('/reset: a row that cannot be read for its pay way stops the reset with the sentence; nothing signed, nothing POSTed', async () => {
+test('/reset: a row that cannot be read stops the reset; nothing signed, nothing POSTed', async () => {
   const att = await attestor({
-    rowOk: (n) => n <= 3,
+    rowOk: (n) => n <= 1,
     publicRows: [{ seal_id: SEAL, agent_id: 42, phase: 'stopped', framework: '0g-harness', owner: ME, agent_card: { name: 'st', url: 'https://8080-sb-1.proxy.example/hello' }, created_at: '2026-11-18T00:00:00Z' }],
     ownerRows: [{ seal_id: SEAL, agent_id: 42, phase: 'stopped', sandbox_id: 'sb-1', sandbox_way: 'account', placement: { payer: ME, preview_urls: { '8080': 'https://8080-sb-1.proxy.example' } }, framework: '0g-harness', owner: ME, agent_card: { name: 'st', url: 'https://8080-sb-1.proxy.example/hello' }, created_at: '2026-11-18T00:00:00Z' }],
     detail: { sandbox_id: 'sb-1', sandbox_way: 'account' },
   });
   try {
     const r = await run(att, 'use 42\n/reset\ny\n\n\n\n\nquit\n');
-    assert.match(r.stdout, UNREADABLE, r.stdout);
+    assert.match(r.stdout, /cannot read \/deployment\/0x42[^\n]*HTTP 503/, r.stdout);
     assert.equal(posts(att.log).length, 0, `no lifecycle POST was sent: ${JSON.stringify(posts(att.log))}`);
     assert.equal(signedTx(att.log), 0, 'no transaction was signed');
   } finally { att.close(); }

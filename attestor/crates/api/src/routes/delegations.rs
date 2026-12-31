@@ -161,27 +161,14 @@ pub(crate) async fn register(
                 .get(*seal_id)
                 .await?
                 .ok_or_else(|| ApiError::forbidden("a listed agent is unknown to the attestor"))?;
-            match d.agent_id {
-                Some(agent_id) => {
-                    let live = state
-                        .chain
-                        .owner_of(agent_id)
-                        .await
-                        .map_err(|e| ApiError::unavailable(format!("owner_of: {e}")))?;
-                    if live != record.owner {
-                        return Err(super::lifecycle_auth::delegation_refused(
-                            axum::http::StatusCode::FORBIDDEN,
-                            attestor_shared::auth::delegation::DelegationRefusal::OwnerNotLiveOwner,
-                        ));
-                    }
-                }
-                None if d.owner != record.owner => {
-                    return Err(super::lifecycle_auth::delegation_refused(
-                        axum::http::StatusCode::FORBIDDEN,
-                        attestor_shared::auth::delegation::DelegationRefusal::OwnerNotLiveOwner,
-                    ));
-                }
-                None => {}
+            let live = attestor_shared::auth::operator::live_owner(state.chain.as_ref(), &d)
+                .await
+                .map_err(|e| ApiError::unavailable(format!("owner_of: {e}")))?;
+            if live != record.owner {
+                return Err(super::lifecycle_auth::delegation_refused(
+                    axum::http::StatusCode::FORBIDDEN,
+                    attestor_shared::auth::delegation::DelegationRefusal::OwnerNotLiveOwner,
+                ));
             }
         }
     }
@@ -774,6 +761,7 @@ mod tests {
             sandbox_grantee: None,
             storage: Arc::new(attestor_shared::agent_storage::NoStorage),
             commits: attestor_shared::commits::InMemoryCommitStore::new(),
+            first_data: attestor_shared::first_data::InMemoryFirstData::new(),
         }
     }
 

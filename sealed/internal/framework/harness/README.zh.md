@@ -16,7 +16,7 @@ LEGACY(framework-migration):`framework` 条目写着已下线框架(openclaw、h
 
 放在 0g-harness(`src/composition.mjs`)里,用代码写死。0g-harness 就是本适配器启动的那个进程。
 
-- **构建时定死,按哈希运行。** 一个确定版本的 harness(`../../images/harness/Dockerfile` 里的 `HARNESS_REF`),连同它锁定的整棵依赖树,在镜像的 base 和 node 上打成一个包:装好的目录树的确定性 tar,以它的 sha256 命名。镜像不带包。包发布在 `artifacts` release 上,登记在信任合约的 harness 名单里;sealed 按版本规则选出一个:owner 选的版本(名单里列着时),否则正在跑的,否则最新登记的(`../../LAYERS.zh.md` §5),下载后解到 `/opt/0g-harness/<sha256>/`,属主是 root,agent 只读。所以插件集合,以及里面每一条平台决定,都包含在包哈希里,serve-proof 带着它(`harnessHash`);出新的 harness 版本不需要新镜像。
+- **构建时定死,按哈希运行。** 一个确定版本的 harness(`../../images/harness/Dockerfile` 里的 `HARNESS_REF`),连同它锁定的整棵依赖树,在镜像的 base 和 node 上打成一个包:装好的目录树的确定性 tar,以它的 sha256 命名。类型声明、源码映射、C 和 TypeScript 源码、其他系统的预编译模块不进包;每个库的代码完整保留,供 agent 发布的程序使用。镜像不带包。包发布在 `artifacts` release 上,登记在信任合约的 harness 名单里;sealed 按版本规则选出一个:owner 选的版本(名单里列着时),否则正在跑的,否则最新登记的(`../../LAYERS.zh.md` §5),下载后解到 `/opt/0g-harness/<sha256>/`,属主是 root,agent 只读。所以插件集合,以及里面每一条平台决定,都包含在包哈希里,serve-proof 带着它(`harnessHash`);出新的 harness 版本不需要新镜像。
 - **agent 改不动。** 组合**不是** `cordis.yml`,不是 profile,也不在 `$DSH_HOME` 下的任何 patch 文件里。agent 就算改自己的家目录,也改不动下次启动挂什么。这是 doctrine 第 5 条(agent 不能重写自己的运行时)在结构上的落地。
 - **版本对得上。** 打包时还会检查一件事:装上的 0g-harness 版本,必须等于 `whitelist.go` 里 `supportedVersions` 的最后一项,也就是 agent 文档写的那个版本。harness 自己锁定它所用的 DSH 包(它的 `npm-shrinkwrap.json`)。
 
@@ -103,7 +103,7 @@ sealed 自己也用任务路由,做克隆的 upstream 合并(`tasks.go`,`framewo
 | `webSearch` | `{"service":"0g-router"}` | `{"service", "credential"?, "model"?}`。`service`：`0g-router`（router 的结果列表）、`openai`（一次带 `web_search` 工具的 Responses 调用）或 `anthropic`（一次带 `web_search_20250305` 服务端工具的 Messages 调用），后两者先返回模型写的回答，再返回它引用的来源；`off` 去掉 `web_search`。模型的 provider 就是该服务、且没指定 `credential` 时用模型 key 付费，否则用指定的 owner 凭据，该凭据必须允许该服务的 host 和 key 所在的请求头。`model` 是执行 `openai`/`anthropic` 搜索的模型；默认：主模型在该 provider 上时用主模型。provider 注册表的 `webSearch` 字段写明每个 provider 的 key 能付哪个服务（`0g-agentdna providers`）。没有 `web_search` 时（`off`，或配置付不了所选服务），sealed 把原因作为 `SEAL_HARNESS_WEB_SEARCH_OFF` 传给 harness（最多 300 个字符；`off` 时为 "your owner turned it off (settings: webSearch.service = off)"），harness 告诉 agent 哪个工具关了、为什么；`webTools` 关闭时它说的是那个开关。 |
 | `subagentModels` | 无 | 子 agent 可以指定的其他模型，最多 8 个 `{"provider", "model", "credential"?}`，付费规则同 `webSearch`；主模型始终可用。需要打开 `subagents`。格式不对时整个列表作废。 |
 | `subagentDefault` | 主模型 | `{"provider", "model"}`：调用没指定模型时子 agent 用它；必须是主模型或 `subagentModels` 中的一个，否则忽略。 |
-| `memoryInlineBytes` | `8192` | 两个记忆角色的正文合计不超过这个字节数时，每条记忆整条放进系统提示，不做回忆；超过时放索引并回忆（256 到 65536）。渲染为 `SEAL_HARNESS_MEMORY_INLINE_BYTES`。 |
+| `memoryInlineBytes` | `32768` | 两个记忆角色的正文合计不超过这个字节数时，每条记忆整条放进系统提示，不做回忆；超过时放索引并回忆（256 到 65536）。渲染为 `SEAL_HARNESS_MEMORY_INLINE_BYTES`。 |
 
 这里填错,不会让 agent 起不来。`RenderSettings` 每次 spawn 前都会运行,要是在这里报错,agent 就开不了机,而不是"这次推送被拒"。所以解析不了或超出范围的值,一律退回出厂默认值,在日志里说明,其他开关照常生效(`settings.go`)。
 

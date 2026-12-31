@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -348,12 +349,16 @@ func TestProvisionHandsOutTheStorageKeys(t *testing.T) {
 	result := provisioned(func(m *mockAttestor) {
 		m.payload["encrypted_storage"], m.payload["commits"], m.payload["lost"] = m.encrypt([]byte(`{"version":1}`)), "attestor", "it was given up"
 		m.payload["last_word"] = map[string]any{"stored": map[string]any{"memory/": []string{"0x01"}}}
+		m.payload["owner"] = "0x00000000000000000000000000000000000000c1"
+		m.payload["first_data"] = []string{"0x01", "0x02"}
+		m.payload["files_ahead"] = true
 	})
-	if string(result.Storage) != `{"version":1}` || result.Commits != "attestor" || result.Lost != "it was given up" || string(result.LastWord) != `{"stored":{"memory/":["0x01"]}}` || result.AgentSealPriv == nil {
+	if string(result.Storage) != `{"version":1}` || result.Commits != "attestor" || result.Lost != "it was given up" || string(result.LastWord) != `{"stored":{"memory/":["0x01"]}}` || result.AgentSealPriv == nil ||
+		result.Owner != "0x00000000000000000000000000000000000000c1" || !slices.Equal(result.FirstData, []string{"0x01", "0x02"}) || !result.FilesAhead {
 		t.Fatalf("provisioned %+v", result)
 	}
 	result = provisioned(func(*mockAttestor) {})
-	if result.Storage != nil || result.Commits != "" || result.Lost != "" || result.LastWord != nil || result.AgentSealPriv == nil {
+	if result.Storage != nil || result.Commits != "" || result.Lost != "" || result.LastWord != nil || result.Owner != "" || result.FirstData != nil || result.FilesAhead || result.AgentSealPriv == nil {
 		t.Fatalf("without the fields: %+v", result)
 	}
 	result = provisioned(func(m *mockAttestor) { m.payload["encrypted_storage"] = "0x0102" })

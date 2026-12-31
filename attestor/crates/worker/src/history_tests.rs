@@ -1,5 +1,6 @@
 use super::*;
 use attestor_shared::auth::status::binding_hash;
+use attestor_shared::mocks::EntryFate;
 use attestor_shared::runtime_creates::{PendingRuntimeCreate, RuntimeCreateRepo};
 use attestor_shared::{AgentId, IDataArtifact};
 use std::collections::{BTreeMap, BTreeSet};
@@ -190,7 +191,7 @@ impl SandboxClient for Prov {
 }
 
 struct RndStorage {
-    inner: ConfigurableStorage,
+    inner: Arc<ConfigurableStorage>,
     rng: Rng,
     flaky: Arc<std::sync::atomic::AtomicBool>,
     landed: Arc<std::sync::atomic::AtomicBool>,
@@ -201,28 +202,33 @@ impl StorageClient for RndStorage {
         anyhow::ensure!(!self.fails(5), "the storage node did not answer");
         self.inner.compute_root(data).await
     }
-    async fn upload(&self, data: Vec<u8>) -> anyhow::Result<StorageUploadResult> {
-        for _ in 0..self.rng.below(5) {
-            self.rng.pause().await;
-        }
-        if self.fails(35) {
-            if self.rng.chance(40) {
-                self.landed.store(true, Ordering::SeqCst);
-            }
-            anyhow::bail!("upload timed out")
-        }
-        self.landed.store(true, Ordering::SeqCst);
-        self.inner.upload(data).await
-    }
-    async fn wait_confirm(&self, tx: B256) -> anyhow::Result<()> {
-        self.rng.pause().await;
-        anyhow::ensure!(!self.fails(10), "not confirmed");
-        self.inner.wait_confirm(tx).await
-    }
     async fn holds(&self, _root: B256) -> anyhow::Result<bool> {
         self.rng.pause().await;
         anyhow::ensure!(!self.fails(15), "the index did not answer");
         Ok(self.landed.load(Ordering::SeqCst))
+    }
+    async fn knows(&self, root: B256) -> anyhow::Result<bool> {
+        self.rng.pause().await;
+        anyhow::ensure!(!self.fails(15), "the nodes did not answer");
+        self.inner.knows(root).await
+    }
+    async fn entry_for(&self, content: &[u8]) -> anyhow::Result<attestor_shared::EntryCall> {
+        self.rng.pause().await;
+        anyhow::ensure!(!self.fails(15), "no price");
+        self.inner.entry_for(content).await
+    }
+    async fn put(&self, content: Vec<u8>) -> anyhow::Result<()> {
+        for _ in 0..self.rng.below(5) {
+            self.rng.pause().await;
+        }
+        let fails = self.fails(35);
+        if fails && self.rng.chance(60) {
+            anyhow::bail!("upload timed out")
+        }
+        self.inner.put(content).await?;
+        self.landed.store(true, Ordering::SeqCst);
+        anyhow::ensure!(!fails, "no answer to the upload");
+        Ok(())
     }
 }
 
@@ -236,6 +242,8 @@ struct RndChain {
     inner: Arc<ConfigurableChain>,
     rng: Rng,
     flaky: Arc<std::sync::atomic::AtomicBool>,
+    entries: Mutex<BTreeSet<B256>>,
+    paid: Arc<Mutex<BTreeMap<B256, u32>>>,
 }
 #[async_trait::async_trait]
 impl ChainClient for RndChain {
@@ -280,8 +288,34 @@ impl ChainClient for RndChain {
         );
         self.inner.wait_receipt(tx).await
     }
+    async fn register_entry(&self, call: attestor_shared::EntryCall) -> anyhow::Result<B256> {
+        self.rng.pause().await;
+        let root = ConfigurableStorage::root_in(&call);
+        let fate = match self.rng.below(100) {
+            _ if !self.flaky.load(Ordering::SeqCst) => EntryFate::Mined,
+            0..=9 => EntryFate::NoRoom,
+            10..=19 => EntryFate::Unclear,
+            20..=29 => EntryFate::Reverted,
+            _ => EntryFate::Mined,
+        };
+        *self.inner.entry_fate.lock().unwrap() = fate;
+        if fate == EntryFate::Unclear && self.rng.chance(50) {
+            *self.inner.entry_fate.lock().unwrap() = EntryFate::Mined;
+            self.inner.register_entry(call).await?;
+            *self.paid.lock().unwrap().entry(root).or_default() += 1;
+            anyhow::bail!("timed out; broadcast status is unknown")
+        }
+        let tx = self.inner.register_entry(call).await?;
+        self.entries.lock().unwrap().insert(tx);
+        if fate == EntryFate::Mined {
+            *self.paid.lock().unwrap().entry(root).or_default() += 1;
+        }
+        self.rng.pause().await;
+        Ok(tx)
+    }
     async fn transaction_outcome(&self, tx: B256) -> anyhow::Result<TransactionOutcome> {
         if self.flaky.load(Ordering::SeqCst) && self.rng.chance(20) {
+            anyhow::ensure!(!self.entries.lock().unwrap().contains(&tx), "rpc");
             return Ok(TransactionOutcome::Unknown);
         }
         self.inner.transaction_outcome(tx).await
@@ -518,6 +552,8 @@ async fn leave_an_old_row(w: &World, prov: &Prov, landed: &std::sync::atomic::At
     if ran || rng.chance(30) {
         w.repo.heartbeats.lock().unwrap().insert(seal(), at);
     }
+    let content = Bytes::from(vec![3; 32]);
+    let root = alloy::primitives::keccak256(&content);
     let mut rows = w.repo.by_seal.lock().unwrap();
     let d = rows.get_mut(&seal()).unwrap();
     d.agent_id = (mint == "confirmed").then_some(agent);
@@ -527,13 +563,13 @@ async fn leave_an_old_row(w: &World, prov: &Prov, landed: &std::sync::atomic::At
             role: "persona".into(),
             description: "{}".into(),
             storage_root: attestor_shared::StorageRoot {
-                root_hash: B256::repeat_byte(3),
+                root_hash: root,
                 indexer: "indexer.example".into(),
                 size: 32,
             },
             sealed_key: Bytes::from_static(b"sealed"),
-            data_hash: B256::repeat_byte(3),
-            ciphertext: Bytes::from(vec![3; 32]),
+            data_hash: root,
+            ciphertext: content,
         }]
     } else {
         Vec::new()
@@ -543,7 +579,7 @@ async fn leave_an_old_row(w: &World, prov: &Prov, landed: &std::sync::atomic::At
     w.chain.seed_idata(
         vec![IntelligentData {
             description: "{}".into(),
-            data_hash: B256::repeat_byte(3),
+            data_hash: root,
         }],
         vec![Bytes::from_static(b"sealed")],
     );
@@ -577,13 +613,16 @@ async fn history(seed: u64) -> Outcome {
     let landed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let journaled: Arc<Mutex<BTreeSet<String>>> = Default::default();
     w.ctx.sandbox = prov.clone();
+    let paid: Arc<Mutex<BTreeMap<B256, u32>>> = Default::default();
     w.ctx.chain = Arc::new(RndChain {
         inner: w.chain.clone(),
         rng: rng.clone(),
         flaky: flaky.clone(),
+        entries: Default::default(),
+        paid: paid.clone(),
     });
     w.ctx.storage = Arc::new(RndStorage {
-        inner: ConfigurableStorage::new("indexer.example"),
+        inner: w.storage.clone(),
         rng: rng.clone(),
         flaky: flaky.clone(),
         landed: landed.clone(),
@@ -657,7 +696,14 @@ async fn history(seed: u64) -> Outcome {
         let side = async {
             for _ in 0..rng.below(4) {
                 rng.pause().await;
-                match rng.below(5) {
+                match rng.below(6) {
+                    5 => {
+                        for file in w.first_data.claim(120, 2).await.unwrap() {
+                            let limit = if rng.chance(30) { rng.below(300) } else { 3_600_000 };
+                            let turn = crate::uploads::store(&w.ctx, file);
+                            let _ = tokio::time::timeout(std::time::Duration::from_millis(limit), turn).await;
+                        }
+                    }
                     0 | 1 => {
                         let id = {
                             let boxes = prov.boxes.lock().unwrap();
@@ -672,7 +718,8 @@ async fn history(seed: u64) -> Outcome {
                             if box_provisions(&w.repo, &prov, &id).await && rng.chance(70) {
                                 rng.pause().await;
                                 let is_minted = !w.chain.seal_to_agent.lock().unwrap().is_empty();
-                                let can_boot = is_minted && landed.load(Ordering::SeqCst);
+                                let is_kept = !w.first_data.kept_for(&[seal()]).await.unwrap().is_empty();
+                                let can_boot = is_minted && (is_kept || landed.load(Ordering::SeqCst));
                                 box_reports(&w.repo, &prov, &id, can_boot).await;
                             }
                         }
@@ -750,6 +797,10 @@ async fn history(seed: u64) -> Outcome {
             jobs::settle_reaped_job(w.repo.as_ref(), w.events.as_ref(), abandoned(kind)).await;
         }
         let d = row(&w).await;
+        let is_kept = !w.first_data.kept_for(&[seal()]).await.unwrap().is_empty();
+        if !is_old && d.agent_id.is_some() && !is_kept && !landed.load(Ordering::SeqCst) {
+            prov.broken_rule.lock().unwrap().push("a minted agent's data is nowhere".into());
+        }
         let boot = w.repo.boot_authorization(seal()).await.unwrap();
         let reported = w.repo.heartbeats.lock().unwrap().contains_key(&seal());
         if (d.storage_stage.is_failed() || d.mint_stage.is_failed())
@@ -772,6 +823,18 @@ async fn history(seed: u64) -> Outcome {
     let now = Utc::now();
     for hours in 1..=8 {
         all_passes(&w, now + Duration::hours(hours)).await;
+    }
+    for _ in 0..8 {
+        tokio::time::sleep(std::time::Duration::from_secs(700)).await;
+        for file in w.first_data.claim(120, 4).await.unwrap() {
+            crate::uploads::store(&w.ctx, file).await;
+        }
+    }
+    let twice: Vec<_> = paid.lock().unwrap().iter().filter(|(_, times)| **times > 1).map(|(root, times)| format!("{root} paid {times} times")).collect();
+    prov.broken_rule.lock().unwrap().extend(twice);
+    let kept = w.first_data.kept_for(&[seal()]).await.unwrap();
+    if row(&w).await.agent_id.is_some() && kept.iter().any(|root| w.first_data.is_stored(*root) != Some(true)) {
+        prov.broken_rule.lock().unwrap().push("a minted agent's data never reached the storage".into());
     }
     let d = row(&w).await;
     prov.say(format!(
@@ -800,7 +863,8 @@ async fn history(seed: u64) -> Outcome {
     }
     let has_copy = d.i_data.iter().any(|a| !a.ciphertext.is_empty());
     let is_minted = !w.chain.seal_to_agent.lock().unwrap().is_empty();
-    let is_lost = !has_copy && !(is_minted && landed.load(Ordering::SeqCst));
+    let is_there = landed.load(Ordering::SeqCst) || !kept.is_empty();
+    let is_lost = !has_copy && !(is_minted && is_there);
     let mut stuck = None;
     let running_before = d.clone();
     for action in ["retry", "reset"] {

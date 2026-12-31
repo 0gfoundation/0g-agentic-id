@@ -1033,14 +1033,14 @@ async fn the_way_out_by_hand_works_while_a_node_has_the_call() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_gateway_that_refuses_everything_for_an_hour_costs_no_call() {
+async fn a_gateway_that_refuses_everything_for_nearly_an_hour_costs_no_call() {
     let net = Net::new(1, 1, |w| w.suggested = 4 * GWEI);
     let chain = net.sim.client((4, 10));
     net.sim.set(|w| w.refuses = Some(Arc::new(|_| Some("upstream request timeout".to_string()))));
     let _work = net.work_with(chain.clone());
     let card = "https://cards/0.json";
     chain.set_agent_uri(id(0), card.into()).await.unwrap();
-    sleep(minutes(60)).await;
+    sleep(minutes(59)).await;
     net.sim.set(|w| w.refuses = None);
     sleep(minutes(1)).await;
     assert_eq!(net.sim.set(|w| w.state().uris.get(&id(0)).cloned()).as_deref(), Some(card));

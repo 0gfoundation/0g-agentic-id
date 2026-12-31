@@ -21,6 +21,8 @@ pub enum StorageCall {
     Ready(SealId, Address),
     ReadyToResume(SealId, Address),
     ForBoot(SealId, Address),
+    ReadAhead(SealId, Vec<B256>),
+    OfferFiles(SealId, Vec<B256>),
     ForMerge {
         source: SealId,
         reader: SealId,
@@ -46,6 +48,7 @@ pub struct MockAgentStorage {
     pub not_served: Mutex<HashMap<String, String>>,
     /// The files whose deletion is never answered.
     pub silent: Mutex<HashSet<B256>>,
+    pub ahead: Mutex<HashMap<SealId, Vec<FileAhead>>>,
     refusals: Mutex<HashMap<&'static str, StorageError>>,
     takes: Mutex<HashMap<&'static str, Duration>>,
     calls: Mutex<Vec<StorageCall>>,
@@ -75,6 +78,7 @@ impl MockAgentStorage {
             cleaners: Default::default(),
             not_served: Default::default(),
             silent: Default::default(),
+            ahead: Default::default(),
             refusals: Default::default(),
             takes: Default::default(),
             calls: Default::default(),
@@ -165,6 +169,31 @@ impl AgentStorage for MockAgentStorage {
             .await
     }
 
+    fn read_ahead(&self, agent: SealId, access: &StorageAccess) -> bool {
+        let hashes: Vec<B256> = access.files.iter().map(|f| f.hash).collect();
+        let any = !hashes.is_empty();
+        self.calls
+            .lock()
+            .unwrap()
+            .push(StorageCall::ReadAhead(agent, hashes));
+        any
+    }
+
+    fn offer_files(&self, agent: SealId, access: &StorageAccess) -> bool {
+        let hashes: Vec<B256> = access.files.iter().map(|f| f.hash).collect();
+        let any = !hashes.is_empty();
+        self.calls
+            .lock()
+            .unwrap()
+            .push(StorageCall::OfferFiles(agent, hashes));
+        any
+    }
+
+    fn files_ahead(&self, agent: SealId) -> Option<BoxStream<'static, FileAhead>> {
+        let files = self.ahead.lock().unwrap().remove(&agent)?;
+        Some(Box::pin(futures::stream::iter(files)))
+    }
+
     async fn for_boot(
         &self,
         agent: SealId,
@@ -238,6 +267,7 @@ pub struct MockAgentFiles {
     pub held: Mutex<HashMap<String, u64>>,
     /// It cannot say.
     pub broken: Mutex<bool>,
+    pub takes: Mutex<Duration>,
 }
 
 impl MockAgentFiles {
@@ -268,6 +298,10 @@ impl MockAgentFiles {
 #[async_trait]
 impl AgentFiles for MockAgentFiles {
     async fn current_files(&self, agent: SealId) -> anyhow::Result<Vec<AgentFile>> {
+        let takes = *self.takes.lock().unwrap();
+        if !takes.is_zero() {
+            tokio::time::sleep(takes).await;
+        }
         self.say()?;
         let files = self.files.lock().unwrap();
         Ok(files.get(&agent).cloned().unwrap_or_default())

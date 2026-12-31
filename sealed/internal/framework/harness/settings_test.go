@@ -191,7 +191,7 @@ func TestRenderSettings_DefaultKnobsAreTheShippedComposition(t *testing.T) {
 		"SEAL_HARNESS_MEMORY_RECALL":               "1",
 		"SEAL_HARNESS_MEMORY_EXTRACT_MIN_MESSAGES": "6",
 		"SEAL_HARNESS_WEB":                         "1",
-		"SEAL_HARNESS_MEMORY_INLINE_BYTES":         "8192",
+		"SEAL_HARNESS_MEMORY_INLINE_BYTES":         "32768",
 		"SEAL_HARNESS_SKILL_PROPOSALS_AUTO_APPLY":  "0",
 	} {
 		if env[k] != want {
@@ -740,11 +740,11 @@ func TestRenderSettings_WebTools(t *testing.T) {
 func TestRenderSettings_MemoryInlineBytes(t *testing.T) {
 	catalogServer(t, reasoningModel("glm-5.3"))
 	for _, c := range []struct{ others, want string }{
-		{`{}`, "8192"},
+		{`{}`, "32768"},
 		{`{"memoryInlineBytes":4096}`, "4096"},
-		{`{"memoryInlineBytes":100}`, "8192"},
-		{`{"memoryInlineBytes":1000000}`, "8192"},
-		{`{"memoryInlineBytes":"lots"}`, "8192"},
+		{`{"memoryInlineBytes":100}`, "32768"},
+		{`{"memoryInlineBytes":1000000}`, "32768"},
+		{`{"memoryInlineBytes":"lots"}`, "32768"},
 	} {
 		env := render(t, New(), settings.Doc{Provider: inference.ZGComputeProvider, Model: "glm-5.3", Others: json.RawMessage(c.others)})
 		if got := env["SEAL_HARNESS_MEMORY_INLINE_BYTES"]; got != c.want {

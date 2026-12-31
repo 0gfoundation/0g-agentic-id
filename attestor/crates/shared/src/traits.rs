@@ -108,6 +108,10 @@ pub trait ChainClient: Send + Sync {
 
     async fn owner_of(&self, agent_id: AgentId) -> anyhow::Result<Address>;
 
+    async fn owner_lately(&self, agent_id: AgentId) -> anyhow::Result<Address> {
+        self.owner_of(agent_id).await
+    }
+
     async fn owner_at(&self, agent_id: AgentId, _block: u64) -> anyhow::Result<Address> {
         self.owner_of(agent_id).await
     }
@@ -155,6 +159,8 @@ pub trait ChainClient: Send + Sync {
     async fn trust_registry(&self) -> anyhow::Result<Address> {
         anyhow::bail!("trust registry reads not implemented")
     }
+
+    async fn renew_answers(&self) {}
 
     /// TrustRegistry `isListed(kind, hash)`; `kind` is `crate::chain::trust_kind`.
     async fn is_listed(
@@ -319,9 +325,13 @@ pub trait ChainClient: Send + Sync {
     /// ERC-8004 `setAgentURI(agentId, uri)`. AgenticID has authorized
     /// trusted attestors to call this, so the attestor EOA can write the
     /// AgentCard URL after OSS upload without going through the owner.
-    /// Two-phase deploy: mint with empty URI first, fill via this call
-    /// once the canonical AgentCard JSON is uploaded.
+    /// A deploy mints with the URL of its card; a clone, whose mint takes
+    /// none, gets it through this call.
     async fn set_agent_uri(&self, agent_id: AgentId, uri: String) -> anyhow::Result<TxHash>;
+
+    async fn register_entry(&self, _call: EntryCall) -> anyhow::Result<TxHash> {
+        anyhow::bail!("storage registrations are not implemented")
+    }
 
     async fn attestor_may_update(&self) -> anyhow::Result<bool> {
         Ok(false)
@@ -383,15 +393,20 @@ pub trait StorageClient: Send + Sync {
     /// the actual upload.
     async fn compute_root(&self, data: &[u8]) -> anyhow::Result<B256>;
 
-    /// Upload ciphertext to 0G Storage. Returns when the storage tx has
-    /// been submitted (fast). Data availability confirmation happens
-    /// separately via `wait_confirm`.
-    async fn upload(&self, data: Vec<u8>) -> anyhow::Result<StorageUploadResult>;
-
-    async fn wait_confirm(&self, tx_hash: TxHash) -> anyhow::Result<()>;
-
     async fn holds(&self, _root: B256) -> anyhow::Result<bool> {
         anyhow::bail!("storage lookups are not implemented")
+    }
+
+    async fn knows(&self, _root: B256) -> anyhow::Result<bool> {
+        anyhow::bail!("storage lookups are not implemented")
+    }
+
+    async fn entry_for(&self, _content: &[u8]) -> anyhow::Result<EntryCall> {
+        anyhow::bail!("storage registrations are not implemented")
+    }
+
+    async fn put(&self, _content: Vec<u8>) -> anyhow::Result<()> {
+        anyhow::bail!("storage uploads are not implemented")
     }
 }
 
@@ -580,6 +595,21 @@ pub trait DeploymentRepo: Send + Sync {
         Ok(Vec::new())
     }
 
+    async fn await_from_owner(
+        &self,
+        _seal_id: SealId,
+        _awaited: crate::AwaitedFromOwner,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("waiting for the owner is not implemented")
+    }
+
+    async fn awaited_from_owner(
+        &self,
+        _seal_id: SealId,
+    ) -> anyhow::Result<crate::AwaitedFromOwner> {
+        Ok(crate::AwaitedFromOwner::default())
+    }
+
     async fn unpublished_cards(
         &self,
         _before: chrono::DateTime<chrono::Utc>,
@@ -625,6 +655,14 @@ pub trait DeploymentRepo: Send + Sync {
     }
 
     async fn enqueue_operator_teardown(
+        &self,
+        _seal_id: SealId,
+        _sandbox_id: &str,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("operator teardown storage is not implemented")
+    }
+
+    async fn enqueue_teardown_of_a_stopping(
         &self,
         _seal_id: SealId,
         _sandbox_id: &str,

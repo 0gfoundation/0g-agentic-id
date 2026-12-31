@@ -100,9 +100,10 @@ Phase 1  provision        GET /provision (generation, certificate_required) →
                           never transferred; §7)
                           then scrub SEAL_BOOT_TICKET / SANDBOX_SEAL_KEY / SANDBOX_SEAL_ATTESTATION / API_KEY
                           ↓
-Phase 2  chain bootstrap  WaitForMint(sealId) → agentId
-                          IntelligentDatasOf(agentId) → []IntelligentData
-                          SealedKeysOf(agentId) → map[dataHash][]sealedKey
+Phase 2  chain bootstrap  agent id by sealId, iData with its sealedKeys, owner,
+                            the sealed and harness lists: all of one block
+                            (`internal/chain/view.go`); begun before Phase 1 is
+                            through, see below
                           open each row's data key; a row is downloaded (0G
                             Storage, §5) and decrypted only when phase 3 needs it
                             (`restore.go`; a clone's `upstream` record never: an
@@ -120,8 +121,8 @@ Phase 3  framework        Restore (3 rounds A→B→C; A leaves a role alone tha
                           mgr.Start → PreStart → adapter.RenderSettings → adapter.Start
                             (spawn the harness from its package, with the agent doc
                              and the rendered environment) →
-                          sleep settleDelay (5s) →
-                          seedCurrentSnapshots (phase 2 baseline) →
+                          wait until the harness says that it takes messages
+                            (`GET /readyz`) →
                           watcher.New + Run
                           ↓
 Phase 4  status report    notify attestor /status that the whole pipeline succeeded (level="running")
@@ -132,10 +133,52 @@ Long-running              proxy on :8080 + sign socket + watcher 30s tick +
                           severity) back to attestor
 ```
 
-Only after Phase 4 is "the agent online." In Phase 3, the phase-1 seed
-is the pre-Start snapshot. The phase-2 seed is the baseline taken
-after the framework has stabilized, and that baseline is the actual
-reference point for watcher comparisons (see §4).
+Only after Phase 4 is "the agent online." The seed in Phase 3 is the reference
+point for watcher comparisons (see §4).
+
+**What is begun ahead** (`headstart.go`). While Phase 1 waits for the attestor,
+sealed already reads the chain, asks for the model catalog, and downloads and
+unpacks the harness package this container ran last or, in a new one, the newest
+listed. None of it is used unchecked:
+- What was read of the chain counts only when it is of the block of the last save
+  or a later one, names the owner the attestor checked this boot against
+  (`owner` in the answer), and was asked for at most 10 seconds ago; when the
+  attestor names no owner, only what was asked for after its answer. Otherwise the
+  chain is read again, for two minutes at most; then the boot ends with a cause
+  outside the version. An agent that is not minted yet is looked for every half
+  second. From then on no node that is behind this reading is believed about the
+  owner either.
+- A package runs only after the harness list has been read and names it.
+
+The chain is asked in two calls, through Multicall3
+(`0xcA11bde05977b3631167028862bE2a173976CA11`, `tryBlockAndAggregate`); a node or
+a chain that does not answer that is asked one thing after another.
+
+**Data comes in side by side** (`readahead.go`): every file of the agent that is
+not on this disk yet is fetched ahead in the order in which it is needed, 16 at
+once from 0G Storage v2 and 8 from v1, with at most 32 MB waiting. What is
+written, and that it fits its hash, is decided as before, one file after another.
+A new container is told in `encrypted_storage` which files the agent's newest
+version consists of (`files`), and fetches those as soon as it has the keys, up to
+32 at once, while the chain is still being read (`internal/dataplane/early.go`).
+With `files_ahead: true` in the answer the attestor has begun to read them before
+the container was there, and hands them over in one stream (`POST /agent/files`,
+`filesahead.go`), signed for by agentSeal; each has to fit its hash, and one that
+does not come, or does not fit, is read from the storage. A file that comes
+neither way is read as the others are. That list decides nothing: which files
+there are, the chain says.
+The first data of a new agent and of its clones comes from the attestor while the
+storage does not have it yet (`first_data` in its answer, `firstdata.go`); it has
+to have the root the chain names. When the attestor does not hand it over, the
+storage is read, and the two are asked in turn until one of them has it.
+
+**The harness says when it takes messages.** Until then the agent is not reported
+as running. When it has not said so after a minute, the agent is reported as
+running with a warning, and sealed goes on asking. A harness package without
+`/readyz` is asked for its sessions instead (`GET /v1/sessions`), which it answers
+once it takes messages. When that answer has not come within 5 seconds, the agent is
+reported as running all the same, and its roles are read once more. A sealed on
+trial tells the loader 5 seconds after its report that it has come up.
 
 **An agent bound to a retired framework** (LEGACY(framework-migration)).
 Phase C first reads the name in the agent's `framework` role
@@ -345,7 +388,7 @@ sealed/
 
 ### One-line per-package summary
 
-- **chain**: all AgenticID chain views / txs funnel through here; outside code never gets an `*ethclient.Client`, only a semantic API (`WaitForMint` / `IntelligentDatasOf` / `Update` etc.). The one transaction sent elsewhere is the 0G Storage v1 flow submission, which `dataplane.Upload` sends through the storage SDK; a v2 upload sends none
+- **chain**: all AgenticID chain views / txs funnel through here; outside code never gets an `*ethclient.Client`, only a semantic API (`Open` / `Look` / `IntelligentDatasOf` / `Update` etc.). The one transaction sent elsewhere is the 0G Storage v1 flow submission, which `dataplane.Upload` sends through the storage SDK; a v2 upload sends none
 - **dataplane**: iData crypto plus the 0g-storage transfers; no AgenticID calls. `UnsealDataKey(sealed, priv) → dataKey`, `Decrypt(ct, key)`, `Encrypt(pt, key)`; `ParseStorage` reads the storage account's keys; `Download(root, location)` reads as §5 says (0G Storage v1 and v2); `UploadV2` uploads through the v2 relayer, signed with the storage account's key, capped at 90s per blob; a v1 `Download` runs `0g-storage-client download` through `privsep.RootCommand` (resolved only in root-only `PATH` directories; installed at `/usr/local/bin` by `images/harness/Dockerfile`, at the SDK version pinned in `go.mod`), into a root-only scratch directory; `Upload` runs in-process through the same client's Go SDK and submits the 0G storage flow transaction itself (the SDK talks to `CHAIN_RPC_URL`), signed with the agent_seal key sealed holds — no child process, no temp file — with a 90s cap per blob. Sharing sealed's process, an upload is not isolated: a panic in a goroutine the SDK starts, or memory exhausted during an upload, ends sealed (`QUIRKS.md`)
 - **framework**: defines the `Framework` interface (adapter protocol) + `RuntimeContext` + `RoleSpec{Name, Shape}` + shared types like `StartParams`, `StartResult`. **Does not depend on any specific framework**
 - **settings**: `Doc` (provider / model / thinking / the opaque `others` section / version picks) is the owner's document and the only persisted half; `Resolved` adds what the platform computes at Start — endpoint, output budget, whether the model takes a reasoning bound — and is persisted nowhere, because a stored copy goes stale and then fights the computed value (`settings.go:10-15`)
@@ -584,7 +627,8 @@ Reusing StoragePtrs is the performance-critical step: an unchanged 5MB skill sho
 `/provision` decides which storage the agent writes, on every boot. With
 `encrypted_storage` it is v2: `{"version": 1, "relayer", "chain_id", "payouts",
 "write": {"account", "key", "max_bytes", "held_bytes"}, "read": [{"account",
-"key"}]}`, sealed to the container key. Without the field it is v1. sealed asks
+"key"}], "files": [{"account", "hash", "size"}]}` (`files` only for a new container), sealed
+to the container key. Without the field it is v1. sealed asks
 nobody else and has no switch of its own. The keys are made by the attestor for
 this agent and its storage account: `write` uploads and reads, a `read` key only
 reads, none publishes or deletes. agentSeal signs nothing for the storage

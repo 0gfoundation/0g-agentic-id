@@ -41,15 +41,17 @@ adapter runs.
 - **Fixed at build time, run by hash.** One exact build of it (`HARNESS_REF`
   in `../../images/harness/Dockerfile`), with its whole dependency tree
   locked, is built into a package on the image's base and node: a
-  deterministic tar of the installed tree, named by its sha256. The image
-  carries none. Packages are published on the `artifacts` release and listed
-  on the trust registry's harness list; sealed downloads the one the version
-  rule picks — the owner's pick while listed, else the one running, else the
-  newest listed (`../../LAYERS.md` §5) — and unpacks it as
+  deterministic tar of the installed tree, named by its sha256. Type
+  declarations, source maps, C and TypeScript sources and other systems'
+  prebuilt modules are left out; every library keeps all of its code, for the
+  programs an agent publishes. The image carries none. Packages are published on the `artifacts`
+  release and listed on the trust registry's harness list; sealed downloads
+  the one the version rule picks — the owner's pick while listed, else the one
+  running, else the newest listed (`../../LAYERS.md` §5) — and unpacks it as
   `/opt/0g-harness/<sha256>/`, owned by root and read-only to the agent. So
   the plugin set and every platform decision in it ride the package hash,
-  which serve-proofs carry (`harnessHash`), and a new harness version needs
-  no new image.
+  which serve-proofs carry (`harnessHash`), and a new harness version needs no
+  new image.
 - **Out of the agent's reach.** The composition is **not** a `cordis.yml`, a
   profile, or any `$DSH_HOME` patch layer, so an agent editing its own home
   cannot change what mounts next boot. This is the structural form of doctrine
@@ -246,7 +248,7 @@ container does not.
 | `webSearch` | `{"service":"0g-router"}` | `{"service", "credential"?, "model"?}`. `service`: `0g-router` (the router's result list), `openai` (one Responses call with the `web_search` tool) or `anthropic` (one Messages call with the `web_search_20250305` server tool), whose answer comes back first and its sources after it; `off` removes `web_search`. Paid with the model key when the model's provider is that service and no `credential` is named, else with the named owner credential, which must allow the service's host and key header. `model` runs an `openai`/`anthropic` search; default: the main model when it is on that provider. The provider registry's `webSearch` field says which service each provider's key pays (`0g-agentdna providers`). With no `web_search` (`off`, or a service the settings cannot pay), sealed passes the reason as `SEAL_HARNESS_WEB_SEARCH_OFF` (at most 300 characters; for `off`: "your owner turned it off (settings: webSearch.service = off)"), and the harness tells the agent which tool is off and why; with `webTools` off it names that switch instead. |
 | `subagentModels` | none | further models subagents may name, at most 8 `{"provider", "model", "credential"?}`, paid by the same rule as `webSearch`; the main model is always offered. Needs `subagents`. A malformed list is dropped whole. |
 | `subagentDefault` | the main model | `{"provider", "model"}`: what a subagent runs on when the call names no model; the main model or one of `subagentModels`, else ignored. |
-| `memoryInlineBytes` | `8192` | up to this many bytes of memory bodies (both memory roles) every memory is in the system prompt whole and there is no recall; above it, the indexes and recall (256 to 65536). Rendered as `SEAL_HARNESS_MEMORY_INLINE_BYTES`. |
+| `memoryInlineBytes` | `32768` | up to this many bytes of memory bodies (both memory roles) every memory is in the system prompt whole and there is no recall; above it, the indexes and recall (256 to 65536). Rendered as `SEAL_HARNESS_MEMORY_INLINE_BYTES`. |
 
 A bad value here never fails a boot. `RenderSettings` runs before every spawn,
 so an error would mean an agent that cannot start, not a rejected push. So an

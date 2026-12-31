@@ -1185,6 +1185,9 @@ mod tests {
         async fn last_save_expected(&self, _: B256, _: Age) -> anyhow::Result<bool> {
             unimplemented!()
         }
+        async fn own_last_save_expected(&self, _: B256, _: Age) -> anyhow::Result<bool> {
+            unimplemented!()
+        }
         async fn last_block(&self, _: B256) -> anyhow::Result<u64> {
             unimplemented!()
         }

@@ -14,6 +14,7 @@
 import { modelKeyName } from '../Credentials';
 import { saveApiKey } from './config';
 import { CliError } from './errors';
+import { compareSemver, isSemver, precedenceVersion } from './commands/update';
 import { configuredInferenceKey } from './inference';
 import { resetKeyForOlderImages } from './legacy/modelKey';
 
@@ -21,6 +22,8 @@ import { resetKeyForOlderImages } from './legacy/modelKey';
 export interface KeyPrompt {
   /** A person answers at a terminal. False for a script: nothing is asked. */
   interactive: boolean;
+  /** The answers of an interactive prompt come from a pipe, line by line. */
+  piped?: boolean;
   out(line: string): void;
   /** Read a value without echoing it; for a script, what it piped in ('' for nothing). */
   secret(prompt: string): Promise<string>;
@@ -92,14 +95,28 @@ export async function resetModelKey(
   sealId: `0x${string}`,
   provider: string,
   io: KeyPrompt,
+  imagesReadTheSet = false,
 ): Promise<{ apiKey?: string; keepStoredModelKey: boolean }> {
   const name = modelKeyName(provider);
   const cur = await cred.get(sealId).catch(() => undefined);
   if (cur?.definitions.some((d) => d.name === name)) {
-    return resetKeyForOlderImages(provider, name, (io.draft ?? machineDraft).get(provider), io.out, () => pickModelKey(provider, io, { optional: true }));
+    const saved = (io.draft ?? machineDraft).get(provider);
+    const mayBePiped = !!io.piped && !saved;
+    if (imagesReadTheSet && !mayBePiped) {
+      io.out(`the agent uses ${name} from cred (cred <agent> set model changes it)`);
+      return { keepStoredModelKey: true };
+    }
+    return resetKeyForOlderImages(provider, name, saved, io.out, () => pickModelKey(provider, io, { optional: true }));
   }
   const key = await pickModelKey(provider, io, { optional: mayGoKeyless(provider) });
   return { apiKey: key ?? undefined, keepStoredModelKey: false };
+}
+
+export async function imagesReadTheSet(ag: { attestorConfig(): Promise<{ attestor_version?: string }> }): Promise<boolean> {
+  const version = await ag.attestorConfig().then((cfg) => cfg.attestor_version, () => undefined);
+  if (typeof version !== 'string') return false;
+  const release = precedenceVersion(version);
+  return isSemver(release) && compareSemver(release, '0.6.0') >= 0;
 }
 
 function missing(provider: string): CliError {
@@ -112,6 +129,7 @@ function missing(provider: string): CliError {
 export function replKeyPrompt(ask: (q: string) => Promise<string>, secret: (p: string) => Promise<string>, out: (line: string) => void): KeyPrompt {
   return {
     interactive: true,
+    piped: !process.stdin.isTTY,
     out,
     secret,
     confirm: async (question, def) => {

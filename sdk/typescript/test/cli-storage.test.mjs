@@ -310,10 +310,11 @@ const deployOf = async (over = {}) => {
   const provider = structuredClone(listInferenceProviders()[0]);
   const calls = [];
   const ag = {
+    attestorConfig: async () => { if (over.noConfig) throw over.noConfig; return { storage: over.holds ? { deploy_awaits_card: true } : {} }; },
     agent: {
       refreshProviders: async () => [provider],
       assertProviderSupported: async () => {},
-      deploy: async (p) => { calls.push(p.sandbox ? 'deploy with a container' : 'deploy'); return { sealId: SEAL }; },
+      deploy: async (p) => { calls.push(p.sandbox ? `deploy with a container${p.awaitStorageCard ? ' that awaits the card' : ''}` : 'deploy'); return { sealId: SEAL }; },
       waitForMint: async () => { await over.mint; calls.push('minted'); return 812n; },
       setSettings: async (seal, doc) => { calls.push(`settings ${doc.model}`); if (over.noSettings) throw over.noSettings; },
       start: async (seal, o) => { calls.push('start'); calls.started = o; if (over.noStart) throw over.noStart; },
@@ -358,6 +359,21 @@ test('a card that is refused or takes too long holds no new agent up', async () 
   const late = await deployOf();
   await late.run({ giveCard: () => new Promise(() => {}), cardWaitMs: 30 });
   assert.deepEqual(late.calls.slice(-2), ['before the start: 812 true late', 'start']);
+});
+
+test('an attestor that holds the boot for the card gets the container with the deploy', async () => {
+  const one = await deployOf({ holds: true });
+  await one.run({ giveCard: async () => { one.calls.push('card'); } });
+  assert.deepEqual(one.calls, ['deploy with a container that awaits the card', 'card', 'minted', 'key', 'before the start: 812 true given']);
+  const late = await deployOf({ holds: true });
+  await late.run({ giveCard: () => new Promise(() => {}), cardWaitMs: 30 });
+  assert.deepEqual(late.calls.slice(-1), ['before the start: 812 true late'], 'nothing is started a second time');
+  const plain = await deployOf({ holds: true });
+  await plain.run({});
+  assert.equal(plain.calls[0], 'deploy with a container');
+  const unread = await deployOf({ noConfig: new Error('away') });
+  await unread.run({ giveCard: async () => {} });
+  assert.equal(unread.calls[0], 'deploy', 'who does not say so is asked for the container after the card');
 });
 
 test('the minute that a card has counts from the accepted deploy, not from the mint', async (t) => {
@@ -415,7 +431,7 @@ test('before the first start: how the card stands, and what a run without it cos
   assert.deepEqual(refused.slice(1), ['without an allowance its saves need OG in its own wallet: /topup\n']);
 
   let comes; const late = await told(new Promise((resolve) => { comes = resolve; }), 'late');
-  assert.deepEqual(late, ['the storage allowance is not through after a minute — the agent starts without it; without an allowance its saves need OG in its own wallet: /topup\n']);
+  assert.deepEqual(late, ['the storage allowance is not through yet — the agent starts without it; without an allowance its saves need OG in its own wallet: /topup\n']);
   comes(active);
   await settled();
   assert.deepEqual(late.slice(1), ["storage allowance given — the data moves there at the agent's next start (agent 812)\n"]);

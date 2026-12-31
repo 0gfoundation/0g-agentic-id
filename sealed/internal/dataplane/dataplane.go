@@ -139,6 +139,9 @@ func NewDataKey() ([]byte, error) {
 
 func Download(ctx context.Context, root string, at Location) ([]byte, error) {
 	if !at.V2 {
+		if isKept(root) {
+			return downloadKept(ctx, root, at)
+		}
 		return downloadV1(ctx, root, at.Indexer, at.attempts())
 	}
 	hash, err := parseRoot(root)
@@ -151,6 +154,9 @@ func Download(ctx context.Context, root string, at Location) ([]byte, error) {
 	v2 := ActiveV2()
 	if v2 == nil {
 		return nil, fmt.Errorf("%s is on 0G Storage v2, and the attestor gave this boot no storage key", root)
+	}
+	if body, ok := takeEarly(ctx, hash); ok {
+		return body, nil
 	}
 	return downloadV2(ctx, *v2, v2.keys(), hash, at.attempts(), backoff)
 }

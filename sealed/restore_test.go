@@ -87,7 +87,10 @@ func TestStart_TheOwnerIsReadPatientlyOrNotAtAll(t *testing.T) {
 		t.Fatal("the record names no owner")
 	}
 	w.died("by the test")
-	w.chain.fails = map[string]int{"ownerOf": 1000}
+	w.chain.fails = map[string]int{"ownerOf": 1 << 20}
+	within := openWithin
+	openWithin = 50 * time.Millisecond
+	t.Cleanup(func() { openWithin = within })
 	_, err := chainBootstrap(w.servers[len(w.servers)-3].URL, modelContract, w.sealID, w.seal, nil, "http://indexer", 0, nil)
 	if err == nil || !isTransient(err) || !strings.Contains(err.Error(), "ownerOf(42)") {
 		t.Fatalf("err = %v", err)
@@ -370,7 +373,7 @@ func TestStart_ReadsSeveralFilesAtOnce(t *testing.T) {
 	if w.boot(0, false); w.proc == nil {
 		t.Fatal("no start")
 	}
-	if len(w.memories()) != n || w.rel.most < 2 || w.rel.most > filesAtOnce {
+	if len(w.memories()) != n || w.rel.most < 2 || w.rel.most > filesAtOnceV2 {
 		t.Fatalf("%d files, %d requests at once at most", len(w.memories()), w.rel.most)
 	}
 	if took, oneByOne := time.Since(began), time.Duration(w.rel.requests)*w.rel.delay; took > oneByOne/2 {

@@ -281,6 +281,18 @@ test('provider support follows the image capabilities, not the request-copy sche
   });
 });
 
+test('the key is planned knowing whether the request opens a new container', async () => {
+  await withAttestor({}, async (a) => {
+    const { c } = client(a.port);
+    const asked = [];
+    const prepareModelKey = async (create) => { asked.push(create); return { keyInCredentials: true }; };
+    await c.lifecycle('start', { sealId: SEAL_ID, sandboxId: 'sandbox-1', provider: 'openai', prepareModelKey });
+    await c.lifecycle('start', { sealId: SEAL_ID, provider: 'openai', prepareModelKey });
+    await c.lifecycle('reset', { sealId: SEAL_ID, sandboxId: 'sandbox-1', provider: 'openai', prepareModelKey });
+    assert.deepEqual(asked, [false, true, true]);
+  });
+});
+
 test('retry with the key in the set signs a create envelope without a key in it', async () => {
   await withAttestor({}, async (a) => {
     const { c, signed } = client(a.port);

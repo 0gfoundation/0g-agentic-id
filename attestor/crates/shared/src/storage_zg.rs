@@ -1,42 +1,29 @@
-//! 0G Storage backend using the upstream Rust SDK (`zg-storage-client`).
-//!
-//! Workflow per upload:
-//!   1. Wrap caller's bytes in `DataInMemory` (no tempfile hop)
-//!   2. `IndexerClient::upload` — picks storage nodes via the indexer,
-//!      submits the on-chain flow tx, uploads encoded segments
-//!   3. Compute the merkle root locally so callers get the same `data_hash`
-//!      that's recorded on chain
-//!
-//! The SDK is pinned to ethers 2.0; we live in alloy 0.3 land. The two
-//! coexist fine — only glue is `H256` ↔ `B256` and `Address` byte copies.
-//!
-//! `compute_root` is intentionally deterministic: it does not contact any
-//! storage node, just hashes the data. That lets the mint track proceed in
-//! parallel with the actual upload (worker design).
-
 use crate::traits::StorageClient;
-use crate::types::StorageUploadResult;
-use alloy::primitives::{TxHash, B256};
+use crate::types::EntryCall;
+use alloy::primitives::{Address, Bytes, B256, U256};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use std::sync::Arc;
-use std::{future::Future, time::Duration};
+use std::time::{Duration, Instant};
 
 use ethers::middleware::SignerMiddleware;
-use ethers::providers::Middleware;
 use ethers::providers::{Http, Provider};
 use ethers::signers::{LocalWallet, Signer};
-use ethers::types::{BlockId, BlockNumber, H256};
+use ethers::types::H256;
 use zg_storage_client::cmd::upload::{FinalityRequirement, UploadOption};
+use zg_storage_client::contracts::flow::ZgsFlow;
+use zg_storage_client::contracts::market::Market;
+use zg_storage_client::common::shard::check_replica;
+use zg_storage_client::core::flow::Flow;
 use zg_storage_client::core::in_mem::DataInMemory;
 use zg_storage_client::indexer::client::IndexerClient;
 
 type Web3Client = Arc<SignerMiddleware<Provider<Http>, LocalWallet>>;
 
-const DRAIN_TIMEOUT: Duration = Duration::from_secs(120);
-const UPLOAD_TIMEOUT: Duration = Duration::from_secs(600);
-const LOCKED_UPLOAD_TIMEOUT: Duration = Duration::from_secs(750);
+const PUT_TIMEOUT: Duration = Duration::from_secs(600);
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(30);
+const CONTRACTS_STAY: Duration = Duration::from_secs(10 * 60);
+const MOST_FOR_A_FILE: U256 = U256::from_limbs([100_000_000_000_000_000, 0, 0, 0]);
 
 fn chain_provider(chain_rpc: &str, rpc_timeout: Duration) -> Result<Provider<Http>> {
     let url = reqwest_legacy::Url::parse(chain_rpc)
@@ -48,83 +35,97 @@ fn chain_provider(chain_rpc: &str, rpc_timeout: Duration) -> Result<Provider<Htt
     Ok(Provider::new(Http::new_with_client(url, client)))
 }
 
-async fn upload_with_deadline<T>(
-    budget: Duration,
-    work: impl Future<Output = Result<T>>,
-) -> Result<T> {
-    let deadline = tokio::time::Instant::now() + budget;
-    tokio::select! {
-        biased;
-        _ = tokio::time::sleep_until(deadline) => {
-            anyhow::bail!("storage SDK upload timed out; transaction outcome is unknown, reconcile before retrying")
-        }
-        result = work => result,
-    }
-}
-
-async fn wait_for_pending_transactions(
-    client: &Web3Client,
-    book: &sqlx::PgPool,
-    wait: std::time::Duration,
-) -> Result<()> {
-    tokio::time::timeout(wait, async {
-        loop {
-            let address = client.address();
-            let latest = client
-                .get_transaction_count(address, Some(BlockId::Number(BlockNumber::Latest)))
-                .await?;
-            let pending = client
-                .get_transaction_count(address, Some(BlockId::Number(BlockNumber::Pending)))
-                .await?;
-            if latest == pending && !has_open_calls(book, address.as_bytes()).await? {
-                return Ok(());
-            }
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        }
-    })
-    .await
-    .context("timed out waiting for the storage signer to have no pending transactions")?
-}
-
-async fn has_open_calls(book: &sqlx::PgPool, sender: &[u8]) -> Result<bool> {
-    Ok(sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM wallet_transactions WHERE sender = $1 AND settled_at IS NULL)",
-    )
-    .bind(sender)
-    .fetch_one(book)
-    .await?)
+#[derive(Clone, Copy, Debug)]
+struct Contracts {
+    flow: ethers::types::Address,
+    market: ethers::types::Address,
 }
 
 pub struct ZgStorage {
-    w3_client: Web3Client,
+    owns_nothing: Web3Client,
+    submitter: Address,
+    chain_id: u64,
     indexer: IndexerClient,
-    indexer_url: String,
-    submit_pool: sqlx::PgPool,
+    flow: Option<Address>,
+    contracts: tokio::sync::Mutex<Option<(Instant, Contracts)>>,
 }
 
 impl ZgStorage {
     pub async fn connect(
         chain_rpc: &str,
         chain_id: u64,
-        priv_key: [u8; 32],
+        submitter: Address,
         indexer_url: String,
-        submit_pool: sqlx::PgPool,
+        flow: Option<Address>,
     ) -> Result<Self> {
         let provider = chain_provider(chain_rpc, crate::nonce_submit::RPC_TIMEOUT)?;
-        let wallet = LocalWallet::from_bytes(&priv_key)
-            .context("invalid storage signing key")?
-            .with_chain_id(chain_id);
-        let w3_client = Arc::new(SignerMiddleware::new(provider, wallet));
+        let wallet = LocalWallet::new(&mut ethers::core::rand::thread_rng()).with_chain_id(chain_id);
         let indexer = IndexerClient::new(&indexer_url)
             .await
             .with_context(|| format!("indexer connect {indexer_url}"))?;
         Ok(Self {
-            w3_client,
+            owns_nothing: Arc::new(SignerMiddleware::new(provider, wallet)),
+            submitter,
+            chain_id,
             indexer,
-            indexer_url,
-            submit_pool,
+            flow,
+            contracts: tokio::sync::Mutex::new(None),
         })
     }
+
+    async fn contracts(&self) -> Result<Contracts> {
+        let mut known = self.contracts.lock().await;
+        if let Some((at, contracts)) = *known {
+            if at.elapsed() < CONTRACTS_STAY {
+                return Ok(contracts);
+            }
+        }
+        let contracts = within(LOOKUP_TIMEOUT, "the contracts of the storage", async {
+            let nodes = self.indexer.select_nodes(1, &[]).await?;
+            let node = nodes.first().context("the storage index names no node")?;
+            let status = node.get_status().await?;
+            anyhow::ensure!(
+                status.network_identity.chain_id == self.chain_id,
+                "the storage node {} is on chain {}, the attestor on {}",
+                node.url,
+                status.network_identity.chain_id,
+                self.chain_id
+            );
+            let flow = status.network_identity.flow_address;
+            is_the_one_to_pay(Address::from_slice(flow.as_bytes()), self.flow)?;
+            let market = ZgsFlow::new(flow, self.owns_nothing.clone()).market().call().await?;
+            Ok(Contracts { flow, market })
+        })
+        .await?;
+        *known = Some((Instant::now(), contracts));
+        Ok(contracts)
+    }
+}
+
+fn is_the_one_to_pay(named: Address, flow: Option<Address>) -> Result<()> {
+    anyhow::ensure!(
+        flow.is_none_or(|flow| flow == named),
+        "a storage node names the contract {named}; ATTESTOR_STORAGE_FLOW_ADDR names another"
+    );
+    Ok(())
+}
+
+fn is_a_price(value: U256, bytes: usize) -> Result<()> {
+    anyhow::ensure!(
+        value <= MOST_FOR_A_FILE,
+        "the storage asks {value} wei for a file of {bytes} bytes; the attestor pays {MOST_FOR_A_FILE} at most"
+    );
+    Ok(())
+}
+
+async fn within<T>(
+    limit: Duration,
+    what: &'static str,
+    work: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::time::timeout(limit, work)
+        .await
+        .map_err(|_| anyhow::anyhow!("{what}: no answer within {} s", limit.as_secs()))?
 }
 
 #[async_trait]
@@ -137,101 +138,74 @@ impl StorageClient for ZgStorage {
         Ok(B256::from_slice(root.as_bytes()))
     }
 
-    async fn upload(&self, data: Vec<u8>) -> Result<StorageUploadResult> {
-        // The SDK reads a latest nonce internally. Hold the SAME distributed
-        // lock as business writes, and drain earlier pending transactions
-        // before entering the SDK. The SDK waits until its own tx is packed.
-        let sender = self.w3_client.address();
-        crate::nonce_submit::with_nonce_lock(
-            &self.submit_pool,
-            sender.as_bytes(),
-            "storage upload",
-            LOCKED_UPLOAD_TIMEOUT,
-            || async move {
-                wait_for_pending_transactions(&self.w3_client, &self.submit_pool, DRAIN_TIMEOUT)
-                    .await?;
-                let size = data.len() as u64;
-                let mem = Arc::new(DataInMemory::new(data)?);
-                // Compute root first — cheap, gives us the on-chain data_hash even
-                // if upload fails partway through.
-                let root_h256 = DataInMemory::merkle_root(mem.clone())
-                    .await
-                    .context("compute merkle root")?;
+    async fn holds(&self, root: B256) -> Result<bool> {
+        is_held(&self.indexer, root).await
+    }
 
-                let opt = UploadOption {
-                    tags: vec![],
-                    finality_required: FinalityRequirement::TransactionPacked,
-                    task_size: 10,
-                    expected_replica: 1,
-                    skip_tx: true,
-                    ..Default::default()
-                };
-                // The storage flow tx is signed by the SAME key the attestor uses for
-                // the mint (registerWithSeal), and a deploy submits both concurrently.
-                // If the mint tx is still pending when this upload reads the account
-                // nonce, both claim the same nonce and the node rejects this one as an
-                // underpriced replacement ("replacement transaction underpriced"). It's
-                // a transient race: once the competing tx mines the account nonce
-                // advances, so a re-submit re-reads it and lands on the next slot.
-                // Retry with backoff long enough to outlast a pending mint.
-                const MAX_ATTEMPTS: u32 = 6;
-                const BACKOFF: std::time::Duration = std::time::Duration::from_secs(3);
-                let mut attempt = 0u32;
-                let tx_h256 = upload_with_deadline(UPLOAD_TIMEOUT, async {
-                    let hash = loop {
-                        attempt += 1;
-                        match self.indexer
-                            .upload(self.w3_client.clone(), mem.clone(), &opt, None, None)
-                            .await
-                        {
-                            Ok(h) => break h,
-                            Err(e) => {
-                                let msg = format!("{e:#}").to_lowercase();
-                                let nonce_race = msg.contains("replacement transaction underpriced")
-                                    || msg.contains("nonce too low")
-                                    || msg.contains("already known");
-                                if nonce_race && attempt < MAX_ATTEMPTS {
-                                    tracing::warn!(
-                                        attempt,
-                                        error = %format!("{e:#}"),
-                                        "storage upload nonce race with a concurrent tx; retrying after backoff"
-                                    );
-                                    tokio::time::sleep(BACKOFF).await;
-                                    continue;
-                                }
-                                return Err(e).with_context(|| {
-                                    format!("indexer upload (after {attempt} attempts)")
-                                });
-                            }
-                        }
-                    };
-                    Ok(hash)
-                }).await?;
-                Ok(StorageUploadResult {
-                    root_hash: B256::from_slice(root_h256.as_bytes()),
-                    submit_tx_hash: TxHash::from_slice(tx_h256.as_bytes()),
-                    size,
-                    indexer: self.indexer_url.clone(),
-                })
-            },
-        )
+    async fn knows(&self, root: B256) -> Result<bool> {
+        within(LOOKUP_TIMEOUT, "the storage nodes", async {
+            let nodes = self.indexer.select_nodes(1, &[]).await?;
+            for node in &nodes {
+                if node.get_file_info(H256::from_slice(root.as_slice())).await?.is_none() {
+                    return Ok(false);
+                }
+            }
+            Ok(!nodes.is_empty())
+        })
         .await
     }
 
-    async fn wait_confirm(&self, tx_hash: TxHash) -> Result<()> {
-        // SDK's IndexerClient::upload returns once the flow tx is packed
-        // (FinalityRequirement::TransactionPacked above). For the attestor's
-        // current pipeline that's the confirmation we care about. If we
-        // later need on-chain finality, we can poll the receipt here.
-        tracing::info!(
-            ?tx_hash,
-            "zg storage: confirmation already implicit in upload()"
-        );
-        Ok(())
+    async fn entry_for(&self, content: &[u8]) -> Result<EntryCall> {
+        within(LOOKUP_TIMEOUT, "the call that registers a file", async {
+            let contracts = self.contracts().await?;
+            let mem = Arc::new(DataInMemory::new(content.to_vec())?);
+            let submitter = ethers::types::Address::from_slice(self.submitter.as_slice());
+            let submission = Flow::new(mem, vec![]).create_submission(submitter).await?;
+            let price = Market::new(contracts.market, self.owns_nothing.clone())
+                .price_per_sector()
+                .call()
+                .await?;
+            let mut value = [0u8; 32];
+            submission.fee(&price).to_big_endian(&mut value);
+            let value = U256::from_be_bytes(value);
+            is_a_price(value, content.len())?;
+            let input = ZgsFlow::new(contracts.flow, self.owns_nothing.clone())
+                .submit(submission)
+                .calldata()
+                .context("the call cannot be encoded")?;
+            Ok(EntryCall {
+                to: Address::from_slice(contracts.flow.as_bytes()),
+                value,
+                input: Bytes::from(input.0),
+            })
+        })
+        .await
     }
 
-    async fn holds(&self, root: B256) -> Result<bool> {
-        is_held(&self.indexer, root).await
+    async fn put(&self, content: Vec<u8>) -> Result<()> {
+        let mem = Arc::new(DataInMemory::new(content)?);
+        let option = UploadOption {
+            tags: vec![],
+            finality_required: FinalityRequirement::TransactionPacked,
+            task_size: 10,
+            expected_replica: 1,
+            skip_tx: true,
+            ..Default::default()
+        };
+        let contracts = self.contracts().await?;
+        within(PUT_TIMEOUT, "the upload to the storage", async {
+            self.indexer
+                .upload(
+                    self.owns_nothing.clone(),
+                    mem,
+                    &option,
+                    Some(contracts.flow),
+                    Some(contracts.market),
+                )
+                .await
+                .map(|_| ())
+        })
+        .await
     }
 }
 
@@ -241,7 +215,15 @@ async fn is_held(indexer: &IndexerClient, root: B256) -> Result<bool> {
         .await
         .context("the storage index did not answer")?
     {
-        Ok(nodes) => Ok(nodes.is_some_and(|n| !n.is_empty())),
+        Ok(nodes) => {
+            let shards: Vec<_> = nodes
+                .into_iter()
+                .flatten()
+                .map(|n| n.config)
+                .filter(|shard| shard.is_valid())
+                .collect();
+            Ok(!shards.is_empty() && check_replica(&shards, 1))
+        }
         Err(e) if e.message.to_lowercase().contains("file not found") => Ok(false),
         Err(e) => Err(anyhow::anyhow!("the storage index could not be read: {e}")),
     }
@@ -278,8 +260,26 @@ mod tests {
     #[tokio::test]
     async fn only_the_index_itself_can_say_that_a_file_is_missing() {
         let root = B256::repeat_byte(0x5e);
-        let stored = r#"{"jsonrpc":"2.0","id":0,"result":[{"url":"http://n:5678","config":{"shardId":0,"numShard":1},"latency":1,"since":0}]}"#;
-        assert!(is_held(&index_answering("200 OK", stored).await, root).await.unwrap());
+        let nodes = |shards: &[(u64, u64)]| {
+            let each: Vec<_> = shards
+                .iter()
+                .map(|(id, of)| serde_json::json!({"url": "http://n:5678", "config": {"shardId": id, "numShard": of}, "latency": 1, "since": 0}))
+                .collect();
+            let answer = serde_json::json!({"jsonrpc": "2.0", "id": 0, "result": each}).to_string();
+            &*Box::leak(answer.into_boxed_str())
+        };
+        for (shards, whole) in [
+            (&[(0, 1)][..], true),
+            (&[(1, 2), (0, 2)], true),
+            (&[(1, 2), (1, 2)], false),
+            (&[(0, 2), (1, 4)], false),
+            (&[(0, 2), (1, 4), (3, 4)], true),
+            (&[(0, 3), (1, 3), (2, 3)], false),
+            (&[(0, 2), (1, 3), (1, 2), (7, 4), (0, 0)], true),
+        ] {
+            let index = index_answering("200 OK", nodes(shards)).await;
+            assert_eq!(is_held(&index, root).await.unwrap(), whole, "{shards:?}");
+        }
         for missing in [
             r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32000,"message":"file not found"}}"#,
             r#"{"jsonrpc":"2.0","id":0,"result":[]}"#,
@@ -311,174 +311,50 @@ mod tests {
         assert!(!is_held(&index, B256::repeat_byte(0x5e)).await.unwrap());
     }
 
-    async fn stalled_rpc() -> (
-        String,
-        Arc<std::sync::atomic::AtomicBool>,
-        tokio::task::JoinHandle<()>,
-    ) {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let rpc = format!("http://{}", listener.local_addr().unwrap());
-        let received = Arc::new(AtomicBool::new(false));
-        let observed = received.clone();
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            let mut chunk = [0; 4096];
-            let header_end = loop {
-                let read = stream.read(&mut chunk).await.unwrap();
-                assert_ne!(read, 0, "RPC peer closed before request headers");
-                request.extend_from_slice(&chunk[..read]);
-                if let Some(end) = request.windows(4).position(|part| part == b"\r\n\r\n") {
-                    break end + 4;
-                }
-            };
-            let length: usize = String::from_utf8_lossy(&request[..header_end])
-                .lines()
-                .find_map(|line| {
-                    let (name, value) = line.split_once(':')?;
-                    name.eq_ignore_ascii_case("content-length")
-                        .then(|| value.trim().parse().unwrap())
-                })
-                .expect("JSON-RPC request has a Content-Length");
-            while request.len() < header_end + length {
-                let read = stream.read(&mut chunk).await.unwrap();
-                assert_ne!(read, 0, "RPC peer closed before request body");
-                request.extend_from_slice(&chunk[..read]);
-            }
-            let body: serde_json::Value =
-                serde_json::from_slice(&request[header_end..header_end + length]).unwrap();
-            assert_eq!(
-                body["method"], "eth_getTransactionCount",
-                "unexpected RPC method"
-            );
-            observed.store(true, Ordering::SeqCst);
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\n\r\n")
-                .await
-                .unwrap();
-            std::future::pending::<()>().await;
-        });
-        (rpc, received, server)
-    }
-
     #[tokio::test]
-    #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
-    async fn postgres_an_upload_sees_the_wallets_open_calls() {
-        use crate::wallet::{PostgresBook, Sent, WalletBook};
-        let url = std::env::var("AGENTDNA_TEST_DATABASE_URL").expect("isolated DB URL");
-        let pool = crate::repo::connect(&url).await.unwrap();
-        let sender = alloy::primitives::Address::from(rand::random::<[u8; 20]>());
-        let book = PostgresBook::new(pool.clone(), sender);
-        assert!(!has_open_calls(&pool, sender.as_slice()).await.unwrap());
-        let sent = Sent {
-            nonce: 4,
-            what: "update".into(),
-            raw: vec![1],
-            hashes: vec![B256::repeat_byte(1)],
-            void: false,
-            tip: 1,
-            most: 1,
-            priced_at: chrono::Utc::now(),
-            settled_at: None,
-            settled_block: None,
-        };
-        book.write(&sent).await.unwrap();
-        assert!(has_open_calls(&pool, sender.as_slice()).await.unwrap());
-        assert!(!has_open_calls(&pool, &[0; 20]).await.unwrap(), "another wallet's");
-        book.settle(5, 9, chrono::Utc::now()).await.unwrap();
-        assert!(!has_open_calls(&pool, sender.as_slice()).await.unwrap());
-    }
-
-    #[tokio::test]
-    async fn pending_drain_deadline_bounds_an_unresponsive_chain_rpc() {
-        use std::sync::atomic::Ordering;
-        let (rpc, received, server) = stalled_rpc().await;
-        // Both connections are constructed locally; no database/indexer call is made.
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy("postgres://localhost/unused_fixture")
-            .unwrap();
-        let storage = ZgStorage::connect(&rpc, 16602, [1; 32], "http://127.0.0.1:1".into(), pool)
-            .await
-            .unwrap();
-        let result = tokio::time::timeout(
-            Duration::from_millis(500),
-            wait_for_pending_transactions(
-                &storage.w3_client,
-                &storage.submit_pool,
-                Duration::from_millis(50),
-            ),
+    #[ignore = "asks the public testnet"]
+    async fn live_roundtrip_of_the_call_that_registers_a_file() {
+        let submitter = Address::repeat_byte(0x11);
+        let storage = ZgStorage::connect(
+            "https://evmrpc-testnet.0g.ai",
+            16602,
+            submitter,
+            "https://indexer-storage-testnet-turbo.0g.ai".into(),
+            Some("0x22e03a6a89b950f1c82ec5e74f8eca321a105296".parse().unwrap()),
         )
-        .await;
-        server.abort();
+        .await
+        .unwrap();
+        let content = vec![7u8; 1000];
+        let call = storage.entry_for(&content).await.unwrap();
+        assert_ne!(call.to, Address::ZERO);
+        assert!(call.value > U256::ZERO);
+        let root = storage.compute_root(&content).await.unwrap();
         assert!(
-            received.load(Ordering::SeqCst),
-            "fixture must reach the actual ethers RPC transport"
+            call.input.windows(32).any(|w| w == submitter.into_word().as_slice()),
+            "the call names whoever submits it"
         );
-        assert!(
-            result.is_ok(),
-            "the pending-drain deadline did not bound the RPC await"
-        );
-        assert!(
-            result.unwrap().is_err(),
-            "a stalled RPC cannot establish an idle signer"
-        );
+        assert!(!storage.knows(root).await.unwrap());
+        let paid = storage.put(content).await.expect_err("nobody registered it");
+        assert!(!storage.knows(root).await.unwrap(), "{paid:#}");
+    }
+
+    #[test]
+    fn a_node_that_lies_gets_nothing_from_the_wallet() {
+        let (ours, theirs) = (Address::repeat_byte(1), Address::repeat_byte(2));
+        is_the_one_to_pay(ours, Some(ours)).unwrap();
+        is_the_one_to_pay(theirs, None).unwrap();
+        is_the_one_to_pay(theirs, Some(ours)).unwrap_err();
+        let of_32_mb = U256::from(30_733_644_962u64) * U256::from((32u64 << 20) / 256);
+        is_a_price(of_32_mb, 32 << 20).unwrap();
+        is_a_price(MOST_FOR_A_FILE, 1).unwrap();
+        is_a_price(MOST_FOR_A_FILE + U256::from(1u64), 1).unwrap_err();
     }
 
     #[tokio::test]
-    async fn storage_rpc_timeout_bounds_a_stalled_peer() {
-        use std::sync::atomic::Ordering;
-        let (rpc, received, server) = stalled_rpc().await;
-        let provider = chain_provider(&rpc, Duration::from_millis(50)).unwrap();
-        let result = tokio::time::timeout(
-            Duration::from_millis(500),
-            provider.get_transaction_count(ethers::types::Address::zero(), None),
-        )
-        .await;
-        server.abort();
-        assert!(
-            received.load(Ordering::SeqCst),
-            "fixture must reach the actual ethers RPC transport"
-        );
-        assert!(
-            result.is_ok(),
-            "the HTTP transport ignored its request timeout"
-        );
-        assert!(
-            result.unwrap().is_err(),
-            "a stalled RPC cannot return an account nonce"
-        );
-    }
-
-    #[tokio::test]
-    async fn sdk_deadline_cancels_work_without_retrying_an_unknown_transaction() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        struct UploadGuard(Arc<AtomicBool>);
-        impl Drop for UploadGuard {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::SeqCst);
-            }
-        }
-        let active = Arc::new(AtomicBool::new(false));
-        let calls = AtomicUsize::new(0);
-        let result: Result<()> = upload_with_deadline(Duration::from_millis(20), async {
-            calls.fetch_add(1, Ordering::SeqCst);
-            active.store(true, Ordering::SeqCst);
-            let _guard = UploadGuard(active.clone());
-            std::future::pending().await
-        })
-        .await;
-        let error = result.unwrap_err().to_string();
-        assert!(error.contains("transaction outcome is unknown"), "{error}");
-        assert!(!active.load(Ordering::SeqCst));
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            upload_with_deadline(Duration::from_secs(1), async { Ok(7u8) })
-                .await
-                .unwrap(),
-            7
-        );
+    async fn a_node_that_does_not_answer_ends_the_wait() {
+        let none = within(Duration::from_millis(20), "the node", std::future::pending::<Result<()>>());
+        let error = none.await.unwrap_err().to_string();
+        assert!(error.contains("the node: no answer"), "{error}");
+        assert_eq!(within(Duration::from_secs(1), "the node", async { Ok(7u8) }).await.unwrap(), 7);
     }
 }

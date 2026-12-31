@@ -109,3 +109,34 @@ test('without a baseline the first answer counts, as for a fresh deploy', async 
     a.close();
   }
 });
+
+async function saidBy(run) {
+  const orig = process.stdout.write.bind(process.stdout);
+  let said = '';
+  process.stdout.write = (c) => { said += c; return true; };
+  try {
+    await run();
+  } finally {
+    process.stdout.write = orig;
+  }
+  return said;
+}
+
+test('a start of an agent that has slept for over an hour says why it takes longer', async () => {
+  const hoursAgo = (h) => Date.now() - h * 3_600_000;
+  const says = async (request, stopped, state = 'stopped') => {
+    const a = await attestor([row('running', request === 'reset' ? 'sb-2' : 'sb-1', { state: 'confirmed', at: new Date().toISOString() })]);
+    try {
+      return await saidBy(() => pollRunning(a.url, SEAL, '7', 5000, undefined, { baseline: { at: stopped, state, sandboxId: 'sb-1' }, intervalMs: 5, ...(request ? { request } : {}) }));
+    } finally {
+      a.close();
+    }
+  };
+  const why = /stopped for over an hour: its files are fetched back first, which can take up to a minute/;
+  assert.match(await says('start', hoursAgo(3)), why);
+  assert.doesNotMatch(await says('start', hoursAgo(0.5)), why, 'one that has just stopped comes back at once');
+  assert.doesNotMatch(await says('reset', hoursAgo(3)), why, 'a reset fetches no old files');
+  assert.doesNotMatch(await says(undefined, hoursAgo(3)), why);
+  assert.doesNotMatch(await says('start', undefined), why, 'nothing is guessed when the time is not known');
+  assert.doesNotMatch(await says('start', hoursAgo(3), 'failed'), why);
+});

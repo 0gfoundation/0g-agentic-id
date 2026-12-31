@@ -134,6 +134,7 @@ every one of them:
 | `LegacySettingsSeeder` | `SeededSettings()`, `SeedFromLegacy(role, read)` | bootstrap, right after round C, only when the stored settings document names no model. In a later boot of the same container round C calls no `HandleLegacy`; `SeedFromLegacy` then recovers the pin alone and leaves the disk as it is | an agent whose pin lives only in a chain entry outside `Roles()` keeps none (§5.5) |
 | `SessionClearer` | `ClearSession(ctx)` | `POST /_seal/clear` (owner-signed) + CLI `/clear`, followed by a process restart | the route answers 501 — history is client-held, nothing server-side to clear |
 | `SessionCompactor` | `CompactSession(ctx) (note string, err error)` | `POST /_seal/compact` (owner-signed, single-flight, replay-refused) + CLI `/compact`: run the framework's OWN compaction now, no restart; the note is shown to the owner. Wrap `framework.ErrCompactRefused` when the framework declines for now (busy, changed) — the owner gets a 409 to retry, not a failure; wrap `framework.ErrCompactUnsupported` when the installed framework version lacks what your adapter uses to trigger compaction — a 501, as without the interface | the route answers 501 — the framework cannot be asked to compact from outside |
+| `Preparer` | `Prepared(ctx) error` | bootstrap, after `Start`: the agent is reported as running once it returns nil (§6). `framework.ErrNoReadySignal` when the installed framework version cannot say it | a fixed 5 seconds after `Start` |
 | `UncommittedKeeper` | `KeepsUncommitted(role) bool` | bootstrap round A: a boot of the same container leaves a named role on the disk as it is, without reading it from the storage, when the chain is at a version this container has read or handed in before (`synced.go`); the watcher then commits what the agent changed. Name only content the agent writes, never platform-owned state | every boot restores the chain version over the disk |
 | `BearerTranslator` | `TranslateBearer(token) (frameworkToken string, ok bool)` | proxy, on routes whose `Auth` is `bearer`: only a request carrying the owner's token is forwarded, with the framework's token in its place, so the framework never sees the owner's. `AuthResponse` then hands out the owner's token, not the framework's | the token `AuthResponse` returns is forwarded as-is |
 | `PlaintextCommitter` | `CommitsPlaintext() bool` | uploader: every entry it uploads carries a salted sha256 commitment to its plaintext in `dataDescription` (`LAYERS.md` §7.1) | no commitments |
@@ -687,8 +688,9 @@ boot (Phase 3 of main.go):
     Start(ctx, RuntimeContext)         spawn; return once upstream listens
     MonitorExit(cb)                    arm death watcher
     Liveness(ctx) every 5s             probe loop begins
-  sleep 5s                             settle: let the framework write its own defaults
-  seed #2: EvolutionFor(role) ∀ roles  → currentSnapshot (post-settle baseline)
+  Prepared(ctx)                        optional; returns once the framework takes messages
+    without it: sleep 5s, then
+    seed #2: EvolutionFor(role) ∀ roles → currentSnapshot (post-settle baseline)
 
 steady state:
   every 30s   watcher: EvolutionFor(role) ∀ roles; drift ⇒ OnDrift
@@ -708,10 +710,12 @@ steady state:
   on /_seal/auth (verified)  AuthResponse(ctx)
 ```
 
-The settle delay (`settleDelay` in `main.go`, a fixed 5 seconds) exists
-because a framework may write its own defaults once on first boot. The
-baseline is captured *after* that, so framework-applied defaults aren't
-reported as drift.
+`Prepared` (`framework.Preparer`) is asked until it returns nil; the agent is
+reported as running only then. `ErrNoReadySignal` says that this version of the
+framework has no such signal. Then, and for an adapter without `Prepared`,
+`settleDelay` in `main.go` (5 seconds from the first question) stands in for it, and
+the roles are read once more after it, so that `/hello` shows what the framework
+wrote at its start.
 
 ## 7. `RuntimeContext`: what sealed hands your `Start`
 

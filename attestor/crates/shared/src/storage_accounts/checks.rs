@@ -1,5 +1,6 @@
 //! What the routes, a boot and a merge ask for, against the store.
 
+use super::ahead::{Ahead, AheadLimits};
 use super::rows::{RowWrite, SeenState, StorageRow, StorageStore};
 use super::settle::{self, brought_by, max_bytes, month_window, sight, standing_for, standing_of};
 use super::Limits;
@@ -7,14 +8,16 @@ use crate::account_service::{
     AccountError, AccountService, Card, CardState, Standing, StorageMoney,
 };
 use crate::agent_storage::{
-    AgentFile, AgentFiles, AgentOwners, AgentStorage, CardStanding, CleanUpKey, Deletion,
-    ListedStorage, Offer, OwnAccount, OwnStorage, ReadKey, StorageAccess, StorageError,
+    files_to_read, AgentFile, AgentFiles, AgentOwners, AgentStorage, CardStanding, CleanUpKey,
+    Deletion, FileAhead, ListedStorage, Offer, OwnAccount, OwnStorage, ReadKey, StorageAccess, StorageError,
     StorageView, Tended, Whose,
 };
 use crate::config::StorageAccounts;
 use crate::kms::KmsClient;
 use crate::types::SealId;
 use alloy::primitives::{Address, B256};
+use futures::future::{BoxFuture, FutureExt, Shared};
+use futures::stream::BoxStream;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
@@ -146,6 +149,7 @@ pub struct AccountStorage {
     pub(crate) moment: Box<dyn Fn() -> i64 + Send + Sync>,
     /// The clean-up's keys that the storage service turned down for good.
     pub(super) dead_cleaners: Mutex<HashSet<Address>>,
+    pub(super) ahead: Arc<Ahead>,
 }
 
 impl AccountStorage {
@@ -172,6 +176,7 @@ impl AccountStorage {
             now: Box::new(|| chrono::Utc::now().timestamp()),
             moment: Box::new(|| chrono::Utc::now().timestamp_millis()),
             dead_cleaners: Default::default(),
+            ahead: Ahead::new(AheadLimits::default()),
         })
     }
 
@@ -417,6 +422,24 @@ impl AgentStorage for AccountStorage {
         self.ready_for(agent, owner, Container::There).await
     }
 
+    fn read_ahead(&self, agent: SealId, access: &StorageAccess) -> bool {
+        match &self.service {
+            Some(service) => self.ahead.begin(agent, access, service.clone()),
+            None => false,
+        }
+    }
+
+    fn offer_files(&self, agent: SealId, access: &StorageAccess) -> bool {
+        match &self.service {
+            Some(service) => self.ahead.offer(agent, access, service.clone()),
+            None => false,
+        }
+    }
+
+    fn files_ahead(&self, agent: SealId) -> Option<BoxStream<'static, FileAhead>> {
+        self.ahead.take(agent)
+    }
+
     async fn for_boot(
         &self,
         agent: SealId,
@@ -425,7 +448,9 @@ impl AgentStorage for AccountStorage {
         if self.settings.is_none() {
             return self.needs_no_settings(agent).await.map(|()| None);
         }
-        let files = match self.files.current_files(agent).await {
+        let (files, own) =
+            tokio::join!(self.files.current_files(agent), self.row_and_key(agent));
+        let files = match files {
             Ok(files) => files,
             Err(_) => return Err(StorageError::Unavailable(NO_LIST.into())),
         };
@@ -434,8 +459,7 @@ impl AgentStorage for AccountStorage {
                 .settings
                 .as_ref()
                 .ok_or_else(|| StorageError::Unavailable(SWITCHED_OFF.into()))?;
-            let row = self.store.get(agent).await.map_err(records)?;
-            let Some(row) = row else {
+            let Some((row, secret)) = own? else {
                 return Err(StorageError::Unavailable(KEYS_NOT_READY.into()));
             };
             let Some(account) = row.account_id.clone() else {
@@ -444,7 +468,7 @@ impl AgentStorage for AccountStorage {
             if row.key_id.is_none() || row.key_owner != Some(owner) {
                 return Err(StorageError::Unavailable(KEYS_NOT_READY.into()));
             }
-            let secret = match self.own_key_of(&row, &account).await? {
+            let secret = match secret? {
                 Some(secret) => secret,
                 None => return Err(StorageError::Unavailable(KEYS_NOT_READY.into())),
             };
@@ -469,14 +493,14 @@ impl AgentStorage for AccountStorage {
                     held_bytes: held,
                 }),
                 read,
+                files: files_to_read(&files),
             };
             return Ok(Some(access));
         }
         let Some(settings) = self.settings.as_ref() else {
             return Ok(None);
         };
-        let row = self.store.get(agent).await.map_err(records)?;
-        let Some(row) = row else {
+        let Some((row, secret)) = own? else {
             return Ok(None);
         };
         if row.account_id.is_none() {
@@ -490,7 +514,7 @@ impl AgentStorage for AccountStorage {
             return Ok(None);
         }
         let account = row.account_id.clone().expect("checked");
-        let Some(secret) = self.own_key_of(&row, &account).await? else {
+        let Some(secret) = secret? else {
             return Ok(None);
         };
         let held = self
@@ -510,6 +534,7 @@ impl AgentStorage for AccountStorage {
                 held_bytes: held,
             }),
             read: Vec::new(),
+            files: Vec::new(),
         }))
     }
 
@@ -579,6 +604,7 @@ impl AgentStorage for AccountStorage {
             payouts: format!("{:#x}", settings.payouts),
             write: None,
             read,
+            files: Vec::new(),
         }))
     }
 
@@ -822,6 +848,39 @@ impl AccountStorage {
     }
 }
 
+async fn while_it_goes_on<T>(
+    wanted: impl std::future::Future<Output = T>,
+    other: impl std::future::Future,
+) -> T {
+    let other = async {
+        other.await;
+        std::future::pending::<()>().await
+    };
+    tokio::select! {
+        biased;
+        got = wanted => got,
+        () = other => unreachable!(),
+    }
+}
+
+struct Begun<'a> {
+    at: tokio::time::Instant,
+    row: StorageRow,
+    looked: Looked,
+    cards: Option<Vec<Card>>,
+    standing: Shared<BoxFuture<'a, Option<FirstWord>>>,
+    guests: EarlyWords,
+}
+
+type EarlyWords = HashMap<String, (B256, FirstWord)>;
+type RowAndKey = (StorageRow, Result<Option<[u8; 32]>, StorageError>);
+
+#[derive(Clone)]
+struct FirstWord {
+    told: Option<Standing>,
+    took: std::time::Duration,
+}
+
 /// What one pass over one agent came to.
 #[derive(Clone, Copy, Debug)]
 enum Looked {
@@ -889,6 +948,17 @@ impl AccountStorage {
             chain_id: self.chain_id,
             contract: self.contract,
         }
+    }
+
+    async fn row_and_key(&self, agent: SealId) -> Result<Option<RowAndKey>, StorageError> {
+        let Some(row) = self.store.get(agent).await.map_err(records)? else {
+            return Ok(None);
+        };
+        let secret = match &row.account_id {
+            Some(account) => self.own_key_of(&row, account).await,
+            None => Ok(None),
+        };
+        Ok(Some((row, secret)))
     }
 
     /// The key of the row, derived by its number, given out only when its
@@ -1044,6 +1114,9 @@ impl AccountStorage {
         if self.settings.is_none() {
             return self.needs_no_settings(agent).await;
         }
+        if let Some(row) = self.row_in_order(agent, owner).await {
+            return self.ready_at_once(agent, owner, row, container).await;
+        }
         let Some(files) = asked(self.files.current_files(agent), self.limits.page).await else {
             return Err(StorageError::Unavailable(NO_LIST.into()));
         };
@@ -1052,7 +1125,95 @@ impl AccountStorage {
             self.look_after_inner(agent, false, Some(owner), Some(until)).await;
             return Ok(());
         }
-        self.ready_on_files(agent, owner, &files, container).await
+        self.ready_on_files(agent, owner, &files, container, None).await
+    }
+
+    async fn row_in_order(&self, agent: SealId, owner: Address) -> Option<StorageRow> {
+        let row = self.store.get(agent).await.ok().flatten()?;
+        let in_order = row.account_id.is_some()
+            && row.key_id.is_some()
+            && row.key_owner == Some(owner)
+            && row.card_owner == Some(owner)
+            && row.wanted_card.is_none()
+            && row.state == SeenState::Active;
+        in_order.then_some(row)
+    }
+
+    async fn ready_at_once(
+        &self,
+        agent: SealId,
+        owner: Address,
+        row: StorageRow,
+        container: Container,
+    ) -> Result<(), StorageError> {
+        let at = tokio::time::Instant::now();
+        let until = at + self.limits.page;
+        let standing = self.first_standing(row.clone(), until).boxed().shared();
+        let read = async {
+            tokio::join!(
+                self.files_and_guests(agent, owner, &row, container, until),
+                self.look_after_inner(agent, false, Some(owner), Some(until)),
+            )
+        };
+        let (read, (looked, cards)) = while_it_goes_on(read, standing.clone()).await;
+        let Some((files, guests)) = read else {
+            return Err(StorageError::Unavailable(NO_LIST.into()));
+        };
+        if files.is_empty() {
+            return Ok(());
+        }
+        let begun = Begun {
+            at,
+            row,
+            looked,
+            cards,
+            standing,
+            guests,
+        };
+        self.ready_on_files(agent, owner, &files, container, Some(begun))
+            .await
+    }
+
+    async fn files_and_guests(
+        &self,
+        agent: SealId,
+        owner: Address,
+        row: &StorageRow,
+        container: Container,
+        until: tokio::time::Instant,
+    ) -> Option<(Vec<AgentFile>, EarlyWords)> {
+        let files = asked(self.files.current_files(agent), self.limits.page).await?;
+        let (Container::New, Some(service)) = (container, self.service.as_deref()) else {
+            return Some((files, EarlyWords::new()));
+        };
+        let each = other_accounts(&files, row.account_id.as_deref())
+            .into_iter()
+            .map(|account| async move {
+                let living = asked_until(self.living_guest_key(agent, owner, &account), until).await;
+                let key = living.flatten()?.key;
+                let began = tokio::time::Instant::now();
+                let told = asked_until(service.standing(&key.0), until).await;
+                let took = began.elapsed();
+                Some((account, (key, FirstWord { told, took })))
+            });
+        let guests = futures::future::join_all(each).await;
+        Some((files, guests.into_iter().flatten().collect()))
+    }
+
+    async fn first_standing(
+        &self,
+        row: StorageRow,
+        until: tokio::time::Instant,
+    ) -> Option<FirstWord> {
+        let service = self.service.as_deref()?;
+        let account = row.account_id.clone()?;
+        let secret = self.own_key_of(&row, &account).await.ok().flatten()?;
+        let began = tokio::time::Instant::now();
+        let told = asked_until(service.standing(&secret), until).await;
+        Some(FirstWord {
+            told,
+            took: began.elapsed(),
+        })
     }
 
     async fn ready_on_files(
@@ -1061,6 +1222,7 @@ impl AccountStorage {
         owner: Address,
         files: &[AgentFile],
         container: Container,
+        begun: Option<Begun<'_>>,
     ) -> Result<(), StorageError> {
         let row = self.store.get(agent).await.map_err(records)?;
         let Some(row) = row else {
@@ -1070,10 +1232,20 @@ impl AccountStorage {
             return Err(StorageError::CardMissing(CardStanding::None));
         };
         let others = other_accounts(files, Some(&account));
-        let until = tokio::time::Instant::now() + self.limits.start;
-        let (looked, fresh) = self
-            .look_after_inner(agent, false, Some(owner), Some(until))
-            .await;
+        let mut begun = begun;
+        let at = begun
+            .as_ref()
+            .map_or_else(tokio::time::Instant::now, |begun| begun.at);
+        let until = at + self.limits.start;
+        let (looked, fresh) = match begun.as_mut() {
+            Some(begun) if !matches!(begun.looked, Looked::Cut) => {
+                (begun.looked, begun.cards.take())
+            }
+            _ => {
+                self.look_after_inner(agent, false, Some(owner), Some(until))
+                    .await
+            }
+        };
         let row = self.store.get(agent).await.map_err(records)?;
         let Some(row) = row else {
             return Err(StorageError::CardMissing(CardStanding::None));
@@ -1123,12 +1295,18 @@ impl AccountStorage {
             .map(|other| self.guest_for(agent, owner, other, account_sizes(files, other)))
             .collect();
         let left = until.saturating_duration_since(tokio::time::Instant::now());
-        let guests: Vec<settle::Guest> = match tokio::time::timeout(
-            left,
-            futures::future::join_all(guest_futures),
-        )
-        .await
-        {
+        let (standing, early) = match begun {
+            Some(begun) => {
+                let is_same_row = begun.row.pays_and_opens() == row.pays_and_opens();
+                (is_same_row.then_some(begun.standing), begun.guests)
+            }
+            None => (None, EarlyWords::new()),
+        };
+        let made = while_it_goes_on(
+            tokio::time::timeout(left, futures::future::join_all(guest_futures)),
+            futures::future::OptionFuture::from(standing.clone()),
+        );
+        let guests: Vec<settle::Guest> = match made.await {
             Ok(guests) => guests
                 .into_iter()
                 .collect::<Result<_, _>>()
@@ -1142,16 +1320,29 @@ impl AccountStorage {
         let Some(secret) = secret else {
             return Err(StorageError::Unavailable(KEYS_NOT_READY.into()));
         };
+        let own_standing = async {
+            let first_word = match standing {
+                Some(standing) => standing.await,
+                None => None,
+            };
+            self.standing_from(&secret, first_word).await
+        };
         let needed = match container {
             Container::New => guests.as_slice(),
             Container::There => &[],
         };
         let (own_standing, guest_standings) = tokio::join!(
-            self.asked_standing(&secret),
+            own_standing,
             futures::future::join_all(
                 needed
                     .iter()
-                    .map(|guest| self.asked_standing(&guest.secret))
+                    .map(|guest| {
+                        let first_word = early
+                            .get(&guest.row.account_id)
+                            .filter(|(key, _)| key.0 == guest.secret)
+                            .map(|(_, word)| word.clone());
+                        self.standing_from(&guest.secret, first_word)
+                    })
             ),
         );
         let whose = self
@@ -1201,19 +1392,42 @@ impl AccountStorage {
 
     /// Whether the storage service serves this key. A refusal is asked again
     /// for a while, and the last answer counts.
-    async fn asked_standing(&self, secret: &[u8; 32]) -> Option<Standing> {
+    async fn standing_from(
+        &self,
+        secret: &[u8; 32],
+        first_word: Option<FirstWord>,
+    ) -> Option<Standing> {
         let service = self.service.as_deref()?;
+        let (mut told, took) = match first_word {
+            Some(FirstWord {
+                told: Some(told), ..
+            }) if told.serves => return Some(told),
+            Some(FirstWord { told, took }) => {
+                if took + ASKED_AGAIN_AFTER > self.limits.page {
+                    return told;
+                }
+                (told, took)
+            }
+            None => (None, std::time::Duration::ZERO),
+        };
         let began = tokio::time::Instant::now();
-        let until = began + self.limits.page;
-        let mut told = asked_until(service.standing(secret), until).await?;
-        while !told.serves && began.elapsed() + ASKED_AGAIN_AFTER <= self.limits.not_served {
-            tokio::time::sleep(ASKED_AGAIN_AFTER).await;
+        let until = began + self.limits.page.saturating_sub(took);
+        loop {
+            if told.is_some() {
+                if began.elapsed() + ASKED_AGAIN_AFTER > self.limits.not_served {
+                    return told;
+                }
+                tokio::time::sleep(ASKED_AGAIN_AFTER).await;
+            }
+            if tokio::time::Instant::now() >= until {
+                return told;
+            }
             match asked_until(service.standing(secret), until).await {
-                Some(next) => told = next,
-                None => break,
+                Some(next) if next.serves => return Some(next),
+                Some(next) => told = Some(next),
+                None => return told,
             }
         }
-        Some(told)
     }
 
     /// Reads the cards, settles what is open while the turn is free, and

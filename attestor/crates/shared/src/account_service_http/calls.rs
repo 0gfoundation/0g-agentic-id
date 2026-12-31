@@ -280,6 +280,12 @@ pub(crate) fn id_is_uuid(text: &str) -> bool {
 }
 
 impl Inner {
+    pub(crate) async fn touch(&self) {
+        let (settings, call) = (&self.settings, self.limits.call);
+        let ask = |url| self.raw(url, "GET", "/healthz", None, None, None, &[], call);
+        let _ = tokio::join!(ask(&settings.account_url), ask(&settings.relayer));
+    }
+
     pub(crate) async fn raw(
         &self,
         url: &str,

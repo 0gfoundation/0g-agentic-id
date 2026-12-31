@@ -217,7 +217,7 @@ func parseRouteRef(v json.RawMessage) (*routeRef, string) {
 // defaultKnobs is the shipped composition, i.e. what an empty overlay must
 // yield.
 func defaultKnobs() harnessKnobs {
-	return harnessKnobs{ToolJobs: false, Subagents: false, Schedule: false, MaxParallelToolCalls: 1, MemoryExtract: true, MemoryExtractMinMessages: 6, MemoryRecall: true, MemoryInlineBytes: 8 * 1024, MemoryTidy: true, WebTools: true, WebSearch: webSearchKnob{Service: inference.SearchZGRouter}}
+	return harnessKnobs{ToolJobs: false, Subagents: false, Schedule: false, MaxParallelToolCalls: 1, MemoryExtract: true, MemoryExtractMinMessages: 6, MemoryRecall: true, MemoryInlineBytes: 32 * 1024, MemoryTidy: true, WebTools: true, WebSearch: webSearchKnob{Service: inference.SearchZGRouter}}
 }
 
 // parseBoolKnob reads one boolean knob. A value that is not a boolean costs

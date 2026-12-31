@@ -145,19 +145,11 @@ type bootHarness struct {
 // the layered flow. The loaders of earlier images, which carried a sealed of
 // their own, learn of it (MarkLayered), so that from now on they restart a
 // sealed that exits on its own.
-func newLayeredRuntime(cfg *config.Bootstrap, client *chain.Client) *layeredRuntime {
+func newLayeredRuntime(cfg *config.Bootstrap, lists codeLists) *layeredRuntime {
 	if err := layers.MarkLayered(); err != nil {
 		logger.Logf("layers: tell the loader about the layered flow: %v", err)
 	}
-	// Nothing downloads at this point of a boot: what a stop or a crash cut
-	// off mid-download goes.
-	layers.CleanCutOffInstalls()
-	layers.CleanCutOffStaging()
-	l := &layeredRuntime{sealedHash: cfg.SealedHash}
-	if client != nil {
-		l.lists = client
-	}
-	return l
+	return &layeredRuntime{sealedHash: cfg.SealedHash, lists: lists}
 }
 
 // transientError marks a boot failure whose cause is outside this sealed
@@ -610,12 +602,11 @@ func (l *layeredRuntime) chooseHarnessOnce(ctx context.Context, pick string, sel
 	return "", "", nil, transient(errNoListedHarness)
 }
 
-// installHarness makes sure the package hash is unpacked, downloading it
-// from the artifacts release when it is not.
 func (l *layeredRuntime) installHarness(ctx context.Context, hash string) error {
-	if layers.HarnessInstalled(hash) {
-		return nil
-	}
+	return packages.ensure(ctx, hash, fetchHarness)
+}
+
+func fetchHarness(ctx context.Context, hash string) error {
 	logger.Logf("layers: downloading harness %s from the artifacts release", shortHex(hash))
 	body, err := layers.FetchArtifact(ctx, hash)
 	if err != nil {

@@ -27,6 +27,7 @@ import type { AgentActivityDetail, AgentClient, AgentFile, AgentInboxMessage, Ag
 import type { ServeProof, SignatureRecord, TaskReveal } from '../../types';
 import { taskHashOf, requestUriCandidates } from '../../taskHash';
 import { AGENT_FRAMEWORK } from '../../AttestorClient';
+import { RowWatch } from '../../RowWatch';
 import { buildClient, probeAttestor } from '../sdk';
 import { saveProof, listProofs, removeProof, toServeProof, ticketDisposition, ticketRedeemable, type SavedProof } from '../proofs';
 import { CliError, cancelled, cmdStep, currentSurface, isCancelled, setAgentAtHand, setSurface, shellStep, shellTo } from '../errors';
@@ -44,7 +45,8 @@ import { loadKey, saveKey, normalizeKey, saveApiKey, loadConfig, saveConfig, con
 import { parseAgentRef, refMatchesSeal, type AgentRef } from '../ref';
 import { MAX_SUBAGENT_MODELS, subagentSibling, applyAssignments, fillSubagentModels, assertModelFitsFramework, assertModelPresent, touchesModel, assertSubagentDefaultOffered, assertOthersFitFramework, assertVersionsFitFramework, frameworkNeedsToolModels, isHarnessFramework, renderListedVersions, renderSettings, renderVersionsLine, settingsArgs } from '../settings';
 import { answerPending, cachedCredNames, CRED_KEYS, CRED_PRESETS, credOp, credOwnerOp, ensureModelKey } from '../credentials';
-import { mayGoKeyless, pickModelKey, replKeyPrompt, resetModelKey } from '../modelkey';
+import { keepConnections, knocker, placesOf, warmer } from '../warm';
+import { imagesReadTheSet, mayGoKeyless, pickModelKey, replKeyPrompt, resetModelKey } from '../modelkey';
 import { SettingsConflictError, THINKING_LEVELS, type SettingsDoc, type ThinkingLevel } from '../../Settings';
 import { splitHead, tokenize } from '../tokenize';
 import { completePath, describeStaged, findDroppedFiles, prepareAttachments, stageDropped, stageFile, type Staged } from '../attach';
@@ -57,7 +59,7 @@ import { mergeEnded, type MergeStatus } from '../../UpstreamMerge';
 import { listInferenceProviders, type InferenceProvider, changesProvider } from '../../Providers';
 import { MODEL_KEY_PREFIX } from '../../Credentials';
 import { elapsedText, pickTurnWord, stepTokens, tokensText } from '../turnWords';
-import { configuredInferenceKey, requireConfiguredInferenceKey, resetInferencePlan, applyResetInference, readDeploymentFacts, requiresProviderReset, deployWithInference } from '../inference';
+import { configuredInferenceKey, requireConfiguredInferenceKey, resetInferencePlan, applyResetInference, factsAsked, requiresProviderReset, deployWithInference } from '../inference';
 import { burnAndRunway, canPayNow, ensureAccountPermission, parsePayArg, pickPayFrom, agentUrlOf, accountDaysToValidUntil, accountPriceLine, accountPhasePrice, accountAgentsPriceLine, usdPerHour, dollars, readWhoPays, within, type WhoPaysReads } from '../payFrom';
 import { accountServiceOf, giveCard, signInGiver } from '../account/cards';
 import type { AccountIo } from '../account/io';
@@ -1104,6 +1106,16 @@ const rememberAgentIds = (rows: Array<{ agentId?: unknown; sealId?: string }>): 
   if (ids.length) knownAgentIds = [...new Set(ids)];
   for (const r of rows) if (r.sealId && r.agentId !== undefined && r.agentId !== null) knownSeals.set(String(r.agentId), r.sealId);
 };
+type PayWay = '0g-account' | 'deposit';
+interface OwnAgent { agentId: string | undefined; sealId: `0x${string}`; sandboxId: string | null; payFrom: PayWay | null }
+let ownAgents: OwnAgent[] = [];
+const rememberMine = (rows: Awaited<ReturnType<AgenticID['agent']['listMyDeployments']>>): void => {
+  rememberAgentIds(rows);
+  ownAgents = rows.map((r) => ({
+    agentId: r.agentId === undefined || r.agentId === null ? undefined : String(r.agentId),
+    sealId: r.sealId, sandboxId: r.sandboxId ?? null, payFrom: r.payFrom ?? null,
+  }));
+};
 let runningNow: number | null = null;
 function noteRunning(rows: ReadonlyArray<{ phase: string; payFrom?: '0g-account' | 'deposit' | null }>): void {
   runningNow = burnAndRunway(rows as Array<{ phase: string; payFrom: '0g-account' | 'deposit' | null }>, 1n, null).depositRunning;
@@ -1163,13 +1175,15 @@ let chatModelIds: string[] = [];
 let completionProvider = '0g-compute';
 const providerModelIds: Record<string, string[]> = {};
 let knownProviders: InferenceProvider[] = listInferenceProviders();
+/** How long the providers read last do for a list and its questions; what is signed reads them anew. */
+const PROVIDERS_STAND_MS = 60_000;
 function prefetchModelIds(ag: AgenticID): void {
   completionProvider = loadConfig().inferenceProvider ?? '0g-compute';
   chatModelIds = providerModelIds[completionProvider] ?? [];
-  ag.agent.refreshProviders().then((providers) => {
+  ag.agent.refreshProviders({ maxAgeMs: PROVIDERS_STAND_MS }).then((providers) => {
     knownProviders = providers;
     for (const provider of providers) {
-      ag.agent.listModelCaps({ provider: provider.id }).then((caps) => {
+      cachedModelCaps(ag, provider.id).then((caps) => {
         providerModelIds[provider.id] = caps.filter((m) => m.chat).map((m) => m.id);
         if (provider.id === completionProvider) chatModelIds = providerModelIds[provider.id];
       }).catch(() => { /* completion must not block the prompt */ });
@@ -2290,6 +2304,14 @@ function printCardPlain(s: Session): void {
   for (const a of v.alerts) out(`⚠ ${a}\n`);
 }
 
+/** The main conversation, asked for before the session's screen is there to show it. */
+function conversationAhead(s: Session): ReturnType<typeof readConversationKept> | undefined {
+  if (!s.client?.sessionMessages) return undefined;
+  const reading = readConversationKept(s.client, `${s.agentId}:owner-chat`, 'owner-chat');
+  reading.catch(() => undefined);
+  return reading;
+}
+
 /** A session switch: a new screen with that session's conversation (and, at the plain prompt, the agent's card under it). */
 async function sessionScreen(s: Session, note?: string, conv?: ReturnType<typeof readConversationKept>): Promise<void> {
   newScreen();
@@ -2365,6 +2387,8 @@ interface Session {
   sealId: `0x${string}`;
   agentId: string;
   agentSeal?: `0x${string}`; // for /topup; from deploy//hello, else read from chain on demand
+  /** Asked for as the agent was connected ({@link conversationAhead}): what its screen opens with. */
+  conversation?: ReturnType<typeof readConversationKept>;
   operator?: string | null;
   payFrom?: '0g-account' | 'deposit' | null;
   payer?: `0x${string}` | null;
@@ -3151,13 +3175,19 @@ async function connectSession(s: Session, url: string): Promise<void> {
   // /hello's proof envelope, which a container without VERIFIED_FEEDBACK_ADDR
   // does not emit — and without it the handle would lose owner reauth.
   const agentId = /^\d+$/.test(s.agentId) ? BigInt(s.agentId) : undefined;
-  s.client = await s.ag.agent.client(url, { instanceId: clientInstanceId, agentId });
+  // A /hello signed by the agent's key on chain says at once that the URL is
+  // the agent's; without one the chain's card has to name the URL.
+  const proven = agentId === undefined ? undefined
+    : await s.ag.agent.client(agentId, { instanceId: clientInstanceId, known: { url } }).catch(() => undefined);
+  s.client = proven && new URL(proven.base).origin === new URL(url).origin
+    ? proven : await s.ag.agent.client(url, { instanceId: clientInstanceId, agentId });
+  s.agentSeal ??= s.client.identity?.agentSeal;
   s.phase = 'running';
   // Take the single-driver seat (WeChat: the new login just wins; whoever
   // held it is told on their next message). Best-effort — a pre-seat
   // container 404s, and no seat is better than no session.
   try {
-    await s.ag.agent.claimAgent(url, BigInt(s.agentId), clientInstanceId);
+    await s.ag.agent.claimAgent(url, BigInt(s.agentId), clientInstanceId, s.client.identity);
   } catch { /* container predates the seat, or agentId unresolved — proceed */ }
   if (!s.agentSeal) {
     try {
@@ -3199,7 +3229,7 @@ function proxyAddrOf(attestorUrl: string): Promise<string | undefined> {
     p = fetch(`${attestorUrl}/config`)
       .then((r) => r.json())
       .then((c) => (c as { sandbox_proxy_addr?: string }).sandbox_proxy_addr)
-      .catch(() => undefined);
+      .catch(() => { proxyAddrCache.delete(attestorUrl); return undefined; });
     proxyAddrCache.set(attestorUrl, p);
   }
   return p;
@@ -3323,23 +3353,59 @@ export async function lifecycleBaseline(attestorUrl: string, sealId: `0x${string
   }
 }
 
+/** A row read longer ago than this, e.g. before a question was answered, is read again. */
+const BASELINE_STANDS_MS = 5_000;
+
+/** The row before a request ({@link lifecycleBaseline}), read while `ready`
+ *  checks whether the request may go out. Null when it may not. */
+export async function baselineWhile(ready: () => Promise<boolean>, attestorUrl: string, sealId: `0x${string}`, asked?: AskedAhead): Promise<LifecycleBaseline | null> {
+  const began = asked?.at ?? Date.now();
+  const early = asked ? asked.row.then((row) => row && baselineOf(row)) : lifecycleBaseline(attestorUrl, sealId).catch(() => null);
+  if (!(await ready())) return null;
+  const row = await early;
+  return row && Date.now() - began < BASELINE_STANDS_MS ? row : lifecycleBaseline(attestorUrl, sealId);
+}
+
 function readLifecycleRow(attestorUrl: string, sealId: `0x${string}`): Promise<LifecycleBaseline | null> {
   return fetch(`${attestorUrl}/deployment/${sealId}`, { signal: AbortSignal.timeout(10_000) })
-    .then(async (res) => {
-      if (!res.ok) return null;
-      const d = (await res.json()) as {
-        sandbox_id?: string; container_stage?: { state?: string; at?: string };
-        last_provision_error?: string | null; last_provision_error_at?: string | null;
-      };
-      const at = Date.parse(d.container_stage?.at ?? '');
-      return {
-        at: Number.isFinite(at) ? at : undefined,
-        state: d.container_stage?.state,
-        sandboxId: d.sandbox_id,
-        refusedAt: typeof d.last_provision_error_at === 'string' ? d.last_provision_error_at : null,
-      };
-    })
+    .then(async (res) => (res.ok ? baselineOf((await res.json()) as Record<string, unknown>) : null))
     .catch(() => null);
+}
+
+function baselineOf(row: Record<string, unknown>): LifecycleBaseline {
+  const d = row as { sandbox_id?: string; container_stage?: { state?: string; at?: string }; last_provision_error_at?: string | null };
+  const at = Date.parse(d.container_stage?.at ?? '');
+  return {
+    at: Number.isFinite(at) ? at : undefined,
+    state: d.container_stage?.state,
+    sandboxId: d.sandbox_id,
+    refusedAt: typeof d.last_provision_error_at === 'string' ? d.last_provision_error_at : null,
+  };
+}
+
+export interface AskedAhead { at: number; row: Promise<Record<string, unknown> | null>; way: PayWay | null }
+
+async function askAhead(
+  ag: AgenticID, op: 'start' | 'reset', agent: { sealId: `0x${string}`; sandboxId?: string | null; payFrom?: PayWay | null }, given: PayWay | null = null,
+): Promise<AskedAhead> {
+  const way = given ?? (agent.sandboxId ? agent.payFrom ?? 'deposit' : (await brokerOf(ag).catch(() => undefined)) === null ? 'deposit' : null);
+  return { ...ag.lookAhead(op, { sealId: agent.sealId, payFrom: way }), way };
+}
+
+function ownAgentNamed(input: string): OwnAgent | undefined {
+  try {
+    return pickRow(parseAgentRef(input), input, ownAgents);
+  } catch {
+    return undefined;
+  }
+}
+
+function wayGiven(arg: string | undefined): PayWay | null {
+  try {
+    return parsePayArg(arg);
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -3356,23 +3422,53 @@ function readLifecycleRow(attestorUrl: string, sealId: `0x${string}`): Promise<L
  */
 class WaitCancelled extends Error { constructor() { super('wait cancelled'); } }
 
+const ARCHIVED_AFTER_MS = 60 * 60_000;
+const FETCHED_BACK_FIRST = 'it has been stopped for over an hour: its files are fetched back first, which can take up to a minute';
+
+function isArchived(before: LifecycleBaseline | undefined): boolean {
+  return before?.state === 'stopped' && before.at !== undefined && Date.now() - before.at > ARCHIVED_AFTER_MS;
+}
+
+type WaitPlace = { underWay?: boolean; inSession?: boolean };
+
+type Ended = { container_stage?: { reason?: string; at?: string }; last_provision_error?: string | null; last_provision_error_at?: string | null };
+
+function isOfItsStop(d: Ended): boolean {
+  return Date.parse(d.last_provision_error_at ?? '') >= Date.parse(d.container_stage?.at ?? '') - 2_000;
+}
+
+function whyItStopped(d: Ended): string {
+  const said = d.last_provision_error && isOfItsStop(d) ? d.last_provision_error : d.container_stage?.reason ?? '';
+  return /\s/.test(said) ? said.replace(/^(?:start|reset) refused: /, '') : '';
+}
+
 export async function pollRunning(
   attestorUrl: string,
   sealId: `0x${string}`,
   agentId: string,
   timeoutMs = 360000,
   signal?: AbortSignal,
-  opts: { baseline?: LifecycleBaseline; intervalMs?: number; request?: 'start' | 'reset' } = {},
+  opts: { baseline?: LifecycleBaseline; intervalMs?: number; request?: 'start' | 'reset' } & WaitPlace = {},
 ): Promise<{ url: string }> {
-  const { baseline, intervalMs = 4000, request } = opts;
+  const { baseline, intervalMs = 1000, request, underWay = false, inSession = false } = opts;
+  const typed = (verb: 'start' | 'reset'): string => (inSession ? `/${verb}` : `${verb} ${agentId}`);
+  const isAboutThis = (verb: string): boolean => verb === request || (request === 'start' && !baseline?.sandboxId);
+  const isTheOldOne = (sandbox: string | undefined): boolean => request === 'reset' && !!baseline?.sandboxId && sandbox === baseline.sandboxId;
   const deadline = Date.now() + timeoutMs;
   const t0 = Date.now();
+  const watch = new RowWatch(`${attestorUrl}/deployment/${sealId}`, intervalMs);
+  const proxy = proxyAddrOf(attestorUrl);
+  const knock = knocker();
   let lastPhase = 'contacting attestor';
   let lastShown = '';
+  if (request === 'start' && isArchived(baseline)) out(`  ${FETCHED_BACK_FIRST}\n`);
   // Whether the request has visibly started: a fresh `submitted` stage, a new
   // sandbox, or a stage written after the baseline other than the old
   // container's own running reports.
   let progressed = !baseline;
+  let wasStarting = underWay;
+  let endedAt: number | null = null;
+  const itsTurnComesWithin = 30 * intervalMs;
   // Transient progress line between phase changes — a deploy sits minutes in
   // one phase with zero output otherwise. Repainted each second; phase-change
   // lines and the final result overwrite it. TTY only.
@@ -3397,13 +3493,11 @@ export async function pollRunning(
       }, 1000)
     : null;
   try {
-  // The DETAIL endpoint carries no `url` field (only the listing does), so a
-  // running agent's URL is constructed from its sandbox_id + the sandbox
-  // proxy address the attestor /config advertises.
-  const cfg = (await (await fetch(`${attestorUrl}/config`)).json().catch(() => ({}))) as { sandbox_proxy_addr?: string };
   for (;;) {
-    try {
-      const d = (await (await fetch(`${attestorUrl}/deployment/${sealId}`)).json()) as {
+    const row = await watch.look({ deadline, signal });
+    if (signal?.aborted) throw new WaitCancelled();
+    if (row) {
+      const d = row as {
         phase?: string; url?: string; sandbox_id?: string; sandbox_way?: string;
         agent_card?: { url?: string };
         container_stage?: { state?: string; reason?: string; at?: string };
@@ -3411,40 +3505,57 @@ export async function pollRunning(
         placement?: { preview_urls?: Record<string, unknown> } | null;
         last_provision_error?: string | null; last_provision_error_at?: string | null;
       };
+      void proxy.then((addr) => knock(agentUrlOf(d, null) ?? agentUrlOf(d, addr ?? null)));
       if (!progressed && baseline) {
         const at = Date.parse(d.container_stage?.at ?? '');
         const fresh = Number.isFinite(at) && (baseline.at === undefined || at > baseline.at);
         const state = d.container_stage?.state;
-        progressed = (fresh && !(state === 'confirmed' && baseline.state === 'confirmed'))
+        progressed = (fresh && !(state === 'confirmed' && (baseline.state === 'confirmed' || isTheOldOne(d.sandbox_id))))
           || (d.sandbox_id !== undefined && d.sandbox_id !== baseline.sandboxId);
       }
       lastPhase = progressed ? (d.phase ?? lastPhase) : 'queued';
       if (lastPhase !== lastShown) { clearSpinner(); out(`  … ${lastPhase}\n`); lastShown = lastPhase; }
       const refusedAt = typeof d.last_provision_error_at === 'string' ? d.last_provision_error_at : null;
-      if (request && baseline && typeof d.last_provision_error === 'string'
-        && d.last_provision_error.startsWith(`${request} refused: `)
-        && refusedAt !== null && refusedAt !== baseline.refusedAt) {
-        const reason = d.last_provision_error.slice(`${request} refused: `.length);
+      const refusal = request && baseline && refusedAt !== null && refusedAt !== baseline.refusedAt
+        ? /^(start|reset) refused: ([\s\S]*)$/.exec(d.last_provision_error ?? '')
+        : null;
+      if (request && refusal && isAboutThis(refusal[1]!)) {
         const holds = d.phase === 'running'
           ? 'it still runs in its old sandbox'
           : d.phase === 'stopped'
-            ? `it is stopped; start ${agentId} brings it back`
+            ? `it is stopped; ${typed('start')} brings it back`
             : `it is ${d.phase ?? 'as it was'}`;
-        throw new CliError('UNKNOWN', `agent ${agentId} was not ${request === 'reset' ? 'reset' : 'started'}: ${reason} — ${holds}`, {
-          remedy: request === 'reset' ? `run \`reset ${agentId}\` again once the cause is fixed` : `run \`start ${agentId}\` again once the cause is fixed`,
+        throw new CliError('UNKNOWN', `agent ${agentId} was not ${request === 'reset' ? 'reset' : 'started'}: ${refusal[2]} — ${holds}`, {
+          remedy: `run \`${typed(request)}\` again once the cause is fixed`,
         });
       }
-      const url = agentUrlOf(d, cfg.sandbox_proxy_addr ?? null) ?? undefined;
-      if (progressed && d.phase === 'running' && url) return { url };
+      if (progressed && d.phase === 'running' && !isTheOldOne(d.sandbox_id)) {
+        // The record names no `url` of its own: its card's or a preview's, else
+        // one made from the sandbox's id and the proxy GET /config names.
+        const url = agentUrlOf(d, null) ?? agentUrlOf(d, await proxyAddrOf(attestorUrl) ?? null);
+        if (url) return { url };
+      }
+      if (progressed && d.phase === 'deploying') {
+        wasStarting = true;
+        endedAt = null;
+      }
+      if (wasStarting && d.phase === 'stopped') {
+        const why = whyItStopped(d);
+        const seenBefore = endedAt;
+        endedAt ??= Date.now();
+        const isAnothers = refusal !== null && isOfItsStop(d);
+        if (isAnothers ? seenBefore !== null && Date.now() - seenBefore > itsTurnComesWithin : why || seenBefore !== null) {
+          throw new CliError('UNKNOWN', `agent ${agentId} did not start: ${why || 'it was stopped before it was up'}`, {
+            remedy: `run \`${typed('start')}\` again once the cause is fixed`,
+          });
+        }
+      }
       const reason = d.container_stage?.state === 'failed' ? d.container_stage?.reason : undefined;
       if (progressed && (d.phase === 'failed' || reason)) {
         throw new CliError('UNKNOWN', `agent ${agentId} did not start: ${reason ?? `phase=${d.phase}`}`, {
-          remedy: `run \`reset ${agentId}\` to recreate the container once the cause is fixed`,
+          remedy: `run \`${typed('reset')}\` to recreate the container once the cause is fixed`,
         });
       }
-    } catch (e) {
-      if (e instanceof CliError) throw e;
-      // transient fetch error — keep polling until the deadline
     }
     if (Date.now() > deadline) {
       if (!progressed) {
@@ -3456,9 +3567,6 @@ export async function pollRunning(
         remedy: 'check `status` — provisioning can lag; retry the command when the phase moves',
       });
     }
-    if (signal?.aborted) throw new WaitCancelled();
-    await new Promise((r) => setTimeout(r, intervalMs));
-    if (signal?.aborted) throw new WaitCancelled();
   }
   } finally {
     if (ticker) clearInterval(ticker);
@@ -3474,12 +3582,12 @@ export async function retryMintRecovery(agent: AgentApi, sealId: `0x${string}`, 
 
 /** pollRunning wired to the Esc/Ctrl-C interrupt: cancelling abandons the
  *  WAIT only — the lifecycle operation keeps going server-side. */
-async function waitRunningInterruptible(irq: Interrupt, attestorUrl: string, sealId: `0x${string}`, agentId: string, baseline?: LifecycleBaseline, request?: 'start' | 'reset'): Promise<{ url: string } | null> {
+async function waitRunningInterruptible(irq: Interrupt, attestorUrl: string, sealId: `0x${string}`, agentId: string, baseline?: LifecycleBaseline, request?: 'start' | 'reset', place: WaitPlace = {}): Promise<{ url: string } | null> {
   const ac = new AbortController();
   irq.streaming = ac;
   const restore = historyAside(activeRl);
   try {
-    return await duringWait(() => pollRunning(attestorUrl, sealId, agentId, 360000, ac.signal, { baseline, ...(request ? { request } : {}) }));
+    return await duringWait(() => pollRunning(attestorUrl, sealId, agentId, 360000, ac.signal, { baseline, ...place, ...(request ? { request } : {}) }));
   } catch (e) {
     if (e instanceof WaitCancelled || ac.signal.aborted) {
       out('\n(wait cancelled — the operation continues server-side; check with `list` or re-enter with `use`)\n');
@@ -3626,11 +3734,12 @@ export function flushDroppedNote(): void {
  * view's (`use`): readline must not edit a line it does not show. `drop`
  * takes listeners out for good (readline's, once it is closed).
  */
-function routeKeys(stdin: NodeJS.ReadStream): { use(f: KeyFn | null): void; drop(fs: unknown[]): void } {
+export function routeKeys(stdin: NodeJS.ReadStream, onEach: () => void = () => undefined): { use(f: KeyFn | null): void; drop(fs: unknown[]): void } {
   let shell = stdin.listeners('keypress') as KeyFn[];
   stdin.removeAllListeners('keypress');
   let only: KeyFn | null = null;
   stdin.on('keypress', (s: string | undefined, key: InkKey | undefined) => {
+    onEach();
     // `false` from the one in use: the key goes on to the shell's listeners.
     if (only && only(s, key) !== false) return;
     for (const f of shell) f.call(stdin, s, key);
@@ -4012,16 +4121,23 @@ export function subagentPicker(
   });
 }
 
-/** Providers' model catalogs read in this run, for MODEL_CAPS_TTL_MS: the picker opens at once the second time. */
-const modelCapsCache = new Map<string, { at: number; caps: Array<{ id: string; chat: boolean; tools: boolean }> }>();
+type ModelCaps = Array<{ id: string; chat: boolean; tools: boolean }>;
+/** Providers' model catalogs read with a client, for MODEL_CAPS_TTL_MS: the picker opens at once the second time. */
+const modelCapsCache = new WeakMap<AgenticID, Map<string, { at: number; caps: Promise<ModelCaps> }>>();
 const MODEL_CAPS_TTL_MS = 10 * 60_000;
 
 /** A provider's models with their capabilities: from the cache, else read (once more after a failure: the 0G router's catalog can take 9 s of the 10 s allowed). Rejects when both reads fail. */
-function cachedModelCaps(ag: AgenticID, provider: string): Promise<Array<{ id: string; chat: boolean; tools: boolean }>> {
-  const hit = modelCapsCache.get(provider);
-  if (hit && Date.now() - hit.at < MODEL_CAPS_TTL_MS) return Promise.resolve(hit.caps);
-  const read = (): Promise<Array<{ id: string; chat: boolean; tools: boolean }>> => ag.agent.listModelCaps({ provider });
-  return read().catch(() => read()).then((caps) => { modelCapsCache.set(provider, { at: Date.now(), caps }); return caps; });
+function cachedModelCaps(ag: AgenticID, provider: string): Promise<ModelCaps> {
+  let mine = modelCapsCache.get(ag);
+  if (!mine) modelCapsCache.set(ag, mine = new Map());
+  const cache = mine;
+  const hit = cache.get(provider);
+  if (hit && Date.now() - hit.at < MODEL_CAPS_TTL_MS) return hit.caps;
+  const read = (): Promise<ModelCaps> => ag.agent.listModelCaps({ provider, maxAgeMs: PROVIDERS_STAND_MS });
+  const made = { at: Date.now(), caps: read().catch(() => read()) };
+  cache.set(provider, made);
+  made.caps.catch(() => { if (cache.get(provider) === made) cache.delete(provider); });
+  return made.caps;
 }
 
 /** The hosts a provider's key is used on: its preset's (credentials.ts), else its endpoints'. */
@@ -4113,7 +4229,7 @@ async function chooseSubagentModels(ag: AgenticID, sealId: `0x${string}`, doc: S
   let providers: InferenceProvider[];
   let models: Array<string[] | null>;
   try {
-    providers = await ag.agent.refreshProviders().catch(() => knownProviders);
+    providers = await ag.agent.refreshProviders({ maxAgeMs: PROVIDERS_STAND_MS }).catch(() => knownProviders);
     if (!providers.some((p) => p.id === main)) providers = [...providers, { id: main, name: main, formats: [] } as InferenceProvider];
     // The attestor's providers: sealed resolves a subagent's provider through
     // the image's built-in registry, else through the attestor's signed one.
@@ -4302,12 +4418,19 @@ export async function run(ctx: CommandContext): Promise<void> {
   // readline and the line queue have (livePrompt.ts).
   process.stdin.prependListener('keypress', (_s, key) => liveKeys.before(key));
   process.stdin.on('keypress', (_s, key) => liveKeys.after(key));
+  keepConnections();
+  const warmUp = warmer(async () => {
+    const attestorUrl = ctx.env.attestorUrl;
+    if (!attestorUrl) return [];
+    const ag = await cachedClient?.ag;
+    return placesOf(attestorUrl, ag ? await ag.attestorConfig().catch(() => null) : null);
+  });
   process.stdin.on('keypress', (_s, key) => {
     if (key?.name === 'escape') onEscape();
   });
   // One route for the keys on a terminal: the listeners above in their
   // order, or, while the Ink session view is up, the view alone.
-  const keys = rl.terminal ? routeKeys(process.stdin) : null;
+  const keys = rl.terminal ? routeKeys(process.stdin, warmUp) : null;
   rl.on('close', () => keys?.drop(rlKeys));
   const cancelWait = (): boolean => {
     if (!irq.streaming) return false;
@@ -4352,7 +4475,7 @@ export async function run(ctx: CommandContext): Promise<void> {
 async function myRow(ag: AgenticID, refInput: string): Promise<{ sealId: `0x${string}`; agentId: string; minted: boolean; phase: string; sandboxId?: string; framework?: string | null; payFrom?: '0g-account' | 'deposit' | null; placement?: { hourlyMicros: number | null; stoppedHourlyMicros: number | null } | null }> {
   const ref = parseAgentRef(refInput);
   const rows = await ag.agent.listMyDeployments();
-  rememberAgentIds(rows);
+  rememberMine(rows);
   const row = pickRow(ref, refInput, rows);
   if (!row) {
     // Say WHICH of the two things went wrong: the agent doesn't exist here,
@@ -4373,7 +4496,7 @@ async function myRow(ag: AgenticID, refInput: string): Promise<{ sealId: `0x${st
   return { sealId: row.sealId, agentId: minted ? String(row.agentId) : sealPrefixOf(row.sealId), minted, phase: row.phase ?? 'unknown', sandboxId: (row as { sandboxId?: string | null }).sandboxId ?? undefined, framework: (row as { framework?: string | null }).framework ?? null, payFrom: (row as { payFrom?: '0g-account' | 'deposit' | null }).payFrom ?? null, placement: (row as { placement?: { hourlyMicros: number | null; stoppedHourlyMicros: number | null } | null }).placement ?? null };
 }
 
-async function payWayRowOf(ag: AgenticID, sealId: `0x${string}`): Promise<{ sealId: `0x${string}`; sandboxId: string | null; payFrom: '0g-account' | 'deposit' | null }> {
+async function payWayRowOf(ag: Pick<AgenticID, 'agent'>, sealId: `0x${string}`): Promise<{ sealId: `0x${string}`; sandboxId: string | null; payFrom: '0g-account' | 'deposit' | null }> {
   try {
     return await ag.agent.deployment(sealId);
   } catch (e) {
@@ -4743,7 +4866,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
           ag.attestorConfig().then((c) => !!c.sandbox_broker).catch(() => false),
           accountMoney(ag),
         ]);
-        rememberAgentIds(rows);
+        rememberMine(rows);
         noteRunning(rows);
         mine.rows = rows.map(homeAgentOf);
         const burn = burnAndRunway(rows, est?.costPerMinWei ?? 0n, avail ?? null);
@@ -4763,6 +4886,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
   if (framed) {
     await openManagerInk(agentsEntered > 0 ? 'clear' : 'start', () => { void readMine(); });
     managerInk?.status('connecting…');
+    void readMine();
   } else if (process.stdout.isTTY && !process.env.NO_COLOR) {
     // Pixel splash (the avatar generator's panda) when the terminal can show
     // it; the plain box otherwise (pipes, NO_COLOR, dumb terminals).
@@ -4855,7 +4979,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
       commands: () => L1_WORDS,
     };
     scr.status('reading your agents…');
-    await Promise.race([readMine(), new Promise((r) => setTimeout(r, 8000).unref())]);
+    await Promise.race([mine.rows && Date.now() - mine.readAt < 3000 ? undefined : readMine(), new Promise((r) => setTimeout(r, 8000).unref())]);
     scr.status(null);
     const paint = { width: scr.rowWidth(), colors: !process.env.NO_COLOR };
     const b = (t: string): string => (paint.colors ? `\u001b[1m${t}\u001b[0m` : t);
@@ -5078,7 +5202,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         // startup-seeded state stale). Best-effort, completion-only.
         if (ctx.env.privateKey) {
           withWallet(ctx).then((ag) => {
-            ag.agent.listMyDeployments().then(rememberAgentIds).catch(() => { /* completions only */ });
+            ag.agent.listMyDeployments().then(rememberMine).catch(() => { /* completions only */ });
             prefetchModelIds(ag);
           }).catch(() => { /* completions only */ });
         }
@@ -5175,7 +5299,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
           ag.getBalanceDetail().catch(() => null),
           ag.getEffectiveBalance().catch((e: Error) => { effErr = e.message; return null; }),
         ]);
-        rememberAgentIds(rows);
+        rememberMine(rows);
         // On what can be spent (the available balance) when the provider says it.
         const spendable = eff ? eff.availableWei : est.prepaidBalanceWei;
         const { depositRunning, accountRunning, burnPerMin, runway } = burnAndRunway(rows, est.costPerMinWei, spendable == null ? null : spendable);
@@ -5442,6 +5566,9 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         if (!args[0]) { say(`usage: ${cmd} <agentId|sealId>${cmd === 'reset' ? ' [pay=0g-account|deposit]' : ''}\n`); continue; }
         const ag = await withWallet(ctx);
         const attestorUrl = requireAttestorUrl(ctx.env);
+        const given = wayGiven(args[1]);
+        const known = cmd === 'stop' ? undefined : ownAgentNamed(args[0]);
+        const guess = known && cmd !== 'stop' ? askAhead(ag, cmd, known, given) : undefined;
         const row = await myRowForLifecycle(ag, args[0]);
         // Still deploying (minted or not): the deploy brings it up itself;
         // start/reset would act on a container that is not there yet.
@@ -5470,6 +5597,9 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
             throw e;
           }
         }
+        const guessed = await guess;
+        const wayNow = given ?? (row.sandboxId ? row.payFrom ?? 'deposit' : guessed?.way);
+        const asked = guessed && guessed.way === wayNow && known?.sealId === row.sealId ? guessed : await askAhead(ag, cmd, row, given);
         if (cmd === 'start') {
           if (row.phase === 'running') { say(`agent ${row.agentId} is already running\n`); continue; }
           const pay = args[1] !== undefined ? parsePayArg(args[1]) : null;
@@ -5481,9 +5611,9 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
             }
             if (row.phase !== 'stopped') { say(`agent ${row.agentId} is ${row.phase} — a plain start cannot revive it; run: reset ${row.agentId}\n`); continue; }
             if (way === '0g-account' && !(await accountSteps(ag, ask, ctx, irq))) { say(`start cancelled — ${AS_IT_IS}\n`); continue; }
-            if (!(await ensureOwnerReady(ag, ask, way, 'start', 'start', ctx))) { if (way !== '0g-account') say('start cancelled\n'); continue; }
+            const baseline = await baselineWhile(() => ensureOwnerReady(ag, ask, way, 'start', 'start', ctx), attestorUrl, row.sealId, asked);
+            if (!baseline) { if (way !== '0g-account') say('start cancelled\n'); continue; }
             say(`starting agent ${row.agentId}…\n`);
-            const baseline = await lifecycleBaseline(attestorUrl, row.sealId);
             await ag.agent.start(row.sealId, row.sandboxId);
             const r = await waitRunningInterruptible(irq, attestorUrl, row.sealId, row.agentId, baseline, 'start');
             if (r) runs(row.agentId);
@@ -5491,14 +5621,14 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
           }
           const way = await resetPayFrom({ ag, ask, given: pay, row: { sandboxId: undefined, payFrom: row.payFrom ?? null } });
           if (way === '0g-account' && !(await accountSteps(ag, ask, ctx, irq))) { say(`start cancelled — ${AS_IT_IS}\n`); continue; }
-          if (!(await ensureOwnerReady(ag, ask, way, undefined, 'start', ctx))) { if (way !== '0g-account') say('start cancelled\n'); continue; }
+          const baseline = await baselineWhile(() => ensureOwnerReady(ag, ask, way, undefined, 'start', ctx), attestorUrl, row.sealId, asked);
+          if (!baseline) { if (way !== '0g-account') say('start cancelled\n'); continue; }
           let startMax: { limit: number; image: string } | 'none' | undefined;
           if (way === '0g-account') {
             startMax = await sayAccountPrice(ag, say, row.placement?.hourlyMicros ?? null);
             if (startMax === 'none') { say('start cancelled — nothing was signed\n'); continue; }
           }
           say(`starting agent ${row.agentId}…\n`);
-          const baseline = await lifecycleBaseline(attestorUrl, row.sealId);
           await ag.agent.start(row.sealId, { payFrom: way, ...(typeof startMax === 'object' ? { maxHourlyMicros: startMax.limit, sealedImage: startMax.image } : {}) });
           const r = await waitRunningInterruptible(irq, attestorUrl, row.sealId, row.agentId, baseline, 'start');
           if (r) runs(row.agentId);
@@ -5507,14 +5637,15 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         // reset — every agent runs on 0g-harness; one on a retired framework
         // is converted at the boot this reset starts.
         // LEGACY(framework-migration): the retired-framework note.
-        say(retiredFrameworkNote(row.framework, await offeredFrameworks(attestorUrl)));
+        say(await retiredNote(row.framework, attestorUrl));
         const way = await resetPayFrom({ ag, ask, given: parsePayArg(args[1]), row });
-        const plan = await resetInferencePlan(ag, row.sealId, await readDeploymentFacts(attestorUrl, row.sealId));
+        const plan = await resetInferencePlan(ag, row.sealId, factsAsked(asked, attestorUrl, row.sealId));
         const provider = plan.provider;
-        await ag.agent.assertProviderSupported(provider, { sealId: row.sealId });
-        const key = await resetModelKey(ag.credentials, row.sealId, provider, keyPrompt(ask));
+        await ag.agent.assertProviderSupported(provider, { sealId: row.sealId, maxAgeMs: PROVIDERS_STAND_MS });
+        const key = await resetModelKey(ag.credentials, row.sealId, provider, keyPrompt(ask), await imagesReadTheSet(ag));
         if (way === '0g-account' && !(await accountSteps(ag, ask, ctx, irq))) { say(`reset cancelled — ${AS_IT_IS}\n`); continue; }
-        if (!(await ensureOwnerReady(ag, ask, way, undefined, 'reset', ctx))) { if (way !== '0g-account') say('reset cancelled\n'); continue; }
+        const baseline = await baselineWhile(() => ensureOwnerReady(ag, ask, way, undefined, 'reset', ctx), attestorUrl, row.sealId, asked);
+        if (!baseline) { if (way !== '0g-account') say('reset cancelled\n'); continue; }
         let resetMax: { limit: number; image: string } | 'none' | undefined;
         if (way === '0g-account') {
           resetMax = await sayAccountPrice(ag, say, row.placement?.hourlyMicros ?? null);
@@ -5523,11 +5654,10 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         await applyResetInference(ag, row.sealId, plan, out);
         say(`resetting agent ${row.agentId}…\n`);
         forgetAgentConversations(String(row.agentId));
-        const baseline = await lifecycleBaseline(attestorUrl, row.sealId);
         await ag.agent.reset(row.sealId, { provider, ...key, payFrom: way, ...(typeof resetMax === 'object' ? { maxHourlyMicros: resetMax.limit, sealedImage: resetMax.image } : {}), onWarn: (w) => say(`⚠ ${w}\n`) });
         const r = await waitRunningInterruptible(irq, attestorUrl, row.sealId, row.agentId, baseline, 'reset');
         if (r) {
-          await ag.credentials.resyncModelKey(row.sealId, { agentUrl: r.url }).catch(() => undefined);
+          void ag.credentials.resyncModelKey(row.sealId, { agentUrl: r.url }).catch(() => undefined);
           runs(row.agentId);
         }
         continue;
@@ -5929,7 +6059,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
  *  rebuilding the SDK (a /config fetch + viem clients) on EVERY command is
  *  what made the REPL feel slow. login/env changes invalidate naturally
  *  because the cache key changes. */
-let cachedClient: { key: string; ag: AgenticID } | null = null;
+let cachedClient: { key: string; ag: Promise<AgenticID> } | null = null;
 /**
  * Show, or merge-and-write, an agent's settings document — the owner's
  * configuration (which model it thinks with, and how hard). Shared by L1
@@ -6117,9 +6247,10 @@ async function settingsOp(
 async function clientFor(ctx: CommandContext, withWalletOpt: boolean): Promise<AgenticID> {
   const cacheKey = `${ctx.env.attestorUrl}|${withWalletOpt ? ctx.env.privateKey ?? '' : ''}`;
   if (cachedClient?.key === cacheKey) return cachedClient.ag;
-  const ag = await buildClient(ctx.env, withWalletOpt ? { withWallet: true } : {});
-  cachedClient = { key: cacheKey, ag };
-  return ag;
+  const made = { key: cacheKey, ag: buildClient(ctx.env, withWalletOpt ? { withWallet: true } : {}) };
+  cachedClient = made;
+  made.ag.catch(() => { if (cachedClient === made) cachedClient = null; });
+  return made.ag;
 }
 
 /** The agent's avatar as terminal art. Source of truth is the CARD's stored
@@ -6833,11 +6964,11 @@ async function deployWizard(ag: AgenticID, attestorUrl: string, ask: (q: string)
   // also lists image/audio models), and function-calling ones — a chat-only
   // model deploys "successfully" and then fails EVERY turn, with no way to
   // fix it in-CLI (feedback.md F14).
-  knownProviders = await ag.agent.refreshProviders();
+  knownProviders = await ag.agent.refreshProviders({ maxAgeMs: PROVIDERS_STAND_MS });
   const provider = await pickInferenceProvider(ask, loadConfig().inferenceProvider ?? '0g-compute');
   const definition = knownProviders.find((entry) => entry.id === provider)!;
-  await ag.agent.assertProviderSupported(provider);
-  const caps = await ag.agent.listModelCaps({ provider });
+  await ag.agent.assertProviderSupported(provider, { maxAgeMs: PROVIDERS_STAND_MS });
+  const caps = await cachedModelCaps(ag, provider);
   const models = caps.filter((model) => model.chat)
     // LEGACY(framework-migration): the framework test, always true for 0g-harness.
     .filter((model) => !frameworkNeedsToolModels(framework) || model.tools)
@@ -6912,14 +7043,15 @@ async function deployWizard(ag: AgenticID, attestorUrl: string, ask: (q: string)
     say(`minted agentId ${agentId} — offline (no container). Bring it online with: reset ${agentId}\n`);
     return null;
   }
-  say(`${minted ? '' : `minted agentId ${agentId} — `}waiting for the container (can take minutes; Esc stops waiting, not the deploy)…\n`);
+  say(`${minted ? '' : `minted agentId ${agentId} — `}waiting for the container (usually 10 to 40 seconds; Esc stops waiting, not the deploy)…\n`);
+  const reads = entryReads(ag, attestorUrl, dep.sealId, agentId);
   const r = await waitRunningInterruptible(irq, attestorUrl, dep.sealId, agentId, asked, asked && 'start');
   if (!r) { say(`the deploy goes on — enter it later with: use ${agentId}\n`); return null; } // Esc: only the wait ends
-  if (apiKey) await ag.credentials.resyncModelKey(dep.sealId, { agentUrl: r.url }).catch(() => undefined);
+  if (apiKey) void ag.credentials.resyncModelKey(dep.sealId, { agentUrl: r.url }).catch(() => undefined);
   noteDroppedKeys(); // above the entry card, not inside it
   // Enter through attach so a fresh deploy gets the same entry card
   // (avatar / gas / status) as `use`; only the wizard knows the framework.
-  const s = await attach(ag, attestorUrl, agentId, ask);
+  const s = await attach(ag, attestorUrl, agentId, ask, { sealId: dep.sealId, url: r.url, reads });
   s.framework = framework;
   if (!s.agentSeal) s.agentSeal = dep.agentSealAddr;
   return s;
@@ -6983,11 +7115,37 @@ export function sessionCardFields(c: {
   return fields;
 }
 
-async function attach(ag: AgenticID, attestorUrl: string, refInput: string, ask: (q: string) => Promise<string>): Promise<Session> {
+type RuntimeCosts = Awaited<ReturnType<AgenticID['agent']['runtimeCosts']>>;
+
+interface EntryReads {
+  art: Promise<string[] | null>;
+  costs: Promise<RuntimeCosts | null>;
+}
+
+interface FreshAgent { sealId: `0x${string}`; url: string; reads: EntryReads }
+
+async function costsOf(ag: AgenticID, agentId: string): Promise<RuntimeCosts | null> {
+  return /^\d+$/.test(agentId) ? ag.agent.runtimeCosts(BigInt(agentId)).catch(() => null) : null;
+}
+
+function entryReads(ag: AgenticID, attestorUrl: string, sealId: string, agentId: string): EntryReads {
+  return {
+    art: process.stdout.isTTY && !process.env.NO_COLOR ? fetchAvatarLines(attestorUrl, sealId) : Promise.resolve(null),
+    costs: costsOf(ag, agentId),
+  };
+}
+
+async function attach(ag: AgenticID, attestorUrl: string, refInput: string, ask: (q: string) => Promise<string>, fresh?: FreshAgent): Promise<Session> {
   const ref = parseAgentRef(refInput);
-  const rows = await ag.agent.listDeployments();
-  const row = pickRow(ref, refInput, rows as { agentId?: unknown; sealId?: string }[]) as
-    { sealId: `0x${string}`; agentId?: unknown; phase?: string; url?: string; name?: string | null; framework?: string | null } | undefined;
+  const early: Session | undefined = fresh && { ag, attestorUrl, sealId: fresh.sealId, agentId: refInput, phase: 'running' };
+  const connecting = early && fresh ? connectSession(early, fresh.url) : undefined;
+  connecting?.catch(() => undefined);
+  // Your own agents first: their rows say all there is, the container's last
+  // report too. The public listing is read for an agent that is none of them,
+  // or when yours could not be read (undefined).
+  const own = await ag.agent.listMyDeployments().then((rs) => { noteRunning(rs); return rs; }).catch(() => undefined);
+  const mine = own && pickRow(ref, refInput, own);
+  const row = mine ?? pickRow(ref, refInput, await ag.agent.listDeployments());
   if (!row) {
     throw new CliError('AGENT_NOT_FOUND', `agent ${cleanCell(refInput)} does not exist on this attestor`, {
       remedy: listRemedy(),
@@ -7006,10 +7164,20 @@ async function attach(ag: AgenticID, attestorUrl: string, refInput: string, ask:
     });
   }
   const agentId = String(row.agentId);
+  // The session is the owner's cockpit — a foreign agent's public surface is
+  // L1 `hello <id>`. Undetermined ownership (listing fetch failed) enters
+  // anyway; the attestor's auth still guards every owner action.
+  if (own && !mine) {
+    throw new CliError('AGENT_NOT_FOUND', `agent ${agentId} is not yours`, {
+      remedy: shellTo(`hello ${agentId}`, 'see its public surface'),
+    });
+  }
 
   // `use` selects the agent in ANY phase — lifecycle stays explicit inside
   // the session (/start, /reset). Only a running agent gets a connection.
-  const s: Session = {
+  const url = row.phase === 'running' ? row.url : undefined;
+  const joined = url && early?.sealId === row.sealId ? early : undefined;
+  const s: Session = joined ?? {
     ag, attestorUrl, sealId: row.sealId, agentId,
     phase: row.phase ?? 'unknown',
     sandboxId: row.url ? sbid(row.url) : undefined,
@@ -7019,31 +7187,30 @@ async function attach(ag: AgenticID, attestorUrl: string, refInput: string, ask:
     // fall back to the old ask-once flow.
     framework: row.framework ?? undefined,
   };
-  if (row.phase === 'running' && row.url) await connectSession(s, row.url);
+  s.framework ??= row.framework ?? undefined;
   // The agent's card: its own pixel avatar (the attestor renders it from the
   // sealId — the exact image its AgentCard carries), its balances and the
   // container's last report. Each read degrades to absence on failure.
-  const wantArt = !!process.stdout.isTTY && !process.env.NO_COLOR;
-  const [art, rc, mine] = await Promise.all([
-    wantArt ? fetchAvatarLines(attestorUrl, row.sealId) : Promise.resolve(null),
-    /^\d+$/.test(agentId) ? ag.agent.runtimeCosts(BigInt(agentId)).catch(() => null) : Promise.resolve(null),
-    // Ownership up front, so owner-only commands can refuse plainly instead
-    // of failing phase checks or bouncing off the attestor's auth later. The
-    // owner's row also carries the container's last status report.
-    ag.agent.listMyDeployments().then((rs) => { noteRunning(rs); return rs.find((r) => r.sealId === row.sealId) ?? false; }).catch(() => undefined),
+  const reads = joined && fresh
+    ? { ...fresh.reads, costs: fresh.reads.costs.then((costs) => costs ?? costsOf(ag, agentId)) }
+    : entryReads(ag, attestorUrl, row.sealId, agentId);
+  const [art, rc, balance, failure] = await Promise.all([
+    reads.art,
+    reads.costs,
+    availableBalance(ag),
+    url
+      ? (joined && connecting ? connecting : connectSession(s, url)).then(() => { s.conversation = conversationAhead(s); return undefined; })
+      : failureReasonOf(attestorUrl, row.sealId),
+    mine && reads.costs.then((costs) => {
+      s.card = { gasWei: costs ? costs.sealGasWei : null };
+      return noteWhoPaysSaves(s, mine.storage);
+    }),
   ]);
-  // The session is the owner's cockpit — a foreign agent's public surface is
-  // L1 `hello <id>`. Undetermined ownership (listing fetch failed) enters
-  // anyway; the attestor's auth still guards every owner action.
-  if (mine === false) {
-    throw new CliError('AGENT_NOT_FOUND', `agent ${agentId} is not yours`, {
-      remedy: shellTo(`hello ${agentId}`, 'see its public surface'),
-    });
-  }
   // A running agent can still report a warning, e.g. its data not reaching
   // chain because the agentSeal wallet cannot pay: the card says so.
-  const avail = rc ? await availableBalance(s.ag) : null;
+  const avail = rc ? balance : null;
   s.card = {
+    ...s.card,
     name: row.name,
     gasWei: rc ? rc.sealGasWei : null,
     prepaidWei: rc ? rc.prepaidBalanceWei : null,
@@ -7055,10 +7222,7 @@ async function attach(ag: AgenticID, attestorUrl: string, refInput: string, ask:
   };
   s.payFrom = mine ? mine.payFrom ?? null : null;
   s.payer = mine ? mine.placement?.payer ?? null : null;
-  if (mine) await noteWhoPaysSaves(s, mine.storage);
   s.avatar = art;
-  const connected = s.phase === 'running' && !!s.url;
-  const failure = connected ? undefined : await failureReasonOf(attestorUrl, row.sealId);
   if (failure) s.failure = failure;
   setSurface('shell'); // a direct `0g-agentdna <agent>` is in the shell from here
   return s;
@@ -7133,6 +7297,11 @@ export function retiredFrameworkNote(framework: string | null | undefined, offer
   if (!framework || framework === AGENT_FRAMEWORK || framework === 'dsh' || offered.includes(framework)) return '';
   return `this agent runs on ${framework}, which is retired: the reset moves it to ${AGENT_FRAMEWORK}, ` +
     'keeping its persona, memory, skills and files (other files are kept in its skills as legacy-' + framework + ')\n';
+}
+
+/** LEGACY(framework-migration): that line, the attestor asked only about a retired framework. */
+async function retiredNote(framework: string | null | undefined, attestorUrl: string): Promise<string> {
+  return retiredFrameworkNote(framework) && retiredFrameworkNote(framework, await offeredFrameworks(attestorUrl));
 }
 
 // ── L2: session REPL ─────────────────────────────────────────────────────────
@@ -7742,7 +7911,8 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
   }
   // The conversation so far, whole; at the plain prompt the agent's card
   // follows it (no view pins it there).
-  await showConversation(s);
+  await showConversation(s, s.conversation);
+  s.conversation = undefined;
   if (!activeInk) {
     printEntryCard(s);
     out(`${sessionHeader(s)}\n`);
@@ -7992,7 +8162,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         if (!ref) {
           let rows: HomeAgent[] | null = null;
           let failed = false;
-          const reading = s.ag.agent.listMyDeployments().then((r) => { rememberAgentIds(r); rows = r.map(homeAgentOf); activeInk?.refresh(); }, () => { failed = true; activeInk?.refresh(); });
+          const reading = s.ag.agent.listMyDeployments().then((r) => { rememberMine(r); rows = r.map(homeAgentOf); activeInk?.refresh(); }, () => { failed = true; activeInk?.refresh(); });
           if (!activeInk) {
             await reading;
             for (const r of homeRows(rows, { ...plainPaint(), max: HOME_AGENTS })) term(`${r}\n`);
@@ -8137,17 +8307,27 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         continue;
       }
       if (line === '/start') {
+        if (s.phase === 'deploying') await refreshSession(s, 'never').catch(() => undefined);
         if (s.phase === 'running') { out('already running\n'); continue; }
+        if (s.phase === 'deploying') {
+          out('it is starting already — waiting for it…\n');
+          const up = await waitRunningInterruptible(irq, s.attestorUrl, s.sealId, s.agentId, undefined, undefined, { underWay: true, inSession: true });
+          if (!up) continue;
+          await connectSession(s, up.url);
+          out('running — type to chat\n'); continue;
+        }
         if (s.phase !== 'stopped' || !s.sandboxId) { out(`agent is ${s.phase} — a plain start cannot revive it; use /reset\n`); continue; }
+        const asked = await askAhead(s.ag, 'start', s);
         if (await operatorRuns(s)) continue;
         const info = await payWayRowOf(s.ag, s.sealId);
         if (!info.payFrom) { out("the agent's /deployment row does not say how its sandbox is paid for; try again\n"); continue; }
         if (info.payFrom === '0g-account' && !(await accountSteps(s.ag, ask, ctx, irq))) { out(`start cancelled — ${AS_IT_IS}\n`); continue; }
-        if (!(await ensureOwnerReady(s.ag, ask, info.payFrom, 'start', 'start', ctx))) { if (info.payFrom !== '0g-account') out('start cancelled\n'); continue; }
+        const way = info.payFrom;
+        const baseline = await baselineWhile(() => ensureOwnerReady(s.ag, ask, way, 'start', 'start', ctx), s.attestorUrl, s.sealId, asked);
+        if (!baseline) { if (way !== '0g-account') out('start cancelled\n'); continue; }
         out('starting…\n');
-        const baseline = await lifecycleBaseline(s.attestorUrl, s.sealId);
         await s.ag.agent.start(s.sealId, s.sandboxId);
-        const r = await waitRunningInterruptible(irq, s.attestorUrl, s.sealId, s.agentId, baseline, 'start');
+        const r = await waitRunningInterruptible(irq, s.attestorUrl, s.sealId, s.agentId, baseline, 'start', { inSession: true });
         if (!r) continue;
         await connectSession(s, r.url);
         out('running — type to chat\n'); continue;
@@ -8156,23 +8336,25 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         // Every agent runs on 0g-harness; one on a retired framework is
         // converted at the boot this reset starts.
         // LEGACY(framework-migration): the retired-framework note.
-        out(retiredFrameworkNote(s.framework, await offeredFrameworks(s.attestorUrl)));
+        out(await retiredNote(s.framework, s.attestorUrl));
         if (await operatorRuns(s)) continue;
         const unsaved = !!(s.card?.warning && /not committed to chain/.test(s.card.warning));
         if (!(await confirmImpact([
           `reset agent ${s.agentId}: its sandbox is made again from what is on chain`,
           `- ${unsaved ? `its latest changes are NOT on chain yet and are lost (${s.card?.walletPaysSaves === false ? '/stop, then /start first: its allowance then pays for them' : '/topup first and let it commit'})` : 'changes not yet committed on chain are lost'}`,
           `- ${runningText(await workRunning())}`,
-          '- it asks for the model key, and clears this window\'s chat history',
+          '- it may ask for the model key, and clears this window\'s chat history',
         ]))) { out('not reset\n'); continue; }
         forgetAgentConversations(String(s.agentId));
-        const plan = await resetInferencePlan(s.ag, s.sealId, await readDeploymentFacts(s.attestorUrl, s.sealId));
+        const asked = await askAhead(s.ag, 'reset', s);
+        const plan = await resetInferencePlan(s.ag, s.sealId, factsAsked(asked, s.attestorUrl, s.sealId));
         const provider = plan.provider;
-        await s.ag.agent.assertProviderSupported(provider, { sealId: s.sealId });
-        const key = await resetModelKey(s.ag.credentials, s.sealId, provider, keyPrompt(ask));
+        await s.ag.agent.assertProviderSupported(provider, { sealId: s.sealId, maxAgeMs: PROVIDERS_STAND_MS });
+        const key = await resetModelKey(s.ag.credentials, s.sealId, provider, keyPrompt(ask), await imagesReadTheSet(s.ag));
         const way = await resetPayFrom({ ag: s.ag, ask, given: null, row: { sandboxId: s.sandboxId ?? undefined, payFrom: (await payWayRowOf(s.ag, s.sealId)).payFrom } });
         if (way === '0g-account' && !(await accountSteps(s.ag, ask, ctx, irq))) { out(`reset cancelled — ${AS_IT_IS}\n`); continue; }
-        if (!(await ensureOwnerReady(s.ag, ask, way, undefined, 'reset', ctx))) { if (way !== '0g-account') out('reset cancelled\n'); continue; }
+        const baseline = await baselineWhile(() => ensureOwnerReady(s.ag, ask, way, undefined, 'reset', ctx), s.attestorUrl, s.sealId, asked);
+        if (!baseline) { if (way !== '0g-account') out('reset cancelled\n'); continue; }
         let sessionResetMax: { limit: number; image: string } | 'none' | undefined;
         if (way === '0g-account') {
           sessionResetMax = await sayAccountPrice(s.ag, out, s.card?.hourlyMicros ?? null);
@@ -8180,12 +8362,11 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         }
         await applyResetInference(s.ag, s.sealId, plan, out);
         out('resetting…\n');
-        const baseline = await lifecycleBaseline(s.attestorUrl, s.sealId);
         await s.ag.agent.reset(s.sealId, { provider, ...key, payFrom: way, ...(typeof sessionResetMax === 'object' ? { maxHourlyMicros: sessionResetMax.limit, sealedImage: sessionResetMax.image } : {}), onWarn: (w) => out(`⚠ ${w}\n`) });
         s.framework = AGENT_FRAMEWORK;
-        const r = await waitRunningInterruptible(irq, s.attestorUrl, s.sealId, s.agentId, baseline, 'reset');
+        const r = await waitRunningInterruptible(irq, s.attestorUrl, s.sealId, s.agentId, baseline, 'reset', { inSession: true });
         if (!r) continue;
-        await s.ag.credentials.resyncModelKey(s.sealId, { agentUrl: r.url }).catch(() => undefined);
+        void s.ag.credentials.resyncModelKey(s.sealId, { agentUrl: r.url }).catch(() => undefined);
         await connectSession(s, r.url);
         messages.length = 0; out('back up — type to chat\n'); continue;
       }

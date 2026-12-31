@@ -39,6 +39,8 @@ export interface StorageConfig {
   signin_domain?: string;
   card_micros?: number;
   confirm_url?: string | null;
+  /** The attestor holds a new agent's container for its storage card (`DeployParams.awaitStorageCard`). */
+  deploy_awaits_card?: boolean;
 }
 
 function safeJson(text: string): unknown {

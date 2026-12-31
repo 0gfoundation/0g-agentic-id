@@ -785,6 +785,19 @@ impl DeploymentRepo for PostgresDeploymentRepo {
         Ok(())
     }
 
+    async fn enqueue_teardown_of_a_stopping(&self, seal: SealId, sandbox: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(!sandbox.is_empty(), "operator teardown ID must be nonempty");
+        let mut tx = deployment_tx(&self.pool).await?;
+        sqlx::query("SELECT seal_id FROM deployments WHERE seal_id=$1 FOR UPDATE")
+            .bind(seal.as_slice())
+            .fetch_one(&mut *tx)
+            .await?;
+        sqlx::query("INSERT INTO operator_teardowns(seal_id,sandbox_id,told_at) VALUES($1,$2,now()) ON CONFLICT(seal_id,sandbox_id) DO UPDATE SET stop_first=FALSE,told_at=COALESCE(operator_teardowns.told_at,now())")
+            .bind(seal.as_slice()).bind(sandbox).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     async fn prepare_operator_boot(
         &self,
         seal: SealId,
@@ -1214,14 +1227,50 @@ impl DeploymentRepo for PostgresDeploymentRepo {
         Ok(true)
     }
 
+    async fn await_from_owner(
+        &self,
+        seal_id: SealId,
+        awaited: crate::AwaitedFromOwner,
+    ) -> anyhow::Result<()> {
+        sqlx::query(
+            "UPDATE deployments SET credentials_awaited_until = $2, storage_card_awaited_until = $3 \
+             WHERE seal_id = $1",
+        )
+        .bind(seal_id.as_slice())
+        .bind(awaited.credentials_until)
+        .bind(awaited.storage_card_until)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn awaited_from_owner(
+        &self,
+        seal_id: SealId,
+    ) -> anyhow::Result<crate::AwaitedFromOwner> {
+        let row: Option<(Option<DateTime<Utc>>, Option<DateTime<Utc>>)> = sqlx::query_as(
+            "SELECT credentials_awaited_until, storage_card_awaited_until \
+             FROM deployments WHERE seal_id = $1",
+        )
+        .bind(seal_id.as_slice())
+        .fetch_optional(&self.pool)
+        .await?;
+        let (credentials_until, storage_card_until) = row.unwrap_or_default();
+        Ok(crate::AwaitedFromOwner {
+            credentials_until,
+            storage_card_until,
+        })
+    }
+
     async fn unpublished_cards(&self, before: DateTime<Utc>) -> anyhow::Result<Vec<SealId>> {
         let rows = sqlx::query(
             "SELECT seal_id,storage_stage,mint_stage FROM deployments
              WHERE agent_uri = '' AND agent_id IS NOT NULL
-               AND container_stage->>'state' = 'confirmed'
+               AND (container_stage->>'state' = 'confirmed' OR (mint_stage->>'at')::timestamptz > $1)
                AND storage_stage->>'state' = 'confirmed' AND mint_stage->>'state' = 'confirmed'
              ORDER BY random()",
         )
+        .bind(before - chrono::Duration::days(1))
         .fetch_all(&self.pool)
         .await?;
         let long_confirmed = |stage: serde_json::Value| {
@@ -2157,7 +2206,7 @@ impl DeploymentRepo for PostgresDeploymentRepo {
         .bind(seal_id.as_slice())
         .fetch_one(&mut *tx)
         .await?;
-        let n=sqlx::query("UPDATE container_status_bindings SET binding_hash=$2,closed_hash=NULL,boot_id=$3,boot_started_at=$4,served_settings_version=$8,served_settings_digest=$9 WHERE seal_id=$1 AND enabled=TRUE AND generation=$5 AND ticket_hash=$6 AND boot_started_at<$4 AND authorized_sandbox_id=$7")
+        let n=sqlx::query("UPDATE container_status_bindings SET binding_hash=$2,own_closed_at=CASE WHEN closed_hash IS NOT NULL AND saving_hash IS DISTINCT FROM closed_hash AND closed_ticket IS DISTINCT FROM ticket_hash THEN closed_at ELSE own_closed_at END,closed_hash=NULL,boot_id=$3,boot_started_at=$4,served_settings_version=$8,served_settings_digest=$9 WHERE seal_id=$1 AND enabled=TRUE AND generation=$5 AND ticket_hash=$6 AND boot_started_at<$4 AND authorized_sandbox_id=$7")
             .bind(seal_id.as_slice()).bind(token_hash.as_slice()).bind(claim.boot_id.as_slice()).bind(claim.started_at).bind(claim.generation).bind(claim.ticket_hash.as_slice()).bind(sandbox.as_deref())
             .bind(served.map(|s| s.version)).bind(served.map(|s| s.digest.to_vec()))
             .execute(&mut *tx).await?.rows_affected();
@@ -3598,6 +3647,13 @@ mod settings_retry_tests {
         assert!(!told("old").await);
         repo.teardown_was_told_to_stop(seal, "old").await.unwrap();
         assert!(!told("old").await, "telling it again gives it no more time");
+        repo.enqueue_teardown_of_a_stopping(seal, "old").await.unwrap();
+        assert!(!told("old").await, "nor does queueing it again");
+        repo.enqueue_teardown_of_a_stopping(seal, "third").await.unwrap();
+        assert!(told("third").await, "one statement queues it and says that it stops");
+        repo.enqueue_teardown_of_a_stopping(seal, "other").await.unwrap();
+        assert!(told("other").await);
+        repo.complete_operator_teardown(seal, "third").await.unwrap();
         repo.complete_operator_teardown(seal, "old").await.unwrap();
         repo.complete_operator_teardown(seal, "other").await.unwrap();
     }

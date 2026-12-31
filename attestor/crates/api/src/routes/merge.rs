@@ -361,6 +361,7 @@ mod tests {
             sandbox_grantee: None,
             storage: Arc::new(attestor_shared::agent_storage::NoStorage),
             commits: attestor_shared::commits::InMemoryCommitStore::new(),
+            first_data: attestor_shared::first_data::InMemoryFirstData::new(),
         };
         Setup {
             state,
@@ -521,6 +522,7 @@ mod tests {
                 account: "01a2aca3-50b1-7315-952e-6da267aba852".into(),
                 key: alloy::primitives::B256::with_last_byte(2),
             }],
+            files: vec![],
         }
     }
 

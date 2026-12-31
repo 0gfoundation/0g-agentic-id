@@ -241,6 +241,14 @@ function waitingText(lines: readonly TaskNotice[], max = 5): string {
   return `\ntasks waiting on you (${lines.length}):\n${shown}${lines.length > max ? `  … and ${lines.length - max} more — /tasks\n` : ''}`;
 }
 
+function waitsForServersText(turn: Record<string, unknown>, ownSession: string): string {
+  const servers = (Array.isArray(turn.waits_for) ? turn.waits_for : []).filter((n): n is string => typeof n === 'string').map(cleanCell).filter(Boolean);
+  const session = typeof turn.session === 'string' && turn.session ? turn.session : MAIN_SESSION;
+  if (!servers.length || session !== ownSession || turn.trigger !== 'user') return '';
+  const [what, without] = servers.length === 1 ? ['your tool server', 'it'] : ['your tool servers', 'them'];
+  return `… waiting for ${what} ${servers.join(', ')} to start (a minute at most; after that the agent answers without ${without})`;
+}
+
 /** The owner's main session, as the agent names it. */
 const MAIN_SESSION = 'owner-chat';
 /** A replayed stream comes at once: this long without a result, and it is live. */
@@ -407,6 +415,10 @@ export function makeWorkWatch(o: {
           }
           // A start held back while the feed was away: the turn ran before it is followed.
           else if (e.type === 'turn.started') turns?.saw({ ...(e.data as unknown as WatchedTurn), late });
+          else if (e.type === 'turn.waiting' && !late) {
+            const said = waitsForServersText(e.data, o.ownSession());
+            if (said) o.notify(`\n${said}\n`, true);
+          }
           else if (/^turn\.(completed|failed|cancelled)$/.test(e.type) && typeof e.data.id === 'string') {
             ended.add(e.data.id);
             if (ended.size > 500) ended.delete(ended.values().next().value as string);

@@ -38,6 +38,9 @@ async fn main() -> anyhow::Result<()> {
     let app_priv = identities.app_private_key;
     let attestor_identity = identities.attestor;
     let discovery = identities.sandbox;
+    if let Some(discovery) = &discovery {
+        tokio::spawn(discovery.clone().keep_ready());
+    }
 
     // KMS for per-seal agentSeal derivation. All three binaries must resolve
     // to the same KMS — MOCK_KMS=true requires MOCK_APP_SECRET (same value
@@ -51,6 +54,9 @@ async fn main() -> anyhow::Result<()> {
         cfg.pq_data_keys_enabled,
     )
     .await?;
+    if cfg.pq_keys_enabled {
+        tokio::spawn(attestor_shared::kms::keep_ready(kms.clone()));
+    }
 
     let crypto = Arc::new(RealCrypto::new(
         kms.clone(),
@@ -195,9 +201,21 @@ async fn main() -> anyhow::Result<()> {
         sandbox_grantee,
         storage,
         commits,
+        first_data: attestor_shared::first_data::PostgresFirstData::new(pool.clone()),
         jobs,
         events,
     };
+
+    tokio::spawn({
+        let chain = state.chain.clone();
+        async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
+            loop {
+                tick.tick().await;
+                chain.renew_answers().await;
+            }
+        }
+    });
 
     if state.notify.is_some() {
         // Hourly: remind owners of credentials that expire within a week, and

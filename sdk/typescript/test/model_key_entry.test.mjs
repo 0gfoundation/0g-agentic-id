@@ -8,7 +8,7 @@ import { AgentApi } from '../dist/index.js';
 const SEAL = `0x${'5e'.repeat(32)}`;
 
 /** An AgentApi whose attestor and credential set are recorded fakes. */
-function agentApi({ stored = [], failSet = false, failSetOnce = false, refuse = false, sealedTo } = {}) {
+function agentApi({ stored = [], failSet = false, failSetOnce = false, refuse = false, sealedTo, sandbox } = {}) {
   const calls = [];
   const setOpts = [];
   let sets = 0;
@@ -31,7 +31,7 @@ function agentApi({ stored = [], failSet = false, failSetOnce = false, refuse = 
     currentSandboxId: async () => null,
     lifecycle: async (op, p) => {
       if (refuse) throw new Error('refused by a check');
-      const key = await p.prepareModelKey?.();
+      const key = await p.prepareModelKey?.(op === 'reset' || !(p.sandboxId ?? sandbox));
       await p.beforeWrite?.();
       await key?.beforeWrite?.();
       calls.push(['lifecycle', op, { ...p, ...key }]);
@@ -84,6 +84,33 @@ test('a reset without a key goes through for a provider whose key the set holds,
   const zg = agentApi();
   await zg.api.reset(SEAL, { provider: '0g-compute' });
   assert.deepEqual(zg.calls.map((c) => c[0]), ['lifecycle']);
+});
+
+test('a set that could not be read is not taken for one without the key; one the attestor does not know is', async () => {
+  const lost = agentApi();
+  lost.api.credentials.get = async () => { throw new Error('fetch failed'); };
+  await assert.rejects(lost.api.reset(SEAL, { provider: 'anthropic' }), /fetch failed/);
+  assert.deepEqual(lost.calls, [], 'nothing was sent');
+  const refused = agentApi();
+  refused.api.credentials.get = async () => { throw Object.assign(new Error('credentials.get: HTTP 503'), { httpStatus: 503 }); };
+  await assert.rejects(refused.api.retry(SEAL, { provider: 'anthropic' }), /503/);
+  assert.deepEqual(refused.calls, []);
+  const older = agentApi();
+  older.api.credentials.get = async () => { throw Object.assign(new Error('credentials.get: HTTP 404'), { httpStatus: 404 }); };
+  await older.api.reset(SEAL, { provider: 'anthropic' });
+  assert.equal(older.calls.at(-1)[2].keyInCredentials, false);
+});
+
+test('a start asks the set for the key only when it opens a new container', async () => {
+  const unread = async () => { throw new Error('fetch failed'); };
+  const there = agentApi({ sandbox: 'sandbox-1' });
+  there.api.credentials.get = unread;
+  await there.api.start(SEAL, { provider: 'anthropic' });
+  assert.deepEqual(there.calls.map((c) => c[0]), ['lifecycle']);
+  const none = agentApi();
+  none.api.credentials.get = unread;
+  await assert.rejects(none.api.start(SEAL, { provider: 'anthropic' }), /fetch failed/);
+  assert.deepEqual(none.calls, []);
 });
 
 test('a key the set cannot take still rides the request, and the caller is told', async () => {

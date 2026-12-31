@@ -214,6 +214,28 @@ async fn a_call_waits_until_there_is_room_for_it() {
     assert_eq!(sim.set(|w| w.mined("setAgentURI")), MOST_OPEN + 1);
 }
 
+#[tokio::test(start_paused = true)]
+async fn many_calls_wait_for_the_same_place_and_none_is_turned_away() {
+    let sim = sim(1, |w| w.producing = false);
+    let chain = sim.client((4, 10));
+    for n in 0..MOST_OPEN {
+        uri(&chain, &format!("card {n}")).await.unwrap();
+    }
+    let waiting: Vec<_> = (0..12)
+        .map(|n| {
+            let chain = chain.clone();
+            tokio::spawn(async move { uri(&chain, &format!("one more {n}")).await })
+        })
+        .collect();
+    sleep(Duration::from_secs(10)).await;
+    sim.set(|w| (w.producing, w.most_in_a_block) = (true, Some(1)));
+    for one in waiting {
+        let tx = one.await.unwrap().unwrap();
+        mined(&chain, tx).await;
+    }
+    assert_eq!(sim.set(|w| w.mined("setAgentURI")), MOST_OPEN + 12);
+}
+
 async fn looked_after(chain: &Arc<dyn ChainClient>, mut stuck: Option<Stuck>, minutes: u64) {
     for _ in 0..2 * minutes {
         stuck = chain.tend_wallet(stuck).await.unwrap().stuck;
