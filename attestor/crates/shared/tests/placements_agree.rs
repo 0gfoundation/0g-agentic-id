@@ -225,6 +225,17 @@ async fn the_mock_stores_agree_with_themselves() {
 async fn postgres_and_the_mock_agree() {
     let url = std::env::var("AGENTDNA_TEST_DATABASE_URL").expect("isolated DB URL");
     let pool = attestor_shared::repo::connect(&url).await.unwrap();
+    for table in [
+        "sandbox_placements",
+        "placed_creates",
+        "spent_envelopes",
+        "deployments",
+    ] {
+        sqlx::query(&format!("DELETE FROM {table}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
     sqlx::query(
         "INSERT INTO sandbox_placements(sandbox_id,broker_app_id,seal_id,payer,provider_app_id,preview_urls,created_at) \
          VALUES('sb-written-before','broker-app',decode(repeat('9',64),'hex'),'0x'||repeat('aa',20),'provider-app','{}',now()) \
