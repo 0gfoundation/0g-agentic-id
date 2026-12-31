@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { privateKeyToAccount } from 'viem/accounts';
-import { toFunctionSelector } from 'viem';
+import { encodeAbiParameters, toFunctionSelector } from 'viem';
 import { accountStandIn } from './standins/account.mjs';
 
 const MAIN = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist', 'cli', 'main.js');
@@ -46,6 +46,8 @@ async function world(t, p = {}) {
     req.on('data', (c) => chunks.push(c));
     req.on('end', () => {
       const base = `http://127.0.0.1:${server.address().port}`;
+      // A sandbox's address names it, and its session reads it there.
+      const agentAt = p.old ? base.replace('127.0.0.1', '8080-sb-1.localhost') : `${base}/agent`;
       const at = `${req.method} ${new URL(req.url, base).pathname}`;
       const body = chunks.length ? JSON.parse(Buffer.concat(chunks)) : null;
       const json = (status, o) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(o)); };
@@ -55,7 +57,7 @@ async function world(t, p = {}) {
           const result = method === 'eth_chainId' ? '0x7a69' : method === 'eth_getBalance' ? p.native ?? TEN_OG : method === 'eth_getCode' ? '0x'
             : method !== 'eth_call' ? word('0')
               : to('isAcknowledged(address,string)') ? word('1') : to('getAgentIdBySealId(bytes32)') ? word(minted ? '2b' : '0')
-                : to('ownerOf(uint256)') ? word(ME) : to('getSealId(uint256)') ? SEAL : word('0');
+                : to('ownerOf(uint256)') ? word(ME) : to('getSealId(uint256)') ? SEAL : to('tokenURI(uint256)') ? encodeAbiParameters([{ type: 'string' }], [`data:application/json;base64,${btoa(JSON.stringify({ name: 'st', url: agentAt, services: [{ name: 'web', endpoint: agentAt }] }))}`]) : word('0');
           return { jsonrpc: '2.0', id, result };
         };
         return json(200, Array.isArray(body) ? body.map(one) : one(body));
@@ -63,7 +65,7 @@ async function world(t, p = {}) {
       asked.push(at);
       const agent = () => ({
         seal_id: SEAL, agent_id: minted || p.agent ? 43 : null, owner: ME, framework: '0g-harness', phase: started ? 'running' : p.old ? 'stopped' : 'offline',
-        agent_card: { name: 'st', url: `${base}/agent` }, created_at: '2026-12-29T00:00:00Z', settings_version: 1,
+        agent_card: { name: 'st', url: agentAt }, created_at: '2026-12-29T00:00:00Z', settings_version: 1,
         ...(started || p.old ? { sandbox_id: 'sb-1', container_stage: { state: 'running', at: new Date().toISOString() } } : {}),
         storage: { state: 'none', cap_micros: null, ends_at: null },
       });
@@ -343,5 +345,21 @@ test('an allowance for a running agent on the old storage: Enter stops it and st
   assert.deepEqual(lifecycle(later), []);
   const stays = await world(t, { agent: true, old: 'stays', account: RICH });
   assert.doesNotMatch(await shell(stays, ['allowance 43 1', 'y', '']), /starting agent 43/);
+  assert.deepEqual(lifecycle(stays), ['POST /stop']);
+});
+
+test('/allowance in an agent\'s session: the same questions, then it stops and starts without asking again', async (t) => {
+  const lifecycle = (w) => w.asked.filter((at) => at === 'POST /stop' || at === 'POST /start');
+  const moves = await world(t, { agent: true, old: true, account: RICH });
+  const said = await shell(moves, ['use 43', '/allowance', '/allowance 1', 'y', '', '/quit']);
+  assert.match(said, /give it one with: \/allowance <dollars>/, said);
+  assert.match(said, /allowance given — agent 43 moves its data[^]*move its data now\? Recommended[^]*\/storage shows how much[^]*stopping agent 43[^]*agent 43 stopped\.\n[^]*starting…/, said);
+  assert.doesNotMatch(said, /not stopped|allowance 43 /);
+  assert.deepEqual(lifecycle(moves), ['POST /stop', 'POST /start']);
+  const later = await world(t, { agent: true, old: true, account: RICH });
+  assert.match(await shell(later, ['use 43', '/allowance 1', 'y', 'n', '/quit']), /not now — it moves at its next start: \/stop, then \/start/);
+  assert.deepEqual(lifecycle(later), []);
+  const stays = await world(t, { agent: true, old: 'stays', account: RICH });
+  await shell(stays, ['use 43', '/allowance 1', 'y', '', '/quit']);
   assert.deepEqual(lifecycle(stays), ['POST /stop']);
 });

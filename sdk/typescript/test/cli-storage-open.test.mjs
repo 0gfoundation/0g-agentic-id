@@ -154,3 +154,12 @@ test('allowance: bare it lists, with an id it shows one agent, and without an am
     assert.deepEqual(wrong.said, ['usage: allowance 893 <dollars> [from=<0G account id>]\n'], args.join(' '));
   }
 });
+
+test('a small amount of stored data is not shown as nothing', async () => {
+  const { allowanceOp } = await import('../dist/cli/storage.js');
+  for (const [heldBytes, shown] of [[0, '0.0 MB'], [54, '54 bytes'], [20_000, '19.5 KB'], [200_000, '0.2 MB']]) {
+    const { io, said } = ioOf({ status: { account: ACCOUNT, state: 'active', needed: true, heldBytes, maxBytes: 20 * 1024 ** 3 } });
+    await allowanceOp(io, ['893']);
+    assert.ok(said.join('').includes(`stored    ${shown} of 20.0 GB\n`), said.join(''));
+  }
+});

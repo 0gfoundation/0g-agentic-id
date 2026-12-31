@@ -5,7 +5,7 @@
 // is pinned here.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { completeLine, completeTail, L1_ARGS, L1_WORDS } from '../dist/cli/commands/interactive.js';
+import { completeLine, completeTail, L1_ARGS, L1_WORDS, L2_ARGS, L2_WORDS } from '../dist/cli/commands/interactive.js';
 
 const MODELS = ['glm-5.2', 'glm-5.3', 'deepseek-v4-pro'];
 const L1 = { completions: ['settings ', 'list'], args: { settings: () => ['436', '405'], list: ['--mine'] }, models: MODELS };
@@ -118,4 +118,21 @@ test('L1: account, allowance, storage, start and reset complete what follows the
   assert.deepEqual(at('allowance 823 ')[0], [], 'an amount is typed, not another agent');
   assert.deepEqual(at('start 823 pay=d'), [['pay=deposit'], 'pay=d']);
   assert.deepEqual(at('reset 823 '), [['pay=0g-account', 'pay=deposit'], '']);
+});
+
+test('what the manager does to one agent, that agent\'s session does too, or it says here why not', () => {
+  const notInASession = {
+    call: 'for an agent of somebody else', rate: 'for an agent of somebody else',
+    retry: 'a deploy that failed has no session', status: 'the card and a bare Enter show it',
+    clone: 'not there yet', transfer: 'not there yet', authorizer: 'not there yet', grant: 'not there yet', revoke: 'not there yet',
+  };
+  const missing = L1_WORDS.map((w) => w.trim()).filter((w) => L1_ARGS[w] && !['account', 'list', 'help'].includes(w) && !L2_WORDS.includes(`/${w}`));
+  assert.deepEqual(missing.sort(), Object.keys(notInASession).sort());
+});
+
+test('a session: /allowance and /storage complete', () => {
+  const at = (line) => completeLine(line, { completions: L2_WORDS, args: L2_ARGS, models: [] });
+  assert.deepEqual(at('/allow'), [['/allowance '], '/allow']);
+  assert.deepEqual(at('/storage '), [['open', 'accept '], '']);
+  assert.deepEqual(at('/storage a'), [['accept '], 'a']);
 });

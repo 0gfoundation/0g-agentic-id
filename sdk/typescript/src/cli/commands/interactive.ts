@@ -65,7 +65,7 @@ import { accountBehind, OPENED, signsInToAccount } from '../account/setup';
 import { addedMicros, topUp } from '../account/topup';
 import { accountWaySteps } from '../account/wizard';
 import type { AccountServiceWallet } from '../account/service';
-import { allowanceOp, storageOp, askStorageCardAtDeploy, cardBeforeStart, dataMovedOf, walletPaysSaves, whereDecides } from '../storage';
+import { allowanceOp, inSessionWords, storageOp, askStorageCardAtDeploy, cardBeforeStart, dataMovedOf, walletPaysSaves, whereDecides } from '../storage';
 import { accountServiceFromEnv } from '../storage';
 import { storageWarningWords, storageWatchWords } from '../storageWords';
 import { momentWords } from '../moment';
@@ -75,7 +75,7 @@ import { grantCoversAction } from '../../SandboxGrant';
 // Tab-completion candidates for the active REPL level (canonical names only —
 // aliases like link//unuse still work typed out but don't clutter the list).
 export const L1_WORDS = ['list', 'use ', 'hello ', 'call ', 'rate ', 'deploy', 'start ', 'stop ', 'reset ', 'retry ', 'settings ', 'cred ', 'clone ', 'transfer ', 'authorizer ', 'grant ', 'revoke ', 'account', 'allowance ', 'storage ', 'balance', 'deposit', 'withdraw', 'ack', 'login', 'whoami', 'status ', 'doctor', 'providers', 'releases', 'help', 'quit'];
-const L2_WORDS = ['/hello', '/balance', '/topup', '/start', '/stop', '/reset', '/settings', '/cred', '/think', '/clear', '/compact', '/restart', '/merge', '/sessions', '/activities', '/tasks', '/answer', '/proposals', '/result', '/steps', '/output', '/cancel', '/inbox', '/notices', '/schedules', '/attach', '/files', '/download', '/agentlog', '/startuplog', '/signatures', '/use', '/back', '/help', '/quit'];
+export const L2_WORDS = ['/hello', '/balance', '/allowance', '/storage', '/topup', '/start', '/stop', '/reset', '/settings', '/cred', '/think', '/clear', '/compact', '/restart', '/merge', '/sessions', '/activities', '/tasks', '/answer', '/proposals', '/result', '/steps', '/output', '/cancel', '/inbox', '/notices', '/schedules', '/attach', '/files', '/download', '/agentlog', '/startuplog', '/signatures', '/use', '/back', '/help', '/quit'];
 let activeCompletions: string[] = L1_WORDS;
 // First-argument completion per command (Tab after the command word).
 // Static lists inline; AGENT resolves to the ids seen in the latest
@@ -1182,7 +1182,8 @@ export const L1_ARGS: Record<string, string[] | ((rest: string) => string[])> = 
   list: ['--all', '--running', '--all --running'],
   help: () => ['all', ...L1_WORDS.map((w) => w.trim())],
 };
-const L2_ARGS: Record<string, string[] | ((rest: string) => string[])> = {
+export const L2_ARGS: Record<string, string[] | ((rest: string) => string[])> = {
+  '/storage': ['open', 'accept '],
   '/use': () => AGENT(),
   '/help': () => ['all', ...L2_WORDS],
   '/hello': ['full'],
@@ -4564,7 +4565,7 @@ export function managerHelpFor(cmd: string, width?: number): string | null {
 const L2_HELP_GROUPS: ReadonlyArray<readonly [string, string]> = [
   ['work', '/tasks · /answer · /proposals · /sessions · /cancel · /steps · /result · /output · /activities · /schedules · /inbox'],
   ['session', '/think · /clear · /compact · /attach · /files · /download'],
-  ['agent', '/settings · /cred · /merge · /topup · /balance · /hello  (its identity, data, settings and wallet)'],
+  ['agent', '/settings · /cred · /merge · /allowance · /storage · /topup · /balance · /hello  (its identity, data, settings and wallet)'],
   ['runtime', '/start · /stop · /reset · /restart  (its sandbox: these touch every task on it)'],
   ['logs', '/agentlog · /startuplog · /signatures'],
   ['move', '/use [id] · /back · /quit'],
@@ -6933,7 +6934,7 @@ export function sessionCardFields(c: {
   if (c.gasWei != null) fields.push(`gas      ${og(c.gasWei)} (agentSeal — ${c.walletPaysSaves === false ? 'its allowance pays its saves' : 'fund with /topup'})`);
   if (c.storage) {
     const watch = storageWatchWords({ id: c.agentId, state: c.storage.state, endsAt: c.storage.endsAt, needed: c.walletPaysSaves === false, now: c.now });
-    if (watch) fields.push(`warning  ⚠ ${watch}`);
+    if (watch) fields.push(`warning  ⚠ ${inSessionWords(watch, c.agentId)}`);
   }
   if (c.warning) {
     // The container's last report, which can be older than the gas above:
@@ -7165,6 +7166,13 @@ export const L2_HELP_FULL = `session commands
                           per line, owner routes on one line by kind; full
                           prints every field of every service and route
   /balance                this agent's agentSeal gas + the account prepaid
+  /allowance [dollars] [from=…]
+                          what this agent may spend a month from a 0G
+                          account, today on its storage; bare: how it stands
+  /storage [open]         where this agent's data is kept, how much and until
+                          when; open makes its storage account and prints the
+                          line to send to whoever pays; /storage accept
+                          <offer id> takes an allowance that was offered
   /topup [og]             fund this agent's agentSeal gas (bare: asks how
                           much; Enter cancels)
   /start                  start (only from stopped)
@@ -7937,6 +7945,8 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
   // prompt; what the owner decided goes to the agent as the next message.
   const credLater = new Set<string>();
   const queued: string[] = [];
+  /** The /stop that comes next was agreed to with an allowance, and /start follows it. */
+  let restarts = false;
   /**
    * One entry as the session's command: 'next' once a command ran, 'back'
    * for /back, 'chat' when it goes to the agent (`message`: a multiline document or ordinary
@@ -8031,6 +8041,22 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         out('account-level details: `balance` in the manager\n');
         continue;
       }
+      if (/^\/(allowance|storage)(\s|$)/.test(line)) {
+        if (await operatorRuns(s)) continue;
+        const wallet = await payingWallet(ctx.env.privateKey);
+        await (line.startsWith('/allowance') ? allowanceOp : storageOp)({
+          ag: s.ag, ask, say: (t) => out(inSessionWords(t, s.agentId)),
+          findRow: async (ref) => (await findAgentRow(s.ag, ref)) ?? null,
+          ...(wallet ? { wallet } : {}),
+          signsIn: async () => signsInToAccount(await accountIoOf(s.ag, ctx, ask, irq)),
+          accountServiceFromEnv,
+          run: (lines) => {
+            restarts = lines.length > 1;
+            queued.unshift(restarts ? '/stop' : '/start');
+          },
+        }, [String(s.agentId), ...line.split(/\s+/).slice(1)]);
+        continue;
+      }
       if (line === '/topup' || line.startsWith('/topup ')) {
         if (!s.agentSeal) {
           // Not learned from deploy//hello yet — the chain has it regardless
@@ -8066,9 +8092,11 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         continue;
       }
       if (line === '/stop') {
+        const thenStart = restarts;
+        restarts = false;
         if (s.phase !== 'running' || !s.sandboxId) { out(`agent is ${s.phase} — nothing to stop\n`); continue; }
         if (await operatorRuns(s)) continue;
-        if (!(await confirmImpact([`stop agent ${s.agentId}'s sandbox: ${runningText(await workRunning())}; /start brings it back with its data`]))) { out('not stopped\n'); continue; }
+        if (!thenStart && !(await confirmImpact([`stop agent ${s.agentId}'s sandbox: ${runningText(await workRunning())}; /start brings it back with its data`]))) { out('not stopped\n'); continue; }
         out(`stopping agent ${s.agentId}…\n`);
         try {
           const r = await waitStopInterruptible(irq, (signal) => s.ag.agent.stop(s.sealId, s.sandboxId, { wait: 'stopped', signal }));
@@ -8076,7 +8104,8 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
           s.phase = r.phase || 'stopped';
           s.url = undefined;
           s.client = undefined;
-          out(r.phase === 'stopped' ? `agent ${s.agentId} stopped. /start brings it back.\n` : `${stopEndedText(s.agentId, r.phase)}\n`);
+          if (thenStart && r.phase === 'stopped') queued.unshift('/start');
+          out(r.phase === 'stopped' ? `agent ${s.agentId} stopped.${thenStart ? '' : ' /start brings it back.'}\n` : `${stopEndedText(s.agentId, r.phase)}\n`);
         } catch (e) {
           if (e instanceof StopRefusedError) { out(stopRefusedText(s.agentId, e.reason, 'run `/stop` again')); continue; }
           if (e instanceof StopTimedOutError) { out(stopRefusedText(s.agentId, null, '`list` in the manager shows when it is through')); continue; }

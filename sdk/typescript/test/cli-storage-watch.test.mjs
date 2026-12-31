@@ -169,7 +169,7 @@ test('the entry card: the warning of the storage is the first line that warns', 
   assert.ok(storageAt !== -1, 'the storage warning is one of the card\'s lines');
   assert.ok(diskAt !== -1, 'the container\'s warning stays');
   assert.ok(storageAt < diskAt, 'the storage warning comes first of all warnings');
-  assert.equal(fields[storageAt], 'warning  ⚠ nobody pays for its storage: its data is kept until 2026-12-29 20:01 (in 9 hours), then deleted — allowance 893 <dollars>');
+  assert.equal(fields[storageAt], 'warning  ⚠ nobody pays for its storage: its data is kept until 2026-12-29 20:01 (in 9 hours), then deleted — /allowance <dollars>');
 });
 
 test('the entry card learns from the listing how its card stands, and asks where the data is', async () => {

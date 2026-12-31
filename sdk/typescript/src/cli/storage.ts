@@ -113,8 +113,16 @@ function momentOf(unixSeconds: number | null | undefined, nowMs: number): string
   return unixSeconds == null || unixSeconds === 0 ? '—' : momentWords(unixSeconds, nowMs);
 }
 
+/** What the manager's commands say of one agent, in the words of that agent's own session. */
+export function inSessionWords(text: string, id: string | number | bigint): string {
+  return text
+    .replace(new RegExp(`\\b(allowance|storage|stop|start) ${id}\\b`, 'g'), '/$1');
+}
+
 function gbOf(bytes: number | null | undefined): string {
   if (bytes == null) return '—';
+  if (bytes > 0 && bytes < 1024) return `${bytes} bytes`;
+  if (bytes > 0 && bytes < 1024 ** 2 / 10) return `${(bytes / 1024).toFixed(1)} KB`;
   const gb = bytes / 1024 ** 3;
   if (gb < 1) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
   return `${gb.toFixed(1)} GB`;
