@@ -47,6 +47,7 @@ const JOB_ABANDONED_AFTER_SECS: i64 = 5 * 60;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     init_tracing();
+    attestor_shared::pinned_tls::install();
 
     let mut cfg = Config::from_env()?;
     let worker_id = format!("worker-{}", uuid::Uuid::new_v4());

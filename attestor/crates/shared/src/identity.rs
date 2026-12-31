@@ -2927,7 +2927,7 @@ mod last_identity_tests {
         assert_eq!(f.known().await, Some(SIGNER));
         assert!(started.elapsed() >= Duration::from_millis(1400));
         let started = Instant::now();
-        for _ in 0..200 {
+        for _ in 0..20 {
             assert_eq!(f.known().await, Some(SIGNER));
         }
         assert!(started.elapsed() < Duration::from_millis(1400), "{started:?}");

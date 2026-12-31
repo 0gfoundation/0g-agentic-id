@@ -23,6 +23,7 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilte
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     init_tracing();
+    attestor_shared::pinned_tls::install();
 
     let mut cfg = Config::from_env()?;
     tracing::info!(rpc = %cfg.chain_rpc, bind = %cfg.bind, "attestor-api starting");
