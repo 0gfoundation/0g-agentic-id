@@ -23,6 +23,7 @@ use alloy::network::{Ethereum, EthereumWallet, TransactionBuilder};
 use alloy::primitives::B256;
 use alloy::primitives::{Address, Bytes, TxHash, U256};
 use alloy::providers::{Provider, ProviderBuilder};
+use alloy::rpc::types::state::{AccountOverride, StateOverride};
 use alloy::rpc::types::{Filter, TransactionReceipt, TransactionRequest};
 use alloy::signers::local::PrivateKeySigner;
 use alloy::sol;
@@ -642,9 +643,7 @@ where
             .with_to(self.contract_addr)
             .with_input(call_data);
 
-        // Estimate gas limit, add 20% safety margin.
-        let gas = self.provider.estimate_gas(&tx).await.map_err(decode_err)? as u128;
-        let gas_limit = (gas * GAS_LIMIT_BUFFER_NUMERATOR) / GAS_LIMIT_BUFFER_DENOMINATOR;
+        let gas_limit = self.gas_for_mint(&tx, params.to).await?;
         tx.set_gas_limit(gas_limit);
 
         tracing::info!(gas_limit, "alloy: sending registerWithSeal");
@@ -1043,8 +1042,7 @@ where
             .with_to(gate)
             .with_input(call_data);
 
-        let gas = self.provider.estimate_gas(&tx).await.map_err(decode_err)? as u128;
-        let gas_limit = (gas * GAS_LIMIT_BUFFER_NUMERATOR) / GAS_LIMIT_BUFFER_DENOMINATOR;
+        let gas_limit = self.gas_for_mint(&tx, params.to).await?;
         tx.set_gas_limit(gas_limit);
 
         tracing::info!(
@@ -1327,6 +1325,56 @@ where
 }
 
 const MOST_UPDATE_GAS: u128 = 12_000_000;
+const MOST_MINT_GAS: u128 = 9_000_000;
+const GAS_FOR_THE_RECEIVER: u128 = 100_000;
+
+impl<T, P> AlloyChain<T, P>
+where
+    T: Transport + Clone + Send + Sync,
+    P: Provider<T> + Clone + Send + Sync + 'static,
+{
+    async fn gas_for_mint(&self, tx: &TransactionRequest, to: Address) -> anyhow::Result<u128> {
+        let with_room = |gas: u128| {
+            gas.saturating_mul(GAS_LIMIT_BUFFER_NUMERATOR) / GAS_LIMIT_BUFFER_DENOMINATOR
+        };
+        let gas = self.provider.estimate_gas(tx).await.map_err(decode_err)? as u128;
+        let mut limit = with_room(gas);
+        if !self.provider.get_code_at(to).await?.is_empty() {
+            let no_code = AccountOverride {
+                code: Some(Bytes::new()),
+                ..Default::default()
+            };
+            let without = StateOverride::from_iter([(to, no_code)]);
+            match self.provider.estimate_gas(tx).overrides(&without).await {
+                Ok(plain) => {
+                    let plain = plain as u128;
+                    if gas > plain + GAS_FOR_THE_RECEIVER {
+                        return Err(MintRefused::Receiver(gas).into());
+                    }
+                    limit = with_room(plain) + GAS_FOR_THE_RECEIVER;
+                }
+                Err(e) if is_execution_revert(&e) => {
+                    return Err(MintRefused::Receiver(gas).into());
+                }
+                Err(e) => {
+                    tracing::warn!(%to, error = %e, "no estimate of a mint without the receiver's code")
+                }
+            }
+        }
+        if limit > MOST_MINT_GAS {
+            return Err(MintRefused::TooMuchGas(gas).into());
+        }
+        Ok(limit)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum MintRefused {
+    #[error("the mint takes {0} gas, more than one mint may: the agent brings too much data")]
+    TooMuchGas(u128),
+    #[error("the mint takes {0} gas and depends on this wallet's own code; use another wallet")]
+    Receiver(u128),
+}
 
 fn is_paused(why: &str) -> bool {
     ["EnforcedPause", "0xd93c0665"].iter().any(|w| why.contains(w))

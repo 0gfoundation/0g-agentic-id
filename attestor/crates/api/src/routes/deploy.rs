@@ -31,6 +31,7 @@ pub async fn handle(
     // nothing and reads only the framework the agent runs on for its
     // deployment row (whether the content boots is sealed's contract — see
     // i_data_validate). Everything else in i_data is opaque owner content.
+    attestor_shared::i_data_validate::few_enough(&req.i_data).map_err(ApiError::bad_request)?;
     let framework = attestor_shared::i_data_validate::deploy_framework(
         &req.i_data,
         &state.cfg.framework_names(),
@@ -296,6 +297,37 @@ mod tests {
             .expect_err("a signed canonical is a JSON object, never an array");
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
         assert_eq!(err.code, "malformed_record", "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn a_deploy_with_too_many_entries_is_refused_at_the_edge() {
+        let entry = attestor_shared::IDataInput {
+            role: "persona".into(),
+            plaintext: serde_json::json!({}),
+            extra: Default::default(),
+        };
+        let env = attestor_shared::mocks::signed_envelope_raw_bytes(&OWNER_PRIV, b"{}");
+        for (entries, says) in [(8, false), (9, true)] {
+            let req = attestor_shared::DeployRequest {
+                idempotency_key: "idem-many".into(),
+                owner: env.wallet_address,
+                owner_signature: env.wallet_signature.clone(),
+                owner_signed_message_b64: env.signed_message_b64.clone(),
+                name: "n".into(),
+                description: "d".into(),
+                image: None,
+                i_data: vec![entry.clone(); entries],
+                sandbox_envelope: None,
+                await_credentials: false,
+                await_storage_card: false,
+            };
+            let state = crate::state::state_for_tests();
+            let err = handle(axum::extract::State(state), axum::Json(req))
+                .await
+                .expect_err("the signature is of something else");
+            assert_eq!(err.status, StatusCode::BAD_REQUEST);
+            assert_eq!(err.message.contains("8 at the most"), says, "{}", err.message);
+        }
     }
 
     #[tokio::test]

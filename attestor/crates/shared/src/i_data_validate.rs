@@ -18,6 +18,17 @@
 
 use crate::types::IDataInput;
 
+pub const MOST_DEPLOY_ENTRIES: usize = 8;
+
+pub fn few_enough(i_data: &[IDataInput]) -> Result<(), String> {
+    match i_data.len() {
+        n if n > MOST_DEPLOY_ENTRIES => Err(format!(
+            "i_data has {n} entries; an agent is deployed with {MOST_DEPLOY_ENTRIES} at the most"
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// The framework a deploy's agent runs on: the first one this attestor
 /// serves. Returns a human-readable rejection for an iData whose
 /// `framework` entry names another framework, which the agent could not
@@ -82,6 +93,17 @@ mod tests {
             "0g-harness"
         );
         assert_eq!(deploy_framework(&[], &supported()).unwrap(), "0g-harness");
+    }
+
+    #[test]
+    fn a_deploy_brings_eight_entries_at_the_most() {
+        for n in [0, 1, 5, 8] {
+            assert_eq!(few_enough(&vec![persona(); n]), Ok(()), "{n}");
+        }
+        for n in [9, 1000] {
+            let why = few_enough(&vec![persona(); n]).unwrap_err();
+            assert!(why.contains(&format!("has {n} entries")), "{why}");
+        }
     }
 
     #[test]

@@ -2,7 +2,9 @@ use alloy::primitives::{keccak256, Address, B256, U256};
 use attestor_shared::commits::version_of;
 use attestor_shared::sim_chain::{Sim, World, GWEI, OG};
 use attestor_shared::wallet::{Sent, MOST_OPEN, ROOM_WAIT};
-use attestor_shared::{ChainClient, IntelligentData, Stuck, TransactionOutcome, Update};
+use attestor_shared::{
+    ChainClient, CloneFromParams, IntelligentData, MintParams, Stuck, TransactionOutcome, Update,
+};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::{sleep, Instant};
@@ -394,4 +396,120 @@ async fn what_the_wallet_still_pays_for_is_reckoned_at_the_price_of_now() {
     assert!(left < at(7, balance), "{left}");
     sleep(Duration::from_secs(61 * 60)).await;
     assert_eq!(chain.updates_left().await.unwrap(), Some(at(4, balance)));
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Way {
+    New,
+    Clone,
+}
+
+async fn mint(chain: &Arc<dyn ChainClient>, way: Way, n: u8) -> anyhow::Result<B256> {
+    let (seal_id, key) = (B256::repeat_byte(n), vec![vec![1u8].into()]);
+    match way {
+        Way::New => {
+            let params = MintParams {
+                to: OWNER,
+                agent_uri: String::new(),
+                metadata: vec![],
+                intelligent_datas: entries("m"),
+                sealed_keys: key,
+                agent_seal: OWNER,
+                seal_id,
+            };
+            chain.register_with_seal(params).await
+        }
+        Way::Clone => {
+            let params = CloneFromParams {
+                source_agent_id: U256::from(1),
+                to: OWNER,
+                data_hashes: vec![keccak256(b"a")],
+                sealed_keys: key,
+                agent_seal: OWNER,
+                seal_id,
+                caller: OWNER,
+                authorizer: OWNER,
+                auth_data: vec![].into(),
+            };
+            ChainClient::clone_from(chain.as_ref(), params).await
+        }
+    }
+}
+
+async fn gas_sent(mint_gas: u128, wallet: Option<u128>, known: bool, way: Way) -> Result<u128, String> {
+    let sim = sim(1, |w| {
+        w.gas_of_mint = mint_gas;
+        w.gas_of_wallets.extend(wallet.map(|gas| (OWNER, gas)));
+        w.overrides_known = known;
+    });
+    let result = mint(&sim.client((4, 10)), way, 7).await;
+    let sent = sim.set(|w| w.sent.iter().map(|(_, _, tx, _)| tx.gas).collect::<Vec<_>>());
+    match result {
+        Ok(_) => Ok(sent[0]),
+        Err(e) => {
+            assert_eq!(sent, Vec::<u128>::new(), "refused, so nothing goes out");
+            Err(e.to_string())
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mint_has_a_most_that_it_may_take() {
+    for way in [Way::New, Way::Clone] {
+        for (mint, limit) in [
+            (1_547_632, 1_857_158),
+            (4_271_832, 5_126_198),
+            (6_520_000, 7_824_000),
+            (7_500_000, 9_000_000),
+        ] {
+            assert_eq!(gas_sent(mint, None, true, way).await, Ok(limit), "{way:?}");
+        }
+        for mint in [7_500_001, 30_000_000] {
+            let why = gas_sent(mint, None, true, way).await.unwrap_err();
+            assert_eq!(
+                why,
+                format!("the mint takes {mint} gas, more than one mint may: the agent brings too much data")
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wallet_with_code_of_its_own_gets_a_little_and_no_more() {
+    for way in [Way::New, Way::Clone] {
+        for own in [0, 3_913, 50_000, 100_000] {
+            assert_eq!(
+                gas_sent(1_780_365, Some(own), true, way).await,
+                Ok(2_236_438),
+                "{way:?} {own}"
+            );
+        }
+        for own in [100_001, 456_000, 25_000_000] {
+            let why = gas_sent(1_780_365, Some(own), true, way).await.unwrap_err();
+            assert!(why.contains("use another wallet"), "{why}");
+        }
+        let why = gas_sent(7_450_000, Some(0), true, way).await.unwrap_err();
+        assert!(why.contains("more than one mint may"), "{why}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_without_that_estimate_still_mints_up_to_the_most() {
+    for way in [Way::New, Way::Clone] {
+        assert_eq!(gas_sent(1_000_000, Some(500_000), false, way).await, Ok(1_800_000));
+        assert!(gas_sent(1_000_000, Some(6_500_001), false, way).await.is_err());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mint_that_goes_through_only_with_the_wallets_code_is_refused() {
+    for way in [Way::New, Way::Clone] {
+        let sim = sim(1, |w| {
+            w.gas_of_wallets.insert(OWNER, 3_913);
+            w.mint_wants_the_code = true;
+        });
+        let why = mint(&sim.client((4, 10)), way, 7).await.unwrap_err().to_string();
+        assert!(why.contains("use another wallet"), "{why}");
+        assert_eq!(sim.set(|w| w.sent.len()), 0);
+    }
 }

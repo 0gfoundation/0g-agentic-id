@@ -1,4 +1,4 @@
-use crate::chain::{connect_over, AgenticID, IMulticall3, MULTICALL3};
+use crate::chain::{connect_over, AgenticID, ICloneGate, IMulticall3, MULTICALL3};
 use crate::nonce_submit::NonceLock;
 use crate::traits::ChainClient;
 use crate::wallet::InMemoryBook;
@@ -16,6 +16,7 @@ use std::time::Duration;
 pub const GWEI: u128 = 1_000_000_000;
 pub const OG: u128 = 1_000_000_000_000_000_000;
 pub const CONTRACT: Address = Address::repeat_byte(0xc0);
+pub const GATE: Address = Address::repeat_byte(0xc1);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PoolTx {
@@ -76,6 +77,10 @@ pub struct World {
     pub mined: Vec<Mined>,
     pub known: HashMap<B256, PoolTx>,
     pub gas_of_update: u128,
+    pub gas_of_mint: u128,
+    pub gas_of_wallets: HashMap<Address, u128>,
+    pub overrides_known: bool,
+    pub mint_wants_the_code: bool,
     pub paused: bool,
     pub turn: usize,
     pub calls: HashMap<String, u64>,
@@ -401,7 +406,28 @@ impl World {
                 if is_update && !crate::chain::agentic_id_lets_attestors_update(&self.version) {
                     return Err("execution reverted: ERC721InsufficientApproval".into());
                 }
-                hex(self.gas_of_update)
+                let to = match data[..4].try_into().unwrap() {
+                    AgenticID::registerWithSealCall::SELECTOR => {
+                        AgenticID::registerWithSealCall::abi_decode(&data, true).unwrap().to
+                    }
+                    ICloneGate::cloneFromCall::SELECTOR => {
+                        ICloneGate::cloneFromCall::abi_decode(&data, true).unwrap().to
+                    }
+                    _ => return Ok(hex(self.gas_of_update)),
+                };
+                let without = params.get(2).is_some_and(|o| o[to.to_string().to_lowercase()]["code"] == "0x");
+                if without && !self.overrides_known {
+                    return Err("too many arguments, want at most 2".into());
+                }
+                if without && self.mint_wants_the_code {
+                    return Err("execution reverted: CloneNotAuthorized".into());
+                }
+                let own = self.gas_of_wallets.get(&to).filter(|_| !without);
+                hex(self.gas_of_mint + own.copied().unwrap_or(0))
+            }
+            "eth_getCode" => {
+                let of: Address = params[0].as_str().unwrap().parse().unwrap();
+                json!(if self.gas_of_wallets.contains_key(&of) { "0xef0100" } else { "0x" })
             }
             "eth_call" => {
                 let call = &params[0];
@@ -515,6 +541,10 @@ impl Sim {
             mined: vec![],
             known: HashMap::new(),
             gas_of_update: 545_000,
+            gas_of_mint: 545_000,
+            gas_of_wallets: HashMap::new(),
+            overrides_known: true,
+            mint_wants_the_code: false,
             paused: false,
             turn: 0,
             calls: HashMap::new(),
@@ -555,7 +585,7 @@ impl Sim {
 
     pub fn client(&self, prices: (u64, u64)) -> Arc<dyn ChainClient> {
         let (lock, book) = (self.lock.clone(), self.book.clone());
-        connect_over(self.clone(), CONTRACT, WALLET, prices, None, lock, book).unwrap()
+        connect_over(self.clone(), CONTRACT, WALLET, prices, Some(GATE), lock, book).unwrap()
     }
 }
 
