@@ -4881,6 +4881,11 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
   const baseAsk = ask;
   /** Commands that one before them asked for (an allowance: stop, then start); one that fails drops the rest. */
   let follow: string[] = [];
+  /** An agent that a start or a reset brought up: its session opens, as after a deploy. Lines that come from a pipe were
+   *  written for the manager, so there it is only said. */
+  const runs = (agentId: string): void => {
+    if (process.stdin.isTTY) { out('running\n'); follow = [`use ${agentId}`]; } else out(`running — enter with: use ${agentId}\n`);
+  };
   for (;;) {
     keysBackAtPrompt?.();
     keysBackAtPrompt = null;
@@ -5419,7 +5424,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
       }
 
       if (cmd === 'stop' || cmd === 'start' || cmd === 'reset') {
-        // Manager-level lifecycle: act and stay at L1 (enter with `use` to chat).
+        // Manager-level lifecycle: a start and a reset end in the agent's session, a stop stays here.
         if (!args[0]) { say(`usage: ${cmd} <agentId|sealId>${cmd === 'reset' ? ' [pay=0g-account|deposit]' : ''}\n`); continue; }
         const ag = await withWallet(ctx);
         const attestorUrl = requireAttestorUrl(ctx.env);
@@ -5467,7 +5472,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
             const baseline = await lifecycleBaseline(attestorUrl, row.sealId);
             await ag.agent.start(row.sealId, row.sandboxId);
             const r = await waitRunningInterruptible(irq, attestorUrl, row.sealId, row.agentId, baseline, 'start');
-            if (r) out(`running — enter with: use ${row.agentId}\n`);
+            if (r) runs(row.agentId);
             continue;
           }
           const way = await resetPayFrom({ ag, ask, given: pay, row: { sandboxId: undefined, payFrom: row.payFrom ?? null } });
@@ -5482,7 +5487,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
           const baseline = await lifecycleBaseline(attestorUrl, row.sealId);
           await ag.agent.start(row.sealId, { payFrom: way, ...(typeof startMax === 'object' ? { maxHourlyMicros: startMax.limit, sealedImage: startMax.image } : {}) });
           const r = await waitRunningInterruptible(irq, attestorUrl, row.sealId, row.agentId, baseline, 'start');
-          if (r) out(`running — enter with: use ${row.agentId}\n`);
+          if (r) runs(row.agentId);
           continue;
         }
         // reset — every agent runs on 0g-harness; one on a retired framework
@@ -5509,7 +5514,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         const r = await waitRunningInterruptible(irq, attestorUrl, row.sealId, row.agentId, baseline, 'reset');
         if (r) {
           await ag.credentials.resyncModelKey(row.sealId, { agentUrl: r.url }).catch(() => undefined);
-          out(`running — enter with: use ${row.agentId}\n`);
+          runs(row.agentId);
         }
         continue;
       }

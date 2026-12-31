@@ -105,8 +105,8 @@ async function world(t, p = {}) {
 }
 
 /** Types `lines` into the shell, and answers what stood on the screen. */
-const shell = (w, lines, home = mkdtempSync(join(tmpdir(), 'deploy-whopays-'))) => new Promise((resolve, reject) => {
-  const child = spawn(process.execPath, ['--import', MODEL_LIST, MAIN], {
+const shell = (w, lines, home = mkdtempSync(join(tmpdir(), 'deploy-whopays-')), imports = []) => new Promise((resolve, reject) => {
+  const child = spawn(process.execPath, ['--import', MODEL_LIST, ...imports.flatMap((m) => ['--import', m]), MAIN], {
     env: { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(home, '.config'), NO_COLOR: '1', AGENTIC_ATTESTOR_URL: w.url, AGENTIC_PRIVATE_KEY: KEY,
       AGENTDNA_ACCOUNT_URL: w.acc.at, AGENTDNA_ACCOUNT_DOMAIN: 'account.example' },
   });
@@ -353,7 +353,7 @@ test('/allowance in an agent\'s session: the same questions, then it stops and s
   const moves = await world(t, { agent: true, old: true, account: RICH });
   const said = await shell(moves, ['use 43', '/allowance', '/allowance 1', 'y', '', '/quit']);
   assert.match(said, /give it one with: \/allowance <dollars>/, said);
-  assert.match(said, /allowance given — agent 43 moves its data[^]*move its data now\? Recommended[^]*\/storage shows how much[^]*stopping agent 43[^]*agent 43 stopped\.\n[^]*starting…/, said);
+  assert.match(said, /allowance given — agent 43 moves its data[^]*move its data now\? Recommended[^]*\/storage in its session shows how much[^]*stopping agent 43[^]*agent 43 stopped\.\n[^]*starting…/, said);
   assert.doesNotMatch(said, /not stopped|allowance 43 /);
   assert.deepEqual(lifecycle(moves), ['POST /stop', 'POST /start']);
   const later = await world(t, { agent: true, old: true, account: RICH });
@@ -362,4 +362,20 @@ test('/allowance in an agent\'s session: the same questions, then it stops and s
   const stays = await world(t, { agent: true, old: 'stays', account: RICH });
   await shell(stays, ['use 43', '/allowance 1', 'y', '', '/quit']);
   assert.deepEqual(lifecycle(stays), ['POST /stop']);
+});
+
+/** From the first "starting" or "resetting" on, the input counts as a terminal. */
+const TERMINAL = `data:text/javascript,${encodeURIComponent(`for (const o of [process.stdout, process.stderr]) {
+  const write = o.write.bind(o);
+  o.write = (t, ...more) => { if (/^(start|resett)ing agent/m.test(String(t))) process.stdin.isTTY = true; return write(t, ...more); };
+}`)}`;
+
+test('start opens the session of the agent that it brought up, as deploy does; lines from a pipe stay in the manager', async (t) => {
+  const stopped = async () => { const w = await world(t, { agent: true, old: true, account: RICH }); await shell(w, ['stop 43']); return w; };
+  const HOME = undefined;
+  const entered = await shell(await stopped(), ['start 43', '/quit'], HOME, [TERMINAL]);
+  assert.match(entered, /starting agent 43…[^]*running\n[^]*agent 43 session — running/, entered);
+  const piped = await shell(await stopped(), ['start 43', 'whoami']);
+  assert.match(piped, /running — enter with: use 43/);
+  assert.doesNotMatch(piped, /agent 43 session/);
 });

@@ -248,7 +248,7 @@ async function askToMove(io: StorageIo, id: string, phase: string | undefined): 
     io.say(`not now — it moves at its next start${phase === 'running' ? `: stop ${id}, then start ${id}` : `: start ${id}`}\n`);
     return;
   }
-  io.say(`its data moves once it runs — storage ${id} shows how much is there\n`);
+  io.say(`its data moves about a minute after it runs — /storage in its session shows how much is there\n`);
   io.run(phase === 'running' ? [`stop ${id}`, `start ${id}`] : [`start ${id}`]);
 }
 

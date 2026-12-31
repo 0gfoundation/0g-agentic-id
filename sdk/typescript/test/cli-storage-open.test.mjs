@@ -122,7 +122,7 @@ test('after an allowance: moving now is recommended, Enter restarts a running ag
     assert.match(r.asked[1], /Recommended.*\[Y\/n\]: $/);
     assert.match(r.asked[1], phase === 'running' ? /what it is doing is interrupted/ : /charged while it runs/);
     assert.deepEqual(r.ran, ran, `${phase} ${answer}`);
-    assert.match(r.said, ran.length ? /its data moves once it runs — storage 893 shows/ : /not now — it moves at its next start/);
+    assert.match(r.said, ran.length ? /its data moves about a minute after it runs/ : /not now — it moves at its next start/);
   }
   for (const phase of ['deploying', 'failed']) assert.equal((await allow({ needed: false, phase, answers: ['y'] })).asked.length, 1);
   assert.deepEqual((await allow({ needed: false, answers: ['n'] })).ran, [], 'no allowance, no move');
