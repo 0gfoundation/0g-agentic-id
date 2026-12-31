@@ -5551,7 +5551,11 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         }
         if (!row) throw agentNotFound(args[0]);
         const label = row.agentId != null ? String(row.agentId) : sealPrefixOf(row.sealId);
-        if (row.phase !== 'failed') { say(`agent ${label} is ${row.phase} — retry only applies to a deploy that failed\n`); continue; }
+        if (row.phase !== 'failed') {
+          const next = row.agentId == null ? '' : row.phase === 'offline' ? `; it is minted, bring it up with: reset ${label}` : row.phase === 'stopped' ? `; bring it up with: start ${label}` : '';
+          say(`agent ${label} is ${row.phase} — retry only applies to a deploy that failed${next}\n`);
+          continue;
+        }
         const way = await resetPayFrom({ ag, ask, given: parsePayArg(args[1]), row: { sandboxId: row.sandboxId ?? undefined, payFrom: row.payFrom } });
         if (way === '0g-account' && !(await ensureAccountPermission({ ag, ask, say }))) { say('retry cancelled — nothing was signed\n'); continue; }
         let retryMax: { limit: number; image: string } | 'none' | undefined;
