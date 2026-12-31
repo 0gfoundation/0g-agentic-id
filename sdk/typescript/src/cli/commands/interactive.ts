@@ -2353,7 +2353,7 @@ export function changeWith(items: readonly string[], width: number): string[] {
 /** On a terminal, text broken between words at its width (wrapProse); as it
  *  is when the output is piped or captured. */
 function termWrap(s: string): string {
-  if (!process.stdout.isTTY || outRedirect) return s;
+  if (!process.stdout.isTTY || outRedirect || activeInk) return s; // the framed view wraps to its own, narrower rows
   return wrapText(s, Math.max(20, (process.stdout.columns || 80) - 1));
 }
 
